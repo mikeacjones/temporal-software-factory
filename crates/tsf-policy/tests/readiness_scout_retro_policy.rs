@@ -219,10 +219,14 @@ fn schedule_id_and_reconciliation_plan_compute_create_update_delete_and_pause_st
             owner: "mikeacjones".into(),
             name: "temporal-sdk-zig".into(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
 
     let sched_a = ScheduleConfig {

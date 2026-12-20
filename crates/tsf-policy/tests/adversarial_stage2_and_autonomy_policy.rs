@@ -433,10 +433,14 @@ fn three_autonomy_circuit_breakers_and_project_demotion_pause_auto_ready_promoti
             owner: "mikeacjones".into(),
             name: "temporal-sdk-zig".into(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
     let diff = apply_autonomy_demotion_to_project(&mut project);
     assert!(diff.demoted_from_autonomous_squash);

@@ -287,6 +287,472 @@ impl GhCliOperatorClient {
         &self.expected_operator_login
     }
 
+    /// Probe `gh auth status` to verify the host operator CLI session is authenticated
+    /// (replaces scattered `host_checks.rs` `gh auth status` invocations).
+    pub fn probe_auth_status(&self) -> Result<(bool, String), GhOperatorError> {
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args(["auth", "status"]);
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
+        let output = cmd.output().map_err(|source| GhOperatorError::Spawn {
+            bin: self.gh_bin.clone(),
+            source,
+        })?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .trim()
+        .to_string();
+        Ok((output.status.success(), combined))
+    }
+
+    /// Fetch the authenticated operator's git token via `gh auth token` (strictly stripping
+    /// ambient bot env vars so operator identity is never confused with factory App tokens).
+    pub fn operator_auth_token(&self) -> Result<Option<String>, GhOperatorError> {
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args(["auth", "token"]);
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
+        let output = cmd.output().map_err(|source| GhOperatorError::Spawn {
+            bin: self.gh_bin.clone(),
+            source,
+        })?;
+        if !output.status.success() {
+            return Err(GhOperatorError::CommandFailed {
+                method: "AUTH".into(),
+                endpoint: "auth token".into(),
+                code: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let tok = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!tok.is_empty()).then_some(tok))
+    }
+
+    /// Create a GitHub repository as the operator (`gh repo create <owner>/<repo> <visibility_flag>`).
+    pub fn create_repository(
+        &self,
+        owner: &str,
+        repo: &str,
+        visibility_flag: &str,
+    ) -> Result<String, GhOperatorError> {
+        let full_repo = format!("{owner}/{repo}");
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args(["repo", "create", &full_repo, visibility_flag]);
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
+        let output = cmd.output().map_err(|source| GhOperatorError::Spawn {
+            bin: self.gh_bin.clone(),
+            source,
+        })?;
+        if !output.status.success() {
+            return Err(GhOperatorError::CommandFailed {
+                method: "POST".into(),
+                endpoint: format!("repo create {full_repo}"),
+                code: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Idempotently find an open operator PR for `head_branch` or open a new one via
+    /// `gh pr list` / `gh pr create` (used for bot-free `public_release` PRs and operator config PRs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_or_find_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        base_branch: &str,
+        head_branch: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<(u64, String), GhOperatorError> {
+        let full_repo = format!("{owner}/{repo}");
+        let mut list_cmd = Command::new(&self.gh_bin);
+        list_cmd.args([
+            "pr",
+            "list",
+            "--repo",
+            &full_repo,
+            "--head",
+            head_branch,
+            "--state",
+            "open",
+            "--json",
+            "number,url",
+        ]);
+        list_cmd.env("GH_PROMPT_DISABLED", "1");
+        list_cmd.env_remove("GITHUB_TOKEN");
+        list_cmd.env_remove("GH_TOKEN");
+        if let Ok(list_out) = list_cmd.output()
+            && list_out.status.success()
+            && let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&list_out.stdout)
+            && let Some(first) = arr.first()
+            && let Some(num) = first.get("number").and_then(Value::as_u64)
+        {
+            let url = first
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("https://github.com/{full_repo}/pull/{num}"));
+            return Ok((num, url));
+        }
+
+        let mut args = vec![
+            "pr",
+            "create",
+            "--repo",
+            &full_repo,
+            "--base",
+            base_branch,
+            "--head",
+            head_branch,
+            "--title",
+            title,
+            "--body",
+            body,
+        ];
+        if draft {
+            args.push("--draft");
+        }
+        let mut create_cmd = Command::new(&self.gh_bin);
+        create_cmd.args(&args);
+        create_cmd.env("GH_PROMPT_DISABLED", "1");
+        create_cmd.env_remove("GITHUB_TOKEN");
+        create_cmd.env_remove("GH_TOKEN");
+        let create_out = create_cmd.output().map_err(|source| GhOperatorError::Spawn {
+            bin: self.gh_bin.clone(),
+            source,
+        })?;
+        if !create_out.status.success() {
+            return Err(GhOperatorError::CommandFailed {
+                method: "POST".into(),
+                endpoint: format!("pr create {full_repo}"),
+                code: create_out.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&create_out.stderr).trim().to_string(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&create_out.stdout);
+        let url = stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let pr_num = parse_pr_number_from_url(&url).unwrap_or(1);
+        Ok((
+            pr_num,
+            if url.is_empty() {
+                format!("https://github.com/{full_repo}/pull/{pr_num}")
+            } else {
+                url
+            },
+        ))
+    }
+
+    /// Idempotently view or create a GitHub Release with `--verify-tag` under operator authority.
+    pub fn ensure_release(
+        &self,
+        owner: &str,
+        repo: &str,
+        tag: &str,
+        notes: &str,
+    ) -> Result<String, GhOperatorError> {
+        let full_repo = format!("{owner}/{repo}");
+        let mut view_cmd = Command::new(&self.gh_bin);
+        view_cmd.args(["release", "view", tag, "--repo", &full_repo, "--json", "url"]);
+        view_cmd.env("GH_PROMPT_DISABLED", "1");
+        view_cmd.env_remove("GITHUB_TOKEN");
+        view_cmd.env_remove("GH_TOKEN");
+        if let Ok(view_out) = view_cmd.output()
+            && view_out.status.success()
+        {
+            if let Ok(v) = serde_json::from_slice::<Value>(&view_out.stdout)
+                && let Some(u) = v.get("url").and_then(Value::as_str)
+            {
+                return Ok(u.to_string());
+            }
+            return Ok(format!("https://github.com/{full_repo}/releases/tag/{tag}"));
+        }
+
+        let mut create_cmd = Command::new(&self.gh_bin);
+        create_cmd.args([
+            "release",
+            "create",
+            tag,
+            "--repo",
+            &full_repo,
+            "--verify-tag",
+            "--title",
+            tag,
+            "--notes",
+            notes,
+        ]);
+        create_cmd.env("GH_PROMPT_DISABLED", "1");
+        create_cmd.env_remove("GITHUB_TOKEN");
+        create_cmd.env_remove("GH_TOKEN");
+        let create_out = create_cmd.output().map_err(|source| GhOperatorError::Spawn {
+            bin: self.gh_bin.clone(),
+            source,
+        })?;
+        if !create_out.status.success() {
+            return Err(GhOperatorError::CommandFailed {
+                method: "POST".into(),
+                endpoint: format!("release create {full_repo} {tag}"),
+                code: create_out.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&create_out.stderr).trim().to_string(),
+            });
+        }
+        let url = String::from_utf8_lossy(&create_out.stdout)
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://github.com/{full_repo}/releases/tag/{tag}"));
+        Ok(url)
+    }
+
+    /// Read-only `GET /repos/{owner}/{repo}` JSON metadata via host `gh api`.
+    pub fn fetch_repo_metadata_json(&self, owner: &str, repo: &str) -> Result<Value, GhOperatorError> {
+        let ep = format!("repos/{owner}/{repo}");
+        let raw = self.run_gh_api_raw(&["api", &ep], "GET", &ep)?;
+        serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
+            endpoint: ep,
+            source,
+        })
+    }
+
+    /// Read-only `GET /repos/{owner}/{repo}/git/ref/heads/{encoded_branch}` JSON via host `gh api`.
+    pub fn fetch_git_ref_head_json(
+        &self,
+        owner: &str,
+        repo: &str,
+        encoded_ref_endpoint: &str,
+    ) -> Result<Value, GhOperatorError> {
+        let _ = (owner, repo);
+        let raw = self.run_gh_api_raw(&["api", encoded_ref_endpoint], "GET", encoded_ref_endpoint)?;
+        serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
+            endpoint: encoded_ref_endpoint.to_string(),
+            source,
+        })
+    }
+
+    /// Read-only raw file fetch (`Accept: application/vnd.github.raw+json`) at an exact `git_ref`.
+    pub fn fetch_file_raw_at_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        file_path: &str,
+        git_ref: &str,
+    ) -> Result<String, GhOperatorError> {
+        let ep = format!("repos/{owner}/{repo}/contents/{file_path}?ref={git_ref}");
+        self.run_gh_api_raw(
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                &ep,
+            ],
+            "GET",
+            &ep,
+        )
+    }
+
+    /// Read-only PR merge-status probe via `gh api repos/{owner}/{repo}/pulls/{pr_number}`.
+    pub fn fetch_pr_merge_probe(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<OperatorPullRequestSnapshot, GhOperatorError> {
+        let ep = format!("repos/{owner}/{repo}/pulls/{pr_number}");
+        let raw = self.run_gh_api_raw(
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28",
+                &ep,
+            ],
+            "GET",
+            &ep,
+        )?;
+        let pr: GhPrResp =
+            serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
+                endpoint: ep,
+                source,
+            })?;
+        let body_text = pr.body.unwrap_or_default();
+        let linked_issue =
+            extract_factory_issue_number(Some(&pr.head.branch_ref), Some(&body_text));
+        Ok(OperatorPullRequestSnapshot {
+            number: pr.number,
+            state: pr.state,
+            is_draft: pr.draft,
+            merged: pr.merged,
+            head_sha: pr.head.sha,
+            base_sha: pr.base.sha,
+            head_branch: pr.head.branch_ref,
+            body: body_text,
+            linked_issue,
+        })
+    }
+
+    /// Create an issue as the verified operator.
+    pub fn create_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<u64, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues");
+        let payload = serde_json::to_string(&json!({
+            "title": title,
+            "body": body,
+            "labels": labels,
+        }))?;
+        let raw = self.run_gh_api("POST", &ep, Some(&payload))?;
+        let parsed: Value =
+            serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
+                endpoint: ep,
+                source,
+            })?;
+        parsed
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| GhOperatorError::Validation("created issue response missing number".into()))
+    }
+
+    /// Add labels to an issue or PR as the verified operator.
+    pub fn add_labels(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        labels: &[String],
+    ) -> Result<(), GhOperatorError> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues/{issue_number}/labels");
+        let payload = serde_json::to_string(&json!({ "labels": labels }))?;
+        let _ = self.run_gh_api("POST", &ep, Some(&payload))?;
+        Ok(())
+    }
+
+    /// Remove a label from an issue or PR as the verified operator (idempotent on 404).
+    pub fn remove_label(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<(), GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let encoded = percent_encode_label_segment(label);
+        let ep = format!("repos/{owner}/{repo}/issues/{issue_number}/labels/{encoded}");
+        match self.run_gh_api("DELETE", &ep, None) {
+            Ok(_) => Ok(()),
+            Err(GhOperatorError::CommandFailed { stderr, .. })
+                if stderr.contains("404") || stderr.contains("Not Found") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Close an issue as the verified operator.
+    pub fn close_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        state_reason: Option<&str>,
+    ) -> Result<(), GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues/{issue_number}");
+        let mut body = json!({ "state": "closed" });
+        if let Some(reason) = state_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            body["state_reason"] = Value::String(reason.to_string());
+        }
+        let payload = serde_json::to_string(&body)?;
+        let _ = self.run_gh_api("PATCH", &ep, Some(&payload))?;
+        Ok(())
+    }
+
+    /// Link a sub-issue to a parent issue as the verified operator.
+    pub fn add_sub_issue_link(
+        &self,
+        owner: &str,
+        repo: &str,
+        parent_issue_number: u64,
+        sub_issue_id: u64,
+    ) -> Result<(), GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues/{parent_issue_number}/sub_issues");
+        let payload = serde_json::to_string(&json!({ "sub_issue_id": sub_issue_id }))?;
+        let _ = self.run_gh_api("POST", &ep, Some(&payload))?;
+        Ok(())
+    }
+
+    /// Add a native `blocked_by` dependency edge as the verified operator.
+    pub fn add_blocked_by_dependency(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        blocking_issue_id: u64,
+    ) -> Result<(), GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by");
+        let payload = serde_json::to_string(&json!({ "issue_id": blocking_issue_id }))?;
+        let _ = self.run_gh_api("POST", &ep, Some(&payload))?;
+        Ok(())
+    }
+
+    fn run_gh_api_raw(
+        &self,
+        args: &[&str],
+        method: &str,
+        endpoint: &str,
+    ) -> Result<String, GhOperatorError> {
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args(args);
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
+        let out = cmd.output().map_err(|source| GhOperatorError::Spawn {
+            bin: self.gh_bin.clone(),
+            source,
+        })?;
+        if !out.status.success() {
+            return Err(GhOperatorError::CommandFailed {
+                method: method.into(),
+                endpoint: endpoint.into(),
+                code: out.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        String::from_utf8(out.stdout).map_err(|e| {
+            GhOperatorError::Validation(format!("non-UTF-8 output from gh {endpoint}: {e}"))
+        })
+    }
+
     fn check_login(&self, actual: &str) -> Result<String, GhOperatorError> {
         let clean = actual.trim();
         if clean.is_empty()
@@ -743,4 +1209,23 @@ impl OperatorGitHubClient for GhCliOperatorClient {
             actor,
         })
     }
+}
+
+fn parse_pr_number_from_url(url: &str) -> Option<u64> {
+    url.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+fn percent_encode_label_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }

@@ -408,6 +408,51 @@ pub struct CheckRunResponse {
     pub html_url: Option<String>,
 }
 
+/// Summary of an existing GitHub Check Run queried for deterministic `external_id` reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExistingCheckRunSummary {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+}
+
+/// Live GitHub repository metadata returned by `GET /repos/{owner}/{repo}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRepositoryMetadata {
+    pub default_branch: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub clone_url: Option<String>,
+}
+
+/// Live Pull Request verification metadata returned by `GET /repos/{owner}/{repo}/pulls/{pr}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubPullRequestVerificationInfo {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub draft: bool,
+    pub merged: bool,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub merge_commit_sha: Option<String>,
+    pub mergeable: Option<bool>,
+    pub html_url: Option<String>,
+}
+
 /// Hidden HTML marker identifying the single quiet pinned status comment on an issue/PR (Spec §2.1).
 pub fn pinned_status_comment_marker(workitem_id: &str) -> String {
     format!("<!-- tsf-status-comment: workitem={workitem_id} -->")
@@ -675,6 +720,134 @@ impl GitHubAppClient {
         let mut owners: Vec<String> = self.apps.keys().cloned().collect();
         owners.sort();
         owners
+    }
+
+    /// Fetch repository metadata (`GET /repos/{owner}/{repo}`) using a read-only installation token.
+    pub async fn fetch_repository_metadata(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<GitHubRepositoryMetadata, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("metadata", "read");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+        let resp = self
+            .http
+            .get(format!("{}/repos/{owner}/{repo}", self.api_base_url))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let parsed: GitHubRepositoryMetadata = resp.json().await?;
+        Ok(parsed)
+    }
+
+    /// Fetch pull request verification details (`GET /repos/{owner}/{repo}/pulls/{pr_number}`),
+    /// including `head.sha`, `base.sha`, `merge_commit_sha`, and `mergeable`.
+    pub async fn fetch_pull_request_verification_info(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<GitHubPullRequestVerificationInfo, GitHubError> {
+        #[derive(Debug, Deserialize)]
+        struct PrVerifApi {
+            number: u64,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            body: Option<String>,
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            draft: bool,
+            #[serde(default)]
+            merged: bool,
+            #[serde(default)]
+            html_url: Option<String>,
+            #[serde(default)]
+            merge_commit_sha: Option<String>,
+            #[serde(default)]
+            mergeable: Option<bool>,
+            head: PrBranchRefApi,
+            base: PrBranchRefApi,
+        }
+
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+        let resp = self
+            .http
+            .get(format!(
+                "{}/repos/{owner}/{repo}/pulls/{pr_number}",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let parsed: PrVerifApi = resp.json().await?;
+        Ok(GitHubPullRequestVerificationInfo {
+            number: parsed.number,
+            title: parsed.title,
+            body: parsed.body.unwrap_or_default(),
+            state: parsed.state,
+            draft: parsed.draft,
+            merged: parsed.merged,
+            head_ref: parsed.head.branch_ref,
+            head_sha: parsed.head.sha,
+            base_ref: parsed.base.branch_ref,
+            base_sha: parsed.base.sha,
+            merge_commit_sha: parsed.merge_commit_sha,
+            mergeable: parsed.mergeable,
+            html_url: parsed.html_url,
+        })
+    }
+
+    /// Look up an existing GitHub Check Run on `head_sha` matching `(check_name, external_id)`
+    /// so durable Brake publication retries reconcile idempotently before posting a new check.
+    pub async fn find_check_run_by_external_id(
+        &self,
+        owner: &str,
+        repo: &str,
+        head_sha: &str,
+        check_name: &str,
+        external_id: &str,
+    ) -> Result<Option<ExistingCheckRunSummary>, GitHubError> {
+        #[derive(Debug, Deserialize)]
+        struct CheckRunsListApi {
+            #[serde(default)]
+            check_runs: Vec<ExistingCheckRunSummary>,
+        }
+
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("checks", "read");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+        let resp = self
+            .http
+            .get(format!(
+                "{}/repos/{owner}/{repo}/commits/{head_sha}/check-runs",
+                self.api_base_url
+            ))
+            .query(&[("check_name", check_name), ("per_page", "100")])
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let resp = check_github_response(resp, now_secs).await?;
+        let list: CheckRunsListApi = resp.json().await?;
+        Ok(list
+            .check_runs
+            .into_iter()
+            .find(|cr| cr.external_id.as_deref() == Some(external_id)))
     }
 
     async fn mint_jwt_for_owner(&self, owner: &str, now_secs: u64) -> Result<String, GitHubError> {

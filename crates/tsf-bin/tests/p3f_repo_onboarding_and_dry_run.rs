@@ -4311,6 +4311,8 @@ async fn p3f_round3_finding2_config_pr_forbids_public_release_repo_at_proposal_a
         owner: "mikeacjones".into(),
         name: "app-public".into(),
         role: RepoRole::PublicRelease,
+        git_host: None,
+        repository: None,
     });
     entry.public_sanitization = Some(PublicSanitizationConfig {
         include_paths: vec!["README.md".into()],
@@ -7847,6 +7849,8 @@ async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_che
         owner: "mikeacjones".into(),
         name: "sample-companion".into(),
         role: RepoRole::CompanionWorking,
+        git_host: None,
+        repository: None,
     });
     let projects_toml = tsf_policy::config::ProjectsConfig {
         version: 1,
@@ -9847,6 +9851,8 @@ async fn codex_p1_4_console_enrollment_validates_all_companion_working_repos() {
         owner: "mikeacjones".into(),
         name: "sample-companion".into(),
         role: RepoRole::CompanionWorking,
+        git_host: None,
+        repository: None,
     });
 
     // 1. Companion repo missing `.tsf.toml` -> proposal creation rejects fail-closed!
@@ -10312,16 +10318,22 @@ async fn codex_p1_5_companion_working_repo_digest_binding_fails_closed_on_sha_or
                 owner: "mikeacjones".into(),
                 name: "sample-rust".into(),
                 role: RepoRole::Primary,
+                git_host: None,
+                repository: None,
             },
             ProjectRepoEntry {
                 owner: "mikeacjones".into(),
                 name: "sample-companion".into(),
                 role: RepoRole::CompanionWorking,
+                git_host: None,
+                repository: None,
             },
         ],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
 
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
@@ -10782,10 +10794,14 @@ async fn codex_p1_6_crash_between_generation_bump_and_receipt_unlink_rejected_by
             owner: "mikeacjones".into(),
             name: "sample-rust".into(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
     let propose_req = json!({
         "jsonrpc": "2.0",

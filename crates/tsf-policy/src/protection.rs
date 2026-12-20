@@ -294,6 +294,21 @@ pub fn evaluate_autonomy_protection_floor(
     }
 }
 
+/// Alias for [`evaluate_autonomy_protection_floor`] matching Spec §2.4 naming.
+pub fn evaluate_protection_floor(
+    intent: &ProtectionIntent,
+    report: &ProtectionReport,
+    autonomy_mode: AutonomyMode,
+    operator_acknowledged_limitations: bool,
+) -> ProtectionEvaluation {
+    evaluate_autonomy_protection_floor(
+        intent,
+        report,
+        autonomy_mode,
+        operator_acknowledged_limitations,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

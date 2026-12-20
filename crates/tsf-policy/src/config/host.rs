@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
+use crate::identity::{DEFAULT_GIT_HOST_ID, DEFAULT_TICKET_TRACKER_ID, GitHostId, TicketTrackerId};
 use crate::skills::LspPluginsConfig;
 
 /// Host-wide hard ceiling for any single Run timeout (minutes), bounded by the
@@ -24,12 +25,72 @@ pub struct HostConfig {
     pub capacity: CapacityHostConfig,
     pub signing: SigningHostConfig,
     pub github: GitHubHostConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub git_hosts: BTreeMap<String, GitHostConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ticket_trackers: BTreeMap<String, TicketTrackerConfig>,
     pub observability: ObservabilityHostConfig,
     /// Host-owned allowlist of `lspServers`-only Claude plugins permitted inside
     /// non-cold Runners (Spec §4.5, ADR-0018). Exclusively sourced from `host.toml`
     /// so untrusted repository `.tsf.toml` files cannot authorize host plugins.
     #[serde(default)]
     pub lsp_plugins: Option<LspPluginsConfig>,
+}
+
+/// Supported Git host adapter implementations configured under `[git_hosts.<id>]` (Spec §2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHostAdapterKind {
+    Github,
+    Forgejo,
+}
+
+impl GitHostAdapterKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Forgejo => "forgejo",
+        }
+    }
+}
+
+/// Host-owned Git host binding under `[git_hosts.<id>]` in `host.toml` (Spec §2.3, ADR-0020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHostConfig {
+    pub adapter: GitHostAdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_account: Option<String>,
+}
+
+/// Supported Ticket tracker adapter implementations configured under `[ticket_trackers.<id>]` (Spec §2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketTrackerAdapterKind {
+    Github,
+    Forgejo,
+}
+
+impl TicketTrackerAdapterKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Forgejo => "forgejo",
+        }
+    }
+}
+
+/// Host-owned Ticket tracker binding under `[ticket_trackers.<id>]` in `host.toml` (Spec §2.3, ADR-0020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketTrackerConfig {
+    pub adapter: TicketTrackerAdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,12 +237,137 @@ impl HostConfig {
         self.capacity.validate()?;
         self.signing.validate()?;
         self.github.validate()?;
+        validate_git_hosts(&self.git_hosts)?;
+        validate_ticket_trackers(&self.ticket_trackers)?;
         self.observability.validate()?;
         if let Some(lsp) = &self.lsp_plugins {
             lsp.validate().map_err(ConfigError::validation)?;
         }
         Ok(())
     }
+
+    /// Return effective Git host bindings, auto-synthesizing the default `"github"` binding
+    /// whenever `[git_hosts]` is omitted or `[github.apps.<owner>]` entries exist without an
+    /// explicit `[git_hosts.github]` block (100% backward-compatible with Phase 1–3 `host.toml`).
+    pub fn effective_git_hosts(&self) -> BTreeMap<GitHostId, GitHostConfig> {
+        let mut out = BTreeMap::new();
+        for (id, cfg) in &self.git_hosts {
+            if let Ok(parsed_id) = GitHostId::new(id.clone()) {
+                out.insert(parsed_id, cfg.clone());
+            }
+        }
+        let default_id = GitHostId::github();
+        if (self.git_hosts.is_empty() || !self.github.apps.is_empty())
+            && !out.contains_key(&default_id)
+        {
+            out.insert(
+                default_id,
+                GitHostConfig {
+                    adapter: GitHostAdapterKind::Github,
+                    base_url: None,
+                    credential_account: None,
+                },
+            );
+        }
+        out
+    }
+
+    /// Return effective Ticket tracker bindings, auto-synthesizing the default `"github"` binding
+    /// whenever `[ticket_trackers]` is omitted or `[github.apps.<owner>]` entries exist without an
+    /// explicit `[ticket_trackers.github]` block (100% backward-compatible with Phase 1–3 `host.toml`).
+    pub fn effective_ticket_trackers(&self) -> BTreeMap<TicketTrackerId, TicketTrackerConfig> {
+        let mut out = BTreeMap::new();
+        for (id, cfg) in &self.ticket_trackers {
+            if let Ok(parsed_id) = TicketTrackerId::new(id.clone()) {
+                out.insert(parsed_id, cfg.clone());
+            }
+        }
+        let default_id = TicketTrackerId::github();
+        if (self.ticket_trackers.is_empty() || !self.github.apps.is_empty())
+            && !out.contains_key(&default_id)
+        {
+            out.insert(
+                default_id,
+                TicketTrackerConfig {
+                    adapter: TicketTrackerAdapterKind::Github,
+                    base_url: None,
+                    credential_account: None,
+                },
+            );
+        }
+        out
+    }
+}
+
+fn validate_provider_url(section: &str, id: &str, url: &str) -> Result<(), ConfigError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed != url
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return Err(ConfigError::validation(format!(
+            "{section}.{id}.base_url '{url}' must be a non-empty http:// or https:// URL without surrounding whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_git_hosts(hosts: &BTreeMap<String, GitHostConfig>) -> Result<(), ConfigError> {
+    for (id, cfg) in hosts {
+        GitHostId::new(id.clone()).map_err(|e| {
+            ConfigError::validation(format!("invalid git_hosts key '{id}': {e}"))
+        })?;
+        if let Some(url) = &cfg.base_url {
+            validate_provider_url("git_hosts", id, url)?;
+        } else if cfg.adapter == GitHostAdapterKind::Forgejo {
+            return Err(ConfigError::validation(format!(
+                "git_hosts.{id} with adapter 'forgejo' requires a non-empty base_url"
+            )));
+        }
+        if let Some(acct) = &cfg.credential_account
+            && acct.trim().is_empty()
+        {
+            return Err(ConfigError::validation(format!(
+                "git_hosts.{id}.credential_account must not be empty when specified"
+            )));
+        }
+        if id == DEFAULT_GIT_HOST_ID && cfg.adapter != GitHostAdapterKind::Github {
+            return Err(ConfigError::validation(
+                "git_hosts.github must use adapter = \"github\"",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ticket_trackers(
+    trackers: &BTreeMap<String, TicketTrackerConfig>,
+) -> Result<(), ConfigError> {
+    for (id, cfg) in trackers {
+        TicketTrackerId::new(id.clone()).map_err(|e| {
+            ConfigError::validation(format!("invalid ticket_trackers key '{id}': {e}"))
+        })?;
+        if let Some(url) = &cfg.base_url {
+            validate_provider_url("ticket_trackers", id, url)?;
+        } else if cfg.adapter == TicketTrackerAdapterKind::Forgejo {
+            return Err(ConfigError::validation(format!(
+                "ticket_trackers.{id} with adapter 'forgejo' requires a non-empty base_url"
+            )));
+        }
+        if let Some(acct) = &cfg.credential_account
+            && acct.trim().is_empty()
+        {
+            return Err(ConfigError::validation(format!(
+                "ticket_trackers.{id}.credential_account must not be empty when specified"
+            )));
+        }
+        if id == DEFAULT_TICKET_TRACKER_ID && cfg.adapter != TicketTrackerAdapterKind::Github {
+            return Err(ConfigError::validation(
+                "ticket_trackers.github must use adapter = \"github\"",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl CapacityHostConfig {

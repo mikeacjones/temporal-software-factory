@@ -314,6 +314,8 @@ fn projects_config_slug_parsing_upsert_and_pause_resume_work() {
         }),
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
 
     cfg.upsert_project(entry.clone())

@@ -6203,10 +6203,14 @@ fn validate_configure_testflight_payload(
             owner: "placeholder-owner".into(),
             name: "placeholder-repo".into(),
             role: tsf_policy::config::RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: Some(req.testflight.clone()),
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
     let wrapper = ProjectsConfig {
         version: 1,

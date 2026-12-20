@@ -16,11 +16,13 @@ use crate::climb::{is_climb_branch_or_pr, parse_climb_label};
 use crate::config::{ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole};
 use crate::contract::parse_verification_contract;
 use crate::evidence::normalize_discovery_paths;
+use crate::identity::{TicketRef, WorkItemIdentity, format_workitem_workflow_id};
 use crate::implement::{compute_issue_body_sha256, is_bot_status_comment};
 use crate::public_release::{
     SemverReleaseTag, workitem_public_intake_workflow_id, workitem_release_workflow_id,
 };
 use crate::readiness::is_retro_branch_or_pr;
+use crate::trigger::{NormalizedTrigger, ReviewDecisionKind, TicketChangeKind};
 use crate::wayfinder::{
     WayfinderTicketMode, classify_wayfinder_issue_labels, classify_wayfinder_label,
 };
@@ -450,6 +452,431 @@ pub enum WebhookRouteDecision {
     },
     Dispatch(Box<RoutedWebhookDispatch>),
     BaseBranchPush(Box<RoutedBaseBranchPush>),
+}
+
+/// Deterministically route a provider-agnostic [`NormalizedTrigger`] into a single serialized
+/// `WorkItemWorkflow` (preserving legacy `workitem/<owner>/<repo>/{issue,pr}/<n>` IDs for default
+/// `"github"` providers and emitting lossless `workitem/v2/...` IDs for non-default providers) or
+/// a base-branch push event (ADR-0020, Spec §2.1, §2.5).
+///
+/// Inspects ZERO provider event strings or raw JSON paths.
+pub fn route_normalized_trigger(
+    trigger: &NormalizedTrigger,
+    projects: &ProjectsConfig,
+) -> WebhookRouteDecision {
+    let target_repo = trigger.repository();
+    let Some((project, enrolled_repo)) = projects.find_enrolled_repo_ref(target_repo) else {
+        return WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::UnenrolledOrPausedRepo,
+        };
+    };
+
+    if enrolled_repo.role == RepoRole::PublicRelease {
+        return WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        };
+    }
+
+    let primary_entry = project.primary_repo().unwrap_or(enrolled_repo);
+    let primary_repo_ref = primary_entry
+        .to_repository_ref(None)
+        .unwrap_or_else(|_| target_repo.clone());
+    let (primary_owner, primary_name) = primary_entry
+        .effective_owner_and_name()
+        .map(|(o, n)| (o.to_string(), n.to_string()))
+        .unwrap_or_else(|| (String::new(), primary_entry.canonical_repository()));
+    let (source_owner, source_repo_name) = enrolled_repo
+        .effective_owner_and_name()
+        .map(|(o, n)| (o.to_string(), n.to_string()))
+        .unwrap_or_else(|| (String::new(), enrolled_repo.canonical_repository()));
+    let source_repo = enrolled_repo.canonical_repository();
+
+    match trigger {
+        NormalizedTrigger::TicketChanged {
+            repository: _,
+            ticket,
+            change_kind,
+            labels,
+            comment_id,
+            body_sha256,
+            delivery,
+        } => {
+            let identity = WorkItemIdentity::Ticket {
+                repository: primary_repo_ref,
+                ticket: ticket.clone(),
+            };
+            let Ok(workflow_id) = format_workitem_workflow_id(&identity) else {
+                return WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnroutableCheckEvent,
+                };
+            };
+            let issue_number = ticket.ticket_id.parse::<u64>().unwrap_or(0);
+            let labels_vec: Vec<String> = labels.iter().cloned().collect();
+            let has_tsf_ready_label = labels.contains("tsf:ready");
+            let has_tsf_explore_label = labels.contains("tsf:explore");
+            let has_tsf_intake_label = labels.contains("tsf:intake");
+            let has_tsf_decompose_label = labels.contains("tsf:decompose");
+            let wayfinder_mode = classify_wayfinder_issue_labels(&labels_vec);
+            let climb_name = labels.iter().find_map(|l| parse_climb_label(l));
+            let workitem_kind = if wayfinder_mode.is_some() || has_tsf_decompose_label {
+                WorkItemKind::Planning
+            } else {
+                WorkItemKind::Delivery
+            };
+
+            let (event_label, action_label, detail) = match change_kind {
+                TicketChangeKind::Commented => {
+                    let parsed_comment_id = comment_id
+                        .as_deref()
+                        .and_then(|id| id.parse::<u64>().ok());
+                    let is_bot_author = delivery
+                        .actor
+                        .as_deref()
+                        .is_some_and(|a| a.ends_with("[bot]"));
+                    (
+                        "ticket_commented",
+                        "commented",
+                        RoutedWebhookDetail::IssueComment {
+                            issue_number,
+                            comment_id: parsed_comment_id,
+                            is_pr_comment: false,
+                            linked_issue: Some(issue_number),
+                            slash_command: None,
+                            wayfinder_mode,
+                            issue_body_sha256: body_sha256.clone(),
+                            contract_sha256: None,
+                            has_tsf_ready_label,
+                            has_tsf_explore_label,
+                            has_tsf_intake_label,
+                            comment_body: None,
+                            is_bot_author,
+                        },
+                    )
+                }
+                other => {
+                    let action = match other {
+                        TicketChangeKind::Opened => "opened",
+                        TicketChangeKind::Edited => "edited",
+                        TicketChangeKind::Labeled => "labeled",
+                        TicketChangeKind::Unlabeled => "unlabeled",
+                        TicketChangeKind::Closed => "closed",
+                        TicketChangeKind::Reopened => "reopened",
+                        TicketChangeKind::Assigned => "assigned",
+                        TicketChangeKind::Other | TicketChangeKind::Commented => "other",
+                    };
+                    let close_reason =
+                        (*other == TicketChangeKind::Closed).then_some(BlockerCloseReason::Completed);
+                    (
+                        "ticket_changed",
+                        action,
+                        RoutedWebhookDetail::Issue {
+                            issue_number,
+                            label: None,
+                            has_tsf_ready_label,
+                            has_tsf_explore_label,
+                            has_tsf_intake_label,
+                            has_tsf_decompose_label,
+                            wayfinder_mode,
+                            issue_body_sha256: body_sha256.clone(),
+                            contract_sha256: None,
+                            close_reason,
+                            climb_name,
+                        },
+                    )
+                }
+            };
+            let payload_summary = render_summary(&detail);
+
+            WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner: primary_owner,
+                repo: primary_name,
+                source_owner,
+                source_repo_name,
+                source_repo,
+                workitem_kind,
+                event_type: event_label.into(),
+                action: Some(action_label.into()),
+                sender: delivery.actor.clone(),
+                detail,
+                payload_summary,
+            }))
+        }
+
+        NormalizedTrigger::DependencyResolved {
+            repository: _,
+            ticket,
+            resolved_dependency: _,
+            delivery,
+        } => {
+            let identity = WorkItemIdentity::Ticket {
+                repository: primary_repo_ref,
+                ticket: ticket.clone(),
+            };
+            let Ok(workflow_id) = format_workitem_workflow_id(&identity) else {
+                return WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnroutableCheckEvent,
+                };
+            };
+            let issue_number = ticket.ticket_id.parse::<u64>().unwrap_or(0);
+            let detail = RoutedWebhookDetail::Issue {
+                issue_number,
+                label: None,
+                has_tsf_ready_label: false,
+                has_tsf_explore_label: false,
+                has_tsf_intake_label: false,
+                has_tsf_decompose_label: false,
+                wayfinder_mode: None,
+                issue_body_sha256: None,
+                contract_sha256: None,
+                close_reason: Some(BlockerCloseReason::Completed),
+                climb_name: None,
+            };
+            let payload_summary = render_summary(&detail);
+            WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner: primary_owner,
+                repo: primary_name,
+                source_owner,
+                source_repo_name,
+                source_repo,
+                workitem_kind: WorkItemKind::Delivery,
+                event_type: "dependency_resolved".into(),
+                action: Some("resolved".into()),
+                sender: delivery.actor.clone(),
+                detail,
+                payload_summary,
+            }))
+        }
+
+        NormalizedTrigger::PullRequestHeadChanged {
+            pull_request,
+            base_branch: _,
+            head_branch,
+            head_sha,
+            base_sha,
+            verification_target: _,
+            is_draft,
+            delivery,
+        } => {
+            let pr_number = pull_request.pull_request_id.parse::<u64>().unwrap_or(0);
+            let linked_issue = extract_factory_issue_number(Some(head_branch), None);
+            let (owner, repo, identity, workitem_kind) = match linked_issue {
+                Some(issue_num) => {
+                    let ticket = TicketRef {
+                        tracker: project.effective_ticket_tracker_id(),
+                        ticket_id: issue_num.to_string(),
+                        display_key: format!("#{issue_num}"),
+                        web_url: None,
+                    };
+                    (
+                        primary_owner,
+                        primary_name,
+                        WorkItemIdentity::Ticket {
+                            repository: primary_repo_ref,
+                            ticket,
+                        },
+                        WorkItemKind::Delivery,
+                    )
+                }
+                None => {
+                    let kind = if is_retro_branch_or_pr(Some(head_branch), None)
+                        || is_climb_branch_or_pr(Some(head_branch), None)
+                    {
+                        WorkItemKind::Delivery
+                    } else {
+                        WorkItemKind::PrReview
+                    };
+                    (
+                        source_owner.clone(),
+                        source_repo_name.clone(),
+                        WorkItemIdentity::PullRequest {
+                            pull_request: pull_request.clone(),
+                        },
+                        kind,
+                    )
+                }
+            };
+            let Ok(workflow_id) = format_workitem_workflow_id(&identity) else {
+                return WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnroutableCheckEvent,
+                };
+            };
+            let detail = RoutedWebhookDetail::PullRequest {
+                pr_number,
+                linked_issue,
+                head_branch: Some(head_branch.clone()),
+                head_sha: Some(head_sha.clone()),
+                base_sha: base_sha.clone(),
+                is_draft: *is_draft,
+                label: None,
+                has_tsf_review_label: false,
+                mergeable: None,
+            };
+            let payload_summary = render_summary(&detail);
+            WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner,
+                repo,
+                source_owner,
+                source_repo_name,
+                source_repo,
+                workitem_kind,
+                event_type: "pull_request_head_changed".into(),
+                action: Some("synchronize".into()),
+                sender: delivery.actor.clone(),
+                detail,
+                payload_summary,
+            }))
+        }
+
+        NormalizedTrigger::ReviewSubmitted {
+            pull_request,
+            review_id,
+            reviewer,
+            decision,
+            head_sha: _,
+            body_sha256: _,
+            delivery,
+        } => {
+            let pr_number = pull_request.pull_request_id.parse::<u64>().unwrap_or(0);
+            let parsed_review_id = review_id.parse::<u64>().unwrap_or(0);
+            let identity = WorkItemIdentity::PullRequest {
+                pull_request: pull_request.clone(),
+            };
+            let Ok(workflow_id) = format_workitem_workflow_id(&identity) else {
+                return WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnroutableCheckEvent,
+                };
+            };
+            let state = match decision {
+                ReviewDecisionKind::Approved => "approved",
+                ReviewDecisionKind::ChangesRequested => "changes_requested",
+                ReviewDecisionKind::Commented => "commented",
+                ReviewDecisionKind::Dismissed => "dismissed",
+            };
+            let detail = RoutedWebhookDetail::PullRequestReview {
+                pr_number,
+                review_id: parsed_review_id,
+                state: Some(state.into()),
+                body: None,
+                linked_issue: None,
+            };
+            let payload_summary = render_summary(&detail);
+            WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner: source_owner.clone(),
+                repo: source_repo_name.clone(),
+                source_owner,
+                source_repo_name,
+                source_repo,
+                workitem_kind: WorkItemKind::PrReview,
+                event_type: "review_submitted".into(),
+                action: Some("submitted".into()),
+                sender: delivery.actor.clone().or_else(|| Some(reviewer.clone())),
+                detail,
+                payload_summary,
+            }))
+        }
+
+        NormalizedTrigger::BrakeRerunRequested {
+            repository: _,
+            pull_request,
+            ticket,
+            head_sha,
+            check_context,
+            authority: _,
+            delivery,
+        } => {
+            let (owner, repo, identity, workitem_kind, pr_number, linked_issue) =
+                if let Some(t) = ticket {
+                    let issue_num = t.ticket_id.parse::<u64>().ok();
+                    let pr_num = pull_request
+                        .as_ref()
+                        .and_then(|p| p.pull_request_id.parse::<u64>().ok());
+                    (
+                        primary_owner,
+                        primary_name,
+                        WorkItemIdentity::Ticket {
+                            repository: primary_repo_ref,
+                            ticket: t.clone(),
+                        },
+                        WorkItemKind::Delivery,
+                        pr_num,
+                        issue_num,
+                    )
+                } else if let Some(pr) = pull_request {
+                    let pr_num = pr.pull_request_id.parse::<u64>().ok();
+                    (
+                        source_owner.clone(),
+                        source_repo_name.clone(),
+                        WorkItemIdentity::PullRequest {
+                            pull_request: pr.clone(),
+                        },
+                        WorkItemKind::PrReview,
+                        pr_num,
+                        None,
+                    )
+                } else {
+                    return WebhookRouteDecision::Drop {
+                        reason: WebhookDropReason::UnroutableCheckEvent,
+                    };
+                };
+            let Ok(workflow_id) = format_workitem_workflow_id(&identity) else {
+                return WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnroutableCheckEvent,
+                };
+            };
+            let detail = RoutedWebhookDetail::CheckRerequested {
+                check_name: Some(check_context.clone()),
+                head_branch: None,
+                head_sha: Some(head_sha.clone()),
+                base_sha: None,
+                pr_number,
+                linked_issue,
+            };
+            let payload_summary = render_summary(&detail);
+            WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner,
+                repo,
+                source_owner,
+                source_repo_name,
+                source_repo,
+                workitem_kind,
+                event_type: "brake_rerun_requested".into(),
+                action: Some("rerequested".into()),
+                sender: delivery.actor.clone(),
+                detail,
+                payload_summary,
+            }))
+        }
+
+        NormalizedTrigger::BaseBranchAdvanced {
+            repository: _,
+            branch,
+            before_sha,
+            after_sha,
+            delivery,
+        } => WebhookRouteDecision::BaseBranchPush(Box::new(RoutedBaseBranchPush {
+            project_id: project.project_id.clone(),
+            owner: primary_owner,
+            repo: primary_name,
+            source_owner,
+            source_repo_name,
+            source_repo,
+            branch: branch.clone(),
+            before_sha: before_sha.clone(),
+            after_sha: Some(after_sha.clone()),
+            sender: delivery.actor.clone(),
+            modified_paths: Vec::new(),
+        })),
+    }
 }
 
 /// Deterministically route a verified GitHub webhook event into a single serialized

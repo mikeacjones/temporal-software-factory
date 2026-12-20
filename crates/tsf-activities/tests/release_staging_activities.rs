@@ -97,10 +97,14 @@ fn sample_projects_config(tf: ProjectTestFlightConfig) -> Arc<ProjectsConfig> {
                 owner: "mikeacjones".into(),
                 name: "audiobookshelf-ios".into(),
                 role: RepoRole::Primary,
+                git_host: None,
+                repository: None,
             }],
             public_sanitization: None,
             testflight: Some(tf),
             feature_planning: None,
+            ci: Default::default(),
+            ticket_tracker: None,
         }],
     })
 }

@@ -285,10 +285,14 @@ async fn prune_caches_and_archives_enforces_cache_ceiling_7d_30d_archive_tiers_s
                 owner: "mikeacjones".into(),
                 name: "temporal-sdk-zig".into(),
                 role: RepoRole::Primary,
+                git_host: None,
+                repository: None,
             }],
             public_sanitization: None,
             testflight: None,
             feature_planning: None,
+            ci: Default::default(),
+            ticket_tracker: None,
         }],
     };
     fs::write(

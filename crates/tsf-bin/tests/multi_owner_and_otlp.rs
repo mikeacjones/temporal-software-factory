@@ -1116,6 +1116,8 @@ async fn multi_owner_mikeacjones_and_temporal_sa_operate_cleanly_end_to_end() {
         owner: "missing-org".into(),
         name: "unconfigured-repo".into(),
         role: RepoRole::Primary,
+        git_host: None,
+        repository: None,
     }];
     projs.upsert_project(missing_entry).unwrap();
     fs::write(state_dir.join("projects.toml"), projs.to_toml_string().unwrap()).unwrap();

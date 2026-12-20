@@ -221,6 +221,33 @@ impl GhCliRulesetClient {
         })
     }
 
+    pub(crate) fn fetch_immutable_releases_enabled(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Option<bool>, GhRulesetsError> {
+        self.get_immutable_releases_enabled(owner, repo)
+    }
+
+    pub(crate) fn enable_immutable_releases(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<(), GhRulesetsError> {
+        let endpoint = format!("repos/{owner}/{repo}/immutable-releases");
+        let _ = self.run_gh_api("PUT", &endpoint, None)?;
+        Ok(())
+    }
+
+    pub(crate) fn api_request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        json_body: Option<&str>,
+    ) -> Result<String, GhRulesetsError> {
+        self.run_gh_api(method, endpoint, json_body)
+    }
+
     fn fetch_managed_rulesets(
         &self,
         owner: &str,

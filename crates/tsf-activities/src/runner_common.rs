@@ -124,6 +124,8 @@ pub fn load_project_working_repos(
         owner: primary_owner.to_string(),
         name: primary_repo.to_string(),
         role: RepoRole::Primary,
+        git_host: None,
+        repository: None,
     }]
 }
 

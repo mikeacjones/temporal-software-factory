@@ -2856,6 +2856,8 @@ pub fn parameterized_neutral_host_config(
         github: GitHubHostConfig {
             apps: BTreeMap::new(),
         },
+        git_hosts: BTreeMap::new(),
+        ticket_trackers: BTreeMap::new(),
         observability: ObservabilityHostConfig {
             ops_repo: ops_repo_val.into(),
             desktop_notifications: true,

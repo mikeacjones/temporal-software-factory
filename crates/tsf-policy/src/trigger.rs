@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::config::RepoRole;
+use crate::fault::CheckRunConclusion;
 use crate::identity::{PullRequestRef, RepositoryRef, TicketRef, VerificationTarget};
 
 /// Authority split between factory automation tokens and operator credentials
@@ -173,6 +175,142 @@ pub fn deterministic_brake_external_id(project_id: &str, workitem_id: &str, run_
     format!("tsf/{project_id}/{workitem_id}/{run_id}")
 }
 
+/// Provider-agnostic checkout target requested by workflows and translated into provider
+/// fetch refspecs strictly inside `tsf-adapters` (ADR-0020, Spec §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckoutTarget {
+    PullRequestHead {
+        pull_request: PullRequestRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha: Option<String>,
+    },
+    ProposedMerge {
+        pull_request: PullRequestRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha: Option<String>,
+    },
+    BaseBranch {
+        repository: RepositoryRef,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha: Option<String>,
+    },
+    CommitSha {
+        repository: RepositoryRef,
+        sha: String,
+    },
+}
+
+impl CheckoutTarget {
+    /// Return the target [`RepositoryRef`] associated with this checkout target.
+    pub fn repository(&self) -> &RepositoryRef {
+        match self {
+            Self::PullRequestHead { pull_request, .. }
+            | Self::ProposedMerge { pull_request, .. } => &pull_request.repository,
+            Self::BaseBranch { repository, .. } | Self::CommitSha { repository, .. } => repository,
+        }
+    }
+}
+
+/// Durable ledger status of an independently retryable Brake publication (Spec §2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrakePublicationStatus {
+    Pending,
+    Published,
+    Exhausted,
+}
+
+impl BrakePublicationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Published => "published",
+            Self::Exhausted => "exhausted",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pending" => Some(Self::Pending),
+            "published" => Some(Self::Published),
+            "exhausted" => Some(Self::Exhausted),
+            _ => None,
+        }
+    }
+}
+
+/// Durable intent persisted atomically in `runs-ledger.db` BEFORE any external Git host
+/// Brake publication call (ADR-0020, Spec §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrakePublicationIntent {
+    pub external_id: String,
+    pub project_id: String,
+    pub workitem_id: String,
+    pub run_id: String,
+    pub repository: RepositoryRef,
+    pub head_sha: String,
+    pub policy: BrakePublicationPolicy,
+    pub conclusion: CheckRunConclusion,
+    pub summary_title: String,
+    pub summary_markdown: String,
+    pub created_at_ms: i64,
+}
+
+/// Durable Brake publication state row stored in `runs-ledger.db` (`brake_publications`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrakePublicationRecord {
+    pub external_id: String,
+    pub project_id: String,
+    pub workitem_id: String,
+    pub run_id: String,
+    pub repository: RepositoryRef,
+    pub head_sha: String,
+    pub policy: BrakePublicationPolicy,
+    pub conclusion: CheckRunConclusion,
+    pub summary_title: String,
+    pub summary_markdown: String,
+    pub status: BrakePublicationStatus,
+    pub attempt_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<PublicationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Deterministically resolve the [`BrakePublicationPolicy`] for a completed Brake (Spec §2.6).
+///
+/// - `RepoRole::PublicRelease` is ALWAYS [`BrakePublicationPolicy::LedgerOnly`] (zero bot footprint).
+/// - Internal base-comparison Brakes (`is_base_comparison == true`) are ALWAYS `LedgerOnly`.
+/// - Post-merge base-branch checks (`is_base_check == true`) publish to `BaseBranch` only when
+///   `publish_base_checks == true`, otherwise `LedgerOnly`.
+/// - All other working-repo PR Brakes publish to `PullRequest`.
+pub const fn resolve_brake_publication_policy(
+    role: RepoRole,
+    is_base_check: bool,
+    is_base_comparison: bool,
+    publish_base_checks: bool,
+) -> BrakePublicationPolicy {
+    if matches!(role, RepoRole::PublicRelease) {
+        return BrakePublicationPolicy::LedgerOnly;
+    }
+    if is_base_comparison {
+        return BrakePublicationPolicy::LedgerOnly;
+    }
+    if is_base_check {
+        if publish_base_checks {
+            BrakePublicationPolicy::BaseBranch
+        } else {
+            BrakePublicationPolicy::LedgerOnly
+        }
+    } else {
+        BrakePublicationPolicy::PullRequest
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +439,88 @@ mod tests {
             let a_json = serde_json::to_string(&auth).unwrap();
             let a_back: AuthorityContext = serde_json::from_str(&a_json).unwrap();
             assert_eq!(a_back, auth);
+        }
+    }
+
+    #[test]
+    fn checkout_target_and_brake_publication_policy_work() {
+        let repo = RepositoryRef::new(GitHostId::github(), "mikeacjones/shelfarr", None).unwrap();
+        let pr = PullRequestRef {
+            repository: repo.clone(),
+            pull_request_id: "17".into(),
+            display_key: "#17".into(),
+            web_url: None,
+        };
+        let targets = vec![
+            CheckoutTarget::PullRequestHead {
+                pull_request: pr.clone(),
+                expected_sha: Some("aaaa".into()),
+            },
+            CheckoutTarget::ProposedMerge {
+                pull_request: pr,
+                expected_sha: None,
+            },
+            CheckoutTarget::BaseBranch {
+                repository: repo.clone(),
+                branch: "main".into(),
+                expected_sha: Some("bbbb".into()),
+            },
+            CheckoutTarget::CommitSha {
+                repository: repo.clone(),
+                sha: "cccc".into(),
+            },
+        ];
+        for t in targets {
+            assert_eq!(t.repository(), &repo);
+            let json = serde_json::to_string(&t).unwrap();
+            let back: CheckoutTarget = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, t);
+        }
+
+        // PublicRelease -> ALWAYS LedgerOnly.
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::PublicRelease, false, false, true),
+            BrakePublicationPolicy::LedgerOnly
+        );
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::PublicRelease, true, false, true),
+            BrakePublicationPolicy::LedgerOnly
+        );
+        // Base comparison -> ALWAYS LedgerOnly.
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::Primary, false, true, true),
+            BrakePublicationPolicy::LedgerOnly
+        );
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::Primary, true, true, true),
+            BrakePublicationPolicy::LedgerOnly
+        );
+        // Base check -> respects publish_base_checks.
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::Primary, true, false, false),
+            BrakePublicationPolicy::LedgerOnly
+        );
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::Primary, true, false, true),
+            BrakePublicationPolicy::BaseBranch
+        );
+        // Working PR check -> PullRequest.
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::Primary, false, false, false),
+            BrakePublicationPolicy::PullRequest
+        );
+        assert_eq!(
+            resolve_brake_publication_policy(RepoRole::CompanionWorking, false, false, false),
+            BrakePublicationPolicy::PullRequest
+        );
+
+        // BrakePublicationStatus round-trip.
+        for status in [
+            BrakePublicationStatus::Pending,
+            BrakePublicationStatus::Published,
+            BrakePublicationStatus::Exhausted,
+        ] {
+            assert_eq!(BrakePublicationStatus::parse(status.as_str()), Some(status));
         }
     }
 }

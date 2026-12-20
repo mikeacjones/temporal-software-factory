@@ -402,10 +402,14 @@ pub fn build_golden_console_fixtures() -> BTreeMap<String, Value> {
             owner: "mikeacjones".to_string(),
             name: "temporal-sdk-zig".to_string(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: Some(FeaturePlanningLimits::default()),
+        ci: Default::default(),
+        ticket_tracker: None,
     };
     let readiness_report = evaluate_project_readiness(&ProjectReadinessMetrics {
         project_id: "temporal-sdk-zig".to_string(),

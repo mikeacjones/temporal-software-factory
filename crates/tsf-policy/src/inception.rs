@@ -363,9 +363,13 @@ pub fn build_inception_project_entry(owner: InceptionOwner, slug: &str) -> Proje
             owner: owner.as_str().to_string(),
             name: slug.to_string(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     }
 }

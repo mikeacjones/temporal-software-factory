@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::identity::{GitHostId, RepositoryRef};
+use tsf_policy::trigger::{
+    BrakePublicationIntent, BrakePublicationPolicy, BrakePublicationRecord,
+    BrakePublicationStatus, PublicationReceipt,
+};
 
 /// Maximum total UTF-8 byte budget per Run stored in `runs_fts` (`64 KiB`, Spec §1.6).
 pub const MAX_RUN_FTS_BYTES: usize = 64 * 1024;
@@ -29,6 +35,9 @@ pub enum LedgerError {
 
     #[error("unsupported events.block_schema '{0}': must be one of the 9 Spec §1.6 schemas")]
     UnsupportedBlockSchema(String),
+
+    #[error("brake publication intent '{0}' not found in ledger")]
+    BrakePublicationNotFound(String),
 }
 
 /// One row of the `runs` table (Spec §1.6).
@@ -662,6 +671,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_V1_SQL)?;
         self.conn.execute_batch(SCHEMA_V2_SQL)?;
         self.conn.execute_batch(SCHEMA_V3_SQL)?;
+        self.conn.execute_batch(SCHEMA_BRAKE_PUBLICATIONS_SQL)?;
         crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {LEDGER_SCHEMA_VERSION};"))?;
@@ -813,6 +823,168 @@ impl RunsLedger {
         tx.commit()?;
         self.bump_ui_change();
         Ok(())
+    }
+
+    /// Atomically persist a durable Brake publication intent BEFORE any external Git host
+    /// publication call (ADR-0020, Spec §2.6).
+    ///
+    /// Idempotent on `external_id`: if a row with the same `external_id` already exists, its
+    /// publication state, attempt count, and receipt are preserved untouched so retries never
+    /// reset a `published` or in-progress record.
+    pub fn upsert_brake_publication_intent(
+        &self,
+        intent: &BrakePublicationIntent,
+    ) -> Result<BrakePublicationRecord, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let policy_str = brake_policy_as_str(intent.policy);
+        let conclusion_str = intent.conclusion.as_str();
+        self.conn.execute(
+            "INSERT INTO brake_publications (
+                external_id, project_id, workitem_id, run_id, git_host, repository,
+                head_sha, policy, conclusion, summary_title, summary_markdown,
+                status, attempt_count, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                'pending', 0, ?12, ?12
+             )
+             ON CONFLICT(external_id) DO NOTHING",
+            params![
+                intent.external_id,
+                intent.project_id,
+                intent.workitem_id,
+                intent.run_id,
+                intent.repository.git_host.as_str(),
+                intent.repository.repository,
+                intent.head_sha,
+                policy_str,
+                conclusion_str,
+                intent.summary_title,
+                intent.summary_markdown,
+                intent.created_at_ms,
+            ],
+        )?;
+        let record = self
+            .get_brake_publication_inner(&intent.external_id)?
+            .ok_or_else(|| LedgerError::BrakePublicationNotFound(intent.external_id.clone()))?;
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(record)
+    }
+
+    /// Record the result of one external Brake publication attempt for `external_id` (Spec §2.6).
+    ///
+    /// - `Ok(receipt)`: transitions to `published` and records receipt metadata atomically.
+    /// - `Err(err_msg)`: increments `attempt_count`, records `last_error`, and transitions to
+    ///   `exhausted` when `exhausted == true` (else remains `pending` for retry). Never
+    ///   downgrades a record that has already reached `published`.
+    pub fn record_brake_publication_attempt_result(
+        &self,
+        external_id: &str,
+        result: Result<&PublicationReceipt, &str>,
+        now_ms: i64,
+        exhausted: bool,
+    ) -> Result<BrakePublicationRecord, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let existing = self
+            .get_brake_publication_inner(external_id)?
+            .ok_or_else(|| LedgerError::BrakePublicationNotFound(external_id.to_string()))?;
+
+        match result {
+            Ok(receipt) => {
+                self.conn.execute(
+                    "UPDATE brake_publications
+                     SET status = 'published',
+                         attempt_count = attempt_count + 1,
+                         external_check_id = ?2,
+                         published_sha = ?3,
+                         context_name = ?4,
+                         published_at_ms = ?5,
+                         last_error = NULL,
+                         updated_at_ms = ?6
+                     WHERE external_id = ?1",
+                    params![
+                        external_id,
+                        receipt.external_check_id,
+                        receipt.published_sha,
+                        receipt.context_name,
+                        receipt.published_at_ms,
+                        now_ms,
+                    ],
+                )?;
+            }
+            Err(err_msg) => {
+                if existing.status != BrakePublicationStatus::Published {
+                    let next_status = if exhausted { "exhausted" } else { "pending" };
+                    self.conn.execute(
+                        "UPDATE brake_publications
+                         SET status = ?2,
+                             attempt_count = attempt_count + 1,
+                             last_error = ?3,
+                             updated_at_ms = ?4
+                         WHERE external_id = ?1",
+                        params![external_id, next_status, err_msg, now_ms],
+                    )?;
+                }
+            }
+        }
+
+        let updated = self
+            .get_brake_publication_inner(external_id)?
+            .ok_or_else(|| LedgerError::BrakePublicationNotFound(external_id.to_string()))?;
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(updated)
+    }
+
+    /// Fetch a single durable [`BrakePublicationRecord`] by deterministic `external_id`.
+    pub fn get_brake_publication(
+        &self,
+        external_id: &str,
+    ) -> Result<Option<BrakePublicationRecord>, LedgerError> {
+        self.get_brake_publication_inner(external_id)
+    }
+
+    /// List pending [`BrakePublicationRecord`] rows eligible for retry, oldest-updated first.
+    pub fn list_pending_brake_publications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<BrakePublicationRecord>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
+                    head_sha, policy, conclusion, summary_title, summary_markdown,
+                    status, attempt_count, external_check_id, published_sha, context_name,
+                    published_at_ms, last_error, created_at_ms, updated_at_ms
+             FROM brake_publications
+             WHERE status = 'pending'
+             ORDER BY updated_at_ms ASC, created_at_ms ASC, external_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_brake_publication_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn get_brake_publication_inner(
+        &self,
+        external_id: &str,
+    ) -> Result<Option<BrakePublicationRecord>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
+                        head_sha, policy, conclusion, summary_title, summary_markdown,
+                        status, attempt_count, external_check_id, published_sha, context_name,
+                        published_at_ms, last_error, created_at_ms, updated_at_ms
+                 FROM brake_publications
+                 WHERE external_id = ?1",
+                params![external_id],
+                row_to_brake_publication_record,
+            )
+            .optional()
+            .map_err(LedgerError::from)
     }
 
     /// List Runs whose raw disk archives have not yet reached Stage 2 (`archive_pruned_stage < 2`),
@@ -2956,6 +3128,107 @@ CREATE TABLE IF NOT EXISTS human_only_blockers (
 );
 CREATE INDEX IF NOT EXISTS idx_blockers_status ON human_only_blockers(status, created_at_ms DESC);
 ";
+
+const SCHEMA_BRAKE_PUBLICATIONS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS brake_publications (
+    external_id       TEXT PRIMARY KEY,
+    project_id        TEXT NOT NULL,
+    workitem_id       TEXT NOT NULL,
+    run_id            TEXT NOT NULL,
+    git_host          TEXT NOT NULL,
+    repository        TEXT NOT NULL,
+    head_sha          TEXT NOT NULL,
+    policy            TEXT NOT NULL CHECK (policy IN ('ledger_only','pull_request','base_branch')),
+    conclusion        TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
+    summary_title     TEXT NOT NULL,
+    summary_markdown  TEXT NOT NULL,
+    status            TEXT NOT NULL CHECK (status IN ('pending','published','exhausted')),
+    attempt_count     INTEGER NOT NULL DEFAULT 0,
+    external_check_id TEXT,
+    published_sha     TEXT,
+    context_name      TEXT,
+    published_at_ms   INTEGER,
+    last_error        TEXT,
+    created_at_ms     INTEGER NOT NULL,
+    updated_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_brake_pub_status ON brake_publications(status, updated_at_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_brake_pub_project ON brake_publications(project_id, created_at_ms DESC);
+"#;
+
+fn brake_policy_as_str(policy: BrakePublicationPolicy) -> &'static str {
+    match policy {
+        BrakePublicationPolicy::LedgerOnly => "ledger_only",
+        BrakePublicationPolicy::PullRequest => "pull_request",
+        BrakePublicationPolicy::BaseBranch => "base_branch",
+    }
+}
+
+fn parse_brake_policy(raw: &str) -> BrakePublicationPolicy {
+    match raw {
+        "pull_request" => BrakePublicationPolicy::PullRequest,
+        "base_branch" => BrakePublicationPolicy::BaseBranch,
+        _ => BrakePublicationPolicy::LedgerOnly,
+    }
+}
+
+fn parse_check_conclusion(raw: &str) -> CheckRunConclusion {
+    match raw {
+        "success" => CheckRunConclusion::Success,
+        "failure" => CheckRunConclusion::Failure,
+        "action_required" => CheckRunConclusion::ActionRequired,
+        _ => CheckRunConclusion::Neutral,
+    }
+}
+
+fn row_to_brake_publication_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrakePublicationRecord> {
+    let external_id: String = row.get(0)?;
+    let git_host_raw: String = row.get(4)?;
+    let repository_raw: String = row.get(5)?;
+    let policy_raw: String = row.get(7)?;
+    let conclusion_raw: String = row.get(8)?;
+    let status_raw: String = row.get(11)?;
+    let attempt_count: i64 = row.get(12)?;
+    let external_check_id: Option<String> = row.get(13)?;
+    let published_sha: Option<String> = row.get(14)?;
+    let context_name: Option<String> = row.get(15)?;
+    let published_at_ms: Option<i64> = row.get(16)?;
+
+    let receipt = match (published_sha, context_name, published_at_ms) {
+        (Some(sha), Some(ctx), Some(ts)) => Some(PublicationReceipt {
+            external_id: external_id.clone(),
+            external_check_id,
+            published_sha: sha,
+            context_name: ctx,
+            published_at_ms: ts,
+        }),
+        _ => None,
+    };
+
+    Ok(BrakePublicationRecord {
+        external_id,
+        project_id: row.get(1)?,
+        workitem_id: row.get(2)?,
+        run_id: row.get(3)?,
+        repository: RepositoryRef {
+            git_host: GitHostId(git_host_raw),
+            repository: repository_raw,
+            web_url: None,
+        },
+        head_sha: row.get(6)?,
+        policy: parse_brake_policy(&policy_raw),
+        conclusion: parse_check_conclusion(&conclusion_raw),
+        summary_title: row.get(9)?,
+        summary_markdown: row.get(10)?,
+        status: BrakePublicationStatus::parse(&status_raw)
+            .unwrap_or(BrakePublicationStatus::Pending),
+        attempt_count: attempt_count.max(0) as u32,
+        receipt,
+        last_error: row.get(17)?,
+        created_at_ms: row.get(18)?,
+        updated_at_ms: row.get(19)?,
+    })
+}
 
 #[cfg(test)]
 mod wal_read_only_tests {

@@ -252,3 +252,152 @@ fn projects_config_to_toml_string_validates_and_exposes_canonical_pool_and_cache
     assert_eq!(RunnerCache::Swiftpm.as_str(), "swiftpm");
     assert_eq!(RunnerCache::Cargo.as_str(), "cargo");
 }
+
+#[test]
+fn projects_config_supports_ci_publish_base_checks_ticket_tracker_and_repository_refs() {
+    use tsf_policy::identity::{GitHostId, RepositoryRef, TicketTrackerId};
+
+    // 1. Legacy projects.toml defaults ci.publish_base_checks = false, ticket_tracker = "github", git_host = "github".
+    let legacy = ProjectsConfig::from_toml_str(VALID_PROJECTS_TOML).expect("legacy parses");
+    assert!(!legacy.projects[0].ci.publish_base_checks);
+    assert_eq!(
+        legacy.projects[0].effective_ticket_tracker_id(),
+        TicketTrackerId::github()
+    );
+    assert_eq!(
+        legacy.projects[0].repos[0].effective_git_host_id(),
+        GitHostId::github()
+    );
+    assert_eq!(
+        legacy.projects[0].repos[0].canonical_repository(),
+        "mikeacjones/audiobookshelf-ios"
+    );
+    let legacy_ref = legacy.projects[0].repos[0]
+        .to_repository_ref(Some("https://github.com/mikeacjones/audiobookshelf-ios".into()))
+        .expect("to_repository_ref");
+    assert_eq!(legacy_ref.git_host, GitHostId::github());
+    assert_eq!(legacy_ref.repository, "mikeacjones/audiobookshelf-ios");
+
+    // 2. Phase 4 multi-provider projects.toml with [projects.ci], ticket_tracker, git_host, repository.
+    let phase4_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[projects.ci]
+publish_base_checks = true
+
+[[projects.repos]]
+git_host = "github"
+repository = "mikeacjones/shelfarr"
+role = "primary"
+
+[[projects]]
+project_id = "shelfarr-mirror"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 1
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "mikeacjones/shelfarr"
+role = "primary"
+"#;
+    let parsed = ProjectsConfig::from_toml_str(phase4_toml).expect("phase4 projects.toml parses");
+    assert_eq!(parsed.projects.len(), 2);
+    assert!(parsed.projects[0].ci.publish_base_checks);
+    assert_eq!(
+        parsed.projects[0].effective_ticket_tracker_id(),
+        TicketTrackerId::new("forgejo_local").unwrap()
+    );
+    assert_eq!(
+        parsed.projects[0].repos[0].canonical_repository(),
+        "mikeacjones/shelfarr"
+    );
+    assert_eq!(
+        parsed.projects[0].repos[0].effective_owner_and_name(),
+        Some(("mikeacjones", "shelfarr"))
+    );
+
+    // Lookup by RepositoryRef cleanly disambiguates identical repo slugs across distinct Git hosts.
+    let gh_ref = RepositoryRef::new(GitHostId::github(), "mikeacjones/shelfarr", None).unwrap();
+    let fg_ref = RepositoryRef::new(
+        GitHostId::new("forgejo_local").unwrap(),
+        "mikeacjones/shelfarr",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.find_enrolled_repo_ref(&gh_ref).map(|(p, _)| p.project_id.as_str()),
+        Some("shelfarr")
+    );
+    assert_eq!(
+        parsed.find_enrolled_repo_ref(&fg_ref).map(|(p, _)| p.project_id.as_str()),
+        Some("shelfarr-mirror")
+    );
+
+    // 3. Conflicting (owner, name) vs repository MUST fail validation.
+    let conflicting = r#"
+version = 1
+
+[[projects]]
+project_id = "bad-conflict"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 20
+max_concurrent_workitems = 1
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 1
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "repo-a"
+repository = "mikeacjones/repo-b"
+role = "primary"
+"#;
+    assert!(matches!(
+        ProjectsConfig::from_toml_str(conflicting),
+        Err(ConfigError::Validation(_))
+    ));
+
+    // 4. Missing both (owner, name) and repository MUST fail validation.
+    let empty_repo = r#"
+version = 1
+
+[[projects]]
+project_id = "bad-empty"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 20
+max_concurrent_workitems = 1
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 1
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+role = "primary"
+"#;
+    assert!(matches!(
+        ProjectsConfig::from_toml_str(empty_repo),
+        Err(ConfigError::Validation(_))
+    ));
+}

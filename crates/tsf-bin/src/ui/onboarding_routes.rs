@@ -1679,10 +1679,14 @@ pub fn synthesize_draft_project_entry(
             owner: owner.to_string(),
             name: repo.to_string(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     }
 }
 

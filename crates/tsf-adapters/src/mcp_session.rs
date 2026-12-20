@@ -40,6 +40,7 @@ use tsf_policy::console_contracts::{
 };
 
 use crate::crypto::sha256_hex;
+use crate::gh_operator::GhCliOperatorClient;
 use crate::github_inception::{
     ProjectsRegistryReadError, read_projects_registry_raw_and_revision,
 };
@@ -506,40 +507,14 @@ impl DefaultOnboardingCompanionRepoVerifier {
         }
     }
 
-    fn resolve_gh_bin(&self) -> PathBuf {
-        if let Some(bin) = self.gh_bin.as_deref() {
-            return bin.to_path_buf();
+    fn operator_client(&self) -> GhCliOperatorClient {
+        match self.gh_bin.as_deref() {
+            Some(bin) => GhCliOperatorClient::new(
+                bin,
+                tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN,
+            ),
+            None => GhCliOperatorClient::resolve_default(),
         }
-        let homebrew = PathBuf::from("/opt/homebrew/bin/gh");
-        if homebrew.exists() {
-            homebrew
-        } else {
-            PathBuf::from("gh")
-        }
-    }
-
-    fn run_gh_api(&self, args: &[&str]) -> Result<String, String> {
-        let bin = self.resolve_gh_bin();
-        let out = std::process::Command::new(&bin)
-            .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            .map_err(|e| {
-                format!(
-                    "failed to invoke '{}' for companion repo verification: {e}",
-                    bin.display()
-                )
-            })?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!(
-                "gh {:?} failed (exit {:?}): {stderr}",
-                args,
-                out.status.code()
-            ));
-        }
-        String::from_utf8(out.stdout)
-            .map_err(|e| format!("non-UTF-8 output from gh {:?}: {e}", args))
     }
 }
 
@@ -639,28 +614,30 @@ impl OnboardingCompanionRepoVerifier for DefaultOnboardingCompanionRepoVerifier 
         owner: &str,
         repo: &str,
     ) -> Result<VerifiedCompanionRepo, String> {
-        let repo_endpoint = format!("repos/{owner}/{repo}");
-        let repo_json_raw = self.run_gh_api(&["api", &repo_endpoint])?;
-        let repo_json: Value = serde_json::from_str(&repo_json_raw)
-            .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
+        let client = self.operator_client();
+        let repo_json = client
+            .fetch_repo_metadata_json(owner, repo)
+            .map_err(|e| format!("failed to inspect companion repo '{owner}/{repo}': {e}"))?;
         let default_branch = extract_exact_github_default_branch(owner, repo, &repo_json)?;
 
         let ref_endpoint = github_git_ref_head_endpoint(owner, repo, &default_branch);
-        let ref_json_raw = self.run_gh_api(&["api", &ref_endpoint])?;
-        let ref_json: Value = serde_json::from_str(&ref_json_raw).map_err(|e| {
-            format!("invalid GitHub ref JSON for '{owner}/{repo}@{default_branch}': {e}")
-        })?;
+        let ref_json = client
+            .fetch_git_ref_head_json(owner, repo, &ref_endpoint)
+            .map_err(|e| {
+                format!(
+                    "failed to fetch companion ref '{owner}/{repo}@{default_branch}': {e}"
+                )
+            })?;
         let live_head_sha =
             parse_and_verify_github_git_ref_head(owner, repo, &default_branch, &ref_json)?;
 
-        let tsf_toml_endpoint =
-            format!("repos/{owner}/{repo}/contents/.tsf.toml?ref={live_head_sha}");
-        let raw_tsf_toml = self.run_gh_api(&[
-            "api",
-            "-H",
-            "Accept: application/vnd.github.raw+json",
-            &tsf_toml_endpoint,
-        ])?;
+        let raw_tsf_toml = client
+            .fetch_file_raw_at_ref(owner, repo, ".tsf.toml", &live_head_sha)
+            .map_err(|e| {
+                format!(
+                    "failed to read companion .tsf.toml at '{owner}/{repo}@{live_head_sha}': {e}"
+                )
+            })?;
         RepoConfig::from_toml_str(&raw_tsf_toml).map_err(|e| {
             format!("companion .tsf.toml at '{owner}/{repo}@{live_head_sha}' failed validation: {e}")
         })?;

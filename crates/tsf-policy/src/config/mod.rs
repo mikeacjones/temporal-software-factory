@@ -8,14 +8,15 @@ mod repo;
 
 pub use error::ConfigError;
 pub use host::{
-    CapacityHostConfig, GitHubAppConfig, GitHubHostConfig, HOST_MAX_TIMEOUT_MINUTES, HostConfig,
-    IngressHostConfig, MAX_MACOS_SLOTS, ObservabilityHostConfig, SigningHostConfig,
-    TemporalHostConfig,
+    CapacityHostConfig, GitHostAdapterKind, GitHostConfig, GitHubAppConfig, GitHubHostConfig,
+    HOST_MAX_TIMEOUT_MINUTES, HostConfig, IngressHostConfig, MAX_MACOS_SLOTS,
+    ObservabilityHostConfig, SigningHostConfig, TemporalHostConfig, TicketTrackerAdapterKind,
+    TicketTrackerConfig,
 };
 pub use projects::{
-    AppleSigningMode, AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectTestFlightConfig,
-    ProjectUpsertOutcome, ProjectsConfig, PublicAssetCopy, PublicSanitizationConfig,
-    ReleaseStagingTrigger, RepoRole, ScheduledTicketPolicy,
+    AppleSigningMode, AutonomyMode, ProjectCiConfig, ProjectEntry, ProjectRepoEntry,
+    ProjectTestFlightConfig, ProjectUpsertOutcome, ProjectsConfig, PublicAssetCopy,
+    PublicSanitizationConfig, ReleaseStagingTrigger, RepoRole, ScheduledTicketPolicy,
 };
 pub use repo::{
     AdversarialConfig, AdversarialProbeMode, CheckStepConfig, CheckTier, ClimbConfig,

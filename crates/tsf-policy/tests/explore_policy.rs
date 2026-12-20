@@ -436,10 +436,14 @@ fn webhook_routing_extracts_explore_and_intake_labels_contract_sha_and_operator_
                 owner: "mikeacjones".into(),
                 name: "demo".into(),
                 role: RepoRole::Primary,
+                git_host: None,
+                repository: None,
             }],
             public_sanitization: None,
             testflight: None,
             feature_planning: None,
+            ci: Default::default(),
+            ticket_tracker: None,
         }],
     };
 

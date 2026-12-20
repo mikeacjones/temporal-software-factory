@@ -1075,6 +1075,8 @@ pub fn default_host_config() -> HostConfig {
         github: GitHubHostConfig {
             apps: BTreeMap::new(),
         },
+        git_hosts: BTreeMap::new(),
+        ticket_trackers: BTreeMap::new(),
         observability: ObservabilityHostConfig {
             ops_repo: "mikeacjones/temporal-software-factory".into(),
             desktop_notifications: true,

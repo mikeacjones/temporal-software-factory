@@ -493,10 +493,14 @@ fn release_staging_readiness_skips_when_disabled_and_verifies_asc_key_and_signin
                 owner: "mikeacjones".into(),
                 name: "audiobookshelf-ios".into(),
                 role: RepoRole::Primary,
+                git_host: None,
+                repository: None,
             }],
             public_sanitization: None,
             testflight: Some(tf),
             feature_planning: None,
+            ci: Default::default(),
+            ticket_tracker: None,
         }],
     };
 

@@ -1,0 +1,730 @@
+//! GitHub implementation of the narrow [`GitHost`] adapter seam (ADR-0020, Spec §2.2).
+//!
+//! Strictly separates:
+//! - [`AuthorityContext::Factory`]: GitHub App installation tokens via [`GitHubAppClient`]
+//!   (never granted `workflows: write`, never allowed to reconcile repository rulesets).
+//! - [`AuthorityContext::Operator`]: host `gh` CLI via [`GhCliOperatorClient`] and
+//!   [`GhCliRulesetClient`] (privileged protections, bot-free `public_release` PRs, human merges).
+//!
+//! All GitHub-specific refspecs (`refs/pull/<n>/head`, `refs/pull/<n>/merge`) live exclusively
+//! inside [`GitHubGitHost::checkout_refspec_for_target`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use tsf_policy::config::MergeMethod;
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, VerificationTarget};
+use tsf_policy::protection::{ProtectionIntent, ProtectionReport};
+use tsf_policy::trigger::{
+    AuthorityContext, BrakePublicationPolicy, CheckoutTarget, PublicationReceipt,
+};
+
+use crate::gh_operator::{
+    GhCliOperatorClient, GhOperatorError, OperatorGitHubClient, OperatorPrMergeMethod,
+    OperatorPrMergeRequest,
+};
+use crate::gh_rulesets::{GhCliRulesetClient, GhRulesetsError};
+use crate::git_host::{
+    BoxGitHostFuture, BrakePublicationRequest, CheckoutSource, ConditionalMergeRequest, GitHost,
+    GitHostError, MergeReceipt, PullRequestMutation, PullRequestSnapshot, RepositorySnapshot,
+    ResolvedVerificationRevision,
+};
+use crate::github::{
+    CheckPublishSurface, CreateCheckRunRequest, CreatePullRequestRequest, GitHubAppClient,
+    GitHubError, HumanSurface,
+};
+use crate::github_automerge::{SquashMergePullRequestOutcome, SquashMergePullRequestRequest};
+use crate::github_rulesets::reconcile_github_protections_via_cli;
+use crate::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
+use crate::time::current_unix_ms;
+
+/// Production GitHub [`GitHost`] adapter wrapping [`GitHubAppClient`] (`Factory`) and
+/// [`GhCliOperatorClient`] / [`GhCliRulesetClient`] (`Operator`).
+pub struct GitHubGitHost {
+    host_id: GitHostId,
+    web_base_url: String,
+    app_client: Arc<GitHubAppClient>,
+    operator_client: Option<Arc<GhCliOperatorClient>>,
+    rulesets_client: Option<GhCliRulesetClient>,
+    app_integration_ids: BTreeMap<String, u64>,
+    default_merge_method: MergeMethod,
+    dry_run_protections: bool,
+}
+
+impl GitHubGitHost {
+    /// Construct a new [`GitHubGitHost`] for the default `"github"` host ID.
+    pub fn new(app_client: Arc<GitHubAppClient>) -> Self {
+        Self {
+            host_id: GitHostId::github(),
+            web_base_url: DEFAULT_GITHUB_WEB_BASE_URL.to_string(),
+            app_client,
+            operator_client: None,
+            rulesets_client: None,
+            app_integration_ids: BTreeMap::new(),
+            default_merge_method: MergeMethod::Squash,
+            dry_run_protections: false,
+        }
+    }
+
+    pub fn with_host_id(mut self, host_id: GitHostId) -> Self {
+        self.host_id = host_id;
+        self
+    }
+
+    pub fn with_web_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.web_base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_operator_client(mut self, client: Arc<GhCliOperatorClient>) -> Self {
+        self.operator_client = Some(client);
+        self
+    }
+
+    pub fn with_rulesets_client(mut self, client: GhCliRulesetClient) -> Self {
+        self.rulesets_client = Some(client);
+        self
+    }
+
+    pub fn with_app_integration_ids(mut self, ids: BTreeMap<String, u64>) -> Self {
+        self.app_integration_ids = ids
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+            .collect();
+        self
+    }
+
+    pub fn with_default_merge_method(mut self, method: MergeMethod) -> Self {
+        self.default_merge_method = method;
+        self
+    }
+
+    pub fn with_dry_run_protections(mut self, dry_run: bool) -> Self {
+        self.dry_run_protections = dry_run;
+        self
+    }
+
+    pub fn app_client(&self) -> &Arc<GitHubAppClient> {
+        &self.app_client
+    }
+
+    pub fn operator_client(&self) -> Option<&Arc<GhCliOperatorClient>> {
+        self.operator_client.as_ref()
+    }
+
+    /// Pure GitHub translation from provider-agnostic [`CheckoutTarget`] to provider-resolved
+    /// [`CheckoutSource`] refspecs.
+    ///
+    /// `refs/pull/<n>/head` and `refs/pull/<n>/merge` live exclusively inside this adapter.
+    pub fn checkout_refspec_for_target(
+        web_base_url: &str,
+        target: &CheckoutTarget,
+    ) -> Result<CheckoutSource, GitHostError> {
+        let base = web_base_url.trim_end_matches('/');
+        let repo_ref = target.repository();
+        let (owner, repo) = split_github_repo(repo_ref)?;
+        let remote_url = format!("{base}/{owner}/{repo}.git");
+
+        match target {
+            CheckoutTarget::PullRequestHead {
+                pull_request,
+                expected_sha,
+            } => {
+                let pr_num = parse_github_pr_number(pull_request)?;
+                let local_ref = format!("refs/tsf/pr/{pr_num}/head");
+                Ok(CheckoutSource {
+                    repository: repo_ref.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![format!("+refs/pull/{pr_num}/head:{local_ref}")],
+                    target_rev: expected_sha.clone().unwrap_or(local_ref),
+                    expected_sha: expected_sha.clone(),
+                })
+            }
+            CheckoutTarget::ProposedMerge {
+                pull_request,
+                expected_sha,
+            } => {
+                let pr_num = parse_github_pr_number(pull_request)?;
+                let local_ref = format!("refs/tsf/pr/{pr_num}/merge");
+                Ok(CheckoutSource {
+                    repository: repo_ref.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![format!("+refs/pull/{pr_num}/merge:{local_ref}")],
+                    target_rev: expected_sha.clone().unwrap_or(local_ref),
+                    expected_sha: expected_sha.clone(),
+                })
+            }
+            CheckoutTarget::BaseBranch {
+                repository,
+                branch,
+                expected_sha,
+            } => {
+                let clean_branch = branch.trim();
+                if clean_branch.is_empty() {
+                    return Err(GitHostError::InvalidTarget(
+                        "CheckoutTarget::BaseBranch requires a non-empty branch name".into(),
+                    ));
+                }
+                let local_ref = format!("refs/remotes/origin/{clean_branch}");
+                Ok(CheckoutSource {
+                    repository: repository.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![format!("+refs/heads/{clean_branch}:{local_ref}")],
+                    target_rev: expected_sha.clone().unwrap_or(local_ref),
+                    expected_sha: expected_sha.clone(),
+                })
+            }
+            CheckoutTarget::CommitSha { repository, sha } => {
+                let clean_sha = sha.trim();
+                if clean_sha.is_empty() {
+                    return Err(GitHostError::InvalidTarget(
+                        "CheckoutTarget::CommitSha requires a non-empty commit SHA".into(),
+                    ));
+                }
+                Ok(CheckoutSource {
+                    repository: repository.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![clean_sha.to_string()],
+                    target_rev: clean_sha.to_string(),
+                    expected_sha: Some(clean_sha.to_string()),
+                })
+            }
+        }
+    }
+
+    fn map_github_error(err: GitHubError) -> GitHostError {
+        match err {
+            GitHubError::RateLimited {
+                retry_after,
+                message,
+                ..
+            } => GitHostError::RateLimited {
+                retry_after_secs: retry_after.as_secs().max(1),
+                message,
+            },
+            GitHubError::Api { status: 404, message } => GitHostError::NotFound(message),
+            GitHubError::Api {
+                status: 409 | 405,
+                message,
+            } => GitHostError::Conflict(message),
+            other => GitHostError::Provider(other.to_string()),
+        }
+    }
+
+    fn map_operator_error(err: GhOperatorError) -> GitHostError {
+        match err {
+            GhOperatorError::Conflict(msg) => GitHostError::Conflict(msg),
+            GhOperatorError::Validation(msg) => GitHostError::InvalidTarget(msg),
+            other => GitHostError::Provider(other.to_string()),
+        }
+    }
+
+    fn map_rulesets_error(err: GhRulesetsError) -> GitHostError {
+        GitHostError::Provider(err.to_string())
+    }
+}
+
+impl GitHost for GitHubGitHost {
+    fn host_id(&self) -> &GitHostId {
+        &self.host_id
+    }
+
+    fn repository_web_url(&self, repository: &str) -> String {
+        format!("{}/{}", self.web_base_url, repository.trim_matches('/'))
+    }
+
+    fn pull_request_web_url(&self, repository: &str, pull_request_id: &str) -> String {
+        format!(
+            "{}/{}/pull/{}",
+            self.web_base_url,
+            repository.trim_matches('/'),
+            pull_request_id.trim()
+        )
+    }
+
+    fn commit_web_url(&self, repository: &str, sha: &str) -> String {
+        format!(
+            "{}/{}/commit/{}",
+            self.web_base_url,
+            repository.trim_matches('/'),
+            sha.trim()
+        )
+    }
+
+    fn inspect<'a>(&'a self, target: &'a RepositoryRef) -> BoxGitHostFuture<'a, RepositorySnapshot> {
+        Box::pin(async move {
+            let (owner, repo) = split_github_repo(target)?;
+            let meta = self
+                .app_client
+                .fetch_repository_metadata(owner, repo)
+                .await
+                .map_err(Self::map_github_error)?;
+            let head_sha = HumanSurface::get_branch_sha(
+                self.app_client.as_ref(),
+                owner,
+                repo,
+                &meta.default_branch,
+            )
+            .await
+            .map_err(Self::map_github_error)?;
+
+            let web_url = meta
+                .html_url
+                .or_else(|| Some(self.repository_web_url(&target.repository)));
+            let clone_url = meta
+                .clone_url
+                .unwrap_or_else(|| format!("{}/{owner}/{repo}.git", self.web_base_url));
+            Ok(RepositorySnapshot {
+                repository: RepositoryRef {
+                    git_host: target.git_host.clone(),
+                    repository: target.repository.clone(),
+                    web_url,
+                },
+                default_branch: meta.default_branch,
+                default_branch_head_sha: head_sha,
+                is_private: meta.private,
+                clone_url,
+            })
+        })
+    }
+
+    fn prepare_checkout<'a>(
+        &'a self,
+        target: &'a CheckoutTarget,
+    ) -> BoxGitHostFuture<'a, CheckoutSource> {
+        Box::pin(async move { Self::checkout_refspec_for_target(&self.web_base_url, target) })
+    }
+
+    fn resolve_verification_target<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+        mode: VerificationTarget,
+    ) -> BoxGitHostFuture<'a, ResolvedVerificationRevision> {
+        Box::pin(async move {
+            let (owner, repo) = split_github_repo(&target.repository)?;
+            let pr_num = parse_github_pr_number(target)?;
+            let info = self
+                .app_client
+                .fetch_pull_request_verification_info(owner, repo, pr_num)
+                .await
+                .map_err(Self::map_github_error)?;
+
+            let resolved_sha = match mode {
+                VerificationTarget::PullRequestHead => info.head_sha.clone(),
+                VerificationTarget::BaseBranch => info.base_sha.clone(),
+                VerificationTarget::ProposedMerge => {
+                    if info.mergeable == Some(false) {
+                        return Err(GitHostError::Conflict(format!(
+                            "PR #{pr_num} on {owner}/{repo} has merge conflicts; proposed merge revision unavailable"
+                        )));
+                    }
+                    info.merge_commit_sha
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            GitHostError::Conflict(format!(
+                                "PR #{pr_num} on {owner}/{repo} has no computed merge_commit_sha yet"
+                            ))
+                        })?
+                }
+            };
+
+            let mut pr_ref = target.clone();
+            if pr_ref.web_url.is_none() {
+                pr_ref.web_url = info
+                    .html_url
+                    .or_else(|| Some(self.pull_request_web_url(&target.repository.repository, &target.pull_request_id)));
+            }
+
+            Ok(ResolvedVerificationRevision {
+                pull_request: pr_ref,
+                target: mode,
+                resolved_sha,
+                head_sha: info.head_sha,
+                base_sha: info.base_sha,
+                is_mergeable: info.mergeable,
+            })
+        })
+    }
+
+    fn publish_brake<'a>(
+        &'a self,
+        req: &'a BrakePublicationRequest,
+    ) -> BoxGitHostFuture<'a, PublicationReceipt> {
+        Box::pin(async move {
+            let now_ms = current_unix_ms();
+            if req.policy == BrakePublicationPolicy::LedgerOnly {
+                return Ok(PublicationReceipt {
+                    external_id: req.external_id.clone(),
+                    external_check_id: None,
+                    published_sha: req.head_sha.clone(),
+                    context_name: req.context_name.clone(),
+                    published_at_ms: now_ms,
+                });
+            }
+
+            let (owner, repo) = split_github_repo(&req.repository)?;
+
+            // Step 1: Reconcile by deterministic `external_id` BEFORE creating a new Check Run
+            // so retries after uncertain transport errors never duplicate checks (Spec §2.6).
+            if let Some(existing) = self
+                .app_client
+                .find_check_run_by_external_id(
+                    owner,
+                    repo,
+                    &req.head_sha,
+                    &req.context_name,
+                    &req.external_id,
+                )
+                .await
+                .map_err(Self::map_github_error)?
+            {
+                return Ok(PublicationReceipt {
+                    external_id: req.external_id.clone(),
+                    external_check_id: Some(existing.id.to_string()),
+                    published_sha: req.head_sha.clone(),
+                    context_name: req.context_name.clone(),
+                    published_at_ms: now_ms,
+                });
+            }
+
+            // Step 2: Publish completed Check Run via Factory App installation token.
+            let create_req = CreateCheckRunRequest {
+                name: req.context_name.clone(),
+                head_sha: req.head_sha.clone(),
+                status: "completed".into(),
+                conclusion: Some(req.conclusion),
+                external_id: Some(req.external_id.clone()),
+                output_title: req.summary_title.clone(),
+                output_summary: req.summary_markdown.clone(),
+                output_text: req.details_text.clone(),
+            };
+            let created = CheckPublishSurface::create_check_run(
+                self.app_client.as_ref(),
+                owner,
+                repo,
+                &create_req,
+            )
+            .await
+            .map_err(Self::map_github_error)?;
+
+            Ok(PublicationReceipt {
+                external_id: req.external_id.clone(),
+                external_check_id: Some(created.id.to_string()),
+                published_sha: req.head_sha.clone(),
+                context_name: req.context_name.clone(),
+                published_at_ms: now_ms,
+            })
+        })
+    }
+
+    fn reconcile_protections<'a>(
+        &'a self,
+        target: &'a RepositoryRef,
+        intent: &'a ProtectionIntent,
+        authority: AuthorityContext,
+    ) -> BoxGitHostFuture<'a, ProtectionReport> {
+        Box::pin(async move {
+            // Strict authority separation: Factory App tokens NEVER reconcile repository rulesets.
+            if authority != AuthorityContext::Operator {
+                return Err(GitHostError::UnauthorizedAuthority {
+                    operation: "reconcile_protections",
+                    expected: AuthorityContext::Operator,
+                    actual: authority,
+                });
+            }
+            let (owner, repo) = split_github_repo(target)?;
+            let rulesets_client = self
+                .rulesets_client
+                .clone()
+                .unwrap_or_else(GhCliRulesetClient::resolve_default);
+            let owner_owned = owner.to_string();
+            let repo_owned = repo.to_string();
+            let intent_owned = intent.clone();
+            let app_integration_id = self
+                .app_integration_ids
+                .get(&owner.to_ascii_lowercase())
+                .copied();
+            let merge_method = self.default_merge_method;
+            let dry_run = self.dry_run_protections;
+
+            tokio::task::spawn_blocking(move || {
+                reconcile_github_protections_via_cli(
+                    &rulesets_client,
+                    &owner_owned,
+                    &repo_owned,
+                    &intent_owned,
+                    app_integration_id,
+                    merge_method,
+                    dry_run,
+                )
+            })
+            .await
+            .map_err(|e| GitHostError::Provider(format!("reconcile_protections task failed: {e}")))?
+            .map_err(Self::map_rulesets_error)
+        })
+    }
+
+    fn open_or_update_pr<'a>(
+        &'a self,
+        req: &'a PullRequestMutation,
+        authority: AuthorityContext,
+    ) -> BoxGitHostFuture<'a, PullRequestSnapshot> {
+        Box::pin(async move {
+            let (owner, repo) = split_github_repo(&req.repository)?;
+
+            match authority {
+                AuthorityContext::Factory => {
+                    let pr_info = if let Some(existing_id) = req.existing_pull_request_id.as_deref()
+                    {
+                        let pr_num = existing_id.parse::<u64>().map_err(|_| {
+                            GitHostError::InvalidTarget(format!(
+                                "invalid GitHub pull request number '{existing_id}'"
+                            ))
+                        })?;
+                        HumanSurface::update_pull_request_body(
+                            self.app_client.as_ref(),
+                            owner,
+                            repo,
+                            pr_num,
+                            Some(&req.title),
+                            &req.body,
+                        )
+                        .await
+                        .map_err(Self::map_github_error)?
+                    } else if let Some(existing) = HumanSurface::find_open_pr_for_branch(
+                        self.app_client.as_ref(),
+                        owner,
+                        repo,
+                        &req.head_branch,
+                    )
+                    .await
+                    .map_err(Self::map_github_error)?
+                    {
+                        HumanSurface::update_pull_request_body(
+                            self.app_client.as_ref(),
+                            owner,
+                            repo,
+                            existing.number,
+                            Some(&req.title),
+                            &req.body,
+                        )
+                        .await
+                        .map_err(Self::map_github_error)?
+                    } else {
+                        let create_req = CreatePullRequestRequest {
+                            title: req.title.clone(),
+                            head: req.head_branch.clone(),
+                            base: req.base_branch.clone(),
+                            body: req.body.clone(),
+                            draft: req.draft,
+                        };
+                        HumanSurface::create_draft_pull_request(
+                            self.app_client.as_ref(),
+                            owner,
+                            repo,
+                            &create_req,
+                        )
+                        .await
+                        .map_err(Self::map_github_error)?
+                    };
+
+                    let pr_id = pr_info.number.to_string();
+                    let web_url = pr_info
+                        .html_url
+                        .or_else(|| Some(self.pull_request_web_url(&req.repository.repository, &pr_id)));
+                    Ok(PullRequestSnapshot {
+                        pull_request: PullRequestRef {
+                            repository: req.repository.clone(),
+                            pull_request_id: pr_id,
+                            display_key: format!("#{}", pr_info.number),
+                            web_url,
+                        },
+                        title: pr_info.title,
+                        body: pr_info.body,
+                        state: "open".into(),
+                        is_draft: pr_info.draft,
+                        merged: false,
+                        head_branch: pr_info.head_ref,
+                        head_sha: pr_info.head_sha,
+                        base_branch: pr_info.base_ref,
+                        base_sha: pr_info.base_sha,
+                        mergeable: None,
+                    })
+                }
+                AuthorityContext::Operator => {
+                    let op_client = self
+                        .operator_client
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
+                    let owner_owned = owner.to_string();
+                    let repo_owned = repo.to_string();
+                    let base = req.base_branch.clone();
+                    let head = req.head_branch.clone();
+                    let title = req.title.clone();
+                    let body = req.body.clone();
+                    let draft = req.draft;
+
+                    let (pr_num, url) = tokio::task::spawn_blocking(move || {
+                        op_client.open_or_find_pull_request(
+                            &owner_owned,
+                            &repo_owned,
+                            &base,
+                            &head,
+                            &title,
+                            &body,
+                            draft,
+                        )
+                    })
+                    .await
+                    .map_err(|e| GitHostError::Provider(format!("operator PR task failed: {e}")))?
+                    .map_err(Self::map_operator_error)?;
+
+                    Ok(PullRequestSnapshot {
+                        pull_request: PullRequestRef {
+                            repository: req.repository.clone(),
+                            pull_request_id: pr_num.to_string(),
+                            display_key: format!("#{pr_num}"),
+                            web_url: Some(url),
+                        },
+                        title: req.title.clone(),
+                        body: req.body.clone(),
+                        state: "open".into(),
+                        is_draft: req.draft,
+                        merged: false,
+                        head_branch: req.head_branch.clone(),
+                        head_sha: String::new(),
+                        base_branch: req.base_branch.clone(),
+                        base_sha: String::new(),
+                        mergeable: None,
+                    })
+                }
+            }
+        })
+    }
+
+    fn merge_pr<'a>(
+        &'a self,
+        req: &'a ConditionalMergeRequest,
+    ) -> BoxGitHostFuture<'a, MergeReceipt> {
+        Box::pin(async move {
+            let (owner, repo) = split_github_repo(&req.pull_request.repository)?;
+            let pr_num = parse_github_pr_number(&req.pull_request)?;
+
+            match req.authority {
+                AuthorityContext::Factory => {
+                    let merge_req = SquashMergePullRequestRequest {
+                        sha: req.expected_head_sha.clone(),
+                        commit_title: req.commit_title.clone(),
+                        commit_message: req.commit_message.clone(),
+                        merge_method: Some(req.merge_method),
+                    };
+                    let outcome = self
+                        .app_client
+                        .put_pull_request_squash_merge(owner, repo, pr_num, &merge_req)
+                        .await
+                        .map_err(Self::map_github_error)?;
+                    match outcome {
+                        SquashMergePullRequestOutcome::Merged { sha, message } => Ok(MergeReceipt {
+                            pull_request: req.pull_request.clone(),
+                            merged: true,
+                            merge_commit_sha: (!sha.is_empty()).then_some(sha),
+                            message,
+                            head_sha_mismatch: false,
+                            not_mergeable: false,
+                        }),
+                        SquashMergePullRequestOutcome::HeadShaMismatch { message, .. } => {
+                            Ok(MergeReceipt {
+                                pull_request: req.pull_request.clone(),
+                                merged: false,
+                                merge_commit_sha: None,
+                                message,
+                                head_sha_mismatch: true,
+                                not_mergeable: false,
+                            })
+                        }
+                        SquashMergePullRequestOutcome::NotMergeable { message, .. } => {
+                            Ok(MergeReceipt {
+                                pull_request: req.pull_request.clone(),
+                                merged: false,
+                                merge_commit_sha: None,
+                                message,
+                                head_sha_mismatch: false,
+                                not_mergeable: true,
+                            })
+                        }
+                    }
+                }
+                AuthorityContext::Operator => {
+                    let op_client = self
+                        .operator_client
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
+                    let op_method = match req.merge_method {
+                        MergeMethod::Squash => OperatorPrMergeMethod::Squash,
+                        MergeMethod::Merge => OperatorPrMergeMethod::Merge,
+                        MergeMethod::Rebase => OperatorPrMergeMethod::Rebase,
+                    };
+                    let op_req = OperatorPrMergeRequest {
+                        owner: owner.to_string(),
+                        repo: repo.to_string(),
+                        pr_number: pr_num,
+                        merge_method: op_method,
+                        expected_head_sha: Some(req.expected_head_sha.clone()),
+                        commit_title: req.commit_title.clone(),
+                        commit_message: req.commit_message.clone(),
+                    };
+                    let res = tokio::task::spawn_blocking(move || {
+                        op_client.merge_pull_request(&op_req)
+                    })
+                    .await
+                    .map_err(|e| GitHostError::Provider(format!("operator merge task failed: {e}")))?;
+
+                    match res {
+                        Ok(receipt) => Ok(MergeReceipt {
+                            pull_request: req.pull_request.clone(),
+                            merged: receipt.merged,
+                            merge_commit_sha: (!receipt.merge_commit_sha.is_empty())
+                                .then_some(receipt.merge_commit_sha),
+                            message: receipt.message,
+                            head_sha_mismatch: false,
+                            not_mergeable: false,
+                        }),
+                        Err(GhOperatorError::Conflict(msg)) => {
+                            let lower = msg.to_ascii_lowercase();
+                            let sha_mismatch = lower.contains("head branch was modified")
+                                || lower.contains("head") && lower.contains("modified");
+                            Ok(MergeReceipt {
+                                pull_request: req.pull_request.clone(),
+                                merged: false,
+                                merge_commit_sha: None,
+                                message: msg,
+                                head_sha_mismatch: sha_mismatch,
+                                not_mergeable: !sha_mismatch,
+                            })
+                        }
+                        Err(other) => Err(Self::map_operator_error(other)),
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn split_github_repo(repo_ref: &RepositoryRef) -> Result<(&str, &str), GitHostError> {
+    repo_ref.owner_and_repo().ok_or_else(|| {
+        GitHostError::InvalidTarget(format!(
+            "GitHub repository '{}' must be in '<owner>/<repo>' form",
+            repo_ref.repository
+        ))
+    })
+}
+
+fn parse_github_pr_number(pr_ref: &PullRequestRef) -> Result<u64, GitHostError> {
+    pr_ref.pull_request_id.parse::<u64>().map_err(|_| {
+        GitHostError::InvalidTarget(format!(
+            "GitHub pull_request_id '{}' must be a numeric PR number",
+            pr_ref.pull_request_id
+        ))
+    })
+}

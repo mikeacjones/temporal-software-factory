@@ -151,3 +151,84 @@ webhook_secret_keychain_account = "github-webhook-secret-temporal-sa"
     assert_eq!(ids.get("temporal-sa"), Some(&54321));
 }
 
+#[test]
+fn host_config_effective_git_hosts_and_ticket_trackers_preserve_legacy_github_and_support_forgejo() {
+    use tsf_policy::config::{GitHostAdapterKind, TicketTrackerAdapterKind};
+    use tsf_policy::identity::{GitHostId, TicketTrackerId};
+
+    // 1. Legacy host.toml with only [github.apps.<owner>] auto-synthesizes default "github" entries.
+    let legacy = HostConfig::from_toml_str(VALID_HOST_TOML).expect("legacy host.toml parses");
+    assert!(legacy.git_hosts.is_empty());
+    assert!(legacy.ticket_trackers.is_empty());
+    let eff_hosts = legacy.effective_git_hosts();
+    let eff_trackers = legacy.effective_ticket_trackers();
+    assert_eq!(
+        eff_hosts.get(&GitHostId::github()).map(|h| h.adapter),
+        Some(GitHostAdapterKind::Github)
+    );
+    assert_eq!(
+        eff_trackers.get(&TicketTrackerId::github()).map(|t| t.adapter),
+        Some(TicketTrackerAdapterKind::Github)
+    );
+
+    // 2. Explicit [git_hosts.<id>] and [ticket_trackers.<id>] with Forgejo alongside legacy [github.apps.*].
+    let with_forgejo = format!(
+        r#"{VALID_HOST_TOML}
+[git_hosts.forgejo_local]
+adapter = "forgejo"
+base_url = "https://forgejo.local"
+credential_account = "tsf-forgejo-factory-token"
+
+[ticket_trackers.forgejo_local]
+adapter = "forgejo"
+base_url = "https://forgejo.local"
+credential_account = "tsf-forgejo-factory-token"
+"#
+    );
+    let parsed = HostConfig::from_toml_str(&with_forgejo).expect("forgejo host.toml parses");
+    let hosts = parsed.effective_git_hosts();
+    let trackers = parsed.effective_ticket_trackers();
+    assert!(hosts.contains_key(&GitHostId::github()));
+    assert_eq!(
+        hosts
+            .get(&GitHostId::new("forgejo_local").unwrap())
+            .map(|h| (h.adapter, h.base_url.as_deref(), h.credential_account.as_deref())),
+        Some((
+            GitHostAdapterKind::Forgejo,
+            Some("https://forgejo.local"),
+            Some("tsf-forgejo-factory-token")
+        ))
+    );
+    assert!(trackers.contains_key(&TicketTrackerId::github()));
+    assert_eq!(
+        trackers
+            .get(&TicketTrackerId::new("forgejo_local").unwrap())
+            .map(|t| (t.adapter, t.base_url.as_deref())),
+        Some((TicketTrackerAdapterKind::Forgejo, Some("https://forgejo.local")))
+    );
+
+    // 3. Forgejo without base_url or with invalid key/URL must fail validation.
+    let missing_url = format!(
+        r#"{VALID_HOST_TOML}
+[git_hosts.forgejo_local]
+adapter = "forgejo"
+"#
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&missing_url),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let bad_url = format!(
+        r#"{VALID_HOST_TOML}
+[ticket_trackers.forgejo_local]
+adapter = "forgejo"
+base_url = "ftp://forgejo.local"
+"#
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&bad_url),
+        Err(ConfigError::Validation(_))
+    ));
+}
+

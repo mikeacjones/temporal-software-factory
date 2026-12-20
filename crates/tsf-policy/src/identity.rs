@@ -538,6 +538,14 @@ impl WorkItemIdentity {
     }
 }
 
+/// Format a provider-qualified [`WorkItemIdentity`] into a deterministic Temporal
+/// `WorkItemWorkflow` ID, preserving legacy `workitem/<owner>/<repo>/{issue,pr}/<n>`
+/// IDs for default `"github"` providers and emitting lossless `workitem/v2/...` IDs
+/// for non-default providers (Spec §2.1).
+pub fn format_workitem_workflow_id(identity: &WorkItemIdentity) -> Result<String, IdentityError> {
+    identity.to_workflow_id()
+}
+
 fn is_canonical_u64(s: &str) -> bool {
     s.parse::<u64>().ok().is_some_and(|n| n.to_string() == s)
 }

@@ -3451,10 +3451,14 @@ pub fn validate_bootstrap_proposal_payload(
                     owner: "placeholder-owner".into(),
                     name: "placeholder-repo".into(),
                     role: RepoRole::Primary,
+                    git_host: None,
+                    repository: None,
                 }],
                 public_sanitization: None,
                 testflight: Some(tf),
                 feature_planning: None,
+                ci: Default::default(),
+                ticket_tracker: None,
             };
             let wrapper = ProjectsConfig {
                 version: 1,

@@ -3072,10 +3072,14 @@ cmd = \"cargo test\"
             owner: "mikeacjones".to_string(),
             name: "new-factory-repo".to_string(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
     let entry_toml = toml::to_string_pretty(&new_entry).unwrap();
 
@@ -7954,10 +7958,14 @@ role = "primary"
             owner: "mikeacjones".into(),
             name: "enroll-r2-repo".into(),
             role: RepoRole::Primary,
+            git_host: None,
+            repository: None,
         }],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
 
     let head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -8696,16 +8704,22 @@ role = "primary"
                 owner: "mikeacjones".into(),
                 name: "p27-primary".into(),
                 role: RepoRole::Primary,
+                git_host: None,
+                repository: None,
             },
             ProjectRepoEntry {
                 owner: "mikeacjones".into(),
                 name: "p27-companion".into(),
                 role: RepoRole::CompanionWorking,
+                git_host: None,
+                repository: None,
             },
         ],
         public_sanitization: None,
         testflight: None,
         feature_planning: None,
+        ci: Default::default(),
+        ticket_tracker: None,
     };
 
     let dry_run_checks_sha = write_onboarding_dry_run_check_receipt(

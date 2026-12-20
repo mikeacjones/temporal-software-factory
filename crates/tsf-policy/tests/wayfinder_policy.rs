@@ -47,10 +47,14 @@ fn enrolled_projects() -> ProjectsConfig {
                 owner: "mikeacjones".into(),
                 name: "greenfield-demo".into(),
                 role: RepoRole::Primary,
+                git_host: None,
+                repository: None,
             }],
             public_sanitization: None,
             testflight: None,
             feature_planning: None,
+            ci: Default::default(),
+            ticket_tracker: None,
         }],
     }
 }

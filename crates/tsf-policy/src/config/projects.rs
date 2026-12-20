@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, HOST_MAX_TIMEOUT_MINUTES};
 use crate::feature::FeaturePlanningLimits;
+use crate::identity::{GitHostId, IdentityError, RepositoryRef, TicketTrackerId};
 
 /// Host-owned registry of enrolled Projects (`~/Library/Application Support/tsf/projects.toml`).
 ///
@@ -37,6 +38,28 @@ pub struct ProjectEntry {
     pub testflight: Option<ProjectTestFlightConfig>,
     #[serde(default)]
     pub feature_planning: Option<FeaturePlanningLimits>,
+    /// Host-owned `[projects.ci]` settings governing post-merge base-branch Brake publication (Spec §2.3, §2.6).
+    #[serde(default, skip_serializing_if = "ProjectCiConfig::is_default")]
+    pub ci: ProjectCiConfig,
+    /// Optional Ticket tracker binding ID from `host.toml` `[ticket_trackers.<id>]` (defaults to `"github"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_tracker: Option<String>,
+}
+
+/// Host-owned `[projects.ci]` settings in `projects.toml` (Spec §2.3, §2.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCiConfig {
+    /// When `true`, publish post-merge default-branch `tsf/check` Brakes to the Git host.
+    /// Defaults to `false` to preserve pre-Phase-4 behavior for already-enrolled Projects.
+    #[serde(default)]
+    pub publish_base_checks: bool,
+}
+
+impl ProjectCiConfig {
+    pub const fn is_default(&self) -> bool {
+        !self.publish_base_checks
+    }
 }
 
 /// Autonomy graduation level for a Project (ADR-0011, ADR-0012).
@@ -70,9 +93,18 @@ pub enum RepoRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectRepoEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub role: RepoRole,
+    /// Optional Git host binding ID from `host.toml` `[git_hosts.<id>]` (defaults to `"github"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
+    /// Optional provider-canonical repository key (e.g. `"mikeacjones/shelfarr"`),
+    /// backward-compatible with legacy `owner` + `name` fields (Spec §2.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// One declarative Layer-1 asset copy entry executed during `Public Release` extraction (Spec §4.1).
@@ -214,12 +246,59 @@ impl ProjectRepoEntry {
             owner: owner.to_string(),
             name: name.to_string(),
             role,
+            git_host: None,
+            repository: None,
         })
     }
 
-    /// Return the canonical `<owner>/<repo>` string.
+    /// Return the effective [`GitHostId`] for this repository, defaulting to `"github"`.
+    pub fn effective_git_host_id(&self) -> GitHostId {
+        self.git_host
+            .as_deref()
+            .and_then(|raw| GitHostId::new(raw).ok())
+            .unwrap_or_else(GitHostId::github)
+    }
+
+    /// Return the provider-canonical repository key (`repository` if set, otherwise `<owner>/<name>`).
+    pub fn canonical_repository(&self) -> String {
+        if let Some(repo) = self
+            .repository
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            repo.to_string()
+        } else {
+            format!("{}/{}", self.owner, self.name)
+        }
+    }
+
+    /// Return `(owner, name)` segments when either legacy `owner`/`name` are populated or
+    /// `repository` is in `<owner>/<name>` form.
+    pub fn effective_owner_and_name(&self) -> Option<(&str, &str)> {
+        if !self.owner.trim().is_empty() && !self.name.trim().is_empty() {
+            return Some((self.owner.as_str(), self.name.as_str()));
+        }
+        let repo = self.repository.as_deref()?.trim();
+        let (owner, name) = repo.split_once('/')?;
+        if owner.is_empty() || name.is_empty() || name.contains('/') {
+            return None;
+        }
+        Some((owner, name))
+    }
+
+    /// Convert this configured repository entry into a validated [`RepositoryRef`].
+    pub fn to_repository_ref(&self, web_url: Option<String>) -> Result<RepositoryRef, IdentityError> {
+        let host = match &self.git_host {
+            Some(raw) => GitHostId::new(raw.clone())?,
+            None => GitHostId::github(),
+        };
+        RepositoryRef::new(host, self.canonical_repository(), web_url)
+    }
+
+    /// Return the canonical `<owner>/<repo>` string (or provider-canonical `repository` key).
     pub fn full_name(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
+        self.canonical_repository()
     }
 }
 
@@ -278,7 +357,8 @@ impl ProjectsConfig {
         Ok(())
     }
 
-    /// Look up an enrolled repository by `(owner, name)` across enabled Projects.
+    /// Look up an enrolled repository by `(owner, name)` across enabled Projects
+    /// (matching both legacy `owner`/`name` entries and `repository = "<owner>/<name>"` entries).
     pub fn find_enrolled_repo(
         &self,
         owner: &str,
@@ -288,11 +368,30 @@ impl ProjectsConfig {
             if !project.enabled {
                 continue;
             }
-            if let Some(repo) = project
-                .repos
-                .iter()
-                .find(|r| r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(name))
-            {
+            if let Some(repo) = project.repos.iter().find(|r| {
+                r.effective_owner_and_name()
+                    .is_some_and(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name))
+            }) {
+                return Some((project, repo));
+            }
+        }
+        None
+    }
+
+    /// Look up an enrolled repository by provider-qualified [`RepositoryRef`] across enabled Projects.
+    pub fn find_enrolled_repo_ref(
+        &self,
+        target: &RepositoryRef,
+    ) -> Option<(&ProjectEntry, &ProjectRepoEntry)> {
+        for project in &self.projects {
+            if !project.enabled {
+                continue;
+            }
+            if let Some(repo) = project.repos.iter().find(|r| {
+                r.effective_git_host_id() == target.git_host
+                    && r.canonical_repository()
+                        .eq_ignore_ascii_case(target.repository.trim())
+            }) {
                 return Some((project, repo));
             }
         }
@@ -344,6 +443,14 @@ impl ProjectsConfig {
 }
 
 impl ProjectEntry {
+    /// Return the effective [`TicketTrackerId`] for this Project, defaulting to `"github"`.
+    pub fn effective_ticket_tracker_id(&self) -> TicketTrackerId {
+        self.ticket_tracker
+            .as_deref()
+            .and_then(|raw| TicketTrackerId::new(raw).ok())
+            .unwrap_or_else(TicketTrackerId::github)
+    }
+
     /// Return the single `primary` repository of this Project.
     pub fn primary_repo(&self) -> Option<&ProjectRepoEntry> {
         self.repos.iter().find(|r| r.role == RepoRole::Primary)
@@ -401,24 +508,71 @@ impl ProjectEntry {
             )));
         }
 
+        if let Some(tracker) = &self.ticket_tracker {
+            TicketTrackerId::new(tracker.clone()).map_err(|e| {
+                ConfigError::validation(format!(
+                    "project '{}' has invalid ticket_tracker '{tracker}': {e}",
+                    self.project_id
+                ))
+            })?;
+        }
+
         let mut primary_count = 0usize;
         let mut public_release_count = 0usize;
 
         for repo in &self.repos {
-            if repo.owner.trim().is_empty() || repo.name.trim().is_empty() {
+            let git_host_id = match &repo.git_host {
+                Some(raw) => GitHostId::new(raw.clone()).map_err(|e| {
+                    ConfigError::validation(format!(
+                        "project '{}' has invalid repo git_host '{raw}': {e}",
+                        self.project_id
+                    ))
+                })?,
+                None => GitHostId::github(),
+            };
+
+            let has_owner = !repo.owner.trim().is_empty();
+            let has_name = !repo.name.trim().is_empty();
+            if has_owner != has_name {
                 return Err(ConfigError::validation(format!(
-                    "project '{}' has a repository with empty owner or name",
+                    "project '{}' has a repository with partial owner/name (both must be set or omitted when using 'repository')",
                     self.project_id
                 )));
             }
+            let has_owner_and_name = has_owner && has_name;
+
+            if let Some(raw_repo) = &repo.repository {
+                let trimmed = raw_repo.trim();
+                if trimmed.is_empty() || trimmed != raw_repo {
+                    return Err(ConfigError::validation(format!(
+                        "project '{}' has a repository with empty or whitespace-padded 'repository' field",
+                        self.project_id
+                    )));
+                }
+                if has_owner_and_name {
+                    let combined = format!("{}/{}", repo.owner, repo.name);
+                    if !combined.eq_ignore_ascii_case(trimmed) {
+                        return Err(ConfigError::validation(format!(
+                            "project '{}' repository '{}' conflicts with owner/name '{combined}'",
+                            self.project_id, raw_repo
+                        )));
+                    }
+                }
+            } else if !has_owner_and_name {
+                return Err(ConfigError::validation(format!(
+                    "project '{}' has a repository with empty owner/name and missing 'repository'",
+                    self.project_id
+                )));
+            }
+
+            let canonical = repo.canonical_repository();
             let key = (
-                repo.owner.to_ascii_lowercase(),
-                repo.name.to_ascii_lowercase(),
+                git_host_id.as_str().to_string(),
+                canonical.to_ascii_lowercase(),
             );
             if !seen_repos.insert(key) {
                 return Err(ConfigError::validation(format!(
-                    "duplicate enrolled repository '{}/{}'",
-                    repo.owner, repo.name
+                    "duplicate enrolled repository '{canonical}' on git_host '{git_host_id}'"
                 )));
             }
             match repo.role {
