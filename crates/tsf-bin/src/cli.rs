@@ -35,6 +35,7 @@ use tsf_adapters::github::{
     CheckPublishSurface, GitHubAppClient, HumanSurface, NoopNotifier, OpsFaultReporter,
     TerminalNotifier,
 };
+use tsf_adapters::github_git_host::GitHubGitHost;
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
@@ -720,23 +721,28 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                 Arc::clone(&ledger),
                 Arc::new(tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default()),
                 ops_sink.clone(),
-                app_ids_for_breaker,
+                app_ids_for_breaker.clone(),
             ),
         );
 
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
+        let mut check_publisher = LiveCheckEffectsPublisher::new(
+            Arc::clone(&ledger),
+            gh_surface.clone(),
+            ops_sink.clone(),
+        )
+        .with_state_dir(state_dir.clone())
+        .with_circuit_breaker(Arc::clone(&circuit_breaker));
+        if let Some(gh) = gh_client.as_ref() {
+            check_publisher = check_publisher.with_git_host(Arc::new(
+                GitHubGitHost::new(Arc::clone(gh))
+                    .with_app_integration_ids(app_ids_for_breaker),
+            ));
+        }
         orch_impl = orch_impl
-            .with_check_publisher(Arc::new(
-                LiveCheckEffectsPublisher::new(
-                    Arc::clone(&ledger),
-                    gh_surface.clone(),
-                    ops_sink.clone(),
-                )
-                .with_state_dir(state_dir.clone())
-                .with_circuit_breaker(Arc::clone(&circuit_breaker)),
-            ))
+            .with_check_publisher(Arc::new(check_publisher))
             .with_adversarial_publisher(Arc::new(
                 tsf_activities::adversarial::LiveAdversarialEffectsPublisher::new(
                     tsf_activities::adversarial::AdversarialPublisherConfig {

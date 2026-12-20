@@ -25,9 +25,11 @@ use tsf_policy::harness::{
     preferred_cli_slot_for_policy,
 };
 use tsf_policy::id::RunId;
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef};
 use tsf_policy::mcp::{AgentTaskRole, ChangeKind};
 use tsf_policy::review::infer_coding_model_family;
 use tsf_policy::triage::RunnerFailureKind;
+use tsf_policy::trigger::CheckoutTarget;
 
 use crate::activities::{
     BrokerContextSnapshot, ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output,
@@ -45,6 +47,29 @@ use crate::{
 /// Codex Astra 6.3 High, dropping Claude from active factory routing) while keeping
 /// `codex-astra-routing-v1` and legacy dual-CLI histories replay-safe.
 pub const CODEX_ASTRA_HIGH_ROUTING_PATCH: &str = "codex-astra-high-routing-v2";
+
+/// Build a provider-agnostic [`CheckoutTarget::PullRequestHead`] so workflows never emit
+/// vendor-specific refspecs (ADR-0020, Spec §2.2).
+pub fn pr_head_checkout_target(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    expected_sha: Option<String>,
+) -> CheckoutTarget {
+    CheckoutTarget::PullRequestHead {
+        pull_request: PullRequestRef {
+            repository: RepositoryRef {
+                git_host: GitHostId::github(),
+                repository: format!("{owner}/{repo}"),
+                web_url: None,
+            },
+            pull_request_id: pr_number.to_string(),
+            display_key: format!("#{pr_number}"),
+            web_url: None,
+        },
+        expected_sha,
+    }
+}
 
 /// Input payload for executing a deterministic `Check` Brake Run inside `RunWorkflow`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +89,9 @@ pub struct RunCheckTaskInput {
     pub timeout_minutes: Option<u32>,
     #[serde(default)]
     pub extra_refspecs: Vec<String>,
+    /// Provider-agnostic checkout target resolved to provider fetch refspecs strictly inside `tsf-adapters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_target: Option<CheckoutTarget>,
     #[serde(default = "default_p1")]
     pub priority: LeasePriority,
     #[serde(default = "default_max_project_workitems")]
@@ -116,6 +144,9 @@ pub struct RunAgentTaskInput {
     pub timeout_minutes: Option<u32>,
     #[serde(default)]
     pub extra_refspecs: Vec<String>,
+    /// Provider-agnostic checkout target resolved to provider fetch refspecs strictly inside `tsf-adapters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_target: Option<CheckoutTarget>,
     #[serde(default)]
     pub immutable_globs: Vec<String>,
     #[serde(default)]
@@ -155,6 +186,9 @@ pub struct RunAdversarialStage1TaskInput {
     pub timeout_minutes: Option<u32>,
     #[serde(default)]
     pub extra_refspecs: Vec<String>,
+    /// Provider-agnostic checkout target resolved to provider fetch refspecs strictly inside `tsf-adapters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_target: Option<CheckoutTarget>,
     #[serde(default = "default_p1")]
     pub priority: LeasePriority,
     #[serde(default = "default_max_project_workitems")]
@@ -661,6 +695,7 @@ impl RunWorkflow {
                     pool: req.pool,
                     timeout_minutes: req.timeout_minutes,
                     extra_refspecs: req.extra_refspecs.clone(),
+                    checkout_target: req.checkout_target.clone(),
                     verification_contract: req.verification_contract.clone(),
                     autonomy_mode: req.autonomy_mode,
                     climb_name: req.climb_name.clone(),
@@ -796,6 +831,7 @@ impl RunWorkflow {
                     pool: req.pool,
                     timeout_minutes: req.timeout_minutes,
                     extra_refspecs: req.extra_refspecs.clone(),
+                    checkout_target: req.checkout_target.clone(),
                     verification_contract: req.verification_contract.clone(),
                     contract_sha256: req.contract_sha256.clone(),
                     change_kind_hint: req.change_kind_hint,
@@ -968,6 +1004,7 @@ impl RunWorkflow {
                         pool: req.pool,
                         timeout_minutes: req.timeout_minutes,
                         extra_refspecs: req.extra_refspecs.clone(),
+                        checkout_target: req.checkout_target.clone(),
                         immutable_globs: req.immutable_globs.clone(),
                         max_screenshots: req.max_screenshots,
                         agy_in_flight: req.agy_in_flight,
@@ -1053,6 +1090,7 @@ impl RunWorkflow {
                                 pool: req.pool,
                                 timeout_minutes: req.timeout_minutes,
                                 extra_refspecs: req.extra_refspecs.clone(),
+                                checkout_target: req.checkout_target.clone(),
                                 immutable_globs: req.immutable_globs.clone(),
                                 max_screenshots: req.max_screenshots,
                                 agy_in_flight: req.agy_in_flight,

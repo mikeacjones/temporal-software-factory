@@ -448,6 +448,64 @@ impl ScriptedAdvActivities {
         })
     }
 
+    #[activity(definition = tsf_workflows::activities::PersistBrakeOutcome)]
+    async fn persist_brake_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PersistBrakeOutcomeInput,
+    ) -> Result<tsf_workflows::activities::PersistBrakeOutcomeOutput, ActivityError> {
+        let external_id = tsf_policy::trigger::deterministic_brake_external_id(
+            &input.effects.project_id,
+            &input.effects.workitem_id,
+            &input.effects.run_id.to_string(),
+        );
+        let run_id = input.effects.run_id;
+        self.state
+            .lock()
+            .unwrap()
+            .published_checks
+            .push(input.effects);
+        Ok(tsf_workflows::activities::PersistBrakeOutcomeOutput {
+            run_id,
+            external_id,
+            policy: tsf_policy::trigger::BrakePublicationPolicy::PullRequest,
+            ledger_recorded: true,
+            base_cache_written: false,
+            already_published: false,
+            receipt: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishBrake)]
+    async fn publish_brake(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishBrakeInput,
+    ) -> Result<tsf_workflows::activities::PublishBrakeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PublishBrakeOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Published,
+            receipt: None,
+            check_run_id: Some(7001),
+            pinned_comment_id: Some(88),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
+    async fn record_brake_publication_exhausted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::RecordBrakePublicationExhaustedInput,
+    ) -> Result<tsf_workflows::activities::RecordBrakePublicationExhaustedOutput, ActivityError> {
+        Ok(tsf_workflows::activities::RecordBrakePublicationExhaustedOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Exhausted,
+            inbox_event_recorded: true,
+        })
+    }
+
     #[activity(definition = tsf_workflows::activities::PublishAdversarialEffects)]
     async fn publish_adversarial_effects(
         self: Arc<Self>,
@@ -1206,6 +1264,7 @@ async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runne
                             pool: RunnerPool::LinuxStandard,
                             timeout_minutes: Some(1),
                             extra_refspecs: Vec::new(),
+                            checkout_target: None,
                             priority: tsf_policy::capacity::LeasePriority::P1,
                             max_project_workitems: 2,
                             verification_contract: None,

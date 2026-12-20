@@ -38,7 +38,9 @@ use tsf_adapters::app_store_connect::{
 };
 use tsf_adapters::console_auth::ensure_console_tls_identity;
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
+use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
     SigningReceiptExpectation, build_candidate_ingress_host_config, check_agy_credentials,
@@ -1103,7 +1105,9 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
             let softnet_ready = check_softnet_suid(Path::new(DEFAULT_SOFTNET_PATH)).status
                 == CheckStatus::Pass;
             let tart_ready = probe_binary_version("tart", &["--version"]).is_some();
-            let gh_ready = probe_binary_version("gh", &["--version"]).is_some();
+            let gh_ready = GhCliOperatorClient::resolve_default()
+                .probe_auth_status()
+                .is_ok();
             let brew_ready = probe_binary_version("brew", &["--version"]).is_some();
             let temporal_cli_ready = probe_binary_version("temporal", &["--version"]).is_some();
             let tsf_cli_ready = std::env::current_exe().is_ok();
@@ -1536,18 +1540,10 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
         Box::pin(async move {
             let expected_blob = resolve_expected_ssh_pub_key(state_dir, req)?;
 
-            let out = Command::new("gh")
-                .args(["api", "user/ssh_signing_keys"])
-                .output()
-                .map_err(|e| format!("failed to run `gh api user/ssh_signing_keys`: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "`gh api user/ssh_signing_keys` failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            let keys: Vec<Value> = serde_json::from_slice(&out.stdout)
-                .map_err(|e| format!("parse `gh api user/ssh_signing_keys` JSON: {e}"))?;
+            let gh_operator = GhCliOperatorClient::resolve_default();
+            let keys = gh_operator
+                .list_ssh_signing_keys_json()
+                .map_err(|e| format!("`gh api user/ssh_signing_keys` failed: {e}"))?;
 
             for entry in &keys {
                 if let Some(key_str) = entry.get("key").and_then(Value::as_str)
@@ -1577,8 +1573,9 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
 
             // Never echo raw unparsed file contents; only reference the verified canonical
             // RFC 4253 OpenSSH public key (`<alg> <base64>`).
+            let upload_url = format!("{DEFAULT_GITHUB_WEB_BASE_URL}/settings/ssh/new");
             let instructions = format!(
-                "Upload your SSH signing public key at https://github.com/settings/ssh/new (Key type: Signing Key), then retry verification. Public key: {expected_blob}"
+                "Upload your SSH signing public key at {upload_url} (Key type: Signing Key), then retry verification. Public key: {expected_blob}"
             );
             Ok(HostOpVerifyResult {
                 verified: false,
@@ -1587,7 +1584,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 manual_instructions: Some(instructions),
                 details: json!({
                     "registered": false,
-                    "upload_url": "https://github.com/settings/ssh/new",
+                    "upload_url": upload_url,
                 }),
             })
         })
@@ -2652,10 +2649,9 @@ fn validate_and_prepare_bootstrap_proposal_with_policy(
                 diff_text: "+ verify ssh-signing.pub via `gh api user/ssh_signing_keys`\n".into(),
                 validation_evidence_sha256: evidence,
                 registry_revision: None,
-                manual_instructions: Some(
-                    "Upload ssh-signing.pub at https://github.com/settings/ssh/new (Key type: Signing Key), then approve verification."
-                        .into(),
-                ),
+                manual_instructions: Some(format!(
+                    "Upload ssh-signing.pub at {DEFAULT_GITHUB_WEB_BASE_URL}/settings/ssh/new (Key type: Signing Key), then approve verification."
+                )),
             })
         }
         BootstrapHostOpKind::ImportGitHubApp => {

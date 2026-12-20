@@ -23,7 +23,7 @@ use crate::activities::{
     FetchReworkContextInput, FetchReworkContextOutput, ImplementEffectKind, OrchestratorActivities,
     PublishImplementEffectsInput,
 };
-use crate::run::RunAgentTaskInput;
+use crate::run::{RunAgentTaskInput, pr_head_checkout_target};
 
 use super::agent_lifecycle::{
     ActiveChildRun, ChildAgentResult, CodingRetryTarget, apply_published_companion_repos,
@@ -150,10 +150,13 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         context.pr_number, context.pr_title, context.prompt_packet_md
     );
 
-    let mut extra_refspecs = vec![format!(
-        "+refs/pull/{}/head:refs/pull/{}/head",
-        context.pr_number, context.pr_number
-    )];
+    let checkout_target = Some(pr_head_checkout_target(
+        &input.owner,
+        &input.repo,
+        context.pr_number,
+        Some(context.head_sha.clone()),
+    ));
+    let mut extra_refspecs = Vec::new();
     if !context.head_branch.is_empty() {
         extra_refspecs.push(format!(
             "+refs/heads/{}:refs/heads/{}",
@@ -181,6 +184,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         pool: input.default_pool,
         timeout_minutes: None,
         extra_refspecs,
+        checkout_target,
         immutable_globs: Vec::new(),
         max_screenshots: None,
         agy_in_flight: 0,

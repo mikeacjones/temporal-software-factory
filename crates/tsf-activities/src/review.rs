@@ -38,7 +38,7 @@ use tsf_workflows::activities::{
 
 use crate::runner_common::{
     CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
-    resolve_companion_mirror_state, sync_bare_mirror_for_run,
+    resolve_companion_mirror_state, resolve_pr_head_refspecs, sync_bare_mirror_for_run,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -150,10 +150,13 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             if needs_sync
                 && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
             {
-                let extra = vec![format!(
-                    "+refs/pull/{}/head:refs/pull/{}/head",
-                    pr.number, pr.number
-                )];
+                let extra = resolve_pr_head_refspecs(
+                    &input.owner,
+                    &input.repo,
+                    pr.number,
+                    Some(head_sha.clone()),
+                    self.git_remote_base_url.as_deref(),
+                );
                 let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
                     state_dir: &self.state_dir,
                     github_client: self.github_app_client.as_ref(),

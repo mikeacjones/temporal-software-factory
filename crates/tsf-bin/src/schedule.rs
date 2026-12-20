@@ -279,12 +279,12 @@ impl ProjectScheduleReconciler for TemporalProjectScheduleReconciler {
                     Err(_) => GitAuth::None,
                 };
                 (
-                    format!("https://github.com/{owner}/{repo}.git"),
+                    crate::project::github_clone_url(owner, repo),
                     git_auth,
                 )
             } else {
                 (
-                    format!("https://github.com/{owner}/{repo}.git"),
+                    crate::project::github_clone_url(owner, repo),
                     GitAuth::None,
                 )
             };

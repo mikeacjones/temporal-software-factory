@@ -43,7 +43,7 @@ use crate::activities::{
     PublishImplementEffectsInput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
     ReviewEffectKind, ReworkTriggerSpec,
 };
-use crate::run::RunAgentTaskInput;
+use crate::run::{RunAgentTaskInput, pr_head_checkout_target};
 
 use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::implement::try_publish_implement_effects;
@@ -552,10 +552,12 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         "Cold Automated Review for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
         context.pr_number, context.pr_title, context.prompt_packet_md
     );
-    let extra_refspecs = vec![format!(
-        "+refs/pull/{}/head:refs/pull/{}/head",
-        context.pr_number, context.pr_number
-    )];
+    let checkout_target = Some(pr_head_checkout_target(
+        &eff_owner,
+        &eff_repo,
+        context.pr_number,
+        Some(context.head_sha.clone()),
+    ));
     let routing_policy = if ctx.patched(crate::run::CODEX_ASTRA_HIGH_ROUTING_PATCH) {
         RoutingPolicyVersion::NeonAstraHighV2
     } else if ctx.patched("codex-astra-routing-v1") {
@@ -575,7 +577,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         context_markdown: Some(context.prompt_packet_md.clone()),
         pool: input.default_pool,
         timeout_minutes: None,
-        extra_refspecs,
+        extra_refspecs: Vec::new(),
+        checkout_target,
         immutable_globs: Vec::new(),
         max_screenshots: None,
         agy_in_flight: 0,
@@ -829,10 +832,12 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     .iter()
                                     .map(|t| t.thread_id.clone())
                                     .collect();
-                                let arbiter_extra_refspecs = vec![format!(
-                                    "+refs/pull/{}/head:refs/pull/{}/head",
-                                    context.pr_number, context.pr_number
-                                )];
+                                let arbiter_checkout_target = Some(pr_head_checkout_target(
+                                    &eff_owner,
+                                    &eff_repo,
+                                    context.pr_number,
+                                    Some(context.head_sha.clone()),
+                                ));
                                 let arbiter_task = RunAgentTaskInput {
                                     owner: eff_owner.clone(),
                                     repo: eff_repo.clone(),
@@ -845,7 +850,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     context_markdown: Some(arbiter_user_prompt),
                                     pool: input.default_pool,
                                     timeout_minutes: None,
-                                    extra_refspecs: arbiter_extra_refspecs,
+                                    extra_refspecs: Vec::new(),
+                                    checkout_target: arbiter_checkout_target,
                                     immutable_globs: Vec::new(),
                                     max_screenshots: None,
                                     agy_in_flight: 0,
@@ -1111,16 +1117,16 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     &optimize_immutable_globs,
                                 );
                             let optimize_tier = RoutingTier::Standard;
-                            let optimize_extra_refspecs = vec![
-                                format!(
-                                    "+refs/pull/{}/head:refs/pull/{}/head",
-                                    context.pr_number, context.pr_number
-                                ),
-                                format!(
-                                    "+refs/heads/{}:refs/heads/{}",
-                                    context.head_branch, context.head_branch
-                                ),
-                            ];
+                            let optimize_extra_refspecs = vec![format!(
+                                "+refs/heads/{}:refs/heads/{}",
+                                context.head_branch, context.head_branch
+                            )];
+                            let optimize_checkout_target = Some(pr_head_checkout_target(
+                                &eff_owner,
+                                &eff_repo,
+                                context.pr_number,
+                                Some(context.head_sha.clone()),
+                            ));
                             let optimize_task = RunAgentTaskInput {
                                 owner: eff_owner.clone(),
                                 repo: eff_repo.clone(),
@@ -1134,6 +1140,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 pool: input.default_pool,
                                 timeout_minutes: None,
                                 extra_refspecs: optimize_extra_refspecs,
+                                checkout_target: optimize_checkout_target,
                                 immutable_globs: optimize_immutable_globs.clone(),
                                 max_screenshots: None,
                                 agy_in_flight: 0,
@@ -1457,16 +1464,16 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     &context.prompt_packet_md,
                                 );
                             let simplify_tier = RoutingTier::Standard;
-                            let simplify_extra_refspecs = vec![
-                                format!(
-                                    "+refs/pull/{}/head:refs/pull/{}/head",
-                                    context.pr_number, context.pr_number
-                                ),
-                                format!(
-                                    "+refs/heads/{}:refs/heads/{}",
-                                    context.head_branch, context.head_branch
-                                ),
-                            ];
+                            let simplify_extra_refspecs = vec![format!(
+                                "+refs/heads/{}:refs/heads/{}",
+                                context.head_branch, context.head_branch
+                            )];
+                            let simplify_checkout_target = Some(pr_head_checkout_target(
+                                &eff_owner,
+                                &eff_repo,
+                                context.pr_number,
+                                Some(context.head_sha.clone()),
+                            ));
                             let simplify_task = RunAgentTaskInput {
                                 owner: eff_owner.clone(),
                                 repo: eff_repo.clone(),
@@ -1480,6 +1487,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 pool: input.default_pool,
                                 timeout_minutes: None,
                                 extra_refspecs: simplify_extra_refspecs,
+                                checkout_target: simplify_checkout_target,
                                 immutable_globs: Vec::new(),
                                 max_screenshots: None,
                                 agy_in_flight: 0,

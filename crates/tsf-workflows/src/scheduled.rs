@@ -11,13 +11,16 @@ use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy, UpstreamWatchConfig};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
+use tsf_policy::trigger::BrakePublicationPolicy;
 
 use crate::activities::{
-    CiHealthKind, OrchestratorActivities, PruneCachesAndArchivesInput, PublishCheckEffectsInput,
-    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+    CiHealthKind, OrchestratorActivities, PersistBrakeOutcomeInput, PruneCachesAndArchivesInput,
+    PublishBrakeInput, PublishCheckEffectsInput, ReconcileOrphanResourcesInput,
+    RecordBrakePublicationExhaustedInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::workitem::{
+    check::{P4B_DURABLE_BRAKE_PUBLICATION_PATCH, publish_brake_retry_policy},
     climb::execute_scheduled_ratchet, explore::execute_scheduled_explore,
     retro::execute_scheduled_retro, scout::execute_scheduled_scout,
     upstream_watch::execute_scheduled_upstream_watch,
@@ -102,6 +105,10 @@ pub struct ScheduledPostMergeBaseCheckInput {
     pub pool: RunnerPool,
     #[serde(default = "default_human_merge")]
     pub autonomy_mode: AutonomyMode,
+    /// Mirrors host-owned `[projects.ci] publish_base_checks` from `projects.toml` (Spec §2.6).
+    /// When `None`, resolved from `projects.toml` on the orchestrator worker (default `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_base_checks: Option<bool>,
 }
 
 /// Payload for a scheduled or manually-triggered `UpstreamWatch` Run (`task = "upstream_watch"`,
@@ -292,6 +299,7 @@ async fn execute_post_merge_base_check(
             pool: base_chk.pool,
             timeout_minutes: None,
             extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            checkout_target: None,
             priority: LeasePriority::P1,
             max_project_workitems: 2,
             verification_contract: None,
@@ -337,70 +345,141 @@ async fn execute_post_merge_base_check(
         )
     };
 
+    let effects = PublishCheckEffectsInput {
+        run_id,
+        workitem_id,
+        project_id: trigger_input.project_id.clone(),
+        owner: base_chk.owner,
+        repo: base_chk.repo,
+        head_sha: base_chk.base_sha,
+        base_sha: None,
+        pr_number: None,
+        issue_number: None,
+        epoch_id: 1,
+        is_base_check: true,
+        publish_github_check: false,
+        conclusion,
+        title: if passed {
+            "Post-merge base_branch Check passed".into()
+        } else {
+            "Post-merge base_branch Check FAILED".into()
+        },
+        summary: summary.clone(),
+        excerpt: check_out
+            .as_ref()
+            .map(|c| c.raw_excerpt.clone())
+            .unwrap_or_default(),
+        check_config_sha: check_out
+            .as_ref()
+            .map(|c| c.check_config_sha.clone())
+            .unwrap_or_default(),
+        failing_step: check_out.as_ref().and_then(|c| c.failing_step.clone()),
+        failure_sig_hash: None,
+        fault_code: (!passed).then_some(FaultCode::BaseBranchBroken),
+        ci_health_kind: if passed {
+            CiHealthKind::Pass
+        } else {
+            CiHealthKind::Fail
+        },
+        step_results: check_out
+            .as_ref()
+            .map(|c| c.step_results.clone())
+            .unwrap_or_default(),
+        duration_ms: check_out.as_ref().map(|c| c.duration_ms).unwrap_or(0),
+        started_at_ms: check_out
+            .as_ref()
+            .map(|c| c.started_at_ms)
+            .unwrap_or(now_ms as i64),
+        finished_at_ms: check_out
+            .as_ref()
+            .map(|c| c.finished_at_ms)
+            .unwrap_or(now_ms as i64),
+        pool: base_chk.pool,
+        pinned_status_message: None,
+        loud_escalation_message: None,
+        add_labels: Vec::new(),
+        trigger_global_ops: false,
+    };
+
     let orch_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let _ = ctx
+    if !ctx.patched(P4B_DURABLE_BRAKE_PUBLICATION_PATCH) {
+        let _ = ctx
+            .execute_activity(
+                OrchestratorActivities::publish_check_effects,
+                effects,
+                orch_opts,
+            )
+            .await;
+    } else if let Ok(persisted) = ctx
         .execute_activity(
-            OrchestratorActivities::publish_check_effects,
-            PublishCheckEffectsInput {
-                run_id,
-                workitem_id,
-                project_id: trigger_input.project_id.clone(),
-                owner: base_chk.owner,
-                repo: base_chk.repo,
-                head_sha: base_chk.base_sha,
-                base_sha: None,
-                pr_number: None,
-                issue_number: None,
-                epoch_id: 1,
-                is_base_check: true,
-                publish_github_check: false,
-                conclusion,
-                title: if passed {
-                    "Post-merge base_branch Check passed".into()
-                } else {
-                    "Post-merge base_branch Check FAILED".into()
-                },
-                summary: summary.clone(),
-                excerpt: check_out
-                    .as_ref()
-                    .map(|c| c.raw_excerpt.clone())
-                    .unwrap_or_default(),
-                check_config_sha: check_out
-                    .as_ref()
-                    .map(|c| c.check_config_sha.clone())
-                    .unwrap_or_default(),
-                failing_step: check_out.as_ref().and_then(|c| c.failing_step.clone()),
-                failure_sig_hash: None,
-                fault_code: (!passed).then_some(FaultCode::BaseBranchBroken),
-                ci_health_kind: if passed {
-                    CiHealthKind::Pass
-                } else {
-                    CiHealthKind::Fail
-                },
-                step_results: check_out
-                    .as_ref()
-                    .map(|c| c.step_results.clone())
-                    .unwrap_or_default(),
-                duration_ms: check_out.as_ref().map(|c| c.duration_ms).unwrap_or(0),
-                started_at_ms: check_out
-                    .as_ref()
-                    .map(|c| c.started_at_ms)
-                    .unwrap_or(now_ms as i64),
-                finished_at_ms: check_out
-                    .as_ref()
-                    .map(|c| c.finished_at_ms)
-                    .unwrap_or(now_ms as i64),
-                pool: base_chk.pool,
-                pinned_status_message: None,
-                loud_escalation_message: None,
-                add_labels: Vec::new(),
-                trigger_global_ops: false,
+            OrchestratorActivities::persist_brake_outcome,
+            PersistBrakeOutcomeInput {
+                effects: effects.clone(),
+                is_base_comparison: false,
+                repo_role: None,
+                publish_base_checks_override: base_chk.publish_base_checks,
             },
             orch_opts,
         )
-        .await;
+        .await
+        && persisted.policy != BrakePublicationPolicy::LedgerOnly
+        && !persisted.already_published
+    {
+        let pub_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+            .task_queue(ORCHESTRATOR_TASK_QUEUE)
+            .retry_policy(publish_brake_retry_policy(trigger_input.timing))
+            .build();
+        let publish_req = PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: effects.project_id.clone(),
+            owner: effects.owner.clone(),
+            repo: effects.repo.clone(),
+            git_host: None,
+            head_sha: effects.head_sha.clone(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: effects.conclusion,
+            title: effects.title.clone(),
+            summary: effects.summary.clone(),
+            excerpt: effects.excerpt.clone(),
+            is_base_check: true,
+            pr_number: None,
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+        };
+        if let Err(err) = ctx
+            .execute_activity(OrchestratorActivities::publish_brake, publish_req, pub_opts)
+            .await
+        {
+            let exhaust_opts =
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                    .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                    .build();
+            let _ = ctx
+                .execute_activity(
+                    OrchestratorActivities::record_brake_publication_exhausted,
+                    RecordBrakePublicationExhaustedInput {
+                        run_id: effects.run_id,
+                        workitem_id: effects.workitem_id,
+                        project_id: effects.project_id,
+                        owner: effects.owner,
+                        repo: effects.repo,
+                        head_sha: effects.head_sha,
+                        external_id: persisted.external_id,
+                        policy: persisted.policy,
+                        conclusion: effects.conclusion,
+                        error_message: err.to_string(),
+                    },
+                    exhaust_opts,
+                )
+                .await;
+        }
+    }
 
     Ok(ScheduledTriggerOutput {
         run_id,

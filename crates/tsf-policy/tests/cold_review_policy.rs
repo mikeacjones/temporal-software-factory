@@ -1,7 +1,5 @@
 use std::collections::BTreeSet;
 
-use serde_json::json;
-use tsf_policy::config::ProjectsConfig;
 use tsf_policy::fault::CheckRunConclusion;
 use tsf_policy::harness::{HarnessKind, ModelFamily};
 use tsf_policy::implement::PromptCommentInput;
@@ -21,10 +19,7 @@ use tsf_policy::review::{
     is_bot_judgement_call_thread, render_inline_review_comments, render_pull_request_review_body,
     review_idempotency_key,
 };
-use tsf_policy::webhook::{RoutedWebhookDetail, WebhookRouteDecision, route_github_webhook};
-use tsf_policy::workitem::{
-    QuietHoursConfig, WorkItemKind, compute_waking_deadline_for_budget_ms,
-};
+use tsf_policy::workitem::{QuietHoursConfig, compute_waking_deadline_for_budget_ms};
 
 #[test]
 fn cold_review_delivery_prompt_strips_bot_prose_and_highlights_tsf_toml_diff() {
@@ -227,69 +222,6 @@ fn cross_family_model_inference_and_quiet_hours_budget_math() {
     let deadline_ms =
         compute_waking_deadline_for_budget_ms(start_ms, 8 * 3_600_000, &quiet);
     assert_eq!(deadline_ms - start_ms, 18 * 3_600_000);
-}
-
-#[test]
-fn webhook_routing_extracts_tsf_review_label_on_standalone_pr() {
-    let projects = ProjectsConfig::from_toml_str(
-        r#"
-version = 1
-[[projects]]
-project_id = "demo"
-enabled = true
-autonomy_mode = "human_merge"
-max_timeout_minutes = 25
-max_concurrent_workitems = 2
-explore_auto_ready = false
-schedules_enabled = false
-max_scheduled_runs_per_day = 4
-scheduled_ticket_policy = "intake"
-[[projects.repos]]
-owner = "mikeacjones"
-name = "demo"
-role = "primary"
-"#,
-    )
-    .unwrap();
-
-    let payload = json!({
-        "action": "labeled",
-        "sender": { "login": "mikeacjones" },
-        "repository": { "full_name": "mikeacjones/demo", "name": "demo", "owner": { "login": "mikeacjones" } },
-        "label": { "name": "tsf:review" },
-        "pull_request": {
-            "number": 55,
-            "draft": true,
-            "body": "WIP human PR",
-            "labels": [{ "name": "tsf:review" }],
-            "head": { "ref": "feat/human-experiment", "sha": "deadbeef1234" },
-            "base": { "ref": "main", "sha": "cafebabe5678" }
-        }
-    });
-
-    let routed = route_github_webhook("pull_request", &payload, &projects, "mikeacjones").unwrap();
-    match routed {
-        WebhookRouteDecision::Dispatch(d) => {
-            assert_eq!(d.workitem_kind, WorkItemKind::PrReview);
-            assert_eq!(d.workflow_id, "workitem/mikeacjones/demo/pr/55");
-            match d.detail {
-                RoutedWebhookDetail::PullRequest {
-                    pr_number,
-                    is_draft,
-                    label,
-                    has_tsf_review_label,
-                    ..
-                } => {
-                    assert_eq!(pr_number, 55);
-                    assert!(is_draft);
-                    assert_eq!(label.as_deref(), Some("tsf:review"));
-                    assert!(has_tsf_review_label);
-                }
-                other => panic!("expected PullRequest detail, got {other:?}"),
-            }
-        }
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
 }
 
 #[test]

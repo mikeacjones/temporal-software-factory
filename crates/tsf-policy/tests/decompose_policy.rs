@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::json;
-use tsf_policy::config::{AutonomyMode, CheckTier, ProjectsConfig};
+use tsf_policy::config::{AutonomyMode, CheckTier};
 use tsf_policy::contract::{ContractCheck, VerificationContract, parse_verification_contract};
 use tsf_policy::decompose::{
     DecomposeExistingSubIssue, DecomposePromptPacketInput, DecomposeSubIssuePromotionCandidate,
@@ -14,10 +14,6 @@ use tsf_policy::mcp::{
     AgentTaskRole, ChangeKind, ChildSpec, DecomposePlanProposal, RunProposal,
     submit_proposal_json_schema, validate_decompose_dag, validate_proposal_structure,
 };
-use tsf_policy::webhook::{
-    RoutedWebhookDetail, WebhookRouteDecision, route_github_webhook,
-};
-use tsf_policy::workitem::SlashCommand;
 
 fn sample_contract(cmd: &str) -> VerificationContract {
     VerificationContract {
@@ -358,95 +354,4 @@ fn decompose_prompt_packet_caps_at_32_kib_includes_discoveries_and_existing_subi
     assert!(packet.markdown.contains("policy-dag"));
     assert!(packet.markdown.contains("#101"));
     assert!(packet.markdown.contains("VerificationContract"));
-}
-
-#[test]
-fn webhook_routes_tsf_decompose_label_and_slash_commands_to_parent_issue_workitem() {
-    let projects = ProjectsConfig::from_toml_str(
-        r#"
-version = 1
-[[projects]]
-project_id = "tsf"
-enabled = true
-autonomy_mode = "human_merge"
-max_concurrent_workitems = 2
-max_timeout_minutes = 30
-explore_auto_ready = false
-schedules_enabled = false
-max_scheduled_runs_per_day = 2
-scheduled_ticket_policy = "intake"
-
-[[projects.repos]]
-owner = "mikeacjones"
-name = "temporal-software-factory"
-role = "primary"
-"#,
-    )
-    .unwrap();
-
-    let opened_with_decompose = json!({
-        "action": "opened",
-        "repository": {
-            "name": "temporal-software-factory",
-            "owner": { "login": "mikeacjones" }
-        },
-        "sender": { "login": "mikeacjones" },
-        "issue": {
-            "number": 49,
-            "title": "Spec ticket",
-            "body": "Full spec",
-            "labels": [{ "name": "tsf:decompose" }]
-        }
-    });
-    let decision = route_github_webhook("issues", &opened_with_decompose, &projects, "mikeacjones")
-        .expect("route opened decompose issue");
-    match decision {
-        WebhookRouteDecision::Dispatch(routed) => {
-            assert_eq!(
-                routed.workflow_id,
-                "workitem/mikeacjones/temporal-software-factory/issue/49"
-            );
-            match routed.detail {
-                RoutedWebhookDetail::Issue {
-                    issue_number,
-                    has_tsf_decompose_label,
-                    ..
-                } => {
-                    assert_eq!(issue_number, 49);
-                    assert!(has_tsf_decompose_label);
-                }
-                other => panic!("expected Issue detail, got {other:?}"),
-            }
-        }
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
-
-    let approve_comment = json!({
-        "action": "created",
-        "repository": {
-            "name": "temporal-software-factory",
-            "owner": { "login": "mikeacjones" }
-        },
-        "sender": { "login": "mikeacjones" },
-        "issue": {
-            "number": 49,
-            "title": "Spec ticket",
-            "body": "Full spec"
-        },
-        "comment": {
-            "id": 9001,
-            "body": "/tsf approve-plan",
-            "user": { "login": "mikeacjones", "type": "User" }
-        }
-    });
-    match route_github_webhook("issue_comment", &approve_comment, &projects, "mikeacjones").unwrap()
-    {
-        WebhookRouteDecision::Dispatch(routed) => match routed.detail {
-            RoutedWebhookDetail::IssueComment { slash_command, .. } => {
-                assert_eq!(slash_command, Some(SlashCommand::ApprovePlan));
-            }
-            other => panic!("expected IssueComment detail, got {other:?}"),
-        },
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
 }

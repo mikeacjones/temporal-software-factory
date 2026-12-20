@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::Arc;
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::gh_operator::{GhCliOperatorClient, GhOperatorError};
 use tsf_adapters::gh_rulesets::{GhCliRulesetClient, ReconcileRepoProtectionsRequest};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::git_publish::{SeedCommitPublishRequest, publish_signed_seed_commit};
@@ -31,7 +31,7 @@ use tsf_policy::inception::{
 };
 use tsf_policy::wayfinder::WayfinderTicketMode;
 use tsf_policy::webhook::workitem_issue_workflow_id;
-use tsf_policy::workitem::WorkItemKind;
+use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::WorkflowTimingConfig;
 use tsf_workflows::activities::{ProvisionRepositoryInput, ProvisionRepositoryOutput};
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
@@ -239,32 +239,16 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                 false
             } else {
                 let gh_bin = self.ruleset_client().gh_bin().to_path_buf();
-                let full_repo_arg = full_repo.clone();
+                let owner_owned = owner_str.to_string();
+                let slug_owned = input.slug.clone();
                 let vis_flag = input.visibility.gh_create_flag().to_string();
                 let create_res = match tokio::task::spawn_blocking(move || {
-                    Command::new(&gh_bin)
-                        .args(["repo", "create", &full_repo_arg, &vis_flag])
-                        .env("GH_PROMPT_DISABLED", "1")
-                        .output()
+                    GhCliOperatorClient::new(gh_bin, DEFAULT_OPERATOR_LOGIN)
+                        .create_repository(&owner_owned, &slug_owned, &vis_flag)
                 })
                 .await
                 {
-                    Ok(Ok(out)) => out,
-                    Ok(Err(e)) => {
-                        let _ = release_inception_reservation_atomic(
-                            &self.cfg.state_dir,
-                            &input.inception_id,
-                            owner_str,
-                            &input.slug,
-                        );
-                        return Err(ActivityError::Application(Box::new(
-                            ApplicationFailure::builder(format!(
-                                "failed to spawn gh repo create for '{full_repo}': {e}"
-                            ))
-                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                            .build(),
-                        )));
-                    }
+                    Ok(res) => res,
                     Err(e) => {
                         let _ = release_inception_reservation_atomic(
                             &self.cfg.state_dir,
@@ -280,38 +264,55 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     }
                 };
 
-                if !create_res.status.success() {
-                    // Check whether `gh repo create` actually succeeded right before a transient drop.
-                    let exists_now = self
-                        .cfg
-                        .github
-                        .repo_exists(owner_str, &input.slug)
-                        .await
-                        .unwrap_or(false);
-                    if !exists_now {
-                        // Release the local reservation lock when no GitHub repo was created so
-                        // permanent errors or cancelled retries never leave the slug wedged; any
-                        // Temporal retry re-acquires the lock atomically in Step 0.
+                match create_res {
+                    Ok(_) => true,
+                    Err(GhOperatorError::Spawn { source, .. }) => {
                         let _ = release_inception_reservation_atomic(
                             &self.cfg.state_dir,
                             &input.inception_id,
                             owner_str,
                             &input.slug,
                         );
-                        let stderr = String::from_utf8_lossy(&create_res.stderr)
-                            .trim()
-                            .to_string();
                         return Err(ActivityError::Application(Box::new(
                             ApplicationFailure::builder(format!(
-                                "gh repo create '{full_repo}' failed: {stderr}"
+                                "failed to spawn gh repo create for '{full_repo}': {source}"
                             ))
                             .type_name(FaultCode::NetworkBlip.as_str().to_string())
                             .build(),
                         )));
                     }
-                    false
-                } else {
-                    true
+                    Err(err) => {
+                        // Check whether `gh repo create` actually succeeded right before a transient drop.
+                        let exists_now = self
+                            .cfg
+                            .github
+                            .repo_exists(owner_str, &input.slug)
+                            .await
+                            .unwrap_or(false);
+                        if !exists_now {
+                            // Release the local reservation lock when no GitHub repo was created so
+                            // permanent errors or cancelled retries never leave the slug wedged; any
+                            // Temporal retry re-acquires the lock atomically in Step 0.
+                            let _ = release_inception_reservation_atomic(
+                                &self.cfg.state_dir,
+                                &input.inception_id,
+                                owner_str,
+                                &input.slug,
+                            );
+                            let stderr = match err {
+                                GhOperatorError::CommandFailed { stderr, .. } => stderr,
+                                other => other.to_string(),
+                            };
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::builder(format!(
+                                    "gh repo create '{full_repo}' failed: {stderr}"
+                                ))
+                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                .build(),
+                            )));
+                        }
+                        false
+                    }
                 }
             };
 

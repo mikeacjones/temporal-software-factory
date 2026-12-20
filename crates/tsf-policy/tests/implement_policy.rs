@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 
-use serde_json::json;
-use tsf_policy::config::ProjectsConfig;
 use tsf_policy::implement::{
     MAX_DISCOVERIES_BYTES, MAX_DISCOVERIES_COUNT, MAX_PROMPT_PACKET_BYTES, PromptCommentInput,
     PromptDiscoveryInput, PromptPacketInput, QuotaPauseDecision, build_delivery_branch_name,
@@ -10,9 +8,7 @@ use tsf_policy::implement::{
     render_draft_pr_body,
 };
 use tsf_policy::mcp::{ChangeKind, CodeChangeProposal, NeedsClarificationProposal};
-use tsf_policy::webhook::{
-    RoutedWebhookDetail, WebhookRouteDecision, extract_factory_issue_number, route_github_webhook,
-};
+use tsf_policy::webhook::extract_factory_issue_number;
 
 #[test]
 fn prompt_packet_enforces_32k_total_8k_discoveries_and_strips_bot_status_comments() {
@@ -185,110 +181,6 @@ fn quota_pause_sleeps_under_24h_and_escalates_above_24h_or_missing_reset() {
         evaluate_quota_pause(now, None, max_24h),
         QuotaPauseDecision::EscalateNeedsHuman { .. }
     ));
-}
-
-#[test]
-fn webhook_routing_extracts_issue_label_ready_flag_body_sha_and_comment_body() {
-    let projects = ProjectsConfig::from_toml_str(
-        r#"
-version = 1
-[[projects]]
-project_id = "demo"
-enabled = true
-autonomy_mode = "human_merge"
-max_timeout_minutes = 30
-max_concurrent_workitems = 2
-schedules_enabled = false
-max_scheduled_runs_per_day = 2
-scheduled_ticket_policy = "intake"
-explore_auto_ready = false
-[[projects.repos]]
-owner = "mikeacjones"
-name = "demo"
-role = "primary"
-"#,
-    )
-    .unwrap();
-
-    let payload = json!({
-        "action": "labeled",
-        "label": { "name": "tsf:ready" },
-        "issue": {
-            "number": 17,
-            "title": "Build widget",
-            "body": "Exact issue body",
-            "labels": [{ "name": "tsf:ready" }]
-        },
-        "repository": {
-            "name": "demo",
-            "owner": { "login": "mikeacjones" }
-        },
-        "sender": { "login": "mikeacjones" }
-    });
-
-    let decision = route_github_webhook("issues", &payload, &projects, "mikeacjones").unwrap();
-    match decision {
-        WebhookRouteDecision::Dispatch(d) => match d.detail {
-            RoutedWebhookDetail::Issue {
-                issue_number,
-                label,
-                has_tsf_ready_label,
-                issue_body_sha256,
-                ..
-            } => {
-                assert_eq!(issue_number, 17);
-                assert_eq!(label.as_deref(), Some("tsf:ready"));
-                assert!(has_tsf_ready_label);
-                assert_eq!(
-                    issue_body_sha256.as_deref(),
-                    Some(compute_issue_body_sha256("Exact issue body").as_str())
-                );
-            }
-            other => panic!("unexpected detail: {other:?}"),
-        },
-        other => panic!("expected dispatch, got {other:?}"),
-    }
-
-    let comment_payload = json!({
-        "action": "created",
-        "issue": {
-            "number": 17,
-            "body": "Exact issue body"
-        },
-        "comment": {
-            "id": 99,
-            "body": "Option 2 please!",
-            "user": { "login": "mikeacjones" }
-        },
-        "repository": {
-            "name": "demo",
-            "owner": { "login": "mikeacjones" }
-        },
-        "sender": { "login": "mikeacjones" }
-    });
-    let comment_decision =
-        route_github_webhook("issue_comment", &comment_payload, &projects, "mikeacjones").unwrap();
-    match comment_decision {
-        WebhookRouteDecision::Dispatch(d) => match d.detail {
-            RoutedWebhookDetail::IssueComment {
-                issue_number,
-                comment_body,
-                issue_body_sha256,
-                is_bot_author,
-                ..
-            } => {
-                assert_eq!(issue_number, 17);
-                assert_eq!(comment_body.as_deref(), Some("Option 2 please!"));
-                assert_eq!(
-                    issue_body_sha256.as_deref(),
-                    Some(compute_issue_body_sha256("Exact issue body").as_str())
-                );
-                assert!(!is_bot_author);
-            }
-            other => panic!("unexpected detail: {other:?}"),
-        },
-        other => panic!("expected dispatch, got {other:?}"),
-    }
 }
 
 #[test]

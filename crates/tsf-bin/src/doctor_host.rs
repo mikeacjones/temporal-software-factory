@@ -24,7 +24,8 @@ use tsf_adapters::host_checks::{
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::time::current_unix_secs;
-use tsf_policy::config::{ConfigError, HostConfig, ProjectsConfig};
+use tsf_policy::config::{ConfigError, GitHostAdapterKind, HostConfig, ProjectsConfig};
+use tsf_policy::identity::GitHostId;
 
 use crate::auth::DEFAULT_SSH_SIGNING_ACCOUNT;
 
@@ -447,11 +448,22 @@ pub fn collect_active_github_owners(
         }
     }
     if let Some(projects) = projects_cfg {
+        let effective_hosts = host_cfg.map(HostConfig::effective_git_hosts);
         for project in projects.projects.iter().filter(|p| p.enabled) {
             for repo in project.working_repos() {
-                let norm = repo.owner.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    owners.insert(norm);
+                let host_id = repo.effective_git_host_id();
+                let is_github_host = effective_hosts
+                    .as_ref()
+                    .and_then(|hosts| hosts.get(&host_id))
+                    .map(|cfg| cfg.adapter == GitHostAdapterKind::Github)
+                    .unwrap_or_else(|| host_id == GitHostId::github());
+                if is_github_host
+                    && let Some((owner, _)) = repo.effective_owner_and_name()
+                {
+                    let norm = owner.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        owners.insert(norm);
+                    }
                 }
             }
         }

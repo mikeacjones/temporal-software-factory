@@ -30,6 +30,7 @@ use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use tokio::sync::oneshot;
 use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::{projects_registry_revision, sha256_hex};
+use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
 use tsf_adapters::github_inception::{
     ProjectsRegistryReadError, ProjectsRegistryWriteError, RegistryFlockGuard,
@@ -829,24 +830,14 @@ async fn resolve_primary_default_branch(
         let owner_cl = owner.to_string();
         let repo_cl = repo.to_string();
         if let Ok(Some(branch)) = tokio::task::spawn_blocking(move || {
-            let gh_bin = if Path::new(tsf_adapters::host_checks::DEFAULT_GH_BIN).exists() {
-                tsf_adapters::host_checks::DEFAULT_GH_BIN
-            } else {
-                "gh"
-            };
-            let out = Command::new(gh_bin)
-                .args([
-                    "api",
-                    &format!("repos/{owner_cl}/{repo_cl}"),
-                    "--jq",
-                    ".default_branch",
-                ])
-                .output()
+            let meta = GhCliOperatorClient::resolve_default()
+                .fetch_repo_metadata_json(&owner_cl, &repo_cl)
                 .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let branch = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            let branch = meta
+                .get("default_branch")
+                .and_then(serde_json::Value::as_str)?
+                .trim()
+                .to_string();
             (!branch.is_empty() && branch != "null").then_some(branch)
         })
         .await
@@ -870,45 +861,15 @@ async fn create_github_feature_parent_issue(
         gh_operator
             .verify_operator_identity()
             .map_err(|e| format!("operator GitHub identity verification failed: {e}"))?;
-        let gh_bin = if Path::new(tsf_adapters::host_checks::DEFAULT_GH_BIN).exists() {
-            tsf_adapters::host_checks::DEFAULT_GH_BIN
-        } else {
-            "gh"
-        };
+        let operator_cli = GhCliOperatorClient::resolve_default();
         let id_marker = format!("<!-- tsf-feature-request: id={feature_id} ");
         // Paginated scan of all `tsf:feature` issues (open + closed) before creating so retries
         // never produce duplicate parent issues; fail closed if lookup fails (#2).
-        let list_out = Command::new(gh_bin)
-            .args([
-                "api",
-                "--paginate",
-                "--slurp",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                "X-GitHub-Api-Version: 2022-11-28",
-                &format!("repos/{owner}/{repo}/issues?labels=tsf:feature&state=all&per_page=100"),
-            ])
-            .output()
-            .map_err(|e| format!("failed to query existing feature issues via gh CLI: {e}"))?;
-        if !list_out.status.success() {
-            let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_string();
-            return Err(format!(
-                "gh api list existing feature issues failed (exit {:?}): {stderr}",
-                list_out.status.code()
-            ));
-        }
-        let pages: serde_json::Value = serde_json::from_slice(&list_out.stdout)
-            .map_err(|e| format!("invalid JSON from gh api list feature issues: {e}"))?;
-        let mut all_items: Vec<serde_json::Value> = Vec::new();
-        if let serde_json::Value::Array(outer) = pages {
-            for entry in outer {
-                match entry {
-                    serde_json::Value::Array(page) => all_items.extend(page),
-                    other => all_items.push(other),
-                }
-            }
-        }
+        let all_items = operator_cli
+            .api_get_paginated_json_array(&format!(
+                "repos/{owner}/{repo}/issues?labels=tsf:feature&state=all&per_page=100"
+            ))
+            .map_err(|e| format!("gh api list existing feature issues failed: {e}"))?;
         if let Some(existing_num) = all_items.into_iter().find_map(|item| {
             let body = item.get("body").and_then(serde_json::Value::as_str)?;
             if body.contains(&id_marker) {
@@ -931,52 +892,23 @@ async fn create_github_feature_parent_issue(
         } else {
             first_line.to_string()
         };
-        let payload = json!({
-            "title": format!("Feature: {truncated}"),
-            "body": format!("<!-- tsf-feature-request: id={feature_id} workitem={workitem_id} -->\n\n{request_body}"),
-            "labels": ["tsf:feature"],
-        });
-        let payload_bytes =
-            serde_json::to_vec(&payload).map_err(|e| format!("serialize issue payload: {e}"))?;
-        let mut child = Command::new(gh_bin)
-            .args([
-                "api",
-                "--method",
-                "POST",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                "X-GitHub-Api-Version: 2022-11-28",
-                &format!("repos/{owner}/{repo}/issues"),
-                "--input",
-                "-",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to invoke gh CLI to create parent issue: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&payload_bytes)
-                .map_err(|e| format!("write gh api stdin: {e}"))?;
+        let issue_title = format!("Feature: {truncated}");
+        let issue_body = format!(
+            "<!-- tsf-feature-request: id={feature_id} workitem={workitem_id} -->\n\n{request_body}"
+        );
+        let created_num = operator_cli
+            .create_issue(
+                &owner,
+                &repo,
+                &issue_title,
+                &issue_body,
+                &["tsf:feature".to_string()],
+            )
+            .map_err(|e| format!("gh api create parent issue failed: {e}"))?;
+        if created_num == 0 {
+            return Err("gh api create parent issue response missing positive 'number'".into());
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("wait for gh api create issue: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!(
-                "gh api create parent issue failed (exit {:?}): {stderr}",
-                out.status.code()
-            ));
-        }
-        let val: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("invalid JSON from gh api create parent issue: {e}"))?;
-        val.get("number")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&n| n > 0)
-            .ok_or_else(|| "gh api create parent issue response missing positive 'number'".into())
+        Ok(created_num)
     })
     .await
     .map_err(|e| format!("parent issue creation task join failed: {e}"))?
@@ -4107,13 +4039,9 @@ pub struct LiveGhOnboardingRepoHeadVerifier {
 
 impl Default for LiveGhOnboardingRepoHeadVerifier {
     fn default() -> Self {
-        let homebrew = PathBuf::from("/opt/homebrew/bin/gh");
-        let gh_bin = if homebrew.exists() {
-            homebrew
-        } else {
-            PathBuf::from("gh")
-        };
-        Self { gh_bin }
+        Self {
+            gh_bin: GhCliOperatorClient::resolve_default().gh_bin().to_path_buf(),
+        }
     }
 }
 
@@ -4124,39 +4052,22 @@ impl LiveGhOnboardingRepoHeadVerifier {
         }
     }
 
-    fn run_gh_api(&self, args: &[&str]) -> Result<String, String> {
-        let out = Command::new(&self.gh_bin)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to invoke '{}' for live repo verification: {e}", self.gh_bin.display()))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!(
-                "gh {:?} failed (exit {:?}): {stderr}",
-                args,
-                out.status.code()
-            ));
-        }
-        String::from_utf8(out.stdout)
-            .map_err(|e| format!("non-UTF-8 output from gh {:?}: {e}", args))
-    }
     fn verify_repo_head_blocking(
         &self,
         owner: &str,
         repo: &str,
         expected_base_sha: Option<&str>,
     ) -> Result<VerifiedRepoHead, String> {
-        let repo_endpoint = format!("repos/{owner}/{repo}");
-        let repo_json_raw = self.run_gh_api(&["api", &repo_endpoint])?;
-        let repo_json: serde_json::Value = serde_json::from_str(&repo_json_raw)
-            .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
+        let operator = GhCliOperatorClient::new(&self.gh_bin, DEFAULT_OPERATOR_LOGIN);
+        let repo_json = operator
+            .fetch_repo_metadata_json(owner, repo)
+            .map_err(|e| format!("failed GitHub repo lookup for '{owner}/{repo}': {e}"))?;
         let default_branch = extract_exact_github_default_branch(owner, repo, &repo_json)?;
 
         let ref_endpoint = github_git_ref_head_endpoint(owner, repo, &default_branch);
-        let ref_json_raw = self.run_gh_api(&["api", &ref_endpoint])?;
-        let ref_json: serde_json::Value = serde_json::from_str(&ref_json_raw).map_err(|e| {
-            format!("invalid GitHub ref JSON for '{owner}/{repo}@{default_branch}': {e}")
-        })?;
+        let ref_json = operator
+            .fetch_git_ref_head_json(owner, repo, &ref_endpoint)
+            .map_err(|e| format!("failed GitHub ref lookup for '{owner}/{repo}@{default_branch}': {e}"))?;
         let live_head_sha =
             parse_and_verify_github_git_ref_head(owner, repo, &default_branch, &ref_json)?;
 
@@ -4169,13 +4080,9 @@ impl LiveGhOnboardingRepoHeadVerifier {
         }
 
         let target_ref = expected_base_sha.unwrap_or(live_head_sha.as_str());
-        let tsf_toml_endpoint = format!("repos/{owner}/{repo}/contents/.tsf.toml?ref={target_ref}");
-        let raw_tsf_toml = self.run_gh_api(&[
-            "api",
-            "-H",
-            "Accept: application/vnd.github.raw+json",
-            &tsf_toml_endpoint,
-        ])?;
+        let raw_tsf_toml = operator
+            .fetch_file_raw_at_ref(owner, repo, ".tsf.toml", target_ref)
+            .map_err(|e| format!("failed to fetch .tsf.toml for '{owner}/{repo}@{target_ref}': {e}"))?;
         RepoConfig::from_toml_str(&raw_tsf_toml).map_err(|e| {
             format!("pinned .tsf.toml at '{owner}/{repo}@{target_ref}' failed validation: {e}")
         })?;

@@ -1,0 +1,744 @@
+#![allow(dead_code, clippy::disallowed_types, clippy::disallowed_methods)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use temporalio_client::{
+    ClientOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+};
+use temporalio_macros::activities;
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use temporalio_sdk::error::ApplicationFailure;
+use temporalio_sdk::testing::{
+    EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
+};
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use tokio::task::LocalSet;
+use tsf_policy::capacity::CapacityBudget;
+use tsf_policy::config::{AutonomyMode, RepoRole, RunnerPool};
+use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::triage::BaseCheckResult;
+use tsf_policy::trigger::{
+    BrakePublicationPolicy, BrakePublicationStatus, CheckoutTarget, PublicationReceipt,
+    deterministic_brake_external_id, resolve_brake_publication_policy,
+};
+use tsf_policy::workitem::WorkItemKind;
+use tsf_workflows::activities::{
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, LookupBaseCheckCacheInput,
+    PersistBrakeOutcomeInput, PersistBrakeOutcomeOutput, PublishBrakeInput, PublishBrakeOutput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    RecordBrakePublicationExhaustedInput, RecordBrakePublicationExhaustedOutput,
+};
+use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::run::RunWorkflow;
+use tsf_workflows::scheduled::{
+    ScheduledPostMergeBaseCheckInput, ScheduledTaskKind, ScheduledTriggerInput,
+    ScheduledTriggerWorkflow,
+};
+use tsf_workflows::workitem::{
+    WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, workitem_pr_workflow_id,
+};
+use tsf_workflows::{
+    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
+    WorkflowTimingConfig,
+};
+
+#[derive(Default)]
+struct BrakePubTestState {
+    runner_inputs: Vec<ExecuteCheckRunInput>,
+    persisted_inputs: Vec<PersistBrakeOutcomeInput>,
+    publish_brake_inputs: Vec<PublishBrakeInput>,
+    exhausted_inputs: Vec<RecordBrakePublicationExhaustedInput>,
+    legacy_publish_calls: usize,
+    /// Number of initial `publish_brake` attempts that should fail transiently.
+    fail_publish_attempts: usize,
+}
+
+#[derive(Clone)]
+struct ScriptedBrakePubActivities {
+    state: Arc<Mutex<BrakePubTestState>>,
+}
+
+#[activities]
+impl ScriptedBrakePubActivities {
+    #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
+    async fn execute_check_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteCheckRunInput,
+    ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+        self.state.lock().unwrap().runner_inputs.push(input.clone());
+        Ok(ExecuteCheckRunOutput {
+            run_id: input.run_id,
+            passed: true,
+            check_config_sha: "cfg-p4b-v1".into(),
+            flaky_reruns_allowed: 0,
+            failing_step: None,
+            exit_code: Some(0),
+            raw_excerpt: "all checks green".into(),
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            duration_ms: 42,
+            step_results: Vec::new(),
+            archive_path: None,
+            started_at_ms: 1_766_300_000_000,
+            finished_at_ms: 1_766_300_000_042,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: None,
+            executed_tests: Some(12),
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
+    async fn reap_and_classify_orphan_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReapOrphanRunInput,
+    ) -> Result<ReapOrphanRunOutput, ActivityError> {
+        Ok(ReapOrphanRunOutput {
+            run_id: input.run_id,
+            failure_kind: tsf_policy::triage::RunnerFailureKind::RunnerReaped,
+            container_removed: true,
+            detail: input.error_detail,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupBaseCheckCache)]
+    async fn lookup_base_check_cache(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: LookupBaseCheckCacheInput,
+    ) -> Result<Option<BaseCheckResult>, ActivityError> {
+        Ok(None)
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
+    async fn publish_check_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishCheckEffectsInput,
+    ) -> Result<PublishCheckEffectsOutput, ActivityError> {
+        self.state.lock().unwrap().legacy_publish_calls += 1;
+        Ok(PublishCheckEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(1),
+            ledger_recorded: true,
+            base_cache_written: input.is_base_check,
+            pinned_comment_id: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PersistBrakeOutcome)]
+    async fn persist_brake_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PersistBrakeOutcomeInput,
+    ) -> Result<PersistBrakeOutcomeOutput, ActivityError> {
+        let external_id = deterministic_brake_external_id(
+            &input.effects.project_id,
+            &input.effects.workitem_id,
+            &input.effects.run_id.to_string(),
+        );
+        let policy = resolve_brake_publication_policy(
+            input.repo_role.unwrap_or(RepoRole::Primary),
+            input.effects.is_base_check,
+            input.is_base_comparison,
+            input.publish_base_checks_override.unwrap_or(false),
+        );
+        let run_id = input.effects.run_id;
+        let is_base = input.effects.is_base_check;
+        self.state.lock().unwrap().persisted_inputs.push(input);
+        Ok(PersistBrakeOutcomeOutput {
+            run_id,
+            external_id,
+            policy,
+            ledger_recorded: true,
+            base_cache_written: is_base,
+            already_published: false,
+            receipt: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishBrake)]
+    async fn publish_brake(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishBrakeInput,
+    ) -> Result<PublishBrakeOutput, ActivityError> {
+        let attempt_num = {
+            let mut st = self.state.lock().unwrap();
+            st.publish_brake_inputs.push(input.clone());
+            st.publish_brake_inputs.len()
+        };
+        let fail_budget = self.state.lock().unwrap().fail_publish_attempts;
+        if attempt_num <= fail_budget {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::builder(format!(
+                    "simulated GitHub 503 outage on publish_brake attempt {attempt_num}"
+                ))
+                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                .next_retry_delay(Duration::from_millis(50))
+                .build(),
+            )));
+        }
+
+        let receipt = PublicationReceipt {
+            external_id: input.external_id.clone(),
+            external_check_id: Some("4242".into()),
+            published_sha: input.head_sha.clone(),
+            context_name: "tsf/check".into(),
+            published_at_ms: 1_766_300_000_100,
+        };
+        Ok(PublishBrakeOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: BrakePublicationStatus::Published,
+            receipt: Some(receipt),
+            check_run_id: Some(4242),
+            pinned_comment_id: Some(99),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
+    async fn record_brake_publication_exhausted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RecordBrakePublicationExhaustedInput,
+    ) -> Result<RecordBrakePublicationExhaustedOutput, ActivityError> {
+        let run_id = input.run_id;
+        let external_id = input.external_id.clone();
+        self.state.lock().unwrap().exhausted_inputs.push(input);
+        Ok(RecordBrakePublicationExhaustedOutput {
+            run_id,
+            external_id,
+            status: BrakePublicationStatus::Exhausted,
+            inbox_event_recorded: true,
+        })
+    }
+}
+
+#[tokio::test]
+async fn transient_publish_brake_outage_retries_only_publish_brake_never_runner() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BrakePubTestState {
+        fail_publish_attempts: 1, // attempt 1 fails transiently, attempt 2 succeeds
+        ..Default::default()
+    }));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_w = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_w = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_w.shutdown_handle();
+    let runner_sd = runner_w.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_pr_workflow_id("mikeacjones", "shelfarr", 19);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "shelfarr".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "shelfarr".into(),
+                        kind: WorkItemKind::PrReview,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-p4b-transient-1".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "sha-p4b-transient".into(),
+                        pr_number: Some(19),
+                        head_sha: Some("sha-p4b-transient".into()),
+                        base_sha: Some("sha-p4b-base".into()),
+                        head_branch: Some("feat/p4b-transient".into()),
+                        is_draft: Some(false),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            let snap = loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 1 && s.phase_label == "idle" {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Success));
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runner_inputs.len(),
+        1,
+        "Runner execute_check_run MUST execute exactly once despite publish_brake retry!"
+    );
+    // Verify provider-agnostic CheckoutTarget::PullRequestHead was passed with zero refs/pull/ refspecs.
+    assert!(
+        st.runner_inputs[0].extra_refspecs.is_empty(),
+        "workflows must not emit provider refspecs in extra_refspecs"
+    );
+    match &st.runner_inputs[0].checkout_target {
+        Some(CheckoutTarget::PullRequestHead {
+            pull_request,
+            expected_sha,
+        }) => {
+            assert_eq!(pull_request.pull_request_id, "19");
+            assert_eq!(pull_request.repository.repository, "mikeacjones/shelfarr");
+            assert_eq!(expected_sha.as_deref(), Some("sha-p4b-transient"));
+        }
+        other => panic!("expected CheckoutTarget::PullRequestHead, got: {other:?}"),
+    }
+
+    assert_eq!(st.legacy_publish_calls, 0);
+    assert_eq!(
+        st.persisted_inputs.len(),
+        1,
+        "persist_brake_outcome must run once before publish_brake"
+    );
+    assert_eq!(
+        st.publish_brake_inputs.len(),
+        2,
+        "publish_brake must fail attempt 1 and succeed on attempt 2"
+    );
+    assert_eq!(
+        st.publish_brake_inputs[0].external_id,
+        st.publish_brake_inputs[1].external_id,
+        "retry attempts must carry the identical deterministic external_id"
+    );
+    assert!(
+        st.publish_brake_inputs[0]
+            .external_id
+            .starts_with("tsf/shelfarr/workitem/mikeacjones/shelfarr/pr/19/")
+    );
+    assert!(
+        st.exhausted_inputs.is_empty(),
+        "no exhaustion alert should fire when retry succeeds"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_publish_brake_preserves_local_result_and_triggers_exhaustion_record() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BrakePubTestState {
+        fail_publish_attempts: 99, // exhaust all bounded retries
+        ..Default::default()
+    }));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_w = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_w = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_w.shutdown_handle();
+    let runner_sd = runner_w.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_pr_workflow_id("mikeacjones", "shelfarr", 20);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "shelfarr".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "shelfarr".into(),
+                        kind: WorkItemKind::PrReview,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-p4b-exhaust-1".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "sha-p4b-exhaust".into(),
+                        pr_number: Some(20),
+                        head_sha: Some("sha-p4b-exhaust".into()),
+                        base_sha: Some("sha-p4b-base".into()),
+                        head_branch: Some("feat/p4b-exhaust".into()),
+                        is_draft: Some(false),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            let snap = loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 1 && s.phase_label == "idle" {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(
+                snap.last_check_conclusion,
+                Some(CheckRunConclusion::Success),
+                "completed local Brake verdict must be preserved when publication exhausts retries"
+            );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.runner_inputs.len(), 1, "Runner must execute exactly once");
+    assert_eq!(st.persisted_inputs.len(), 1);
+    assert_eq!(
+        st.publish_brake_inputs.len(),
+        4,
+        "publish_brake should exhaust its 4-attempt bounded fast_test retry policy"
+    );
+    assert_eq!(
+        st.exhausted_inputs.len(),
+        1,
+        "record_brake_publication_exhausted must fire once on retry exhaustion"
+    );
+    assert_eq!(st.exhausted_inputs[0].policy, BrakePublicationPolicy::PullRequest);
+    assert_eq!(st.exhausted_inputs[0].conclusion, CheckRunConclusion::Success);
+    assert_eq!(
+        st.exhausted_inputs[0].external_id,
+        st.publish_brake_inputs[0].external_id
+    );
+}
+
+#[tokio::test]
+async fn post_merge_base_check_workflow_honors_publish_base_checks_setting() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BrakePubTestState::default()));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<ScheduledTriggerWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_w = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_w = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_w.shutdown_handle();
+    let runner_sd = runner_w.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. publish_base_checks = true -> publishes via BrakePublicationPolicy::BaseBranch!
+            let h_pub = client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    ScheduledTriggerInput {
+                        schedule_name: "post-merge-base-check-aaaa1111".into(),
+                        project_id: "shelfarr".into(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: "mikeacjones".into(),
+                                repo: "shelfarr".into(),
+                                base_sha: "aaaa111122223333444455556666777788889999".into(),
+                                pool: RunnerPool::LinuxStandard,
+                                autonomy_mode: AutonomyMode::HumanMerge,
+                                publish_base_checks: Some(true),
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        "sched/shelfarr/post-merge-base-check-aaaa1111",
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            let out_pub = h_pub.get_result(Default::default()).await.unwrap();
+            assert!(out_pub.succeeded);
+
+            // 2. publish_base_checks = false -> stays LedgerOnly, zero publish_brake calls!
+            let h_ledger = client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    ScheduledTriggerInput {
+                        schedule_name: "post-merge-base-check-bbbb2222".into(),
+                        project_id: "legacy-app".into(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: "mikeacjones".into(),
+                                repo: "legacy-app".into(),
+                                base_sha: "bbbb222233334444555566667777888899990000".into(),
+                                pool: RunnerPool::LinuxStandard,
+                                autonomy_mode: AutonomyMode::HumanMerge,
+                                publish_base_checks: Some(false),
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        "sched/legacy-app/post-merge-base-check-bbbb2222",
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            let out_ledger = h_ledger.get_result(Default::default()).await.unwrap();
+            assert!(out_ledger.succeeded);
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.persisted_inputs.len(), 2);
+    assert_eq!(
+        st.publish_brake_inputs.len(),
+        1,
+        "only the project with publish_base_checks=true should invoke publish_brake"
+    );
+    assert_eq!(st.publish_brake_inputs[0].project_id, "shelfarr");
+    assert_eq!(
+        st.publish_brake_inputs[0].policy,
+        BrakePublicationPolicy::BaseBranch
+    );
+    assert_eq!(
+        st.publish_brake_inputs[0].head_sha,
+        "aaaa111122223333444455556666777788889999"
+    );
+}

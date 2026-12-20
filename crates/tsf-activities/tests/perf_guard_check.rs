@@ -296,6 +296,7 @@ fn check_input(
         pool: RunnerPool::LinuxStandard,
         timeout_minutes: Some(5),
         extra_refspecs: Vec::new(),
+        checkout_target: None,
         verification_contract: None,
         autonomy_mode,
         climb_name: None,

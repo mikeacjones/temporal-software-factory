@@ -7,7 +7,7 @@
 mod adversarial;
 mod agent_lifecycle;
 mod automerge;
-mod check;
+pub(crate) mod check;
 pub mod climb;
 mod decompose;
 pub mod explore;

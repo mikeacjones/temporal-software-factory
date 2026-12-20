@@ -59,8 +59,7 @@ use tsf_policy::trigger::{
     TriggerDeliveryMetadata, deterministic_brake_external_id,
 };
 use tsf_policy::webhook::{
-    RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, route_github_webhook,
-    route_normalized_trigger,
+    RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, route_normalized_trigger,
 };
 use tsf_policy::workitem::{SlashCommand, WorkItemKind};
 
@@ -1053,8 +1052,8 @@ role = "primary"
     )
     .unwrap();
 
-    // 1. Full parity with route_github_webhook across issues, PR, slash command, check_run, push.
-    let cases = vec![
+    // 1. Full GitHub webhook decoding + routing across issues, PR, slash command, check_run, push.
+    let cases = [
         (
             "issues",
             json!({
@@ -1128,8 +1127,7 @@ role = "primary"
         ),
     ];
 
-    for (event_type, payload) in &cases {
-        let legacy = route_github_webhook(event_type, payload, &projects, "mikeacjones").unwrap();
+    for (idx, (event_type, payload)) in cases.iter().enumerate() {
         let decoded_routed = decode_and_route_github_webhook(
             event_type,
             "deliv-parity-1",
@@ -1140,10 +1138,31 @@ role = "primary"
             None,
         )
         .unwrap();
-        assert_eq!(
-            decoded_routed, legacy,
-            "parity mismatch for GitHub webhook event '{event_type}'"
-        );
+        match (idx, decoded_routed) {
+            (0, WebhookRouteDecision::Dispatch(d)) => {
+                assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/42");
+                assert_eq!(d.workitem_kind, WorkItemKind::Delivery);
+            }
+            (1, WebhookRouteDecision::Dispatch(d)) => {
+                assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/42");
+                assert!(d.is_companion_source());
+            }
+            (2, WebhookRouteDecision::Dispatch(d)) => {
+                assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/42");
+            }
+            (3, WebhookRouteDecision::Dispatch(d)) => {
+                assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/pr/17");
+                assert_eq!(d.workitem_kind, WorkItemKind::PrReview);
+            }
+            (4, WebhookRouteDecision::BaseBranchPush(p)) => {
+                assert_eq!(p.branch, "main");
+                assert_eq!(
+                    p.modified_paths,
+                    vec!["Cargo.toml".to_string(), "src/a.rs".to_string()]
+                );
+            }
+            other => panic!("unexpected route decision for '{event_type}': {other:?}"),
+        }
     }
 
     // Verify slash command detail explicitly.

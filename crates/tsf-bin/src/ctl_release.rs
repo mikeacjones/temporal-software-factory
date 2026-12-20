@@ -607,7 +607,7 @@ fn sync_mirror_fresh_if_remote(
     let remote_url = if mirror_path.exists() {
         read_mirror_origin_url(&mirror_path)
     } else if state_dir.join("host.toml").is_file() {
-        Some(format!("https://github.com/{owner}/{repo}.git"))
+        Some(crate::project::github_clone_url(owner, repo))
     } else {
         return Err(ReleaseCliError::PolicyRefused(format!(
             "bare mirror for '{owner}/{repo}' not found at '{}'; sync mirror first",

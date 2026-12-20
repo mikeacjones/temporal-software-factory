@@ -15,9 +15,10 @@ use std::time::Duration;
 use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::github::HumanSurface;
-use tsf_adapters::host_checks::{DEFAULT_GH_BIN, probe_http_get_200_urls};
+use tsf_adapters::host_checks::probe_http_get_200_urls;
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::{EventInsert, RunsLedger, TicketDedupeRow};
 use tsf_adapters::signing::{CommitMetadata, SshCommitSigner};
@@ -34,6 +35,7 @@ use tsf_policy::public_release::{
     render_fenced_public_issue_supplement, render_fenced_public_issue_title,
     render_public_release_pr_body, scan_public_release_for_leaks, validate_allowed_write_paths,
 };
+use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 use tsf_workflows::activities::{
     FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
     IngestPublicIssueOutput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
@@ -91,128 +93,27 @@ pub trait PublicReleaseGitHost: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
 }
 
-/// Production host-`gh` CLI + `reqwest` implementation of [`PublicReleaseGitHost`].
+/// Production operator-authority [`PublicReleaseGitHost`] delegating exclusively to
+/// [`GhCliOperatorClient`] (`AuthorityContext::Operator`, zero `tsf-factory[bot]` footprint).
 pub struct GhCliPublicReleaseGitHost {
-    gh_bin: PathBuf,
+    operator: GhCliOperatorClient,
 }
 
 impl GhCliPublicReleaseGitHost {
     pub fn new(gh_bin: Option<PathBuf>) -> Self {
-        let resolved = match gh_bin {
-            Some(p) => p,
-            None => {
-                let hb = PathBuf::from(DEFAULT_GH_BIN);
-                if hb.exists() { hb } else { PathBuf::from("gh") }
-            }
+        let operator = match gh_bin {
+            Some(bin) => GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN),
+            None => GhCliOperatorClient::resolve_default(),
         };
-        Self { gh_bin: resolved }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn ensure_release_pr_inner(
-        &self,
-        owner: &str,
-        repo: &str,
-        base_branch: &str,
-        head_branch: &str,
-        title: &str,
-        body: &str,
-        draft: bool,
-    ) -> Result<(u64, String), String> {
-        let full_repo = format!("{owner}/{repo}");
-        // 1. Idempotently check if an open PR already exists for `head_branch`.
-        if let Ok(list_out) = Command::new(&self.gh_bin)
-            .args([
-                "pr",
-                "list",
-                "--repo",
-                &full_repo,
-                "--head",
-                head_branch,
-                "--state",
-                "open",
-                "--json",
-                "number,url",
-            ])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            && list_out.status.success()
-            && let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&list_out.stdout)
-            && let Some(first) = arr.first()
-            && let Some(num) = first.get("number").and_then(serde_json::Value::as_u64)
-        {
-            let url = first
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("https://github.com/{full_repo}/pull/{num}"));
-            return Ok((num, url));
-        }
-
-        // 2. Create the PR as `mikeacjones` via host `gh pr create` (with `--draft` for pre-tag staging).
-        let mut args = vec![
-            "pr",
-            "create",
-            "--repo",
-            &full_repo,
-            "--base",
-            base_branch,
-            "--head",
-            head_branch,
-            "--title",
-            title,
-            "--body",
-            body,
-        ];
-        if draft {
-            args.push("--draft");
-        }
-        let create_out = Command::new(&self.gh_bin)
-            .args(&args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            .map_err(|e| format!("failed to spawn gh pr create: {e}"))?;
-        if !create_out.status.success() {
-            return Err(format!(
-                "gh pr create failed on {full_repo}: {}",
-                String::from_utf8_lossy(&create_out.stderr).trim()
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&create_out.stdout);
-        let url = stdout
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .to_string();
-        let pr_num = parse_pr_number_from_url(&url).unwrap_or(1);
-        Ok((
-            pr_num,
-            if url.is_empty() {
-                format!("https://github.com/{full_repo}/pull/{pr_num}")
-            } else {
-                url
-            },
-        ))
+        Self { operator }
     }
 }
 
 impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
     fn operator_git_token(&self) -> Result<Option<String>, String> {
-        let out = Command::new(&self.gh_bin)
-            .args(["auth", "token"])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            .map_err(|e| format!("failed to spawn '{} auth token': {e}", self.gh_bin.display()))?;
-        if !out.status.success() {
-            return Err(format!(
-                "gh auth token failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok((!tok.is_empty()).then_some(tok))
+        self.operator
+            .operator_auth_token()
+            .map_err(|e| e.to_string())
     }
 
     fn ensure_release_pull_request(
@@ -224,7 +125,9 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
         title: &str,
         body: &str,
     ) -> Result<(u64, String), String> {
-        self.ensure_release_pr_inner(owner, repo, base_branch, head_branch, title, body, false)
+        self.operator
+            .open_or_find_pull_request(owner, repo, base_branch, head_branch, title, body, false)
+            .map_err(|e| e.to_string())
     }
 
     fn ensure_draft_release_pull_request(
@@ -236,7 +139,9 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
         title: &str,
         body: &str,
     ) -> Result<(u64, String), String> {
-        self.ensure_release_pr_inner(owner, repo, base_branch, head_branch, title, body, true)
+        self.operator
+            .open_or_find_pull_request(owner, repo, base_branch, head_branch, title, body, true)
+            .map_err(|e| e.to_string())
     }
 
     fn ensure_github_release(
@@ -246,52 +151,9 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
         tag: &str,
         notes: &str,
     ) -> Result<String, String> {
-        let full_repo = format!("{owner}/{repo}");
-        if let Ok(view_out) = Command::new(&self.gh_bin)
-            .args(["release", "view", tag, "--repo", &full_repo, "--json", "url"])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            && view_out.status.success()
-        {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&view_out.stdout)
-                && let Some(u) = v.get("url").and_then(serde_json::Value::as_str)
-            {
-                return Ok(u.to_string());
-            }
-            return Ok(format!("https://github.com/{full_repo}/releases/tag/{tag}"));
-        }
-
-        // Fail-closed `--verify-tag` guarantees GitHub never implicitly creates a tag on arbitrary `main` HEAD (Spec §4.1).
-        let create_out = Command::new(&self.gh_bin)
-            .args([
-                "release",
-                "create",
-                tag,
-                "--repo",
-                &full_repo,
-                "--verify-tag",
-                "--title",
-                tag,
-                "--notes",
-                notes,
-            ])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            .map_err(|e| format!("failed to spawn gh release create {tag}: {e}"))?;
-        if !create_out.status.success() {
-            return Err(format!(
-                "gh release create {tag} failed on {full_repo}: {}",
-                String::from_utf8_lossy(&create_out.stderr).trim()
-            ));
-        }
-        let url = String::from_utf8_lossy(&create_out.stdout)
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("https://github.com/{full_repo}/releases/tag/{tag}"));
-        Ok(url)
+        self.operator
+            .ensure_release(owner, repo, tag, notes)
+            .map_err(|e| e.to_string())
     }
 
     fn verify_public_pages_urls<'a>(
@@ -300,12 +162,6 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
         Box::pin(async move { probe_http_get_200_urls(urls, Duration::from_secs(15)).await })
     }
-}
-
-fn parse_pr_number_from_url(url: &str) -> Option<u64> {
-    let (_, after) = url.rsplit_once("/pull/")?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 /// Injectable Orchestrator seam for `#45` public issue intake and two-step `Public Release`.

@@ -1,10 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::json;
-use tsf_policy::config::{
-    AutonomyMode, CheckTier, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole,
-    ScheduledTicketPolicy,
-};
+use tsf_policy::config::CheckTier;
 use tsf_policy::contract::{ContractCheck, VerificationContract, parse_verification_contract};
 use tsf_policy::implement::{
     PINNED_STATUS_COMMENT_PREFIX, PromptCommentInput, PromptDiscoveryInput,
@@ -16,7 +12,7 @@ use tsf_policy::mcp::{
     has_uint64_format, submit_proposal_json_schema, validate_proposal_structure,
 };
 use tsf_policy::wayfinder::{
-    WAYFINDER_GRILLING_LABEL, WAYFINDER_MAP_LABEL, WAYFINDER_RESEARCH_LABEL, WayfinderChildKind,
+    WAYFINDER_MAP_LABEL, WAYFINDER_RESEARCH_LABEL, WayfinderChildKind,
     WayfinderExistingSubIssue, WayfinderPromptPacketInput, WayfinderTicketMode,
     build_research_branch_name, build_wayfinder_docs_branch_name, build_wayfinder_prompt_packet,
     build_wayfinder_system_prompt, classify_wayfinder_issue_labels, classify_wayfinder_label,
@@ -26,38 +22,6 @@ use tsf_policy::wayfinder::{
     render_wayfinder_research_completion_comment, validate_wayfinder_committed_paths,
     validate_wayfinder_turn_for_mode,
 };
-use tsf_policy::webhook::{
-    RoutedWebhookDetail, WebhookRouteDecision, route_github_webhook,
-};
-
-fn enrolled_projects() -> ProjectsConfig {
-    ProjectsConfig {
-        version: 1,
-        projects: vec![ProjectEntry {
-            project_id: "greenfield-demo".into(),
-            enabled: true,
-            autonomy_mode: AutonomyMode::HumanMerge,
-            max_timeout_minutes: 35,
-            max_concurrent_workitems: 2,
-            explore_auto_ready: false,
-            schedules_enabled: false,
-            max_scheduled_runs_per_day: 4,
-            scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
-            repos: vec![ProjectRepoEntry {
-                owner: "mikeacjones".into(),
-                name: "greenfield-demo".into(),
-                role: RepoRole::Primary,
-                git_host: None,
-                repository: None,
-            }],
-            public_sanitization: None,
-            testflight: None,
-            feature_planning: None,
-            ci: Default::default(),
-            ticket_tracker: None,
-        }],
-    }
-}
 
 #[test]
 fn wayfinder_labels_and_research_branch_names_are_classified_and_sanitized() {
@@ -106,93 +70,6 @@ fn wayfinder_labels_and_research_branch_names_are_classified_and_sanitized() {
         build_wayfinder_docs_branch_name(2, "Decision: Domain Glossary & ADR-0001"),
         "wayfinder/issue-2-domain-glossary-adr-0001"
     );
-}
-
-#[test]
-fn webhook_routes_wayfinder_issues_and_operator_replies_to_serialized_issue_workflow() {
-    let projects = enrolled_projects();
-
-    let map_opened = json!({
-        "action": "opened",
-        "sender": { "login": "tsf-factory[bot]" },
-        "repository": {
-            "name": "greenfield-demo",
-            "owner": { "login": "mikeacjones" }
-        },
-        "issue": {
-            "number": 1,
-            "body": "## Project Idea\n\nBuild an event-sourced ledger.",
-            "labels": [{ "name": WAYFINDER_MAP_LABEL }]
-        }
-    });
-    let decision = route_github_webhook("issues", &map_opened, &projects, "mikeacjones")
-        .expect("route wayfinder:map opened");
-    match decision {
-        WebhookRouteDecision::Dispatch(routed) => {
-            assert_eq!(
-                routed.workflow_id,
-                "workitem/mikeacjones/greenfield-demo/issue/1"
-            );
-            match routed.detail {
-                RoutedWebhookDetail::Issue {
-                    issue_number,
-                    wayfinder_mode,
-                    ..
-                } => {
-                    assert_eq!(issue_number, 1);
-                    assert_eq!(wayfinder_mode, Some(WayfinderTicketMode::Map));
-                }
-                other => panic!("expected Issue detail, got {other:?}"),
-            }
-        }
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
-
-    let reply_comment = json!({
-        "action": "created",
-        "sender": { "login": "mikeacjones" },
-        "repository": {
-            "name": "greenfield-demo",
-            "owner": { "login": "mikeacjones" }
-        },
-        "issue": {
-            "number": 4,
-            "body": "Which storage engine should we adopt?",
-            "labels": [{ "name": WAYFINDER_GRILLING_LABEL }]
-        },
-        "comment": {
-            "id": 9001,
-            "user": { "login": "mikeacjones", "type": "User" },
-            "body": "1. SQLite in WAL mode.\n2. Single writer."
-        }
-    });
-    let reply_decision =
-        route_github_webhook("issue_comment", &reply_comment, &projects, "mikeacjones")
-            .expect("route operator reply on wayfinder:grilling");
-    match reply_decision {
-        WebhookRouteDecision::Dispatch(routed) => {
-            assert_eq!(
-                routed.workflow_id,
-                "workitem/mikeacjones/greenfield-demo/issue/4"
-            );
-            match routed.detail {
-                RoutedWebhookDetail::IssueComment {
-                    issue_number,
-                    wayfinder_mode,
-                    is_bot_author,
-                    slash_command,
-                    ..
-                } => {
-                    assert_eq!(issue_number, 4);
-                    assert_eq!(wayfinder_mode, Some(WayfinderTicketMode::Grilling));
-                    assert!(!is_bot_author);
-                    assert!(slash_command.is_none());
-                }
-                other => panic!("expected IssueComment detail, got {other:?}"),
-            }
-        }
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
 }
 
 fn sample_contract() -> VerificationContract {

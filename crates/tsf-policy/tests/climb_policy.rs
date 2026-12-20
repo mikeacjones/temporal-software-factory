@@ -1,4 +1,3 @@
-use serde_json::json;
 use tsf_policy::climb::{
     CLIMB_LABEL_PREFIX, ClimbParetoInput, ClimbPromptInput, build_climb_prompt_packet,
     climb_branch_name, climb_branch_prefix, compute_median_score, effective_climb_immutable_globs,
@@ -6,15 +5,10 @@ use tsf_policy::climb::{
     parse_climb_label, parse_climb_pr_marker, parse_metric_sample_json, render_climb_pr_marker,
     validate_climb_immutable_coverage,
 };
-use tsf_policy::config::{
-    AutonomyMode, ClimbConfig, ClimbDirection, ProjectEntry, ProjectRepoEntry, ProjectsConfig,
-    RepoRole, ScheduledTicketPolicy,
-};
+use tsf_policy::config::{ClimbConfig, ClimbDirection};
 use tsf_policy::evidence::{CiHealthStepSummary, EvidenceBlackboardInput};
 use tsf_policy::id::RunId;
 use tsf_policy::implement::PromptDiscoveryInput;
-use tsf_policy::webhook::{RoutedWebhookDetail, WebhookRouteDecision, route_github_webhook};
-use tsf_policy::workitem::WorkItemKind;
 
 fn sample_climb(direction: ClimbDirection) -> ClimbConfig {
     ClimbConfig {
@@ -25,35 +19,6 @@ fn sample_climb(direction: ClimbDirection) -> ClimbConfig {
         samples: 3,
         target_score: Some(54.0),
         immutable_globs: vec!["scripts/parity-check*.sh".into(), ".tsf.toml".into()],
-    }
-}
-
-fn sample_projects() -> ProjectsConfig {
-    ProjectsConfig {
-        version: 1,
-        projects: vec![ProjectEntry {
-            project_id: "temporal-sdk-zig".into(),
-            enabled: true,
-            autonomy_mode: AutonomyMode::HumanMerge,
-            max_timeout_minutes: 35,
-            max_concurrent_workitems: 2,
-            explore_auto_ready: false,
-            schedules_enabled: true,
-            max_scheduled_runs_per_day: 4,
-            scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
-            repos: vec![ProjectRepoEntry {
-                owner: "mikeacjones".into(),
-                name: "temporal-sdk-zig".into(),
-                role: RepoRole::Primary,
-                git_host: None,
-                repository: None,
-            }],
-            public_sanitization: None,
-            testflight: None,
-            feature_planning: None,
-            ci: Default::default(),
-            ticket_tracker: None,
-        }],
     }
 }
 
@@ -225,65 +190,4 @@ fn climb_prompt_packet_injects_dead_end_discoveries_and_ci_health() {
     assert!(prompt.contains("unbuffered recv"));
     assert!(prompt.contains("zig-test"));
     assert!(prompt.contains("submit_proposal"));
-}
-
-#[test]
-fn webhook_routes_climb_label_and_climb_pr_to_delivery_workitem() {
-    let projects = sample_projects();
-
-    let issue_payload = json!({
-        "action": "labeled",
-        "repository": {
-            "owner": { "login": "mikeacjones" },
-            "name": "temporal-sdk-zig"
-        },
-        "sender": { "login": "mikeacjones" },
-        "label": { "name": "tsf:climb:ga-sdk-parity" },
-        "issue": {
-            "number": 77,
-            "body": "Run parity climb",
-            "labels": [{ "name": "tsf:climb:ga-sdk-parity" }]
-        }
-    });
-    let issue_decision =
-        route_github_webhook("issues", &issue_payload, &projects, "mikeacjones").unwrap();
-    match issue_decision {
-        WebhookRouteDecision::Dispatch(d) => {
-            assert_eq!(d.workitem_kind, WorkItemKind::Delivery);
-            assert_eq!(d.workflow_id, "workitem/mikeacjones/temporal-sdk-zig/issue/77");
-            match d.detail {
-                RoutedWebhookDetail::Issue { climb_name, .. } => {
-                    assert_eq!(climb_name.as_deref(), Some("ga-sdk-parity"));
-                }
-                other => panic!("expected Issue detail, got {other:?}"),
-            }
-        }
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
-
-    let pr_payload = json!({
-        "action": "opened",
-        "repository": {
-            "owner": { "login": "mikeacjones" },
-            "name": "temporal-sdk-zig"
-        },
-        "sender": { "login": "tsf-factory[bot]" },
-        "pull_request": {
-            "number": 301,
-            "draft": true,
-            "body": "Hill-climb candidate\n\n<!-- tsf-climb: {\"climb_name\":\"ga-sdk-parity\",\"hypothesis\":\"add heartbeat endpoint\"} -->",
-            "head": { "ref": "tsf/climb-ga-sdk-parity-01jxyz01", "sha": "head301" },
-            "base": { "ref": "main", "sha": "base000" },
-            "labels": []
-        }
-    });
-    let pr_decision =
-        route_github_webhook("pull_request", &pr_payload, &projects, "mikeacjones").unwrap();
-    match pr_decision {
-        WebhookRouteDecision::Dispatch(d) => {
-            assert_eq!(d.workitem_kind, WorkItemKind::Delivery);
-            assert_eq!(d.workflow_id, "workitem/mikeacjones/temporal-sdk-zig/pr/301");
-        }
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
 }

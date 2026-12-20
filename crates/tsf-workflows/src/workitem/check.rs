@@ -4,7 +4,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use temporalio_workflow::{
-    ActivityOptions, ChildWorkflowCancellationType, ChildWorkflowOptions,
+    ActivityOptions, ChildWorkflowCancellationType, ChildWorkflowOptions, RetryPolicy,
     WorkflowCancellationToken, WorkflowContext, WorkflowResult,
 };
 use tsf_policy::capacity::LeasePriority;
@@ -16,17 +16,20 @@ use tsf_policy::triage::{
     BaseCheckResult, CheckFailureTriageInput, ExitClass, FailureSignatureInput, FlakyRerunOutcome,
     TriageDecision, compute_failure_signature, evaluate_six_gate_triage,
 };
+use tsf_policy::trigger::BrakePublicationPolicy;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
-use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
     CiHealthKind, ClimbBaseScoreSnapshot, ExecuteCheckRunOutput, FetchWorkItemContextInput,
     FinalizeClimbCheckOutcomeInput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
-    OrchestratorActivities, PerfEvidenceSnapshot, PublishCheckEffectsInput,
-    RecordClimbBaseScoreInput,
+    OrchestratorActivities, PerfEvidenceSnapshot, PersistBrakeOutcomeInput, PublishBrakeInput,
+    PublishCheckEffectsInput, RecordBrakePublicationExhaustedInput, RecordClimbBaseScoreInput,
 };
-use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
+use crate::run::{
+    RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput, pr_head_checkout_target,
+};
 use crate::select::{RaceOutcome, race_biased};
+use crate::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
 use super::agent_lifecycle::ActiveChildRun;
 use super::implement::fetch_workitem_context;
@@ -34,6 +37,28 @@ use super::{
     FailedCheckContext, PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput,
     allocate_deterministic_run_id, deterministic_workflow_time_ms, short_sha,
 };
+
+/// Temporal patch marker enabling Phase 4B durable, independently retryable Brake
+/// publication (`persist_brake_outcome` -> `publish_brake` -> optional exhaustion alert, Spec §2.6).
+pub const P4B_DURABLE_BRAKE_PUBLICATION_PATCH: &str = "p4b_durable_brake_publication_v1";
+
+pub(crate) fn publish_brake_retry_policy(timing: WorkflowTimingConfig) -> RetryPolicy {
+    if timing.stall_deadline_secs < 60 {
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_millis(50))
+            .maximum_interval(Duration::from_millis(200))
+            .backoff_coefficient(2.0)
+            .maximum_attempts(4)
+            .build()
+    } else {
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_secs(2))
+            .maximum_interval(Duration::from_secs(60))
+            .backoff_coefficient(2.0)
+            .maximum_attempts(6)
+            .build()
+    }
+}
 
 pub(crate) enum ChildCheckResult {
     Completed(Box<ExecuteCheckRunOutput>),
@@ -163,12 +188,18 @@ async fn execute_child_check_run(
     let child_wf_id = run_id.workflow_id();
     let child_token = WorkflowCancellationToken::new();
 
-    let mut extra_refspecs = Vec::new();
-    if let Some(pr) = req.pr_number
+    let checkout_target = if let Some(pr) = req.pr_number
         && !req.is_base_check
     {
-        extra_refspecs.push(format!("+refs/pull/{pr}/head:refs/pull/{pr}/head"));
-    }
+        Some(pr_head_checkout_target(
+            req.owner,
+            req.repo,
+            pr,
+            Some(req.target_sha.to_string()),
+        ))
+    } else {
+        None
+    };
 
     let verification_contract = if req.is_base_check {
         None
@@ -189,7 +220,8 @@ async fn execute_child_check_run(
             is_base_check: req.is_base_check,
             pool: input.default_pool,
             timeout_minutes: None,
-            extra_refspecs,
+            extra_refspecs: Vec::new(),
+            checkout_target,
             priority: LeasePriority::P1,
             max_project_workitems: input.max_project_workitems,
             verification_contract,
@@ -274,14 +306,91 @@ async fn execute_child_check_run(
 
 async fn publish_check_effects(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    timing: WorkflowTimingConfig,
+    is_base_comparison: bool,
     req: PublishCheckEffectsInput,
 ) -> WorkflowResult<()> {
-    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+    if !ctx.patched(P4B_DURABLE_BRAKE_PUBLICATION_PATCH) {
+        let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+            .task_queue(ORCHESTRATOR_TASK_QUEUE)
+            .build();
+        let _ = ctx
+            .execute_activity(OrchestratorActivities::publish_check_effects, req, opts)
+            .await?;
+        return Ok(());
+    }
+
+    let persist_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let _ = ctx
-        .execute_activity(OrchestratorActivities::publish_check_effects, req, opts)
+    let persisted = ctx
+        .execute_activity(
+            OrchestratorActivities::persist_brake_outcome,
+            PersistBrakeOutcomeInput {
+                effects: req.clone(),
+                is_base_comparison,
+                repo_role: None,
+                publish_base_checks_override: None,
+            },
+            persist_opts,
+        )
         .await?;
+
+    if persisted.policy == BrakePublicationPolicy::LedgerOnly || persisted.already_published {
+        return Ok(());
+    }
+
+    let pub_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .retry_policy(publish_brake_retry_policy(timing))
+        .build();
+    let publish_req = PublishBrakeInput {
+        run_id: req.run_id,
+        workitem_id: req.workitem_id.clone(),
+        project_id: req.project_id.clone(),
+        owner: req.owner.clone(),
+        repo: req.repo.clone(),
+        git_host: None,
+        head_sha: req.head_sha.clone(),
+        external_id: persisted.external_id.clone(),
+        policy: persisted.policy,
+        conclusion: req.conclusion,
+        title: req.title.clone(),
+        summary: req.summary.clone(),
+        excerpt: req.excerpt.clone(),
+        is_base_check: req.is_base_check,
+        pr_number: req.pr_number,
+        issue_number: req.issue_number,
+        pinned_status_message: req.pinned_status_message.clone(),
+        loud_escalation_message: req.loud_escalation_message.clone(),
+        add_labels: req.add_labels.clone(),
+    };
+    if let Err(err) = ctx
+        .execute_activity(OrchestratorActivities::publish_brake, publish_req, pub_opts)
+        .await
+    {
+        let exhaust_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+            .task_queue(ORCHESTRATOR_TASK_QUEUE)
+            .build();
+        let _ = ctx
+            .execute_activity(
+                OrchestratorActivities::record_brake_publication_exhausted,
+                RecordBrakePublicationExhaustedInput {
+                    run_id: req.run_id,
+                    workitem_id: req.workitem_id,
+                    project_id: req.project_id,
+                    owner: req.owner,
+                    repo: req.repo,
+                    head_sha: req.head_sha,
+                    external_id: persisted.external_id,
+                    policy: persisted.policy,
+                    conclusion: req.conclusion,
+                    error_message: err.to_string(),
+                },
+                exhaust_opts,
+            )
+            .await;
+    }
     Ok(())
 }
 
@@ -459,6 +568,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
             let reason = forbidden_msg.clone();
             publish_check_effects(
                 ctx,
+                input.timing,
+                false,
                 PublishCheckEffectsInput {
                     run_id: check_out.run_id,
                     workitem_id: input.workitem_id.clone(),
@@ -532,6 +643,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
             }
             publish_check_effects(
                 ctx,
+                input.timing,
+                false,
                 PublishCheckEffectsInput {
                     run_id: check_out.run_id,
                     workitem_id: input.workitem_id.clone(),
@@ -606,6 +719,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
             );
             publish_check_effects(
                 ctx,
+                input.timing,
+                false,
                 PublishCheckEffectsInput {
                     run_id: check_out.run_id,
                     workitem_id: input.workitem_id.clone(),
@@ -753,6 +868,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 // Gate 4 passed on rerun -> mark tsf/check success, record flake-sighting@1 & ci_health=flake!
                 publish_check_effects(
                     ctx,
+                    input.timing,
+                    false,
                     PublishCheckEffectsInput {
                         run_id: check_out.run_id,
                         workitem_id: input.workitem_id.clone(),
@@ -888,6 +1005,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         // Persist `base_check_cache` row in `runs-ledger.db` (without posting a PR Check Run for base_sha).
                         publish_check_effects(
                             ctx,
+                            input.timing,
+                            true,
                             PublishCheckEffectsInput {
                                 run_id: base_out.run_id,
                                 workitem_id: input.workitem_id.clone(),
@@ -979,6 +1098,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
 
                 publish_check_effects(
                     ctx,
+                    input.timing,
+                    false,
                     PublishCheckEffectsInput {
                         run_id: check_out.run_id,
                         workitem_id: input.workitem_id.clone(),
@@ -1054,6 +1175,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 // Survived all 6 gates: real, reproducible, newly introduced, non-duplicate code failure.
                 publish_check_effects(
                     ctx,
+                    input.timing,
+                    false,
                     PublishCheckEffectsInput {
                         run_id: check_out.run_id,
                         workitem_id: input.workitem_id.clone(),
@@ -1200,6 +1323,8 @@ async fn finalize_climb_check_flow(
                     };
                     publish_check_effects(
                         ctx,
+                        input.timing,
+                        true,
                         PublishCheckEffectsInput {
                             run_id: base_out.run_id,
                             workitem_id: input.workitem_id.clone(),

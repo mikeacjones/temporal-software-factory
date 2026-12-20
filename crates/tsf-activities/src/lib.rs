@@ -41,6 +41,9 @@ use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
 use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
+use tsf_policy::trigger::{
+    BrakePublicationPolicy, BrakePublicationStatus, deterministic_brake_external_id,
+};
 use tsf_workflows::activities::{
     ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ArchiveAndUploadTestFlightInput,
@@ -62,12 +65,13 @@ use tsf_workflows::activities::{
     FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
     IngestPublicIssueOutput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
     MarkSessionTurnFailedInput, MarkSessionTurnFailedOutput, MarkSessionTurnInterruptedInput,
-    MarkSessionTurnInterruptedOutput,
+    MarkSessionTurnInterruptedOutput, PersistBrakeOutcomeInput, PersistBrakeOutcomeOutput,
     PersistUpstreamAssessmentInput, PersistUpstreamAssessmentOutput, PollTestFlightProcessingInput,
     PollTestFlightProcessingOutput, PollUpstreamWatchInput, PollUpstreamWatchOutput,
     PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput, ProvisionRepositoryInput,
     ProvisionRepositoryOutput, PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput,
-    PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput, PublishCheckEffectsInput,
+    PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput, PublishBrakeInput,
+    PublishBrakeOutput, PublishCheckEffectsInput,
     PublishCheckEffectsOutput, PublishClimbEffectsInput, PublishClimbEffectsOutput,
     PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput, PublishExploreEffectsInput,
     PublishExploreEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
@@ -77,7 +81,9 @@ use tsf_workflows::activities::{
     PublishScoutEffectsOutput, PublishUpstreamAssessmentInput, PublishUpstreamAssessmentOutput,
     PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput, ReapOrphanRunInput,
     ReapOrphanRunOutput, ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, RecordClimbBaseScoreInput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput,
+    RecordBrakePublicationExhaustedInput, RecordBrakePublicationExhaustedOutput,
+    RecordClimbBaseScoreInput,
     ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput, ReportOpsFaultInput,
     RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
     StageAndScanPublicReleaseOutput, StageReleaseMetadataInput, StageReleaseMetadataOutput,
@@ -812,6 +818,67 @@ impl OrchestratorActivitiesImpl {
             ledger_recorded: false,
             base_cache_written: false,
             pinned_comment_id: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PersistBrakeOutcome)]
+    pub async fn persist_brake_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PersistBrakeOutcomeInput,
+    ) -> Result<PersistBrakeOutcomeOutput, ActivityError> {
+        if let Some(pub_impl) = &self.check_publisher {
+            return pub_impl.persist_brake_outcome(input).await;
+        }
+        let external_id = deterministic_brake_external_id(
+            &input.effects.project_id,
+            &input.effects.workitem_id,
+            &input.effects.run_id.to_string(),
+        );
+        Ok(PersistBrakeOutcomeOutput {
+            run_id: input.effects.run_id,
+            external_id,
+            policy: BrakePublicationPolicy::LedgerOnly,
+            ledger_recorded: false,
+            base_cache_written: false,
+            already_published: false,
+            receipt: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishBrake)]
+    pub async fn publish_brake(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishBrakeInput,
+    ) -> Result<PublishBrakeOutput, ActivityError> {
+        if let Some(pub_impl) = &self.check_publisher {
+            return pub_impl.publish_brake(input).await;
+        }
+        Ok(PublishBrakeOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: BrakePublicationStatus::Published,
+            receipt: None,
+            check_run_id: None,
+            pinned_comment_id: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
+    pub async fn record_brake_publication_exhausted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RecordBrakePublicationExhaustedInput,
+    ) -> Result<RecordBrakePublicationExhaustedOutput, ActivityError> {
+        if let Some(pub_impl) = &self.check_publisher {
+            return pub_impl.record_brake_publication_exhausted(input).await;
+        }
+        Ok(RecordBrakePublicationExhaustedOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: BrakePublicationStatus::Exhausted,
+            inbox_event_recorded: false,
         })
     }
 

@@ -134,6 +134,7 @@ pub(crate) async fn run_wayfinder_task(
         pool: input.default_pool,
         timeout_minutes: None,
         extra_refspecs: Vec::new(),
+        checkout_target: None,
         immutable_globs: Vec::new(),
         max_screenshots: None,
         agy_in_flight: 0,

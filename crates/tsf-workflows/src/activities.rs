@@ -13,8 +13,8 @@ use tsf_policy::adversarial::{
 };
 use tsf_policy::capacity::CliSlotKind;
 use tsf_policy::config::{
-    AutonomyMode, ClimbDirection, PerfDirection, PerfGuardMode, RunnerPool, ScheduledTicketPolicy,
-    UpstreamWatchConfig,
+    AutonomyMode, ClimbDirection, PerfDirection, PerfGuardMode, RepoRole, RunnerPool,
+    ScheduledTicketPolicy, UpstreamWatchConfig,
 };
 use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, SessionTurnState};
 use tsf_policy::contract::VerificationContract;
@@ -37,6 +37,9 @@ use tsf_policy::perf_guard::PerfGuardVerdict;
 use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::readiness::RecurringRetroClass;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
+use tsf_policy::trigger::{
+    BrakePublicationPolicy, BrakePublicationStatus, CheckoutTarget, PublicationReceipt,
+};
 use tsf_policy::wayfinder::{ReconciledWayfinderChildSummary, WayfinderTicketMode};
 use tsf_policy::workitem::{BlockerCloseReason, WorkItemKind};
 
@@ -80,6 +83,9 @@ pub struct ExecuteCheckRunInput {
     pub timeout_minutes: Option<u32>,
     #[serde(default)]
     pub extra_refspecs: Vec<String>,
+    /// Provider-agnostic checkout target translated into vendor refspecs strictly inside `tsf-adapters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_target: Option<CheckoutTarget>,
     #[serde(default)]
     pub verification_contract: Option<VerificationContract>,
     #[serde(default = "default_autonomy_mode")]
@@ -301,6 +307,9 @@ pub struct ExecuteAgentRunInput {
     pub timeout_minutes: Option<u32>,
     #[serde(default)]
     pub extra_refspecs: Vec<String>,
+    /// Provider-agnostic checkout target translated into vendor refspecs strictly inside `tsf-adapters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_target: Option<CheckoutTarget>,
     #[serde(default)]
     pub immutable_globs: Vec<String>,
     #[serde(default)]
@@ -468,6 +477,113 @@ pub struct PublishCheckEffectsOutput {
     pub ledger_recorded: bool,
     pub base_cache_written: bool,
     pub pinned_comment_id: Option<u64>,
+}
+
+/// Phase 4B atomic local persistence input for a completed aggregate Brake result and
+/// durable publication intent (`runs-ledger.db`, Spec §2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistBrakeOutcomeInput {
+    pub effects: PublishCheckEffectsInput,
+    /// `true` for internal base-comparison Brakes (Gate 5, climb baseline), which MUST remain
+    /// `BrakePublicationPolicy::LedgerOnly`.
+    #[serde(default)]
+    pub is_base_comparison: bool,
+    /// Optional explicit repository role override (resolved from `projects.toml` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_role: Option<RepoRole>,
+    /// Optional explicit `[projects.ci] publish_base_checks` override (resolved from `projects.toml` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_base_checks_override: Option<bool>,
+}
+
+/// Output from `OrchestratorActivities::persist_brake_outcome`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistBrakeOutcomeOutput {
+    pub run_id: RunId,
+    pub external_id: String,
+    pub policy: BrakePublicationPolicy,
+    pub ledger_recorded: bool,
+    pub base_cache_written: bool,
+    #[serde(default)]
+    pub already_published: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<PublicationReceipt>,
+}
+
+/// Input to independently retryable `OrchestratorActivities::publish_brake` (Spec §2.6).
+///
+/// Retrying this activity reconciles by deterministic `external_id` via `GitHost::publish_brake`
+/// and NEVER re-executes the Runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishBrakeInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
+    pub head_sha: String,
+    pub external_id: String,
+    pub policy: BrakePublicationPolicy,
+    pub conclusion: CheckRunConclusion,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub is_base_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loud_escalation_message: Option<String>,
+    #[serde(default)]
+    pub add_labels: Vec<String>,
+}
+
+/// Output from `OrchestratorActivities::publish_brake`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishBrakeOutput {
+    pub run_id: RunId,
+    pub external_id: String,
+    pub status: BrakePublicationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<PublicationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_comment_id: Option<u64>,
+}
+
+/// Input to `OrchestratorActivities::record_brake_publication_exhausted` when bounded retries
+/// of `publish_brake` exhaust (Spec §2.6): marks `BrakePublicationStatus::Exhausted` in
+/// `runs-ledger.db` and surfaces an Attention Inbox / operator alert while preserving the
+/// completed local Brake result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordBrakePublicationExhaustedInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub head_sha: String,
+    pub external_id: String,
+    pub policy: BrakePublicationPolicy,
+    pub conclusion: CheckRunConclusion,
+    pub error_message: String,
+}
+
+/// Output from `OrchestratorActivities::record_brake_publication_exhausted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordBrakePublicationExhaustedOutput {
+    pub run_id: RunId,
+    pub external_id: String,
+    pub status: BrakePublicationStatus,
+    pub inbox_event_recorded: bool,
 }
 
 /// Input to `OrchestratorActivities::fetch_workitem_context` (`orchestrator` Task Queue, Spec §2.1 #1).
@@ -1145,6 +1261,29 @@ impl OrchestratorActivities {
         unimplemented!()
     }
 
+    /// Atomically persist a completed aggregate Brake result and durable publication intent in
+    /// `runs-ledger.db` BEFORE any external Git host API call (Phase 4B, Spec §2.6).
+    #[activity(name = "persist_brake_outcome")]
+    pub fn persist_brake_outcome(input: PersistBrakeOutcomeInput) -> PersistBrakeOutcomeOutput {
+        unimplemented!()
+    }
+
+    /// Independently retryable external Brake publication via `GitHost::publish_brake`,
+    /// reconciling by deterministic `external_id` without ever rerunning the Runner (Phase 4B, Spec §2.6).
+    #[activity(name = "publish_brake")]
+    pub fn publish_brake(input: PublishBrakeInput) -> PublishBrakeOutput {
+        unimplemented!()
+    }
+
+    /// Record `BrakePublicationStatus::Exhausted` in `runs-ledger.db` and surface an Attention Inbox
+    /// / operator alert while preserving the completed local Brake result (Phase 4B, Spec §2.6).
+    #[activity(name = "record_brake_publication_exhausted")]
+    pub fn record_brake_publication_exhausted(
+        input: RecordBrakePublicationExhaustedInput,
+    ) -> RecordBrakePublicationExhaustedOutput {
+        unimplemented!()
+    }
+
     /// Fetch ticket spec, human clarifications (bot status stripped), native open `blocked_by`
     /// count, and active `<= 8 KiB` `<project>/discoveries` to build a `<= 32 KiB` prompt packet.
     #[activity(name = "fetch_workitem_context")]
@@ -1704,6 +1843,9 @@ pub struct ExecuteAdversarialStage1Input {
     pub timeout_minutes: Option<u32>,
     #[serde(default)]
     pub extra_refspecs: Vec<String>,
+    /// Provider-agnostic checkout target translated into vendor refspecs strictly inside `tsf-adapters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_target: Option<CheckoutTarget>,
     #[serde(default)]
     pub verification_contract: Option<VerificationContract>,
     #[serde(default)]

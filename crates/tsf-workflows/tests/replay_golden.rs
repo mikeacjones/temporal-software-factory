@@ -230,6 +230,7 @@ mod main_v1_workitem_fixture {
                             pool: input.default_pool,
                             timeout_minutes: None,
                             extra_refspecs: Vec::new(),
+                            checkout_target: None,
                             immutable_globs: Vec::new(),
                             max_screenshots: None,
                             agy_in_flight: 0,
@@ -326,6 +327,7 @@ mod main_v1_workitem_fixture {
                             extra_refspecs: vec![format!(
                                 "+refs/pull/{pr_num}/head:refs/pull/{pr_num}/head"
                             )],
+                            checkout_target: None,
                             priority: LeasePriority::P1,
                             max_project_workitems: input.max_project_workitems,
                             verification_contract: None,
@@ -947,6 +949,7 @@ mod compat_20406fa_feature_fixture {
                         pool: input.default_pool,
                         timeout_minutes: None,
                         extra_refspecs: vec![],
+                        checkout_target: None,
                         immutable_globs: vec![],
                         max_screenshots: None,
                         agy_in_flight: 0,
@@ -1842,6 +1845,7 @@ mod compat_d3fef61_feature_fixture {
                         pool: input.default_pool,
                         timeout_minutes: None,
                         extra_refspecs: vec![],
+                        checkout_target: None,
                         immutable_globs: vec![],
                         max_screenshots: None,
                         agy_in_flight: 0,

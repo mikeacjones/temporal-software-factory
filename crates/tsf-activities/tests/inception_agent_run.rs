@@ -321,6 +321,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 pool: RunnerPool::LinuxStandard,
                 timeout_minutes: Some(5),
                 extra_refspecs: vec![],
+                checkout_target: None,
                 immutable_globs: vec![],
                 max_screenshots: Some(0),
                 agy_in_flight: 0,

@@ -315,7 +315,7 @@ fn derive_canonical_enrolled_remote_url(
         }
         return format!("file://{}", bare_candidate.display());
     }
-    format!("https://github.com/{owner}/{name}.git")
+    crate::project::github_clone_url(owner, name)
 }
 
 fn resolve_and_verify_mirror_remote_url(

@@ -33,13 +33,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::gh_operator::{GhCliOperatorClient, GhOperatorError};
 use tsf_adapters::git_mirror::GitAuth;
 use tsf_adapters::github_inception::{
     ProjectsRegistryReadError, read_projects_registry_raw_and_revision,
 };
+use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, check_softnet_suid,
-    validate_project_entry_testflight,
+    CheckStatus, DEFAULT_SOFTNET_PATH, check_softnet_suid, validate_project_entry_testflight,
 };
 use tsf_adapters::keychain::random_hex;
 use tsf_adapters::ledger_sessions::{
@@ -64,6 +65,7 @@ use tsf_policy::console_contracts::{
 };
 
 use tsf_policy::macos::verify_zero_codesign_identities;
+use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
 use crate::project::resolve_onboard_git_auth;
 use crate::ui::UiConsoleState;
@@ -763,12 +765,7 @@ fn parse_strict_repo_slug(raw: &str) -> Result<ProjectRepoEntry, String> {
 }
 
 fn default_gh_bin() -> PathBuf {
-    let homebrew = PathBuf::from(DEFAULT_GH_BIN);
-    if homebrew.exists() {
-        homebrew
-    } else {
-        PathBuf::from("gh")
-    }
+    GhCliOperatorClient::resolve_default().gh_bin().to_path_buf()
 }
 
 fn encode_base64_standard(input: &[u8]) -> String {
@@ -804,7 +801,7 @@ fn git_http_origin_prefix(remote_url: &str) -> String {
             }
         }
     }
-    "https://github.com/".to_string()
+    format!("{DEFAULT_GITHUB_WEB_BASE_URL}/")
 }
 
 /// Build a safe host `git` command that NEVER runs repository hooks and injects HTTPS bearer auth
@@ -825,7 +822,7 @@ fn build_safe_git_command_with_bin(
         let encoded = encode_base64_standard(format!("x-access-token:{}", token.as_str()).as_bytes());
         let origin = remote_url
             .map(git_http_origin_prefix)
-            .unwrap_or_else(|| "https://github.com/".to_string());
+            .unwrap_or_else(|| format!("{DEFAULT_GITHUB_WEB_BASE_URL}/"));
         cmd.env("GIT_CONFIG_COUNT", "1");
         cmd.env("GIT_CONFIG_KEY_0", format!("http.{origin}.extraHeader"));
         cmd.env(
@@ -867,47 +864,55 @@ pub fn resolve_operator_push_git_auth(
         return Ok(GitAuth::None);
     }
 
-    let candidates: Vec<PathBuf> = match gh_bin {
-        Some(p) => vec![p.to_path_buf()],
-        None => vec![
-            default_gh_bin(),
-            PathBuf::from("gh"),
-            PathBuf::from("/usr/local/bin/gh"),
-        ],
+    let query_client = |client: GhCliOperatorClient| -> Result<GitAuth, (bool, String)> {
+        let bin_display = client.gh_bin().display().to_string();
+        match client.operator_auth_token() {
+            Ok(Some(token)) => Ok(GitAuth::https_bearer_token(token)),
+            Ok(None) => Err((
+                false,
+                format!("'{bin_display} auth token' returned an empty operator token"),
+            )),
+            Err(GhOperatorError::Spawn { source, .. }) => Err((
+                true,
+                format!("failed to invoke '{bin_display}': {source}"),
+            )),
+            Err(GhOperatorError::CommandFailed { stderr, .. }) => Err((
+                false,
+                format!(
+                    "'{bin_display} auth token' failed: {}",
+                    truncate_and_scrub(&stderr, 512)
+                ),
+            )),
+            Err(other) => Err((
+                false,
+                format!("'{bin_display} auth token' failed: {other}"),
+            )),
+        }
     };
 
-    let mut last_err: Option<String> = None;
-    for bin in candidates {
-        match Command::new(&bin)
-            .args(["auth", "token"])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !token.is_empty() {
-                    return Ok(GitAuth::https_bearer_token(token));
+    let err_msg = if let Some(p) = gh_bin {
+        match query_client(GhCliOperatorClient::new(p, DEFAULT_OPERATOR_LOGIN)) {
+            Ok(auth) => return Ok(auth),
+            Err((_, msg)) => msg,
+        }
+    } else {
+        match query_client(GhCliOperatorClient::resolve_default()) {
+            Ok(auth) => return Ok(auth),
+            Err((true, _)) => {
+                match query_client(GhCliOperatorClient::new(
+                    "/usr/local/bin/gh",
+                    DEFAULT_OPERATOR_LOGIN,
+                )) {
+                    Ok(auth) => return Ok(auth),
+                    Err((_, msg)) => msg,
                 }
-                last_err = Some(format!(
-                    "'{} auth token' returned an empty operator token",
-                    bin.display()
-                ));
             }
-            Ok(out) => {
-                let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
-                last_err = Some(format!("'{} auth token' failed: {stderr}", bin.display()));
-            }
-            Err(e) => {
-                last_err = Some(format!("failed to invoke '{}': {e}", bin.display()));
-            }
+            Err((false, msg)) => msg,
         }
-        if gh_bin.is_some() {
-            break;
-        }
-    }
+    };
+
     Err(format!(
-        "operator git push credentials unavailable (run 'gh auth login'; refusing to push with read-only GitHub App token): {}",
-        last_err.unwrap_or_else(|| "no gh binary found".to_string())
+        "operator git push credentials unavailable (run 'gh auth login'; refusing to push with read-only GitHub App token): {err_msg}"
     ))
 }
 
@@ -1713,7 +1718,7 @@ impl OnboardingInspector for LiveOnboardingInspector {
                             .filter(|s| !s.trim().is_empty())
                     })
                     .unwrap_or_else(|| {
-                        format!("https://github.com/{owner_owned}/{repo_owned}.git")
+                        crate::project::github_clone_url(&owner_owned, &repo_owned)
                     });
                 let auth_state_dir = state_dir_owned
                     .as_deref()
@@ -1854,7 +1859,7 @@ impl OnboardingInspector for LiveOnboardingInspector {
                             .filter(|s| !s.trim().is_empty())
                     })
                     .unwrap_or_else(|| {
-                        format!("https://github.com/{owner_owned}/{repo_owned}.git")
+                        crate::project::github_clone_url(&owner_owned, &repo_owned)
                     });
                 let auth_state_dir = state_dir_owned
                     .as_deref()
@@ -2909,7 +2914,7 @@ fn prepare_pinned_scratch_checkout(
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .unwrap_or_else(|| format!("https://github.com/{owner}/{repo}.git"));
+        .unwrap_or_else(|| crate::project::github_clone_url(owner, repo));
     let auth = resolve_onboard_git_auth(state_dir, &remote_url, owner, repo, gh_bin);
 
     let init_out = build_safe_git_command(&GitAuth::None)
@@ -3989,63 +3994,21 @@ fn verify_pr_head_repository(item: &serde_json::Value, owner: &str, repo: &str) 
 }
 
 fn run_gh_api_json(bin: &Path, endpoint: &str) -> Result<serde_json::Value, String> {
-    let out = Command::new(bin)
-        .args(["api", endpoint])
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        .map_err(|e| format!("failed to spawn gh api '{endpoint}': {e}"))?;
-    if !out.status.success() {
-        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
-        return Err(format!("gh api '{endpoint}' failed: {stderr}"));
-    }
-    serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("invalid JSON from gh api '{endpoint}': {e}"))
+    GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+        .api_get_json(endpoint)
+        .map_err(|e| truncate_and_scrub(&e.to_string(), 512))
 }
 
-fn run_gh_api_raw(bin: &Path, endpoint: &str) -> Result<String, String> {
-    let out = Command::new(bin)
-        .args([
-            "api",
-            "-H",
-            "Accept: application/vnd.github.raw+json",
-            endpoint,
-        ])
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        .map_err(|e| format!("failed to spawn gh api '{endpoint}': {e}"))?;
-    if !out.status.success() {
-        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
-        return Err(format!("gh api '{endpoint}' failed: {stderr}"));
-    }
-    String::from_utf8(out.stdout)
-        .map_err(|e| format!("non-UTF-8 response from gh api '{endpoint}': {e}"))
-}
-
-fn flatten_paginated_json_array(
-    val: serde_json::Value,
-    context: &str,
-) -> Result<Vec<serde_json::Value>, String> {
-    let top = val
-        .as_array()
-        .ok_or_else(|| format!("{context} API response is not a JSON array"))?;
-    if top.is_empty() {
-        return Ok(Vec::new());
-    }
-    if top.iter().all(serde_json::Value::is_array) {
-        let mut flattened = Vec::new();
-        for page in top {
-            if let Some(items) = page.as_array() {
-                flattened.extend(items.iter().cloned());
-            }
-        }
-        Ok(flattened)
-    } else if top.iter().any(serde_json::Value::is_array) {
-        Err(format!(
-            "{context} API response contains mixed array/non-array elements"
-        ))
-    } else {
-        Ok(top.clone())
-    }
+fn run_gh_api_raw_at_ref(
+    bin: &Path,
+    owner: &str,
+    repo: &str,
+    encoded_path: &str,
+    git_ref: &str,
+) -> Result<String, String> {
+    GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+        .fetch_file_raw_at_ref(owner, repo, encoded_path, git_ref)
+        .map_err(|e| truncate_and_scrub(&e.to_string(), 512))
 }
 
 fn run_gh_api_paginated_json_array(
@@ -4053,18 +4016,9 @@ fn run_gh_api_paginated_json_array(
     endpoint: &str,
     context: &str,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let out = Command::new(bin)
-        .args(["api", "--paginate", "--slurp", endpoint])
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        .map_err(|e| format!("failed to spawn gh api --paginate --slurp '{endpoint}': {e}"))?;
-    if !out.status.success() {
-        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
-        return Err(format!("gh api '{endpoint}' failed: {stderr}"));
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("invalid JSON from gh api '{endpoint}': {e}"))?;
-    flatten_paginated_json_array(val, context)
+    GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+        .api_get_paginated_json_array(endpoint)
+        .map_err(|e| format!("{context}: {}", truncate_and_scrub(&e.to_string(), 512)))
 }
 
 fn verify_candidate_pr_commit_and_diff(
@@ -4288,11 +4242,8 @@ fn verify_candidate_pr_commit_and_diff(
     let mut existing_files: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (rel_path, approved_content) in &expected_targets {
         let encoded_path = percent_encode_github_path(rel_path);
-        let head_endpoint = format!(
-            "repos/{}/{}/contents/{encoded_path}?ref={head_sha}",
-            probe.owner, probe.repo
-        );
-        let actual_head_content = run_gh_api_raw(bin, &head_endpoint)?;
+        let actual_head_content =
+            run_gh_api_raw_at_ref(bin, probe.owner, probe.repo, &encoded_path, head_sha)?;
         if actual_head_content != *approved_content {
             return Err(format!(
                 "PR #{pr_number} head content for '{rel_path}' at '{head_sha}' does not match approved manifest content"
@@ -4302,11 +4253,13 @@ fn verify_candidate_pr_commit_and_diff(
         if status == Some("added") {
             existing_files.insert(rel_path.clone(), None);
         } else {
-            let base_endpoint = format!(
-                "repos/{}/{}/contents/{encoded_path}?ref={}",
-                probe.owner, probe.repo, probe.expected_base_sha
-            );
-            let actual_base_content = run_gh_api_raw(bin, &base_endpoint)?;
+            let actual_base_content = run_gh_api_raw_at_ref(
+                bin,
+                probe.owner,
+                probe.repo,
+                &encoded_path,
+                probe.expected_base_sha,
+            )?;
             existing_files.insert(rel_path.clone(), Some(actual_base_content));
         }
     }
@@ -4362,43 +4315,21 @@ pub fn probe_config_pr_for_reconciliation(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_gh_bin);
     let full_repo = format!("{}/{}", probe.owner, probe.repo);
-    let out = match Command::new(&bin)
-        .args([
-            "pr",
-            "list",
-            "--repo",
-            &full_repo,
-            "--head",
+    let items = GhCliOperatorClient::new(&bin, DEFAULT_OPERATOR_LOGIN)
+        .list_pull_requests_json(
+            probe.owner,
+            probe.repo,
             probe.expected_branch,
-            "--state",
             "all",
-            "--json",
             "number,url,state,body,headRefName,baseRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,changedFiles",
-        ])
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-    {
-        Ok(o) => o,
-        Err(err) => {
-            return Err(format!(
-                "failed to invoke gh pr list while reconciling op={}: {err}",
-                probe.operation_id
-            ));
-        }
-    };
-    if !out.status.success() {
-        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
-        return Err(format!(
-            "gh pr list failed while reconciling op={}: {stderr}",
-            probe.operation_id
-        ));
-    }
-    let items: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).map_err(|e| {
-        format!(
-            "invalid JSON from gh pr list while reconciling op={}: {e}",
-            probe.operation_id
         )
-    })?;
+        .map_err(|err| {
+            format!(
+                "gh pr list failed while reconciling op={}: {}",
+                probe.operation_id,
+                truncate_and_scrub(&err.to_string(), 512)
+            )
+        })?;
     let marker = format!("Operation-Id: {}", probe.operation_id);
     let mut rejection_reasons: Vec<String> = Vec::new();
     let mut closed_prs: Vec<String> = Vec::new();
@@ -4530,12 +4461,8 @@ pub fn probe_config_pr_for_reconciliation(
     // on the remote without any PR. Probe GitHub's git ref API and surface an explicit actionable
     // diagnostic instead of silently returning `Ok(None)`!
     let ref_endpoint = github_git_ref_head_endpoint(probe.owner, probe.repo, probe.expected_branch);
-    if let Ok(ref_out) = Command::new(&bin)
-        .args(["api", &ref_endpoint])
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        && ref_out.status.success()
-        && let Ok(ref_val) = serde_json::from_slice::<serde_json::Value>(&ref_out.stdout)
+    let operator = GhCliOperatorClient::new(&bin, DEFAULT_OPERATOR_LOGIN);
+    if let Ok(ref_val) = operator.fetch_git_ref_head_json(probe.owner, probe.repo, &ref_endpoint)
     {
         let expected_full_ref = format!("refs/heads/{}", probe.expected_branch);
         // P2 #7: Require strict exact `ref == refs/heads/<expected_branch>` equality (NEVER accept
@@ -4843,11 +4770,8 @@ fn verify_branch_only_remote_commit_and_diff(
     let mut existing_files: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (rel_path, approved_content) in &expected_targets {
         let encoded_path = percent_encode_github_path(rel_path);
-        let head_endpoint = format!(
-            "repos/{}/{}/contents/{encoded_path}?ref={head_sha}",
-            probe.owner, probe.repo
-        );
-        let actual_head_content = run_gh_api_raw(bin, &head_endpoint)?;
+        let actual_head_content =
+            run_gh_api_raw_at_ref(bin, probe.owner, probe.repo, &encoded_path, head_sha)?;
         if actual_head_content != *approved_content {
             return Err(format!("head content mismatch for '{rel_path}'"));
         }
@@ -4855,11 +4779,13 @@ fn verify_branch_only_remote_commit_and_diff(
         if status == Some("added") {
             existing_files.insert(rel_path.clone(), None);
         } else {
-            let base_endpoint = format!(
-                "repos/{}/{}/contents/{encoded_path}?ref={}",
-                probe.owner, probe.repo, probe.expected_base_sha
-            );
-            let actual_base_content = run_gh_api_raw(bin, &base_endpoint)?;
+            let actual_base_content = run_gh_api_raw_at_ref(
+                bin,
+                probe.owner,
+                probe.repo,
+                &encoded_path,
+                probe.expected_base_sha,
+            )?;
             existing_files.insert(rel_path.clone(), Some(actual_base_content));
         }
     }
@@ -4935,7 +4861,7 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                             .filter(|s| !s.trim().is_empty())
                     })
                     .unwrap_or_else(|| {
-                        format!("https://github.com/{}/{}.git", req.owner, req.repo)
+                        crate::project::github_clone_url(&req.owner, &req.repo)
                     });
                 let auth_dir = req.state_dir.as_deref().unwrap_or_else(|| scratch.path());
                 let fetch_auth = resolve_onboard_git_auth(
@@ -5272,40 +5198,26 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                 run_git(&["push", "-u", "origin", &refspec], &push_auth)
                     .map_err(OpenConfigPrError::PostMutationUncertain)?;
 
-                let full_repo = format!("{}/{}", req.owner, req.repo);
                 let pr_body = ensure_operation_id_in_pr_body(&req.body, &req.operation_id);
-                let pr_create = Command::new(&gh_bin)
-                    .args([
-                        "pr",
-                        "create",
-                        "--repo",
-                        &full_repo,
-                        "--base",
+                let pr_create_res = GhCliOperatorClient::new(&gh_bin, DEFAULT_OPERATOR_LOGIN)
+                    .create_pull_request_url(
+                        &req.owner,
+                        &req.repo,
                         &verified_default_branch,
-                        "--head",
                         &req.branch_name,
-                        "--title",
                         &req.title,
-                        "--body",
                         &pr_body,
-                    ])
-                    .env("GH_PROMPT_DISABLED", "1")
-                    .output()
-                    .map_err(|e| {
-                        OpenConfigPrError::PostMutationUncertain(format!(
-                            "pushed branch '{}' ({head_sha}) but failed to invoke gh pr create: {e}",
-                            req.branch_name
-                        ))
-                    })?;
+                    );
 
-                let pr_url = if pr_create.status.success() {
-                    String::from_utf8_lossy(&pr_create.stdout)
-                        .lines()
-                        .last()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string()
-                } else {
+                let pr_url = match pr_create_res {
+                    Ok(url) => url,
+                    Err(tsf_adapters::gh_operator::GhOperatorError::Spawn { source, .. }) => {
+                        return Err(OpenConfigPrError::PostMutationUncertain(format!(
+                            "pushed branch '{}' ({head_sha}) but failed to invoke gh pr create: {source}",
+                            req.branch_name
+                        )));
+                    }
+                    Err(create_err) => {
                     // Idempotently check if an open same-repo PR already exists for this exact
                     // branch, operation_id, commit SHA, parent base_sha, and approved diff (P1 #3).
                     let probe = ConfigPrReconciliationProbe {
@@ -5323,6 +5235,7 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                     };
                     match probe_config_pr_for_reconciliation(&probe) {
                         Ok(Some(found)) => {
+                            let _ = &create_err;
                             return Ok(OpenedConfigPrResult {
                                 pr_number: found.pr_number,
                                 pr_url: found.pr_url,
@@ -5332,10 +5245,14 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                             });
                         }
                         Err(probe_err) => {
-                            let stderr = truncate_and_scrub(
-                                &String::from_utf8_lossy(&pr_create.stderr),
-                                2048,
-                            );
+                            let raw_err = match &create_err {
+                                tsf_adapters::gh_operator::GhOperatorError::CommandFailed {
+                                    stderr,
+                                    ..
+                                } => stderr.as_str(),
+                                other => &other.to_string(),
+                            };
+                            let stderr = truncate_and_scrub(raw_err, 2048);
                             return Err(OpenConfigPrError::PostMutationUncertain(format!(
                                 "pushed branch '{}' ({head_sha}) but gh pr create failed ({stderr}) and PR verification rejected existing PR: {probe_err}",
                                 req.branch_name
@@ -5343,14 +5260,19 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         }
                         Ok(None) => {}
                     }
-                    let stderr = truncate_and_scrub(
-                        &String::from_utf8_lossy(&pr_create.stderr),
-                        2048,
-                    );
+                    let raw_err = match &create_err {
+                        tsf_adapters::gh_operator::GhOperatorError::CommandFailed {
+                            stderr,
+                            ..
+                        } => stderr.as_str(),
+                        other => &other.to_string(),
+                    };
+                    let stderr = truncate_and_scrub(raw_err, 2048);
                     return Err(OpenConfigPrError::PostMutationUncertain(format!(
                         "pushed branch '{}' ({head_sha}) but gh pr create failed: {stderr}",
                         req.branch_name
                     )));
+                    }
                 };
 
                 let pr_number = pr_url
@@ -5949,18 +5871,14 @@ impl LiveGhOnboardingPrStatusChecker {
         }
     }
 
+    fn operator_client(&self) -> GhCliOperatorClient {
+        GhCliOperatorClient::new(&self.gh_bin, DEFAULT_OPERATOR_LOGIN)
+    }
+
     fn run_gh_json(&self, endpoint: &str) -> Result<serde_json::Value, String> {
-        let out = Command::new(&self.gh_bin)
-            .args(["api", endpoint])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            .map_err(|e| format!("failed to invoke '{}' api {endpoint}: {e}", self.gh_bin.display()))?;
-        if !out.status.success() {
-            let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 1024);
-            return Err(format!("gh api {endpoint} failed: {stderr}"));
-        }
-        serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("invalid JSON from gh api {endpoint}: {e}"))
+        self.operator_client()
+            .api_get_json(endpoint)
+            .map_err(|e| truncate_and_scrub(&e.to_string(), 1024))
     }
 }
 
@@ -5979,8 +5897,10 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
             tokio::task::spawn_blocking(move || -> Result<OnboardingPrStatusResult, String> {
                 // P2 #16 & P2 #7/#8: ALWAYS query the actual live remote default branch from GitHub
                 // without calling `.trim()` and verify exact `git/ref/heads/<encoded>`!
-                let repo_json =
-                    checker.run_gh_json(&format!("repos/{owner_cl}/{repo_cl}"))?;
+                let operator = checker.operator_client();
+                let repo_json = operator
+                    .fetch_repo_metadata_json(&owner_cl, &repo_cl)
+                    .map_err(|e| truncate_and_scrub(&e.to_string(), 1024))?;
                 let actual_default_branch =
                     extract_exact_github_default_branch(&owner_cl, &repo_cl, &repo_json)?;
 
@@ -6040,7 +5960,9 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
                         &repo_cl,
                         &actual_default_branch,
                     );
-                    let ref_json = checker.run_gh_json(&ref_endpoint)?;
+                    let ref_json = operator
+                        .fetch_git_ref_head_json(&owner_cl, &repo_cl, &ref_endpoint)
+                        .map_err(|e| truncate_and_scrub(&e.to_string(), 1024))?;
                     let sha = parse_and_verify_github_git_ref_head(
                         &owner_cl,
                         &repo_cl,

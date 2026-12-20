@@ -86,6 +86,7 @@ pub async fn execute_scheduled_scout(
         pool: context.pool,
         timeout_minutes: (context.timeout_minutes > 0).then_some(context.timeout_minutes),
         extra_refspecs: Vec::new(),
+        checkout_target: None,
         immutable_globs: Vec::new(),
         max_screenshots: None,
         agy_in_flight: 0,

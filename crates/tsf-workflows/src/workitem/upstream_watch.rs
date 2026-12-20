@@ -139,6 +139,7 @@ pub async fn execute_scheduled_upstream_watch(
                 timeout_minutes: (assess_ctx.timeout_minutes > 0)
                     .then_some(assess_ctx.timeout_minutes),
                 extra_refspecs: Vec::new(),
+                checkout_target: None,
                 immutable_globs: Vec::new(),
                 max_screenshots: Some(0),
                 agy_in_flight: 0,

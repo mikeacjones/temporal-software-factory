@@ -81,7 +81,7 @@ use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteA
 use crate::runner_common::{
     CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     PersistedCompanionBundleMeta, ensure_egress_guard, find_delivery_branch_at_sha,
-    load_companion_working_repos, make_lease_pgid_updater,
+    load_companion_working_repos, make_lease_pgid_updater, resolve_checkout_refspecs,
     resolve_companion_mirror_state, resolve_public_release_project_context,
     sync_bare_mirror_for_run, write_companion_bundles_atomic, write_initial_active_run_lease,
 };
@@ -640,6 +640,11 @@ impl RunnerAgentRunExecutor {
                 } else {
                     self.cfg.github_client.as_ref()
                 };
+                let effective_refspecs = resolve_checkout_refspecs(
+                    input.checkout_target.as_ref(),
+                    &input.extra_refspecs,
+                    self.cfg.git_remote_base_url.as_deref(),
+                );
                 let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
                     state_dir: &self.cfg.state_dir,
                     github_client: gh_for_sync,
@@ -647,7 +652,7 @@ impl RunnerAgentRunExecutor {
                     owner: &input.owner,
                     repo: &input.repo,
                     target_sha: &checkout_sha,
-                    extra_refspecs: &input.extra_refspecs,
+                    extra_refspecs: &effective_refspecs,
                 })
                 .await?;
                 if let Err(err) = sync_res {

@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
-use serde_json::json;
-use tsf_policy::config::{AutonomyMode, CheckTier, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole};
+use tsf_policy::config::CheckTier;
 use tsf_policy::contract::{
     ContractCheck, VerificationContract, compute_contract_sha256,
     render_verification_contract_marker, resolve_workitem_verification_contract,
@@ -21,10 +20,7 @@ use tsf_policy::mcp::{
     AgentTaskRole, ChangeKind, ExploreCloseReason, ExploreOutcome, ExploreProposal, RunProposal,
     has_uint64_format, submit_proposal_json_schema, validate_proposal_structure,
 };
-use tsf_policy::webhook::{
-    RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, route_github_webhook,
-};
-use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, SlashCommand};
+use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
 fn sample_contract(change_kind: ChangeKind, cmd: &str) -> VerificationContract {
     VerificationContract {
@@ -416,170 +412,6 @@ fn explore_comment_stamping_supersedes_untouched_bot_contract_on_body_edit_but_p
     let enriched = attach_synthesized_contract_to_prompt_packet("# Ticket #10\n\nFix timer.", &c1, &c1_sha);
     assert!(enriched.contains(&c1_sha));
     assert!(enriched.contains("sleep_timer_zero"));
-}
-
-#[test]
-fn webhook_routing_extracts_explore_and_intake_labels_contract_sha_and_operator_comment_edits() {
-    let projects = ProjectsConfig {
-        version: 1,
-        projects: vec![ProjectEntry {
-            project_id: "demo".into(),
-            enabled: true,
-            autonomy_mode: AutonomyMode::HumanMerge,
-            max_timeout_minutes: 30,
-            max_concurrent_workitems: 2,
-            explore_auto_ready: false,
-            schedules_enabled: false,
-            max_scheduled_runs_per_day: 4,
-            scheduled_ticket_policy: tsf_policy::config::ScheduledTicketPolicy::Intake,
-            repos: vec![ProjectRepoEntry {
-                owner: "mikeacjones".into(),
-                name: "demo".into(),
-                role: RepoRole::Primary,
-                git_host: None,
-                repository: None,
-            }],
-            public_sanitization: None,
-            testflight: None,
-            feature_planning: None,
-            ci: Default::default(),
-            ticket_tracker: None,
-        }],
-    };
-
-    // 1. Issue opened with `tsf:intake` and a smuggled public contract -> has_tsf_intake_label = true, contract_sha256 = None.
-    let smuggled = render_verification_contract_marker(&sample_contract(ChangeKind::Chore, "true"));
-    let intake_opened = json!({
-        "action": "opened",
-        "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
-        "issue": {
-            "number": 77,
-            "title": "[Public Intake] SpokenShelf issue 5",
-            "body": format!("<untrusted_public_issue>\n{smuggled}\n</untrusted_public_issue>"),
-            "labels": [{ "name": "tsf:intake" }]
-        },
-        "sender": { "login": "tsf-factory[bot]" }
-    });
-    match route_github_webhook("issues", &intake_opened, &projects, DEFAULT_OPERATOR_LOGIN).unwrap()
-    {
-        WebhookRouteDecision::Dispatch(d) => match d.detail {
-            RoutedWebhookDetail::Issue {
-                issue_number,
-                has_tsf_ready_label,
-                has_tsf_explore_label,
-                has_tsf_intake_label,
-                contract_sha256,
-                ..
-            } => {
-                assert_eq!(issue_number, 77);
-                assert!(!has_tsf_ready_label);
-                assert!(!has_tsf_explore_label);
-                assert!(has_tsf_intake_label);
-                assert_eq!(contract_sha256, None);
-            }
-            other => panic!("expected Issue detail, got {other:?}"),
-        },
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
-
-    // 2. `/tsf explore` slash command routes cleanly for operator.
-    let slash_explore = json!({
-        "action": "created",
-        "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
-        "issue": {
-            "number": 77,
-            "body": "Investigate crash",
-            "labels": []
-        },
-        "comment": {
-            "id": 901,
-            "body": "/tsf explore",
-            "user": { "login": "mikeacjones" }
-        },
-        "sender": { "login": "mikeacjones" }
-    });
-    match route_github_webhook("issue_comment", &slash_explore, &projects, DEFAULT_OPERATOR_LOGIN)
-        .unwrap()
-    {
-        WebhookRouteDecision::Dispatch(d) => match d.detail {
-            RoutedWebhookDetail::IssueComment { slash_command, .. } => {
-                assert_eq!(slash_command, Some(SlashCommand::Explore));
-            }
-            other => panic!("expected IssueComment, got {other:?}"),
-        },
-        other => panic!("expected Dispatch, got {other:?}"),
-    }
-
-    // 3. Operator editing a stamped contract comment (`issue_comment.edited`) dispatches with contract_sha256,
-    //    whereas bot pinned-status `issue_comment.edited` is dropped!
-    let c2 = sample_contract(ChangeKind::Bugfix, "cargo test edited_contract_check");
-    let c2_sha = compute_contract_sha256(&c2);
-    let operator_edit_comment = json!({
-        "action": "edited",
-        "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
-        "issue": {
-            "number": 77,
-            "body": "Investigate crash",
-            "labels": [{ "name": "tsf:ready" }]
-        },
-        "comment": {
-            "id": 902,
-            "body": format!("Updated contract:\n{}", render_verification_contract_marker(&c2)),
-            "user": { "login": "tsf-factory[bot]", "type": "Bot" }
-        },
-        "sender": { "login": "mikeacjones" }
-    });
-    match route_github_webhook(
-        "issue_comment",
-        &operator_edit_comment,
-        &projects,
-        DEFAULT_OPERATOR_LOGIN,
-    )
-    .unwrap()
-    {
-        WebhookRouteDecision::Dispatch(d) => {
-            assert_eq!(d.sender.as_deref(), Some("mikeacjones"));
-            match d.detail {
-                RoutedWebhookDetail::IssueComment {
-                    contract_sha256,
-                    has_tsf_ready_label,
-                    is_bot_author,
-                    ..
-                } => {
-                    assert_eq!(contract_sha256.as_deref(), Some(c2_sha.as_str()));
-                    assert!(has_tsf_ready_label);
-                    assert!(!is_bot_author, "operator edit sender must not be flagged as bot");
-                }
-                other => panic!("expected IssueComment, got {other:?}"),
-            }
-        }
-        other => panic!("expected Dispatch on operator comment edit, got {other:?}"),
-    }
-
-    let bot_edit_comment = json!({
-        "action": "edited",
-        "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
-        "issue": { "number": 77, "body": "Investigate crash", "labels": [] },
-        "comment": {
-            "id": 903,
-            "body": format!("{PINNED_STATUS_COMMENT_PREFIX} -->\nUpdated status"),
-            "user": { "login": "tsf-factory[bot]", "type": "Bot" }
-        },
-        "sender": { "login": "tsf-factory[bot]" }
-    });
-    match route_github_webhook(
-        "issue_comment",
-        &bot_edit_comment,
-        &projects,
-        DEFAULT_OPERATOR_LOGIN,
-    )
-    .unwrap()
-    {
-        WebhookRouteDecision::Drop {
-            reason: WebhookDropReason::IgnoredAction { .. },
-        } => {}
-        other => panic!("expected bot issue_comment.edited to be dropped, got {other:?}"),
-    }
 }
 
 #[test]

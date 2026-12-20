@@ -13,14 +13,14 @@ use std::time::Duration;
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{GitHubError, HumanSurface, OpsFaultReport};
 use tsf_adapters::github_subissues::SubIssueSummary;
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, DEFAULT_TART_BIN,
-    HostCheckResult, check_agy_credentials, check_codex_credentials, check_codex_quota_live,
-    check_free_ssd_floor, check_gh_auth_status, check_keychain_read, check_softnet_suid,
-    check_tart_base_image, check_temporal_sqlite_wal,
+    CheckStatus, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, DEFAULT_TART_BIN, HostCheckResult,
+    check_agy_credentials, check_codex_credentials, check_codex_quota_live, check_free_ssd_floor,
+    check_keychain_read, check_softnet_suid, check_tart_base_image, check_temporal_sqlite_wal,
 };
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
@@ -305,16 +305,7 @@ pub fn verify_host_command_probe(
                 }
             }
         }
-        CommandProbeKind::GhAuthValid => {
-            let gh_bin = if Path::new(DEFAULT_GH_BIN).exists() {
-                PathBuf::from(DEFAULT_GH_BIN)
-            } else {
-                PathBuf::from("gh")
-            };
-            let mut res = check_gh_auth_status(&gh_bin);
-            res.name = kind.as_str().into();
-            res
-        }
+        CommandProbeKind::GhAuthValid => probe_gh_auth_status_via_operator(kind.as_str()),
         CommandProbeKind::XcodeInstalled => {
             let bin = if Path::new("/usr/bin/xcodebuild").exists() {
                 "/usr/bin/xcodebuild"
@@ -1118,19 +1109,47 @@ pub fn sync_feature_ledger_state_with_ledger(
     }
 }
 
-/// Production [`PullRequestMergeProbe`] calling `gh api repos/{owner}/{repo}/pulls/{pr_number}`.
+fn probe_gh_auth_status_via_operator(name: &str) -> HostCheckResult {
+    match GhCliOperatorClient::resolve_default().probe_auth_status() {
+        Ok((true, combined)) => {
+            let first_line = combined
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("gh auth status succeeded");
+            HostCheckResult {
+                name: name.to_string(),
+                status: CheckStatus::Pass,
+                detail: first_line.to_string(),
+            }
+        }
+        Ok((false, combined)) => HostCheckResult {
+            name: name.to_string(),
+            status: CheckStatus::Fail,
+            detail: if combined.is_empty() {
+                "gh auth status failed".into()
+            } else {
+                combined
+            },
+        },
+        Err(err) => HostCheckResult {
+            name: name.to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("gh auth status failed: {err}"),
+        },
+    }
+}
+
+/// Production [`PullRequestMergeProbe`] delegating to [`GhCliOperatorClient`] (`AuthorityContext::Operator`).
 pub struct GhApiPullRequestMergeProbe {
-    gh_bin: PathBuf,
+    operator: Arc<GhCliOperatorClient>,
 }
 
 impl Default for GhApiPullRequestMergeProbe {
     fn default() -> Self {
-        let gh_bin = if Path::new(DEFAULT_GH_BIN).exists() {
-            PathBuf::from(DEFAULT_GH_BIN)
-        } else {
-            PathBuf::from("gh")
-        };
-        Self { gh_bin }
+        Self {
+            operator: Arc::new(GhCliOperatorClient::resolve_default()),
+        }
     }
 }
 
@@ -1142,26 +1161,18 @@ impl PullRequestMergeProbe for GhApiPullRequestMergeProbe {
         pr_number: u64,
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestMergeStatus, ActivityError>> + Send + 'a>>
     {
-        let gh_bin = self.gh_bin.clone();
+        let operator = Arc::clone(&self.operator);
         let owner = owner.to_string();
         let repo = repo.to_string();
         Box::pin(async move {
-            let output = tokio::task::spawn_blocking(move || {
-                Command::new(&gh_bin)
-                    .args([
-                        "api",
-                        "-H",
-                        "Accept: application/vnd.github+json",
-                        "-H",
-                        "X-GitHub-Api-Version: 2022-11-28",
-                        &format!("repos/{owner}/{repo}/pulls/{pr_number}"),
-                    ])
-                    .output()
+            let endpoint = format!("repos/{owner}/{repo}/pulls/{pr_number}");
+            let val = tokio::task::spawn_blocking(move || {
+                operator.fetch_git_ref_head_json(&owner, &repo, &endpoint)
             })
             .await
             .map_err(|err| {
                 ActivityError::Application(Box::new(
-                    ApplicationFailure::builder(format!("gh api join error: {err}"))
+                    ApplicationFailure::builder(format!("operator PR probe join error: {err}"))
                         .type_name(FaultCode::NetworkBlip.as_str().to_string())
                         .build(),
                 ))
@@ -1169,35 +1180,12 @@ impl PullRequestMergeProbe for GhApiPullRequestMergeProbe {
             .map_err(|err| {
                 ActivityError::Application(Box::new(
                     ApplicationFailure::builder(format!(
-                        "failed to execute gh api for PR #{pr_number}: {err}"
+                        "operator PR #{pr_number} lookup failed: {err}"
                     ))
                     .type_name(FaultCode::NetworkBlip.as_str().to_string())
                     .build(),
                 ))
             })?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(ActivityError::Application(Box::new(
-                    ApplicationFailure::builder(format!(
-                        "gh api PR #{pr_number} lookup failed (exit {:?}): {stderr}",
-                        output.status.code()
-                    ))
-                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                    .build(),
-                )));
-            }
-
-            let val: serde_json::Value =
-                serde_json::from_slice(&output.stdout).map_err(|err| {
-                    ActivityError::Application(Box::new(
-                        ApplicationFailure::builder(format!(
-                            "invalid JSON from gh api PR #{pr_number}: {err}"
-                        ))
-                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                        .build(),
-                    ))
-                })?;
 
             Ok(PullRequestMergeStatus {
                 pr_number: val
@@ -1464,7 +1452,7 @@ impl LiveDecomposeExecutor {
         match normalized.as_str() {
             "softnet_suid" => check_softnet_suid(Path::new(DEFAULT_SOFTNET_PATH)),
             "free_ssd_floor" => check_free_ssd_floor(&self.cfg.state_dir, DEFAULT_SSD_FLOOR_GIB),
-            "gh_auth_status" => check_gh_auth_status(Path::new(DEFAULT_GH_BIN)),
+            "gh_auth_status" => probe_gh_auth_status_via_operator("gh_auth_status"),
             "agy_credentials" | "cli_auth:agy" => check_agy_credentials(&self.cfg.state_dir),
             "codex_credentials" | "cli_auth:codex" => check_codex_credentials(&self.cfg.state_dir),
             "codex_quota_live" => check_codex_quota_live(&self.cfg.state_dir).await,

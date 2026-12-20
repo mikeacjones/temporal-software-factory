@@ -294,6 +294,89 @@ impl ScriptedActivities {
         })
     }
 
+    #[activity(definition = tsf_workflows::activities::PersistBrakeOutcome)]
+    async fn persist_brake_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PersistBrakeOutcomeInput,
+    ) -> Result<tsf_workflows::activities::PersistBrakeOutcomeOutput, ActivityError> {
+        let external_id = tsf_policy::trigger::deterministic_brake_external_id(
+            &input.effects.project_id,
+            &input.effects.workitem_id,
+            &input.effects.run_id.to_string(),
+        );
+        let policy = tsf_policy::trigger::resolve_brake_publication_policy(
+            input.repo_role.unwrap_or(tsf_policy::config::RepoRole::Primary),
+            input.effects.is_base_check,
+            input.is_base_comparison,
+            input.publish_base_checks_override.unwrap_or(false),
+        );
+        let run_id = input.effects.run_id;
+        let base_written = input.effects.is_base_check;
+        {
+            let mut st = self.state.lock().unwrap();
+            if input.effects.is_base_check {
+                let repo_slug = format!("{}/{}", input.effects.owner, input.effects.repo);
+                let result = if input.effects.conclusion == CheckRunConclusion::Success {
+                    BaseCheckResult::Passed
+                } else {
+                    BaseCheckResult::Failed {
+                        failing_step: input.effects.failing_step.clone(),
+                        failure_sig_hash: input.effects.failure_sig_hash.clone(),
+                    }
+                };
+                st.base_cache.insert(
+                    (
+                        repo_slug,
+                        input.effects.head_sha.clone(),
+                        input.effects.check_config_sha.clone(),
+                    ),
+                    result,
+                );
+            }
+            st.published.push(input.effects);
+        }
+        Ok(tsf_workflows::activities::PersistBrakeOutcomeOutput {
+            run_id,
+            external_id,
+            policy,
+            ledger_recorded: true,
+            base_cache_written: base_written,
+            already_published: false,
+            receipt: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishBrake)]
+    async fn publish_brake(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishBrakeInput,
+    ) -> Result<tsf_workflows::activities::PublishBrakeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PublishBrakeOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Published,
+            receipt: None,
+            check_run_id: Some(1),
+            pinned_comment_id: Some(10),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
+    async fn record_brake_publication_exhausted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::RecordBrakePublicationExhaustedInput,
+    ) -> Result<tsf_workflows::activities::RecordBrakePublicationExhaustedOutput, ActivityError> {
+        Ok(tsf_workflows::activities::RecordBrakePublicationExhaustedOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Exhausted,
+            inbox_event_recorded: true,
+        })
+    }
+
     #[activity(definition = tsf_workflows::activities::RunHotBackups)]
     async fn run_hot_backups(
         self: Arc<Self>,
@@ -657,6 +740,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             pool: RunnerPool::LinuxHeavy,
                             timeout_minutes: None,
                             extra_refspecs: vec![],
+                            checkout_target: None,
                             priority: LeasePriority::P3,
                             max_project_workitems: 2,
                             verification_contract: None,
@@ -691,6 +775,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             pool: RunnerPool::LinuxHeavy,
                             timeout_minutes: None,
                             extra_refspecs: vec![],
+                            checkout_target: None,
                             priority: LeasePriority::P4,
                             max_project_workitems: 2,
                             verification_contract: None,
@@ -735,6 +820,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             pool: RunnerPool::LinuxHeavy,
                             timeout_minutes: None,
                             extra_refspecs: vec![],
+                            checkout_target: None,
                             priority: LeasePriority::P1,
                             max_project_workitems: 2,
                             verification_contract: None,

@@ -32,7 +32,9 @@ use tsf_workflows::activities::{
 };
 
 use crate::github_error_to_activity_error;
-use crate::runner_common::{MirrorRunSyncParams, sync_bare_mirror_for_run};
+use crate::runner_common::{
+    MirrorRunSyncParams, resolve_pr_head_refspecs, sync_bare_mirror_for_run,
+};
 
 const MAX_REWORK_CHECK_LOG_BYTES: usize = 64 * 1024;
 
@@ -128,10 +130,13 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
             if needs_sync
                 && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
             {
-                let mut extra = vec![format!(
-                    "+refs/pull/{}/head:refs/pull/{}/head",
-                    pr.number, pr.number
-                )];
+                let mut extra = resolve_pr_head_refspecs(
+                    &input.owner,
+                    &input.repo,
+                    pr.number,
+                    Some(head_sha.clone()),
+                    self.git_remote_base_url.as_deref(),
+                );
                 if !head_branch.is_empty() {
                     extra.push(format!(
                         "+refs/heads/{head_branch}:refs/heads/{head_branch}"

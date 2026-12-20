@@ -524,11 +524,146 @@ impl GhCliOperatorClient {
     /// Read-only `GET /repos/{owner}/{repo}` JSON metadata via host `gh api`.
     pub fn fetch_repo_metadata_json(&self, owner: &str, repo: &str) -> Result<Value, GhOperatorError> {
         let ep = format!("repos/{owner}/{repo}");
-        let raw = self.run_gh_api_raw(&["api", &ep], "GET", &ep)?;
+        self.api_get_json(&ep)
+    }
+
+    /// Read-only `GET /user/ssh_signing_keys` JSON array via host `gh api` under operator authority.
+    pub fn list_ssh_signing_keys_json(&self) -> Result<Vec<Value>, GhOperatorError> {
+        let ep = "user/ssh_signing_keys";
+        let raw = self.run_gh_api_raw(&["api", ep], "GET", ep)?;
         serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
-            endpoint: ep,
+            endpoint: ep.to_string(),
             source,
         })
+    }
+
+    /// Read-only `GET <endpoint>` returning parsed JSON via host `gh api` under operator authority.
+    pub fn api_get_json(&self, endpoint: &str) -> Result<Value, GhOperatorError> {
+        let raw = self.run_gh_api_raw(&["api", endpoint], "GET", endpoint)?;
+        serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
+            endpoint: endpoint.to_string(),
+            source,
+        })
+    }
+
+    /// Read-only paginated `GET <endpoint>` via `gh api --paginate --slurp` under operator
+    /// authority, flattening multi-page arrays while rejecting mixed array/non-array responses.
+    pub fn api_get_paginated_json_array(
+        &self,
+        endpoint: &str,
+    ) -> Result<Vec<Value>, GhOperatorError> {
+        let raw = self.run_gh_api_raw(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28",
+                endpoint,
+            ],
+            "GET",
+            endpoint,
+        )?;
+        let val: Value = serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
+            endpoint: endpoint.to_string(),
+            source,
+        })?;
+        let top = val.as_array().ok_or_else(|| {
+            GhOperatorError::Validation(format!(
+                "paginated gh api '{endpoint}' response is not a JSON array"
+            ))
+        })?;
+        if top.is_empty() {
+            return Ok(Vec::new());
+        }
+        if top.iter().all(Value::is_array) {
+            let mut flattened = Vec::new();
+            for page in top {
+                if let Some(items) = page.as_array() {
+                    flattened.extend(items.iter().cloned());
+                }
+            }
+            Ok(flattened)
+        } else if top.iter().any(Value::is_array) {
+            Err(GhOperatorError::Validation(format!(
+                "paginated gh api '{endpoint}' response contains mixed array/non-array elements"
+            )))
+        } else {
+            Ok(top.clone())
+        }
+    }
+
+    /// Read-only `gh pr list --repo <owner>/<repo> --head <head_branch> --state <state> --json <json_fields>`
+    /// under operator authority.
+    pub fn list_pull_requests_json(
+        &self,
+        owner: &str,
+        repo: &str,
+        head_branch: &str,
+        state: &str,
+        json_fields: &str,
+    ) -> Result<Vec<Value>, GhOperatorError> {
+        let full_repo = format!("{owner}/{repo}");
+        let endpoint = format!("pr list {full_repo}");
+        let raw = self.run_gh_api_raw(
+            &[
+                "pr",
+                "list",
+                "--repo",
+                &full_repo,
+                "--head",
+                head_branch,
+                "--state",
+                state,
+                "--json",
+                json_fields,
+            ],
+            "GET",
+            &endpoint,
+        )?;
+        serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse { endpoint, source })
+    }
+
+    /// Directly execute `gh pr create` under operator authority and return the final non-empty
+    /// stdout line (the created PR URL). Callers that need cryptographic idempotency probing on
+    /// error can inspect `Err(GhOperatorError::CommandFailed { .. })`.
+    pub fn create_pull_request_url(
+        &self,
+        owner: &str,
+        repo: &str,
+        base_branch: &str,
+        head_branch: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, GhOperatorError> {
+        let full_repo = format!("{owner}/{repo}");
+        let endpoint = format!("pr create {full_repo}");
+        let raw = self.run_gh_api_raw(
+            &[
+                "pr",
+                "create",
+                "--repo",
+                &full_repo,
+                "--base",
+                base_branch,
+                "--head",
+                head_branch,
+                "--title",
+                title,
+                "--body",
+                body,
+            ],
+            "POST",
+            &endpoint,
+        )?;
+        Ok(raw
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim()
+            .to_string())
     }
 
     /// Read-only `GET /repos/{owner}/{repo}/git/ref/heads/{encoded_branch}` JSON via host `gh api`.

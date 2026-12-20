@@ -6,13 +6,13 @@ use std::fs;
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use temporalio_client::WorkflowStartOptions;
 use thiserror::Error;
+use tsf_adapters::gh_operator::{GhCliOperatorClient, GhOperatorError};
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, GhRulesetsError, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
@@ -21,10 +21,12 @@ use tsf_adapters::git_mirror::{
     resolve_remote_default_head,
 };
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
+use tsf_adapters::github_git_host::GitHubGitHost;
 use tsf_adapters::github_inception::{
     ProjectsRegistryReadError, RegistryFlockGuard, read_projects_registry_raw_and_revision,
     write_projects_toml_unlocked,
 };
+use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 use tsf_adapters::host_checks::HostConfigFlockGuard;
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
@@ -33,7 +35,9 @@ use tsf_policy::config::{
     ProjectsConfig, PublicSanitizationConfig, RepoConfig, RepoRole, RunnerPool,
     ScheduledTicketPolicy,
 };
+use tsf_policy::identity::{GitHostId, RepositoryRef};
 use tsf_policy::public_release::{SemverReleaseTag, workitem_release_workflow_id};
+use tsf_policy::trigger::CheckoutTarget;
 use tsf_policy::webhook::RoutedWebhookDetail;
 use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
@@ -1083,12 +1087,30 @@ fn parse_repo_url_overrides(raw: &[String]) -> Result<BTreeMap<String, String>, 
     Ok(map)
 }
 
+/// Derive the canonical GitHub HTTPS clone URL via `GitHubGitHost::checkout_refspec_for_target`
+/// (keeping provider URL formatting centralized inside `tsf-adapters`).
+pub(crate) fn github_clone_url(owner: &str, repo: &str) -> String {
+    if let Ok(repo_ref) = RepositoryRef::new(GitHostId::github(), format!("{owner}/{repo}"), None)
+        && let Ok(src) = GitHubGitHost::checkout_refspec_for_target(
+            DEFAULT_GITHUB_WEB_BASE_URL,
+            &CheckoutTarget::BaseBranch {
+                repository: repo_ref,
+                branch: "HEAD".to_string(),
+                expected_sha: None,
+            },
+        )
+    {
+        return src.remote_url;
+    }
+    format!("{DEFAULT_GITHUB_WEB_BASE_URL}/{owner}/{repo}.git")
+}
+
 fn resolve_remote_url(repo: &ProjectRepoEntry, overrides: &BTreeMap<String, String>) -> String {
     let key = repo.full_name().to_ascii_lowercase();
     if let Some(url) = overrides.get(&key) {
         url.clone()
     } else {
-        format!("https://github.com/{}/{}.git", repo.owner, repo.name)
+        github_clone_url(&repo.owner, &repo.name)
     }
 }
 
@@ -1196,35 +1218,26 @@ fn try_mint_app_read_token(state_dir: &Path, owner: &str, repo: &str) -> Option<
 }
 
 fn try_gh_auth_token(gh_bin: Option<&Path>) -> Option<GitAuth> {
-    let candidates: Vec<PathBuf> = match gh_bin {
-        Some(p) => vec![p.to_path_buf()],
-        None => vec![
-            PathBuf::from("gh"),
-            PathBuf::from("/opt/homebrew/bin/gh"),
-            PathBuf::from("/usr/local/bin/gh"),
-        ],
-    };
-
-    for bin in candidates {
-        let Ok(out) = Command::new(&bin)
-            .args(["auth", "token"])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-        else {
-            continue;
-        };
-        if out.status.success() {
-            let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !token.is_empty() {
-                return Some(GitAuth::https_bearer_token(token));
-            }
-        }
-        // Explicit `--gh-bin` failed: do not silently try another binary.
-        if gh_bin.is_some() {
-            break;
-        }
+    if let Some(bin) = gh_bin {
+        return GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+            .operator_auth_token()
+            .ok()
+            .flatten()
+            .map(GitAuth::https_bearer_token);
     }
-    None
+
+    match GhCliOperatorClient::resolve_default().operator_auth_token() {
+        Ok(Some(token)) => Some(GitAuth::https_bearer_token(token)),
+        Ok(None) => None,
+        Err(GhOperatorError::Spawn { .. }) => {
+            GhCliOperatorClient::new("/usr/local/bin/gh", DEFAULT_OPERATOR_LOGIN)
+                .operator_auth_token()
+                .ok()
+                .flatten()
+                .map(GitAuth::https_bearer_token)
+        }
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn load_optional_host_app_ids(

@@ -131,6 +131,7 @@ async fn run_stage1_child(
             pool: RunnerPool::LinuxStandard,
             timeout_minutes: Some(15),
             extra_refspecs: Vec::new(),
+            checkout_target: None,
             immutable_globs: Vec::new(),
             max_screenshots: Some(0),
             agy_in_flight: 0,

@@ -36,6 +36,7 @@ use crate::activities::{
 };
 use crate::run::{
     RunAdversarialStage1TaskInput, RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput,
+    pr_head_checkout_target,
 };
 use crate::select::{RaceOutcome, race_biased};
 
@@ -74,9 +75,12 @@ async fn execute_child_adversarial_run(
         )
     });
 
-    let extra_refspecs = vec![format!(
-        "+refs/pull/{pr_number}/head:refs/pull/{pr_number}/head"
-    )];
+    let checkout_target = Some(pr_head_checkout_target(
+        owner,
+        repo,
+        pr_number,
+        Some(head_sha.to_string()),
+    ));
     let child_input = RunWorkflowInput {
         run_id,
         workitem_id: Some(input.workitem_id.clone()),
@@ -88,7 +92,8 @@ async fn execute_child_adversarial_run(
             head_sha: head_sha.to_string(),
             pool: input.default_pool,
             timeout_minutes: None,
-            extra_refspecs,
+            extra_refspecs: Vec::new(),
+            checkout_target,
             priority: LeasePriority::P1,
             max_project_workitems: input.max_project_workitems,
             verification_contract,
@@ -1002,10 +1007,12 @@ pub(crate) async fn run_adversarial_stage2_task(
         "Stage-2 Cold Adversarial Verification for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
         stage2_ctx.pr_number, stage2_ctx.pr_title, stage2_ctx.prompt_packet_md
     );
-    let extra_refspecs = vec![format!(
-        "+refs/pull/{}/head:refs/pull/{}/head",
-        stage2_ctx.pr_number, stage2_ctx.pr_number
-    )];
+    let checkout_target = Some(pr_head_checkout_target(
+        &eff_owner,
+        &eff_repo,
+        stage2_ctx.pr_number,
+        Some(stage2_ctx.head_sha.clone()),
+    ));
     let routing_policy = if ctx.patched(crate::run::CODEX_ASTRA_HIGH_ROUTING_PATCH) {
         RoutingPolicyVersion::NeonAstraHighV2
     } else if ctx.patched("codex-astra-routing-v1") {
@@ -1025,7 +1032,8 @@ pub(crate) async fn run_adversarial_stage2_task(
         context_markdown: Some(stage2_ctx.prompt_packet_md.clone()),
         pool: input.default_pool,
         timeout_minutes: None,
-        extra_refspecs,
+        extra_refspecs: Vec::new(),
+        checkout_target,
         immutable_globs: Vec::new(),
         max_screenshots: None,
         agy_in_flight: 0,

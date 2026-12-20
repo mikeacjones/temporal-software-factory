@@ -63,7 +63,8 @@ use crate::check::{DEFAULT_FREE_SSD_FLOOR_GIB, RUNNER_HEARTBEAT_INTERVAL};
 use crate::runner_common::{
     CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     ensure_egress_guard, exec_cancellable_params, load_companion_working_repos,
-    resolve_companion_mirror_state, sync_bare_mirror_for_run, write_initial_active_run_lease,
+    resolve_checkout_refspecs, resolve_companion_mirror_state, resolve_pr_head_refspecs,
+    sync_bare_mirror_for_run, write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -273,6 +274,11 @@ impl RunnerAdversarialStage1Executor {
 
         // 3. Sync bare mirror so both `base_sha` and `head_sha` are present locally.
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+        let effective_refspecs = resolve_checkout_refspecs(
+            input.checkout_target.as_ref(),
+            &input.extra_refspecs,
+            self.cfg.git_remote_base_url.as_deref(),
+        );
         if self.cfg.sync_mirror_before_checkout {
             for target_sha in [&input.head_sha, &input.base_sha] {
                 let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
@@ -282,7 +288,7 @@ impl RunnerAdversarialStage1Executor {
                     owner: &input.owner,
                     repo: &input.repo,
                     target_sha,
-                    extra_refspecs: &input.extra_refspecs,
+                    extra_refspecs: &effective_refspecs,
                 })
                 .await?;
                 if let Err(err) = sync_res {
@@ -1387,10 +1393,13 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             if needs_sync
                 && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
             {
-                let extra = vec![format!(
-                    "+refs/pull/{}/head:refs/pull/{}/head",
-                    pr.number, pr.number
-                )];
+                let extra = resolve_pr_head_refspecs(
+                    &input.owner,
+                    &input.repo,
+                    pr.number,
+                    Some(head_sha.clone()),
+                    self.git_remote_base_url.as_deref(),
+                );
                 let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
                     state_dir: &self.state_dir,
                     github_client: self.github_app_client.as_ref(),

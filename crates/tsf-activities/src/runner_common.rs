@@ -21,6 +21,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists};
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
+use tsf_adapters::github_git_host::GitHubGitHost;
+use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 use tsf_adapters::process::{OnSpawnCallback, SpawnedProcessInfo};
 use tsf_adapters::reaper::{ActiveRunLease, current_boot_session_uuid, write_active_run_lease};
 use tsf_adapters::runner::{ContainerExecOutput, EgressGuardStatus, Runner};
@@ -28,6 +30,8 @@ use tsf_adapters::time::current_unix_secs;
 use tsf_policy::config::{ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef};
+use tsf_policy::trigger::CheckoutTarget;
 
 /// Filename under `<state_dir>/runs/<run_id>/` storing modified `companion_working` bundle metadata.
 pub const COMPANION_BUNDLES_META_FILENAME: &str = "companion-bundles.json";
@@ -325,6 +329,53 @@ pub async fn resolve_git_read_auth(
             GitAuth::None
         }
     }
+}
+
+/// Translate an optional provider-agnostic [`CheckoutTarget`] into provider-resolved fetch
+/// refspecs exclusively via [`GitHubGitHost::checkout_refspec_for_target`], merged with any
+/// additional non-vendor refspecs.
+pub(crate) fn resolve_checkout_refspecs(
+    checkout_target: Option<&CheckoutTarget>,
+    extra_refspecs: &[String],
+    git_remote_base_url: Option<&str>,
+) -> Vec<String> {
+    let mut refspecs = Vec::new();
+    if let Some(target) = checkout_target {
+        let base_url = git_remote_base_url.unwrap_or(DEFAULT_GITHUB_WEB_BASE_URL);
+        if let Ok(source) = GitHubGitHost::checkout_refspec_for_target(base_url, target) {
+            refspecs.extend(source.fetch_refspecs);
+        }
+    }
+    for spec in extra_refspecs {
+        if !refspecs.iter().any(|existing| existing == spec) {
+            refspecs.push(spec.clone());
+        }
+    }
+    refspecs
+}
+
+/// Resolve GitHub PR-head fetch refspecs exclusively through [`GitHubGitHost::checkout_refspec_for_target`].
+pub(crate) fn resolve_pr_head_refspecs(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    expected_sha: Option<String>,
+    git_remote_base_url: Option<&str>,
+) -> Vec<String> {
+    let target = CheckoutTarget::PullRequestHead {
+        pull_request: PullRequestRef {
+            repository: RepositoryRef {
+                git_host: GitHostId::github(),
+                repository: format!("{owner}/{repo}"),
+                web_url: None,
+            },
+            pull_request_id: pr_number.to_string(),
+            display_key: format!("#{pr_number}"),
+            web_url: None,
+        },
+        expected_sha,
+    };
+    resolve_checkout_refspecs(Some(&target), &[], git_remote_base_url)
 }
 
 /// Parameters for syncing a repository's host bare mirror before streaming a clean checkout tar.

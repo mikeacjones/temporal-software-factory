@@ -19,6 +19,7 @@ use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::github::{
     GitHubError, HumanSurface, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
 };
+use tsf_adapters::github_webhook::decode_and_route_github_webhook;
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
 use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
@@ -33,8 +34,7 @@ use tsf_policy::release_staging::{release_staging_workflow_id, resolve_target_re
 use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
     RoutedWebhookDetail, RoutedWebhookDispatch, WebhookDropReason, WebhookRouteDecision,
-    WebhookRouteError, extract_factory_issue_number,
-    route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
+    WebhookRouteError, extract_factory_issue_number, workitem_issue_workflow_id,
 };
 use tsf_policy::workitem::{
     BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, SlashCommand, WorkItemKind, parse_slash_command,
@@ -637,8 +637,10 @@ impl WebhookProcessor {
             .map_err(WebhookProcessError::Projects)?;
 
         let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
-        let decision = route_github_webhook_with_base_branch_override(
+        let decision = decode_and_route_github_webhook(
             &delivery.event_type,
+            &delivery.delivery_guid,
+            delivery.received_at_ms,
             &delivery.payload,
             &projects,
             &self.operator_login,
@@ -787,6 +789,7 @@ impl WebhookProcessor {
                                 base_sha: after_sha.to_string(),
                                 pool: default_pool,
                                 autonomy_mode: project.autonomy_mode,
+                                publish_base_checks: Some(project.ci.publish_base_checks),
                             },
                         ),
                         timing: WorkflowTimingConfig::default(),

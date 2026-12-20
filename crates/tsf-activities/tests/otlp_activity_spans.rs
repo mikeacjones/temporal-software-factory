@@ -160,6 +160,7 @@ async fn execute_agent_run_exports_tracer_data_parented_gen_ai_span_strictly_fro
                 pool: RunnerPool::LinuxStandard,
                 timeout_minutes: Some(20),
                 extra_refspecs: Vec::new(),
+                checkout_target: None,
                 immutable_globs: Vec::new(),
                 max_screenshots: None,
                 agy_in_flight: 0,

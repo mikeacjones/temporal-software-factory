@@ -22,7 +22,9 @@ use tsf_policy::readiness::{
     should_trigger_scheduled_retro, should_trigger_watermark_retro,
     validate_retro_diff_retires_into_executable_check,
 };
-use tsf_policy::webhook::{WebhookRouteDecision, route_github_webhook};
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, VerificationTarget};
+use tsf_policy::trigger::{NormalizedTrigger, TriggerDeliveryMetadata};
+use tsf_policy::webhook::{WebhookRouteDecision, route_normalized_trigger};
 use tsf_policy::workitem::WorkItemKind;
 
 fn sample_contract() -> VerificationContract {
@@ -572,30 +574,31 @@ role = "primary"
 "#,
     )
     .unwrap();
-    let pr_payload = serde_json::json!({
-        "action": "opened",
-        "repository": {
-            "name": "temporal-sdk-zig",
-            "owner": { "login": "mikeacjones" }
+    let trigger = NormalizedTrigger::PullRequestHeadChanged {
+        pull_request: PullRequestRef {
+            repository: RepositoryRef {
+                git_host: GitHostId::github(),
+                repository: "mikeacjones/temporal-sdk-zig".into(),
+                web_url: None,
+            },
+            pull_request_id: "88".into(),
+            display_key: "#88".into(),
+            web_url: None,
         },
-        "sender": { "login": "tsf-factory[bot]" },
-        "pull_request": {
-            "number": 88,
-            "draft": true,
-            "body": format!("Retires OOM defect class.\n\n{RETRO_FORCE_HUMAN_MERGE_MARKER}"),
-            "head": {
-                "ref": branch,
-                "sha": "deadbeef88"
-            },
-            "base": {
-                "ref": "main",
-                "sha": "cafebabe00"
-            },
-            "labels": []
-        }
-    });
-    let decision = route_github_webhook("pull_request", &pr_payload, &projects, "mikeacjones")
-        .expect("route retro PR");
+        base_branch: "main".into(),
+        head_branch: branch,
+        head_sha: "deadbeef88".into(),
+        base_sha: Some("cafebabe00".into()),
+        verification_target: VerificationTarget::PullRequestHead,
+        is_draft: true,
+        delivery: TriggerDeliveryMetadata {
+            provider_delivery_id: "deliv-retro".into(),
+            received_at_ms: 1_770_000_000_000,
+            actor: Some("tsf-factory[bot]".into()),
+            replayed: false,
+        },
+    };
+    let decision = route_normalized_trigger(&trigger, &projects);
     match decision {
         WebhookRouteDecision::Dispatch(routed) => {
             assert_eq!(

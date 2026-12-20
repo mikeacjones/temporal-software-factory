@@ -20,6 +20,14 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use tsf_activities::webhook::StaticProjectsProvider;
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::github_rulesets::{
+    BypassActor, DEFAULT_BRANCH_RULESET_NAME, ExistingGitHubRuleset,
+    GitHubImmutableReleasesAction, GitHubRulesetAction, IMMUTABLE_TAGS_RULESET_NAME,
+    REPOSITORY_ADMIN_ROLE_ID, desired_github_default_branch_ruleset,
+    desired_github_immutable_tags_ruleset, plan_github_immutable_releases,
+    plan_github_ruleset_reconciliation,
+};
+use tsf_adapters::github_webhook::decode_and_route_github_webhook;
 use tsf_adapters::keychain::InMemorySecretStore;
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{
@@ -46,16 +54,12 @@ use tsf_policy::config::{
 use tsf_policy::console_contracts::ConsoleContractManifest;
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::id::RunId;
-use tsf_policy::rulesets::{
-    BypassActor, DEFAULT_BRANCH_RULESET_NAME, ExistingRuleset, IMMUTABLE_TAGS_RULESET_NAME,
-    ImmutableReleasesAction, REPOSITORY_ADMIN_ROLE_ID, RulesetAction,
+use tsf_policy::protection::{
     WORKING_AUTONOMOUS_SQUASH_CHECK_CONTEXTS, WORKING_HUMAN_MERGE_CHECK_CONTEXTS,
-    desired_default_branch_ruleset, desired_default_branch_ruleset_with_merge_method,
-    desired_immutable_tags_ruleset, plan_immutable_releases, plan_ruleset_reconciliation,
 };
 use tsf_policy::webhook::{
     CidrAllowlist, RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision,
-    route_github_webhook, workitem_issue_workflow_id, workitem_pr_workflow_id,
+    workitem_issue_workflow_id, workitem_pr_workflow_id,
 };
 use tsf_policy::workitem::{SlashCommand, WorkItemKind};
 use zeroize::Zeroizing;
@@ -73,6 +77,24 @@ const PINNED_BASE_SHA: &str = "1111111111111111111111111111111111111111";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn route_gh(
+    event_type: &str,
+    payload: &Value,
+    projects: &ProjectsConfig,
+    operator: &str,
+) -> WebhookRouteDecision {
+    decode_and_route_github_webhook(
+        event_type,
+        "p4a-deliv",
+        1_770_000_000_000,
+        payload,
+        projects,
+        operator,
+        None,
+    )
+    .unwrap()
 }
 
 fn enrolled_and_paused_projects() -> ProjectsConfig {
@@ -284,7 +306,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
             "labels": [{ "name": "tsf:ready" }]
         }
     });
-    match route_github_webhook("issues", &issue_ready_payload, &projects, operator).unwrap() {
+    match route_gh("issues", &issue_ready_payload, &projects, operator) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/42");
             assert_eq!(d.project_id, "shelfarr");
@@ -317,7 +339,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
             "labels": [{ "name": "tsf:decompose" }]
         }
     });
-    match route_github_webhook("issues", &issue_decompose_payload, &projects, operator).unwrap() {
+    match route_gh("issues", &issue_decompose_payload, &projects, operator) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/43");
             assert_eq!(d.workitem_kind, WorkItemKind::Planning);
@@ -339,7 +361,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
             "labels": []
         }
     });
-    match route_github_webhook("pull_request", &pr_unlinked_payload, &projects, operator).unwrap() {
+    match route_gh("pull_request", &pr_unlinked_payload, &projects, operator) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/pr/17");
             assert_eq!(d.workitem_kind, WorkItemKind::PrReview);
@@ -373,14 +395,12 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
             "labels": []
         }
     });
-    match route_github_webhook(
+    match route_gh(
         "pull_request",
         &pr_factory_companion_payload,
         &projects,
         operator,
-    )
-    .unwrap()
-    {
+    ) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/42");
             assert_eq!(d.owner, "mikeacjones");
@@ -400,7 +420,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
         "issue": { "number": 42, "state": "open", "body": "Spec", "labels": [] },
         "comment": { "id": 501, "body": "/tsf retry", "user": { "login": "mikeacjones", "type": "User" } }
     });
-    match route_github_webhook("issue_comment", &comment_issue_cmd, &projects, operator).unwrap() {
+    match route_gh("issue_comment", &comment_issue_cmd, &projects, operator) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/42");
             match d.detail {
@@ -430,8 +450,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
         },
         "comment": { "id": 502, "body": "Looks good", "user": { "login": "mikeacjones", "type": "User" } }
     });
-    match route_github_webhook("issue_comment", &comment_unlinked_pr, &projects, operator).unwrap()
-    {
+    match route_gh("issue_comment", &comment_unlinked_pr, &projects, operator) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/pr/17");
             assert_eq!(d.workitem_kind, WorkItemKind::PrReview);
@@ -455,13 +474,12 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
         "comment": { "id": 503, "body": "/tsf retry", "user": { "login": "random-stranger", "type": "User" } }
     });
     assert_eq!(
-        route_github_webhook(
+        route_gh(
             "issue_comment",
             &comment_unauthorized_cmd,
             &projects,
             operator
-        )
-        .unwrap(),
+        ),
         WebhookRouteDecision::Drop {
             reason: WebhookDropReason::UnauthorizedSlashCommand {
                 author: "random-stranger".into(),
@@ -481,7 +499,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
             "pull_requests": [{ "number": 17, "head": { "ref": "feat/human-change" }, "base": { "sha": "bbbb2222" } }]
         }
     });
-    match route_github_webhook("check_run", &check_run_pr, &projects, operator).unwrap() {
+    match route_gh("check_run", &check_run_pr, &projects, operator) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/pr/17");
             assert_eq!(d.workitem_kind, WorkItemKind::PrReview);
@@ -508,7 +526,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
             "pull_requests": [{ "number": 19, "head": { "ref": "tsf/issue-42-fix" }, "base": { "sha": "bbbb2222" } }]
         }
     });
-    match route_github_webhook("check_suite", &check_suite_issue, &projects, operator).unwrap() {
+    match route_gh("check_suite", &check_suite_issue, &projects, operator) {
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/shelfarr/issue/42");
             assert_eq!(d.workitem_kind, WorkItemKind::Delivery);
@@ -538,7 +556,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
         "sender": { "login": "mikeacjones" },
         "commits": [{ "added": ["src/new.rs"], "modified": ["Cargo.toml"], "removed": [] }]
     });
-    match route_github_webhook("push", &push_base, &projects, operator).unwrap() {
+    match route_gh("push", &push_base, &projects, operator) {
         WebhookRouteDecision::BaseBranchPush(p) => {
             assert_eq!(p.project_id, "shelfarr");
             assert_eq!(p.branch, "main");
@@ -562,7 +580,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
         "sender": { "login": "mikeacjones" }
     });
     assert_eq!(
-        route_github_webhook("push", &push_feature, &projects, operator).unwrap(),
+        route_gh("push", &push_feature, &projects, operator),
         WebhookRouteDecision::Drop {
             reason: WebhookDropReason::IgnoredPushRef {
                 git_ref: "refs/heads/feat/not-main".into(),
@@ -627,7 +645,7 @@ fn p4a_github_webhook_routing_and_workflow_id_characterization() {
             ),
         ] {
             assert_eq!(
-                route_github_webhook(event_type, &payload, &projects, operator).unwrap(),
+                route_gh(event_type, &payload, &projects, operator),
                 WebhookRouteDecision::Drop {
                     reason: WebhookDropReason::UnenrolledOrPausedRepo,
                 },
@@ -646,8 +664,12 @@ fn p4a_github_ruleset_and_protection_characterization() {
     let app_id = Some(987_654u64);
 
     // 3a. `tsf-default-branch` under `human_merge` (1 approval, 2 pinned checks).
-    let human_spec =
-        desired_default_branch_ruleset(RepoRole::Primary, AutonomyMode::HumanMerge, app_id);
+    let human_spec = desired_github_default_branch_ruleset(
+        RepoRole::Primary,
+        AutonomyMode::HumanMerge,
+        app_id,
+        MergeMethod::Squash,
+    );
     assert_eq!(human_spec.name, DEFAULT_BRANCH_RULESET_NAME);
     assert_eq!(human_spec.target, "branch");
     assert_eq!(human_spec.enforcement, "active");
@@ -694,10 +716,11 @@ fn p4a_github_ruleset_and_protection_characterization() {
     );
 
     // 3b. `tsf-default-branch` under `autonomous_squash` (0 approvals, 3 pinned checks including adversarial-verify).
-    let auto_spec = desired_default_branch_ruleset(
+    let auto_spec = desired_github_default_branch_ruleset(
         RepoRole::Primary,
         AutonomyMode::AutonomousSquash,
         app_id,
+        MergeMethod::Squash,
     );
     let auto_pr = auto_spec
         .rules
@@ -732,7 +755,7 @@ fn p4a_github_ruleset_and_protection_characterization() {
     );
 
     // Rebase merge method variant under autonomous_squash preserves 0 approvals + ["rebase"].
-    let auto_rebase = desired_default_branch_ruleset_with_merge_method(
+    let auto_rebase = desired_github_default_branch_ruleset(
         RepoRole::Primary,
         AutonomyMode::AutonomousSquash,
         app_id,
@@ -748,10 +771,11 @@ fn p4a_github_ruleset_and_protection_characterization() {
     assert_eq!(rebase_pr["allowed_merge_methods"], json!(["rebase"]));
 
     // 3c. `public_release` repo ALWAYS requires 1 human approval and ZERO bot status checks!
-    let pub_spec = desired_default_branch_ruleset(
+    let pub_spec = desired_github_default_branch_ruleset(
         RepoRole::PublicRelease,
         AutonomyMode::AutonomousSquash,
         app_id,
+        MergeMethod::Squash,
     );
     let pub_pr = pub_spec
         .rules
@@ -773,7 +797,7 @@ fn p4a_github_ruleset_and_protection_characterization() {
     );
 
     // 3d. `tsf-immutable-tags` payload (`~ALL` tags, ZERO bypass actors, update/deletion/non_fast_forward).
-    let tags_spec = desired_immutable_tags_ruleset();
+    let tags_spec = desired_github_immutable_tags_ruleset();
     assert_eq!(tags_spec.name, IMMUTABLE_TAGS_RULESET_NAME);
     assert_eq!(tags_spec.target, "tag");
     assert_eq!(tags_spec.enforcement, "active");
@@ -791,10 +815,10 @@ fn p4a_github_ruleset_and_protection_characterization() {
 
     // 3e. Idempotent reconciliation planning & Immutable Releases action planning.
     assert_eq!(
-        plan_ruleset_reconciliation(&[], &human_spec),
-        RulesetAction::Create(human_spec.clone())
+        plan_github_ruleset_reconciliation(&[], &human_spec),
+        GitHubRulesetAction::Create(human_spec.clone())
     );
-    let installed = ExistingRuleset {
+    let installed = ExistingGitHubRuleset {
         id: 77,
         name: human_spec.name.clone(),
         target: human_spec.target.clone(),
@@ -804,24 +828,27 @@ fn p4a_github_ruleset_and_protection_characterization() {
         rules: human_spec.rules.clone(),
     };
     assert_eq!(
-        plan_ruleset_reconciliation(std::slice::from_ref(&installed), &human_spec),
-        RulesetAction::Unchanged { id: 77 }
+        plan_github_ruleset_reconciliation(std::slice::from_ref(&installed), &human_spec),
+        GitHubRulesetAction::Unchanged { id: 77 }
     );
     assert_eq!(
-        plan_ruleset_reconciliation(&[installed], &auto_spec),
-        RulesetAction::Update {
+        plan_github_ruleset_reconciliation(&[installed], &auto_spec),
+        GitHubRulesetAction::Update {
             id: 77,
             spec: auto_spec,
         }
     );
-    assert_eq!(plan_immutable_releases(None), ImmutableReleasesAction::Enable);
     assert_eq!(
-        plan_immutable_releases(Some(false)),
-        ImmutableReleasesAction::Enable
+        plan_github_immutable_releases(None),
+        GitHubImmutableReleasesAction::Enable
     );
     assert_eq!(
-        plan_immutable_releases(Some(true)),
-        ImmutableReleasesAction::AlreadyEnabled
+        plan_github_immutable_releases(Some(false)),
+        GitHubImmutableReleasesAction::Enable
+    );
+    assert_eq!(
+        plan_github_immutable_releases(Some(true)),
+        GitHubImmutableReleasesAction::AlreadyEnabled
     );
 }
 

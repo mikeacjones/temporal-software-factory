@@ -10,6 +10,12 @@ use serde_json::{Value, json};
 use tsf_policy::config::{AutonomyMode, MergeMethod, RepoRole};
 use tsf_policy::protection::{
     NativeGuaranteeLevel, ProtectionIntent, ProtectionReport,
+    WORKING_AUTONOMOUS_SQUASH_CHECK_CONTEXTS,
+};
+
+pub use tsf_policy::protection::{
+    WORKING_AUTONOMOUS_SQUASH_CHECK_CONTEXTS as GITHUB_AUTONOMOUS_SQUASH_CHECK_CONTEXTS,
+    WORKING_HUMAN_MERGE_CHECK_CONTEXTS as GITHUB_HUMAN_MERGE_CHECK_CONTEXTS,
 };
 
 use crate::gh_rulesets::{GhCliRulesetClient, GhRulesetsError};
@@ -150,8 +156,19 @@ pub fn desired_github_rulesets_from_intent(
     }
     if !intent.required_check_contexts.is_empty() {
         let integration = app_integration_id.filter(|id| *id > 0);
-        let checks: Vec<Value> = intent
-            .required_check_contexts
+        let mut ordered_contexts: Vec<&str> =
+            Vec::with_capacity(intent.required_check_contexts.len());
+        for canonical in WORKING_AUTONOMOUS_SQUASH_CHECK_CONTEXTS {
+            if intent.required_check_contexts.contains(*canonical) {
+                ordered_contexts.push(canonical);
+            }
+        }
+        for ctx in &intent.required_check_contexts {
+            if !ordered_contexts.contains(&ctx.as_str()) {
+                ordered_contexts.push(ctx.as_str());
+            }
+        }
+        let checks: Vec<Value> = ordered_contexts
             .iter()
             .map(|ctx| match integration {
                 Some(id) => json!({ "context": ctx, "integration_id": id }),

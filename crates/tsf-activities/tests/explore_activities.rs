@@ -767,6 +767,7 @@ async fn explore_executes_read_only_at_base_branch_records_discoveries_stamps_co
                             pool: RunnerPool::LinuxStandard,
                             timeout_minutes: Some(10),
                             extra_refspecs: Vec::new(),
+                            checkout_target: None,
                             immutable_globs: Vec::new(),
                             max_screenshots: Some(0),
                             agy_in_flight: 0,

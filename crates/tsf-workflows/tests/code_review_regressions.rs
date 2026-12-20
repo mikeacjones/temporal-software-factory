@@ -258,6 +258,57 @@ impl GatedAgentActivities {
         })
     }
 
+    #[activity(definition = tsf_workflows::activities::PersistBrakeOutcome)]
+    async fn persist_brake_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PersistBrakeOutcomeInput,
+    ) -> Result<tsf_workflows::activities::PersistBrakeOutcomeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PersistBrakeOutcomeOutput {
+            run_id: input.effects.run_id,
+            external_id: tsf_policy::trigger::deterministic_brake_external_id(
+                &input.effects.project_id,
+                &input.effects.workitem_id,
+                &input.effects.run_id.to_string(),
+            ),
+            policy: tsf_policy::trigger::BrakePublicationPolicy::PullRequest,
+            ledger_recorded: true,
+            base_cache_written: false,
+            already_published: false,
+            receipt: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishBrake)]
+    async fn publish_brake(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishBrakeInput,
+    ) -> Result<tsf_workflows::activities::PublishBrakeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PublishBrakeOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Published,
+            receipt: None,
+            check_run_id: Some(1),
+            pinned_comment_id: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
+    async fn record_brake_publication_exhausted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::RecordBrakePublicationExhaustedInput,
+    ) -> Result<tsf_workflows::activities::RecordBrakePublicationExhaustedOutput, ActivityError> {
+        Ok(tsf_workflows::activities::RecordBrakePublicationExhaustedOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Exhausted,
+            inbox_event_recorded: true,
+        })
+    }
+
     #[activity(definition = tsf_workflows::activities::FetchWorkitemContext)]
     async fn fetch_workitem_context(
         self: Arc<Self>,
@@ -357,6 +408,7 @@ fn make_agent_run_input(
             pool: RunnerPool::LinuxStandard,
             timeout_minutes: None,
             extra_refspecs: vec![],
+            checkout_target: None,
             immutable_globs: vec![],
             max_screenshots: None,
             agy_in_flight: 0,
@@ -781,6 +833,57 @@ impl LifecycleActivities {
             ledger_recorded: true,
             base_cache_written: false,
             pinned_comment_id: Some(99),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PersistBrakeOutcome)]
+    async fn persist_brake_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PersistBrakeOutcomeInput,
+    ) -> Result<tsf_workflows::activities::PersistBrakeOutcomeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PersistBrakeOutcomeOutput {
+            run_id: input.effects.run_id,
+            external_id: tsf_policy::trigger::deterministic_brake_external_id(
+                &input.effects.project_id,
+                &input.effects.workitem_id,
+                &input.effects.run_id.to_string(),
+            ),
+            policy: tsf_policy::trigger::BrakePublicationPolicy::PullRequest,
+            ledger_recorded: true,
+            base_cache_written: false,
+            already_published: false,
+            receipt: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishBrake)]
+    async fn publish_brake(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishBrakeInput,
+    ) -> Result<tsf_workflows::activities::PublishBrakeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PublishBrakeOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Published,
+            receipt: None,
+            check_run_id: Some(10),
+            pinned_comment_id: Some(99),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
+    async fn record_brake_publication_exhausted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::RecordBrakePublicationExhaustedInput,
+    ) -> Result<tsf_workflows::activities::RecordBrakePublicationExhaustedOutput, ActivityError> {
+        Ok(tsf_workflows::activities::RecordBrakePublicationExhaustedOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Exhausted,
+            inbox_event_recorded: true,
         })
     }
 
@@ -1440,6 +1543,57 @@ impl BaseCheckGateActivities {
             pinned_comment_id: None,
         })
     }
+
+    #[activity(definition = tsf_workflows::activities::PersistBrakeOutcome)]
+    async fn persist_brake_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PersistBrakeOutcomeInput,
+    ) -> Result<tsf_workflows::activities::PersistBrakeOutcomeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PersistBrakeOutcomeOutput {
+            run_id: input.effects.run_id,
+            external_id: tsf_policy::trigger::deterministic_brake_external_id(
+                &input.effects.project_id,
+                &input.effects.workitem_id,
+                &input.effects.run_id.to_string(),
+            ),
+            policy: tsf_policy::trigger::BrakePublicationPolicy::LedgerOnly,
+            ledger_recorded: true,
+            base_cache_written: true,
+            already_published: false,
+            receipt: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishBrake)]
+    async fn publish_brake(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishBrakeInput,
+    ) -> Result<tsf_workflows::activities::PublishBrakeOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PublishBrakeOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Published,
+            receipt: None,
+            check_run_id: Some(1),
+            pinned_comment_id: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
+    async fn record_brake_publication_exhausted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::RecordBrakePublicationExhaustedInput,
+    ) -> Result<tsf_workflows::activities::RecordBrakePublicationExhaustedOutput, ActivityError> {
+        Ok(tsf_workflows::activities::RecordBrakePublicationExhaustedOutput {
+            run_id: input.run_id,
+            external_id: input.external_id,
+            status: tsf_policy::trigger::BrakePublicationStatus::Exhausted,
+            inbox_event_recorded: true,
+        })
+    }
 }
 
 /// Regression test for `#65`:
@@ -1523,6 +1677,7 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                                 base_sha: "ddf81da0dbbb1111111111111111111111111111".into(),
                                 pool: RunnerPool::LinuxHeavy,
                                 autonomy_mode: AutonomyMode::HumanMerge,
+                                publish_base_checks: None,
                             },
                         ),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -1551,6 +1706,7 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                                 base_sha: "58934e17d0cc2222222222222222222222222222".into(),
                                 pool: RunnerPool::LinuxHeavy,
                                 autonomy_mode: AutonomyMode::HumanMerge,
+                                publish_base_checks: None,
                             },
                         ),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -1606,6 +1762,7 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                             pool: RunnerPool::LinuxStandard,
                             timeout_minutes: None,
                             extra_refspecs: vec![],
+                            checkout_target: None,
                             priority: LeasePriority::P1,
                             max_project_workitems: 2,
                             verification_contract: None,
@@ -2299,6 +2456,7 @@ async fn run_workflow_selects_neon_astra_high_v2_and_rebinds_slot_to_codex() {
                             pool: RunnerPool::LinuxStandard,
                             timeout_minutes: None,
                             extra_refspecs: vec![],
+                            checkout_target: None,
                             immutable_globs: vec![],
                             max_screenshots: None,
                             agy_in_flight: 0,

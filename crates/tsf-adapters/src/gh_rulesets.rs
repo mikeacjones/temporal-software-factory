@@ -9,11 +9,13 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tsf_policy::config::{AutonomyMode, RepoRole};
-use tsf_policy::rulesets::{
-    DEFAULT_BRANCH_RULESET_NAME, ExistingRuleset, IMMUTABLE_TAGS_RULESET_NAME,
-    ImmutableReleasesAction, RulesetAction, desired_default_branch_ruleset,
-    desired_immutable_tags_ruleset, plan_immutable_releases, plan_ruleset_reconciliation,
+use tsf_policy::config::{AutonomyMode, MergeMethod, RepoRole};
+
+use crate::github_rulesets::{
+    DEFAULT_BRANCH_RULESET_NAME, ExistingGitHubRuleset, GitHubImmutableReleasesAction,
+    GitHubRulesetAction, IMMUTABLE_TAGS_RULESET_NAME, desired_github_default_branch_ruleset,
+    desired_github_immutable_tags_ruleset, plan_github_immutable_releases,
+    plan_github_ruleset_reconciliation,
 };
 
 use crate::host_checks::DEFAULT_GH_BIN;
@@ -177,18 +179,19 @@ impl GhCliRulesetClient {
     ) -> Result<RepoProtectionReport, GhRulesetsError> {
         let existing = self.fetch_managed_rulesets(&req.owner, &req.repo)?;
 
-        let desired_branch = desired_default_branch_ruleset(
+        let desired_branch = desired_github_default_branch_ruleset(
             req.role,
             req.autonomy_mode,
             req.app_integration_id,
+            MergeMethod::Squash,
         );
-        let desired_tags = desired_immutable_tags_ruleset();
+        let desired_tags = desired_github_immutable_tags_ruleset();
 
-        let branch_action = plan_ruleset_reconciliation(&existing, &desired_branch);
-        let tags_action = plan_ruleset_reconciliation(&existing, &desired_tags);
+        let branch_action = plan_github_ruleset_reconciliation(&existing, &desired_branch);
+        let tags_action = plan_github_ruleset_reconciliation(&existing, &desired_tags);
 
         let currently_immutable = self.get_immutable_releases_enabled(&req.owner, &req.repo)?;
-        let releases_action = plan_immutable_releases(currently_immutable);
+        let releases_action = plan_github_immutable_releases(currently_immutable);
 
         let default_branch = self.execute_ruleset_action(
             &req.owner,
@@ -252,7 +255,7 @@ impl GhCliRulesetClient {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<ExistingRuleset>, GhRulesetsError> {
+    ) -> Result<Vec<ExistingGitHubRuleset>, GhRulesetsError> {
         let list_endpoint = format!("repos/{owner}/{repo}/rulesets");
         let raw_list = self.run_gh_api("GET", &list_endpoint, None)?;
         let summaries: Vec<RulesetListSummary> = if raw_list.trim().is_empty() {
@@ -273,7 +276,7 @@ impl GhCliRulesetClient {
             }
             let detail_endpoint = format!("repos/{owner}/{repo}/rulesets/{}", summary.id);
             let raw_detail = self.run_gh_api("GET", &detail_endpoint, None)?;
-            let parsed: ExistingRuleset =
+            let parsed: ExistingGitHubRuleset =
                 serde_json::from_str(&raw_detail).map_err(|source| GhRulesetsError::JsonParse {
                     endpoint: detail_endpoint,
                     source,
@@ -314,17 +317,17 @@ impl GhCliRulesetClient {
         owner: &str,
         repo: &str,
         name: &str,
-        action: RulesetAction,
+        action: GitHubRulesetAction,
         dry_run: bool,
     ) -> Result<RulesetReconcileOutcome, GhRulesetsError> {
         match action {
-            RulesetAction::Unchanged { id } => Ok(RulesetReconcileOutcome {
+            GitHubRulesetAction::Unchanged { id } => Ok(RulesetReconcileOutcome {
                 name: name.into(),
                 action: "unchanged".into(),
                 ruleset_id: Some(id),
                 applied: false,
             }),
-            RulesetAction::Create(spec) => {
+            GitHubRulesetAction::Create(spec) => {
                 if dry_run {
                     return Ok(RulesetReconcileOutcome {
                         name: name.into(),
@@ -346,7 +349,7 @@ impl GhCliRulesetClient {
                     applied: true,
                 })
             }
-            RulesetAction::Update { id, spec } => {
+            GitHubRulesetAction::Update { id, spec } => {
                 if dry_run {
                     return Ok(RulesetReconcileOutcome {
                         name: name.into(),
@@ -372,15 +375,15 @@ impl GhCliRulesetClient {
         &self,
         owner: &str,
         repo: &str,
-        action: ImmutableReleasesAction,
+        action: GitHubImmutableReleasesAction,
         dry_run: bool,
     ) -> Result<ImmutableReleasesOutcome, GhRulesetsError> {
         match action {
-            ImmutableReleasesAction::AlreadyEnabled => Ok(ImmutableReleasesOutcome {
+            GitHubImmutableReleasesAction::AlreadyEnabled => Ok(ImmutableReleasesOutcome {
                 action: "already_enabled".into(),
                 applied: false,
             }),
-            ImmutableReleasesAction::Enable => {
+            GitHubImmutableReleasesAction::Enable => {
                 if dry_run {
                     return Ok(ImmutableReleasesOutcome {
                         action: "enable".into(),

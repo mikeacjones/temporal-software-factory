@@ -9,9 +9,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AutonomyMode;
-use crate::rulesets::{
-    WORKING_AUTONOMOUS_SQUASH_CHECK_CONTEXTS, WORKING_HUMAN_MERGE_CHECK_CONTEXTS,
-};
+
+/// Required `tsf/*` brake check contexts on working repositories in `human_merge` mode.
+pub const WORKING_HUMAN_MERGE_CHECK_CONTEXTS: &[&str] = &["tsf/check", "tsf/automated-review"];
+
+/// Required `tsf/*` brake check contexts on working repositories in `autonomous_squash` mode.
+pub const WORKING_AUTONOMOUS_SQUASH_CHECK_CONTEXTS: &[&str] = &[
+    "tsf/check",
+    "tsf/automated-review",
+    "tsf/adversarial-verify",
+];
 
 /// Provider-agnostic protection intent reconciled on a target repository (Spec §2.2, §2.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
