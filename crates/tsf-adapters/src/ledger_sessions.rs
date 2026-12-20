@@ -2304,6 +2304,32 @@ impl RunsLedger {
         Ok(rec)
     }
 
+    /// Persist a startup reconciliation diagnostic onto an approval currently in
+    /// `uncertain_reconciling` status without changing its status, so operators see
+    /// closed-PR / branch-only / mismatch diagnostics in `TSFConsole`.
+    pub fn record_uncertain_reconciliation_diagnostic(
+        &self,
+        approval_id: &str,
+        operation_id: &str,
+        diagnostic: &str,
+    ) -> Result<bool, SessionLedgerError> {
+        let scrubbed = scrub_secrets(diagnostic);
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let changed = self.conn.execute(
+            "UPDATE interactive_approvals
+             SET execution_result = ?1
+             WHERE approval_id = ?2
+               AND operation_id = ?3
+               AND status = 'uncertain_reconciling'",
+            params![scrubbed, approval_id, operation_id],
+        )?;
+        tx.commit()?;
+        if changed > 0 {
+            self.notify_session_change();
+        }
+        Ok(changed > 0)
+    }
+
     /// Startup crash recovery (Spec §1.6): transition any interrupted `approved_executing`
     /// approvals into `uncertain_reconciling` so callers/operators reconcile by `operation_id`
     /// instead of assuming execution succeeded or double-executing.

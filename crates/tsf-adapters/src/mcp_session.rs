@@ -39,9 +39,12 @@ use tsf_policy::console_contracts::{
 };
 
 use crate::crypto::sha256_hex;
+use crate::gh_rulesets::{
+    GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+};
 use crate::host_checks::{
-    compute_mcp_enrollment_validation_evidence, render_toml_unified_diff,
-    validate_project_entry_testflight,
+    compute_enrollment_validation_evidence, render_toml_unified_diff,
+    sanitize_host_check_summary_code, validate_project_entry_testflight,
 };
 use crate::keychain::random_hex;
 use crate::ledger::RunsLedger;
@@ -390,11 +393,84 @@ impl TurnYieldSignal {
     }
 }
 
+/// Injectable live `dry_run: true` GitHub Rulesets & Immutable Releases preview provider
+/// used when synthesizing `onboarding.enroll` / `projects.enroll` proposals in `tsf-mcp-session`.
+///
+/// Both wizard and MCP enrollment paths enforce the exact same `validation_evidence_sha256`
+/// covering pinned `.tsf.toml`, validated `ProjectEntry`, dry-run `projects.toml` merge,
+/// disposable Runner `[preflight]+[[checks]]` receipt, AND live `dry_run: true` GitHub Rulesets
+/// preview (failing closed if no live rulesets preview succeeds).
+pub trait OnboardingRulesetsPreviewProvider: Send + Sync {
+    fn preview_rulesets(
+        &self,
+        entry: &ProjectEntry,
+        app_ids_by_owner: &BTreeMap<String, u64>,
+    ) -> Result<Vec<RepoProtectionReport>, String>;
+}
+
+/// Default live rulesets preview provider backed by [`GhCliRulesetClient`] (`dry_run: true`).
+#[derive(Debug, Default, Clone)]
+pub struct DefaultOnboardingRulesetsPreviewProvider {
+    gh_bin: Option<PathBuf>,
+}
+
+impl DefaultOnboardingRulesetsPreviewProvider {
+    pub fn new() -> Self {
+        Self { gh_bin: None }
+    }
+
+    pub fn with_gh_bin(gh_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            gh_bin: Some(gh_bin.into()),
+        }
+    }
+}
+
+impl OnboardingRulesetsPreviewProvider for DefaultOnboardingRulesetsPreviewProvider {
+    fn preview_rulesets(
+        &self,
+        entry: &ProjectEntry,
+        app_ids_by_owner: &BTreeMap<String, u64>,
+    ) -> Result<Vec<RepoProtectionReport>, String> {
+        let client = match self.gh_bin.as_deref() {
+            Some(bin) => GhCliRulesetClient::new(bin),
+            None => GhCliRulesetClient::resolve_default(),
+        };
+        let mut reports = Vec::with_capacity(entry.repos.len());
+        let mut errors = Vec::new();
+        for repo_entry in &entry.repos {
+            let app_integration_id = app_ids_by_owner
+                .get(&repo_entry.owner.to_ascii_lowercase())
+                .copied();
+            match client.reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
+                owner: repo_entry.owner.clone(),
+                repo: repo_entry.name.clone(),
+                role: repo_entry.role,
+                autonomy_mode: entry.autonomy_mode,
+                app_integration_id,
+                dry_run: true,
+            }) {
+                Ok(report) => reports.push(report),
+                Err(err) => errors.push(format!(
+                    "dry-run GitHub rulesets/immutable-releases preview failed for '{}': {err}",
+                    repo_entry.full_name()
+                )),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        reports.sort_by(|a, b| a.repo.cmp(&b.repo));
+        Ok(reports)
+    }
+}
+
 /// Dedicated `tsf-mcp-session` stdio JSON-RPC 2.0 MCP server.
 pub struct McpSessionServer {
     ctx: McpSessionContext,
     ledger: Arc<Mutex<RunsLedger>>,
     yield_signal: Option<TurnYieldSignal>,
+    rulesets_preview_provider: Arc<dyn OnboardingRulesetsPreviewProvider>,
 }
 
 impl McpSessionServer {
@@ -403,6 +479,7 @@ impl McpSessionServer {
             ctx,
             ledger,
             yield_signal: None,
+            rulesets_preview_provider: Arc::new(DefaultOnboardingRulesetsPreviewProvider::new()),
         }
     }
 
@@ -410,6 +487,16 @@ impl McpSessionServer {
     /// `approval.requested` or `question.requested`.
     pub fn with_yield_signal(mut self, signal: TurnYieldSignal) -> Self {
         self.yield_signal = Some(signal);
+        self
+    }
+
+    /// Inject a custom [`OnboardingRulesetsPreviewProvider`] for live `dry_run: true`
+    /// GitHub Rulesets previews during `onboarding.enroll` / `projects.enroll` synthesis.
+    pub fn with_rulesets_preview_provider(
+        mut self,
+        provider: Arc<dyn OnboardingRulesetsPreviewProvider>,
+    ) -> Self {
+        self.rulesets_preview_provider = provider;
         self
     }
 
@@ -1131,9 +1218,9 @@ impl McpSessionServer {
                 let is_provider = crate::host_checks::is_agent_provider_check_name(&c.name);
                 json!({
                     "name": c.name,
-                    "category": if is_provider { "agent_provider" } else { "infrastructure" },
                     "status": c.status,
-                    "detail": c.detail,
+                    "category": if is_provider { "agent_provider" } else { "infrastructure" },
+                    "summary_code": sanitize_host_check_summary_code(c),
                     "informational_only": is_provider,
                 })
             })
@@ -1147,18 +1234,18 @@ impl McpSessionServer {
                 .is_some();
             checks.push(json!({
                 "name": "projects-registry",
-                "category": "infrastructure",
                 "status": if projects_ok { "pass" } else { "warn" },
-                "detail": if projects_ok { "projects.toml valid" } else { "projects.toml missing or invalid" },
+                "category": "infrastructure",
+                "summary_code": if projects_ok { "ok" } else { "missing_config" },
                 "informational_only": false,
             }));
         }
 
         checks.push(json!({
             "name": "claude-cli-optional",
-            "category": "agent_provider",
             "status": "skip",
-            "detail": "Claude CLI retired from default NeonAstraHighV2 routing (optional opt-in only)",
+            "category": "agent_provider",
+            "summary_code": "skipped",
             "informational_only": true,
         }));
 
@@ -1614,6 +1701,7 @@ impl McpSessionServer {
                     effective_registry_revision.as_deref(),
                     self.ctx.state_dir.as_deref(),
                     self.ctx.workspace_root.as_deref(),
+                    self.rulesets_preview_provider.as_ref(),
                 )?;
                 effective_target = synthesized.canonical_target;
                 effective_base_sha = Some(synthesized.base_sha);
@@ -1691,11 +1779,20 @@ impl McpSessionServer {
             sig.trigger(TurnYieldReason::ApprovalRequested);
         }
 
+        // P1 #2: Keep full canonical unified `diff_text` (including unrelated `projects.toml` lines)
+        // and the single-use `ApprovalManifest.nonce` strictly inside `RunsLedger` for the local
+        // human operator's Approval card; return ONLY a sanitized summary to the model!
         Ok(json!({
             "executed": false,
-            "status": "pending_approval",
-            "proposal": proposal,
-            "approval": manifest,
+            "status": "pending_operator_approval",
+            "proposal_id": proposal.proposal_id,
+            "approval_id": manifest.approval_id,
+            "operation": manifest.operation,
+            "target": manifest.target,
+            "required_authority": manifest.required_authority,
+            "diff_sha256": manifest.diff_sha256,
+            "validation_evidence_sha256": proposal.validation_evidence_sha256,
+            "expires_at_ms": manifest.expires_at_ms,
         }))
     }
 
@@ -3303,6 +3400,25 @@ struct SynthesizedEnrollMetadata {
     policy_revision: String,
 }
 
+fn load_live_app_ids_by_owner_mcp(state_dir: Option<&Path>) -> Result<BTreeMap<String, u64>, String> {
+    let mut app_ids = BTreeMap::new();
+    if let Some(dir) = state_dir {
+        let host_path = dir.join("host.toml");
+        match fs::symlink_metadata(&host_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to stat {}: {e}", host_path.display())),
+            Ok(_) => {
+                let raw = fs::read_to_string(&host_path)
+                    .map_err(|e| format!("failed to read {}: {e}", host_path.display()))?;
+                let host_cfg = HostConfig::from_toml_str(&raw)
+                    .map_err(|e| format!("failed to parse {}: {e}", host_path.display()))?;
+                app_ids = host_cfg.github.app_ids_by_owner();
+            }
+        }
+    }
+    Ok(app_ids)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_enroll_proposal_metadata(
     operation: &str,
@@ -3313,6 +3429,7 @@ fn synthesize_enroll_proposal_metadata(
     caller_registry_revision: Option<&str>,
     state_dir: Option<&Path>,
     workspace_root: Option<&Path>,
+    rulesets_preview_provider: &dyn OnboardingRulesetsPreviewProvider,
 ) -> Result<SynthesizedEnrollMetadata, ToolCallFailure> {
     let entry: ProjectEntry = serde_json::from_value(payload_val.clone()).map_err(|e| {
         ToolCallFailure::new(
@@ -3569,14 +3686,57 @@ fn synthesize_enroll_proposal_metadata(
     )
     .map_err(|err| ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "dry_run_receipt_required", err))?;
 
-    let validation_evidence_sha256 = compute_mcp_enrollment_validation_evidence(
+    let app_ids_by_owner = load_live_app_ids_by_owner_mcp(Some(sd)).map_err(|err| {
+        ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "policy_revision_error", err)
+    })?;
+    let mut preview_reports = rulesets_preview_provider
+        .preview_rulesets(&entry, &app_ids_by_owner)
+        .map_err(|err| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "rulesets_preview_failed",
+                format!(
+                    "{operation} requires live dry-run GitHub rulesets preview before proposal creation: {err}"
+                ),
+            )
+        })?;
+    if preview_reports.is_empty() || !preview_reports.iter().all(|r| r.dry_run) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "rulesets_preview_failed",
+            format!("{operation} rulesets preview must be non-empty and strictly dry_run=true"),
+        ));
+    }
+    for repo_entry in &entry.repos {
+        let expected_repo = repo_entry.full_name();
+        if !preview_reports
+            .iter()
+            .any(|r| r.repo.eq_ignore_ascii_case(&expected_repo))
+        {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "rulesets_preview_failed",
+                format!(
+                    "{operation} rulesets preview is missing report for repository '{expected_repo}'"
+                ),
+            ));
+        }
+    }
+    preview_reports.sort_by(|a, b| a.repo.cmp(&b.repo));
+
+    let validation_evidence_sha256 = compute_enrollment_validation_evidence(
         &tsf_toml_raw,
         &entry,
+        &preview_reports,
         &dry_run_registry_sha,
         &dry_run_checks_sha,
     )
-    .map_err(|err| {
-        ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "invalid_project_entry", err)
+    .map_err(|errs| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_project_entry",
+            errs.join("; "),
+        )
     })?;
 
     let policy_revision =

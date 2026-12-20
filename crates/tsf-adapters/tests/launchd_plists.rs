@@ -16,6 +16,7 @@ fn sample_config(dir: &TempDir) -> LaunchAgentConfig {
         logs_dir: dir.path().join("Logs/tsf"),
         include_state_dir_arg: true,
         temporal_config_file: None,
+        temporal_profile: None,
     }
 }
 
@@ -148,4 +149,35 @@ fn explicit_temporal_config_file_propagates_to_worker_and_ingress_launch_agents(
     let ingress_xml = render_plist_xml(&ingress);
     assert!(worker_xml.contains(&format!("<string>{}</string>", custom_cfg.display())));
     assert!(ingress_xml.contains(&format!("<string>{}</string>", custom_cfg.display())));
+}
+
+#[test]
+fn custom_temporal_profile_propagates_to_worker_and_ingress_launch_agents() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = sample_config(&dir);
+    cfg.temporal_profile = Some("custom-staging".to_string());
+
+    let worker = LaunchAgentSpec::worker(&cfg);
+    let ingress = LaunchAgentSpec::ingress(&cfg);
+    assert!(
+        worker
+            .program_arguments
+            .windows(2)
+            .any(|w| w == ["--profile", "custom-staging"]),
+        "worker LaunchAgent must pass --profile custom-staging, got: {:?}",
+        worker.program_arguments
+    );
+    assert!(
+        ingress
+            .program_arguments
+            .windows(2)
+            .any(|w| w == ["--profile", "custom-staging"]),
+        "ingress LaunchAgent must pass --profile custom-staging, got: {:?}",
+        ingress.program_arguments
+    );
+
+    let worker_xml = render_plist_xml(&worker);
+    let ingress_xml = render_plist_xml(&ingress);
+    assert!(worker_xml.contains("<string>--profile</string>\n        <string>custom-staging</string>"));
+    assert!(ingress_xml.contains("<string>--profile</string>\n        <string>custom-staging</string>"));
 }

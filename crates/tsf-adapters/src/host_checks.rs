@@ -30,6 +30,7 @@ use crate::app_store_connect::{
     load_asc_key_from_store, mint_asc_jwt,
 };
 use crate::crypto::sha256_hex;
+use crate::gh_rulesets::RepoProtectionReport;
 use crate::github::GitHubAppClient;
 use crate::keychain::{FactoryKeychain, SecretStore};
 use crate::tart_runner::DEFAULT_TART_BASE_IMAGE;
@@ -2685,6 +2686,11 @@ pub struct ConfigureIngressNetworkPayload {
     pub committer_name: Option<String>,
     #[serde(default)]
     pub committer_email: Option<String>,
+    /// Server-computed SHA-256 of the exact rendered post-write `host.toml` bytes pinned at
+    /// proposal creation time for crash recovery (always overwritten server-side; never trusted
+    /// from untrusted callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resulting_host_toml_sha256: Option<String>,
 }
 
 fn validate_owner_repo_slug(field: &str, raw: &str) -> Result<(), String> {
@@ -3090,49 +3096,274 @@ pub fn compute_bootstrap_policy_revision(state_dir: Option<&Path>) -> Result<Str
     Ok(format!("sha256:{}", sha256_hex(&bytes)))
 }
 
-/// Compute the deterministic MCP-synthesized `onboarding.enroll` `validation_evidence_sha256`
-/// binding `.tsf.toml`, validated `ProjectEntry`, disposable dry-run `projects.toml` merge digest,
-/// and verified passing disposable Runner `[preflight]`+`[[checks]]` receipt digest.
+/// Exclusive `.host.toml.lock` `flock` guard serializing all read-modify-write and
+/// atomic `0600` updates to `<state_dir>/host.toml` across CLI and daemon processes.
+pub struct HostConfigFlockGuard {
+    file: fs::File,
+}
+
+impl HostConfigFlockGuard {
+    /// Acquire an exclusive `LOCK_EX` `flock` on `<state_dir>/.host.toml.lock` (creating
+    /// `state_dir` with `0700` permissions if absent).
+    pub fn acquire(state_dir: &Path) -> Result<Self, String> {
+        use std::os::fd::AsRawFd as _;
+
+        fs::create_dir_all(state_dir)
+            .map_err(|e| format!("failed to create state_dir {}: {e}", state_dir.display()))?;
+        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        let lock_path = state_dir.join(".host.toml.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open host config lock {}: {e}", lock_path.display()))?;
+
+        // SAFETY: `file` owns a valid open file descriptor for the lifetime of `HostConfigFlockGuard`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "flock(LOCK_EX) failed on {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for HostConfigFlockGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `self.file` is an open file descriptor locked by `HostConfigFlockGuard::acquire`.
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Strictly allowlisted generic status code for a [`HostCheckResult`] exposed to LLM agents
+/// via MCP (`get_host_facts` / `session_get_doctor`).
 ///
-/// Shared identically between `tsf-mcp-session` (`mcp_session.rs`) and `DefaultApprovalOperationExecutor`
-/// (`console_routes.rs`) so agent-originated `onboarding.enroll` proposals carry real verifiable
-/// evidence that executes cleanly under `RegistryFlockGuard` after live rulesets preview.
-pub fn compute_mcp_enrollment_validation_evidence(
+/// Guarantees ZERO raw host filesystem paths, TOML parse error strings, or raw config contents
+/// ever cross into agent prompts or tool results.
+pub fn sanitize_host_check_summary_code(check: &HostCheckResult) -> &'static str {
+    match check.status {
+        CheckStatus::Pass => "ok",
+        CheckStatus::Skip => "skipped",
+        CheckStatus::Warn | CheckStatus::Fail => {
+            let lower = check.detail.to_ascii_lowercase();
+            match check.name.as_str() {
+                "host_toml" => {
+                    if lower.contains("invalid") || lower.contains("parse") {
+                        "invalid_config"
+                    } else {
+                        "missing_config"
+                    }
+                }
+                "runs_ledger_integrity" => "integrity_failed",
+                "keychain_read" => {
+                    if lower.contains("not configured")
+                        || lower.contains("unavailable")
+                        || lower.contains("missing")
+                        || lower.contains("not found")
+                    {
+                        "missing_keychain_or_secret"
+                    } else {
+                        "keychain_error"
+                    }
+                }
+                "temporal_grpc_endpoint" => "unreachable",
+                "ingress_health" => {
+                    if lower.contains("not configured") || lower.contains("no fixed port") {
+                        "missing_config"
+                    } else {
+                        "unreachable"
+                    }
+                }
+                "free_ssd_floor" => "below_floor",
+                "orbstack" => {
+                    if lower.contains("not found")
+                        || lower.contains("not installed")
+                        || lower.contains("missing")
+                    {
+                        "not_installed"
+                    } else {
+                        "unavailable"
+                    }
+                }
+                "softnet_suid" => {
+                    if lower.contains("not found")
+                        || lower.contains("missing")
+                        || lower.contains("no such file")
+                    {
+                        "not_installed"
+                    } else {
+                        "invalid_permissions"
+                    }
+                }
+                _ if is_agent_provider_check_name(&check.name) => {
+                    if lower.contains("not found")
+                        || lower.contains("not installed")
+                        || lower.contains("missing")
+                    {
+                        "not_installed"
+                    } else {
+                        "unauthenticated"
+                    }
+                }
+                _ => {
+                    if lower.contains("not configured") || lower.contains("missing") {
+                        "missing_config"
+                    } else if lower.contains("unreachable")
+                        || lower.contains("refused")
+                        || lower.contains("timeout")
+                    {
+                        "unreachable"
+                    } else if lower.contains("not installed") || lower.contains("not found") {
+                        "not_installed"
+                    } else if lower.contains("below") || lower.contains("floor") {
+                        "below_floor"
+                    } else if check.status == CheckStatus::Warn {
+                        "warning"
+                    } else {
+                        "failed"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared onboarding validation helper used by BOTH deterministic wizard routes
+/// (`console_routes.rs` / `onboarding_routes.rs`) and `tsf-mcp-session` (`mcp_session.rs`)
+/// (Spec §6.2):
+/// - Parses and validates `.tsf.toml` (`RepoConfig::from_toml_str`).
+/// - When `project_entry` is supplied (ALWAYS required for `onboarding.enroll`), validates the
+///   `ProjectEntry` via `ProjectsConfig::to_toml_string()`, runs
+///   `RepoConfig::validate_against_project(entry)`, binds disposable dry-run registry merge
+///   evidence (`dry_run_registry_sha256`), and binds the live `dry_run: true` GitHub Rulesets &
+///   Immutable Releases preview (`rulesets_preview`).
+/// - Computes a canonical SHA-256 evidence digest binding all four artifacts fail-closed.
+pub fn validate_onboarding_configs_evidence(
+    repo_toml: &str,
+    project_entry: Option<&ProjectEntry>,
+    rulesets_preview: Option<&[RepoProtectionReport]>,
+    dry_run_registry_sha256: Option<&str>,
+) -> Result<String, Vec<String>> {
+    let mut errors = Vec::new();
+    let parsed_repo = match RepoConfig::from_toml_str(repo_toml) {
+        Ok(cfg) => Some(cfg),
+        Err(err) => {
+            errors.push(format!(".tsf.toml validation error: {err}"));
+            None
+        }
+    };
+
+    let canonical_project_toml = if let Some(entry) = project_entry {
+        let wrapper = ProjectsConfig {
+            version: 1,
+            projects: vec![entry.clone()],
+        };
+        match wrapper.to_toml_string() {
+            Ok(rendered) => {
+                if let Some(ref repo_cfg) = parsed_repo
+                    && let Err(err) = repo_cfg.validate_against_project(entry)
+                {
+                    errors.push(format!(
+                        "cross-config validation error (.tsf.toml vs project '{}'): {err}",
+                        entry.project_id
+                    ));
+                }
+                Some(rendered)
+            }
+            Err(err) => {
+                errors.push(format!("project entry validation error: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if project_entry.is_some() {
+        match rulesets_preview {
+            Some(reports) if !reports.is_empty() && reports.iter().all(|r| r.dry_run) => {}
+            Some(_) => errors.push(
+                "onboarding validation requires non-empty dry_run GitHub rulesets preview".into(),
+            ),
+            None => errors.push(
+                "onboarding validation requires live dry_run GitHub rulesets preview".into(),
+            ),
+        }
+        if dry_run_registry_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            errors.push(
+                "onboarding validation requires disposable dry-run projects.toml merge evidence"
+                    .into(),
+            );
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let digest = match canonical_project_toml {
+        Some(project_toml) => {
+            let mut sorted_preview = rulesets_preview.unwrap_or(&[]).to_vec();
+            sorted_preview.sort_by(|a, b| a.repo.cmp(&b.repo));
+            let preview_json = serde_json::to_string(&sorted_preview).map_err(|e| {
+                vec![format!("failed to serialize rulesets preview evidence: {e}")]
+            })?;
+            let material = format!(
+                "tsf-onboarding-evidence-v2\nrepo_toml_sha256={}\nproject_entry_sha256={}\ndry_run_registry_sha256={}\nrulesets_preview_sha256={}\n",
+                sha256_hex(repo_toml.as_bytes()),
+                sha256_hex(project_toml.as_bytes()),
+                dry_run_registry_sha256.unwrap_or_default().trim(),
+                sha256_hex(preview_json.as_bytes()),
+            );
+            sha256_hex(material.as_bytes())
+        }
+        None => sha256_hex(repo_toml.as_bytes()),
+    };
+    Ok(digest)
+}
+
+/// Compute the SINGLE canonical `onboarding.enroll` / `projects.enroll` `validation_evidence_sha256`
+/// shared identically across BOTH deterministic wizard (`console_routes.rs` / `onboarding_routes.rs`)
+/// and agent MCP (`mcp_session.rs`) (Spec §6.2):
+/// 1. `.tsf.toml` + `ProjectEntry` cross-config validation (`RepoConfig::validate_against_project`)
+/// 2. Disposable dry-run `projects.toml` merge validation
+/// 3. Live `dry_run: true` GitHub Rulesets & Immutable Releases preview (`rulesets_preview`)
+/// 4. Verified isolated disposable Runner `[preflight]` + `[[checks]]` pass receipt at pinned `base_sha`
+pub fn compute_enrollment_validation_evidence(
     repo_toml: &str,
     project_entry: &ProjectEntry,
+    rulesets_preview: &[RepoProtectionReport],
     dry_run_registry_sha256: &str,
     dry_run_checks_sha256: &str,
-) -> Result<String, String> {
-    let repo_cfg = RepoConfig::from_toml_str(repo_toml)
-        .map_err(|e| format!(".tsf.toml validation error: {e}"))?;
-    validate_project_entry_testflight(project_entry)?;
-    let wrapper = ProjectsConfig {
-        version: 1,
-        projects: vec![project_entry.clone()],
-    };
-    let canonical_project_toml = wrapper
-        .to_toml_string()
-        .map_err(|e| format!("project entry validation error: {e}"))?;
-    repo_cfg
-        .validate_against_project(project_entry)
-        .map_err(|e| {
-            format!(
-                "cross-config validation error (.tsf.toml vs project '{}'): {e}",
-                project_entry.project_id
-            )
-        })?;
-    let reg_sha = dry_run_registry_sha256.trim();
-    if reg_sha.is_empty() {
-        return Err("onboarding enrollment requires disposable dry-run projects.toml merge digest".into());
-    }
+) -> Result<String, Vec<String>> {
+    let base_evidence = validate_onboarding_configs_evidence(
+        repo_toml,
+        Some(project_entry),
+        Some(rulesets_preview),
+        Some(dry_run_registry_sha256),
+    )?;
     let checks_sha = dry_run_checks_sha256.trim();
     if checks_sha.is_empty() {
-        return Err("onboarding enrollment requires verified disposable Runner [preflight]+[[checks]] receipt digest".into());
+        return Err(vec![
+            "onboarding enrollment requires verified disposable Runner [preflight]+[[checks]] evidence"
+                .into(),
+        ]);
     }
     let material = format!(
-        "tsf-mcp-enrollment-evidence-v2\nrepo_toml_sha256={}\nproject_entry_sha256={}\ndry_run_registry_sha256={reg_sha}\ndry_run_checks_sha256={checks_sha}\n",
-        sha256_hex(repo_toml.as_bytes()),
-        sha256_hex(canonical_project_toml.as_bytes()),
+        "tsf-enrollment-evidence-v2\nconfig_and_rulesets_sha256={base_evidence}\ndry_run_checks_sha256={checks_sha}\n"
     );
     Ok(sha256_hex(material.as_bytes()))
 }

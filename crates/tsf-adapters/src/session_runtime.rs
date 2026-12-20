@@ -63,9 +63,9 @@ use crate::host_checks::{
     ConfigureIngressNetworkPayload, DEFAULT_SOFTNET_PATH, HostCheckResult,
     build_candidate_ingress_host_config, collect_sync_host_readiness_checks,
     compute_bootstrap_policy_revision, evaluate_host_readiness_summary,
-    is_agent_provider_check_name, preview_ingress_host_config_diff, shell_single_quote,
-    validate_allowlisted_softnet_path, validate_isolated_signing_account_and_keychain,
-    validate_isolated_signing_user,
+    is_agent_provider_check_name, preview_ingress_host_config_diff,
+    sanitize_host_check_summary_code, shell_single_quote, validate_allowlisted_softnet_path,
+    validate_isolated_signing_account_and_keychain, validate_isolated_signing_user,
 };
 use crate::skills_pack::embedded_skills_pack;
 use crate::ledger::{ImmediateTx, RunsLedger};
@@ -1043,9 +1043,73 @@ pub fn persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
                 continue;
             }
         };
-        let canonical_payload =
+        // P2 #5: For `host.configure_ingress_network`, compute and bind the exact expected
+        // post-write `host.toml` SHA-256 (`resulting_host_toml_sha256`) inside `canonical_payload`
+        // so crash recovery compares live `<state_dir>/host.toml` SHA-256 directly against the
+        // approved post-write digest (never reconstructing from an already-mutated live file).
+        let canonical_payload = if matches!(
+            operation,
+            "host.configure_ingress_network" | "bootstrap.configure_ingress_network"
+        ) {
+            let mut parsed: ConfigureIngressNetworkPayload =
+                match serde_json::from_value(env.canonical_payload.clone()) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        tracing::warn!(
+                            session_id,
+                            turn_id,
+                            operation,
+                            %reason,
+                            "rejecting bootstrap proposal with unparseable ConfigureIngressNetworkPayload"
+                        );
+                        continue;
+                    }
+                };
+            let candidate_cfg = match build_candidate_ingress_host_config(&parsed, state_dir) {
+                Ok(c) => c,
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id,
+                        turn_id,
+                        operation,
+                        reason,
+                        "rejecting bootstrap proposal during candidate host.toml construction"
+                    );
+                    continue;
+                }
+            };
+            let rendered_post_toml = match toml::to_string_pretty(&candidate_cfg) {
+                Ok(r) => r,
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id,
+                        turn_id,
+                        operation,
+                        %reason,
+                        "rejecting bootstrap proposal: failed to serialize candidate host.toml"
+                    );
+                    continue;
+                }
+            };
+            parsed.resulting_host_toml_sha256 = Some(sha256_hex(rendered_post_toml.as_bytes()));
+            match serde_json::to_value(&parsed) {
+                Ok(val) => serde_json::to_string(&scrub_json_value(&val))
+                    .unwrap_or_else(|_| "{}".to_string()),
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id,
+                        turn_id,
+                        operation,
+                        %reason,
+                        "rejecting bootstrap proposal: failed to serialize canonical payload"
+                    );
+                    continue;
+                }
+            }
+        } else {
             serde_json::to_string(&scrub_json_value(&env.canonical_payload))
-                .unwrap_or_else(|_| "{}".to_string());
+                .unwrap_or_else(|_| "{}".to_string())
+        };
         let validation_evidence = json!({
             "operation": operation,
             "target": target,
@@ -1638,15 +1702,18 @@ impl BootstrapHostMcpBridgeCore {
         } else {
             collect_sync_host_readiness_checks(self.state_dir.as_deref(), ledger_ok)
         };
+        // P2 #9: Strictly sanitize doctor checks via an allowlist of structured fields
+        // (`name`, `status`, `category`, `summary_code`, `informational_only`) — ZERO raw
+        // `detail`, ZERO host filesystem paths, and ZERO TOML parse error strings!
         let doctor_checks_json: Vec<Value> = host_checks
             .iter()
             .map(|c| {
                 let is_provider = is_agent_provider_check_name(&c.name);
                 json!({
                     "name": c.name,
-                    "category": if is_provider { "agent_provider" } else { "infrastructure" },
                     "status": c.status,
-                    "detail": c.detail,
+                    "category": if is_provider { "agent_provider" } else { "infrastructure" },
+                    "summary_code": sanitize_host_check_summary_code(c),
                     "informational_only": is_provider,
                 })
             })

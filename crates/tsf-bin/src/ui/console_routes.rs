@@ -34,8 +34,9 @@ use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionR
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult,
-    compute_mcp_enrollment_validation_evidence, evaluate_host_readiness_summary,
-    is_agent_provider_check_name, validate_project_entry_testflight,
+    compute_enrollment_validation_evidence as compute_shared_enrollment_validation_evidence,
+    evaluate_host_readiness_summary, is_agent_provider_check_name,
+    validate_onboarding_configs_evidence, validate_project_entry_testflight,
 };
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
@@ -64,7 +65,7 @@ use tsf_policy::console_contracts::{
     ERROR_CODE_LOCAL_UDS_REQUIRED, ERROR_CODE_STALE_WRITER_REVISION, FeaturesListResponse,
     ForbiddenErrorResponse, InterruptSessionRequest,
     InterruptSessionResponse, OnboardingValidateRequest, OnboardingValidateResponse,
-    OpsStatusResponse, PairExchangeRequest, PairExchangeResponse, ProposalOrigin,
+    OpsStatusResponse, PairExchangeRequest, PairExchangeResponse,
     ReleaseActionResponse,
     ReleaseCandidateDto, ReleasesResponse, RequiredAuthority, ResolveBlockerRequest,
     ResolveBlockerResponse,
@@ -2578,23 +2579,13 @@ pub fn compute_enrollment_validation_evidence(
     dry_run_registry_sha256: &str,
     dry_run_checks_sha256: &str,
 ) -> Result<String, Vec<String>> {
-    let base_evidence = validate_onboarding_configs(
+    compute_shared_enrollment_validation_evidence(
         repo_toml,
-        Some(project_entry),
-        Some(rulesets_preview),
-        Some(dry_run_registry_sha256),
-    )?;
-    let checks_sha = dry_run_checks_sha256.trim();
-    if checks_sha.is_empty() {
-        return Err(vec![
-            "onboarding enrollment requires verified disposable Runner [preflight]+[[checks]] evidence"
-                .into(),
-        ]);
-    }
-    let material = format!(
-        "tsf-enrollment-evidence-v2\nconfig_and_rulesets_sha256={base_evidence}\ndry_run_checks_sha256={checks_sha}\n"
-    );
-    Ok(sha256_hex(material.as_bytes()))
+        project_entry,
+        rulesets_preview,
+        dry_run_registry_sha256,
+        dry_run_checks_sha256,
+    )
 }
 
 /// Load authoritative `app_ids_by_owner` live from `<state_dir>/host.toml` when present
@@ -2912,86 +2903,12 @@ pub fn validate_onboarding_configs(
     rulesets_preview: Option<&[RepoProtectionReport]>,
     dry_run_registry_sha256: Option<&str>,
 ) -> Result<String, Vec<String>> {
-    let mut errors = Vec::new();
-    let parsed_repo = match RepoConfig::from_toml_str(repo_toml) {
-        Ok(cfg) => Some(cfg),
-        Err(err) => {
-            errors.push(format!(".tsf.toml validation error: {err}"));
-            None
-        }
-    };
-
-    let canonical_project_toml = if let Some(entry) = project_entry {
-        let wrapper = ProjectsConfig {
-            version: 1,
-            projects: vec![entry.clone()],
-        };
-        match wrapper.to_toml_string() {
-            Ok(rendered) => {
-                if let Some(ref repo_cfg) = parsed_repo
-                    && let Err(err) = repo_cfg.validate_against_project(entry)
-                {
-                    errors.push(format!(
-                        "cross-config validation error (.tsf.toml vs project '{}'): {err}",
-                        entry.project_id
-                    ));
-                }
-                Some(rendered)
-            }
-            Err(err) => {
-                errors.push(format!("project entry validation error: {err}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    if project_entry.is_some() {
-        match rulesets_preview {
-            Some(reports) if !reports.is_empty() && reports.iter().all(|r| r.dry_run) => {}
-            Some(_) => errors.push(
-                "onboarding validation requires non-empty dry_run GitHub rulesets preview".into(),
-            ),
-            None => errors.push(
-                "onboarding validation requires live dry_run GitHub rulesets preview".into(),
-            ),
-        }
-        if dry_run_registry_sha256
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-        {
-            errors.push(
-                "onboarding validation requires disposable dry-run projects.toml merge evidence"
-                    .into(),
-            );
-        }
-    }
-
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-
-    let digest = match canonical_project_toml {
-        Some(project_toml) => {
-            let mut sorted_preview = rulesets_preview.unwrap_or(&[]).to_vec();
-            sorted_preview.sort_by(|a, b| a.repo.cmp(&b.repo));
-            let preview_json = serde_json::to_string(&sorted_preview).map_err(|e| {
-                vec![format!("failed to serialize rulesets preview evidence: {e}")]
-            })?;
-            let material = format!(
-                "tsf-onboarding-evidence-v2\nrepo_toml_sha256={}\nproject_entry_sha256={}\ndry_run_registry_sha256={}\nrulesets_preview_sha256={}\n",
-                sha256_hex(repo_toml.as_bytes()),
-                sha256_hex(project_toml.as_bytes()),
-                dry_run_registry_sha256.unwrap_or_default().trim(),
-                sha256_hex(preview_json.as_bytes()),
-            );
-            sha256_hex(material.as_bytes())
-        }
-        None => sha256_hex(repo_toml.as_bytes()),
-    };
-    Ok(digest)
+    validate_onboarding_configs_evidence(
+        repo_toml,
+        project_entry,
+        rulesets_preview,
+        dry_run_registry_sha256,
+    )
 }
 
 pub async fn handle_onboarding_validate(
@@ -4973,19 +4890,6 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         };
                     }
 
-                    let proposal_origin = {
-                        let guard = ctx.state.ledger.lock().expect("runs-ledger mutex");
-                        guard
-                            .list_session_proposals(&ctx.manifest.session_id)
-                            .ok()
-                            .and_then(|props| {
-                                props
-                                    .into_iter()
-                                    .find(|p| p.proposal_id == ctx.manifest.proposal_id)
-                            })
-                            .map(|p| p.origin)
-                    };
-
                     let Some(expected_policy_revision) = ctx
                         .manifest
                         .policy_revision
@@ -5231,23 +5135,12 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     errs.join("; ")
                                 ),
                             })?;
-                            let mcp_validation_sha = if proposal_origin
-                                == Some(ProposalOrigin::AgentTurn)
-                            {
-                                compute_mcp_enrollment_validation_evidence(
-                                    &verified_head.tsf_toml_raw,
-                                    &entry,
-                                    &dry_run_registry_sha,
-                                    &dry_run_checks_sha,
-                                )
-                                .ok()
-                            } else {
-                                None
-                            };
-                            let evidence_matches = actual_validation_sha == expected_validation_sha
-                                || mcp_validation_sha.as_deref()
-                                    == Some(expected_validation_sha.as_str());
-                            if !evidence_matches {
+                            // P1 #1: Enforce the EXACT SAME unified `validation_evidence_sha256`
+                            // (covering pinned `.tsf.toml`, validated `ProjectEntry`, live
+                            // `dry_run: true` GitHub Rulesets preview, dry-run `projects.toml`
+                            // merge, and disposable Runner `[preflight]+[[checks]]` receipt) for
+                            // BOTH `DeterministicWizard` and `AgentTurn` origins — zero bypass!
+                            if actual_validation_sha != expected_validation_sha {
                                 return Err(ProjectsMutationError::PreCommit {
                                     status: StatusCode::CONFLICT,
                                     message: format!(

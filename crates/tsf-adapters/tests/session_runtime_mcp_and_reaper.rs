@@ -1030,13 +1030,49 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         "Inspect repo and propose .tsf.toml",
         "repo-onb",
     );
+    struct TestRulesetsPreviewProvider;
+    impl tsf_adapters::mcp_session::OnboardingRulesetsPreviewProvider for TestRulesetsPreviewProvider {
+        fn preview_rulesets(
+            &self,
+            entry: &tsf_policy::config::ProjectEntry,
+            _app_ids: &std::collections::BTreeMap<String, u64>,
+        ) -> Result<Vec<tsf_adapters::gh_rulesets::RepoProtectionReport>, String> {
+            Ok(entry
+                .repos
+                .iter()
+                .map(|r| tsf_adapters::gh_rulesets::RepoProtectionReport {
+                    repo: r.full_name(),
+                    role: r.role,
+                    dry_run: true,
+                    default_branch: tsf_adapters::gh_rulesets::RulesetReconcileOutcome {
+                        name: "tsf-default-branch".into(),
+                        action: "create".into(),
+                        ruleset_id: None,
+                        applied: false,
+                    },
+                    immutable_tags: tsf_adapters::gh_rulesets::RulesetReconcileOutcome {
+                        name: "tsf-immutable-tags".into(),
+                        action: "create".into(),
+                        ruleset_id: None,
+                        applied: false,
+                    },
+                    immutable_releases: tsf_adapters::gh_rulesets::ImmutableReleasesOutcome {
+                        action: "enable".into(),
+                        applied: false,
+                    },
+                })
+                .collect())
+        }
+    }
+
     let ctx = McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_1")
         .with_turn_id(&tid)
         .with_project_id("demo-proj")
         .with_repo("owner/demo")
         .with_workspace_root(&workspace)
         .with_state_dir(tmp.path());
-    let server = McpSessionServer::new(ctx, Arc::clone(&ledger));
+    let server = McpSessionServer::new(ctx, Arc::clone(&ledger))
+        .with_rulesets_preview_provider(Arc::new(TestRulesetsPreviewProvider));
 
     ledger
         .lock()
@@ -1168,8 +1204,12 @@ tier = "hermetic"
     assert_eq!(resps[10]["result"]["structuredContent"]["executed"], false);
     assert_eq!(
         resps[10]["result"]["structuredContent"]["status"],
-        "pending_approval"
+        "pending_operator_approval"
     );
+    assert!(resps[10]["result"]["structuredContent"].get("proposal").is_none());
+    assert!(resps[10]["result"]["structuredContent"].get("approval").is_none());
+    assert!(resps[10]["result"]["structuredContent"].get("diff_text").is_none());
+    assert!(resps[10]["result"]["structuredContent"].get("nonce").is_none());
     assert!(!tmp.path().join("projects.toml").exists());
 
     {
@@ -2498,16 +2538,13 @@ async fn mcp_session_enforces_strict_project_scoping_and_per_profile_operation_c
     );
     assert_eq!(
         pa_prop_resps[3]["result"]["structuredContent"]["status"],
-        "pending_approval"
+        "pending_operator_approval"
     );
     assert!(
-        pa_prop_resps[3]["result"]["structuredContent"]["proposal"]["validation_evidence_sha256"]
-            .is_null()
+        pa_prop_resps[3]["result"]["structuredContent"]["validation_evidence_sha256"].is_null()
     );
-    assert!(
-        pa_prop_resps[3]["result"]["structuredContent"]["approval"]["validation_evidence_sha256"]
-            .is_null()
-    );
+    assert!(pa_prop_resps[3]["result"]["structuredContent"].get("nonce").is_none());
+    assert!(pa_prop_resps[3]["result"]["structuredContent"].get("diff_text").is_none());
 
     // HostOnboarding only accepts typed bootstrap/host ops targeting `host` or `host:<component>`
     let (sid_host, tid_host) = create_test_session_and_turn(
@@ -2543,7 +2580,7 @@ async fn mcp_session_enforces_strict_project_scoping_and_per_profile_operation_c
     assert_eq!(host_resps[0]["error"]["data"]["code"], "target_scope_denied");
     assert_eq!(
         host_resps[1]["result"]["structuredContent"]["status"],
-        "pending_approval"
+        "pending_operator_approval"
     );
 }
 
@@ -8809,12 +8846,48 @@ tier = "hermetic"
         (sess.session_id, turn.turn_id)
     };
 
+    struct StaticPreviewProvider;
+    impl tsf_adapters::mcp_session::OnboardingRulesetsPreviewProvider for StaticPreviewProvider {
+        fn preview_rulesets(
+            &self,
+            entry: &tsf_policy::config::ProjectEntry,
+            _app_ids: &std::collections::BTreeMap<String, u64>,
+        ) -> Result<Vec<tsf_adapters::gh_rulesets::RepoProtectionReport>, String> {
+            Ok(entry
+                .repos
+                .iter()
+                .map(|r| tsf_adapters::gh_rulesets::RepoProtectionReport {
+                    repo: r.full_name(),
+                    role: r.role,
+                    dry_run: true,
+                    default_branch: tsf_adapters::gh_rulesets::RulesetReconcileOutcome {
+                        name: "tsf-default-branch".into(),
+                        action: "create".into(),
+                        ruleset_id: None,
+                        applied: false,
+                    },
+                    immutable_tags: tsf_adapters::gh_rulesets::RulesetReconcileOutcome {
+                        name: "tsf-immutable-tags".into(),
+                        action: "create".into(),
+                        ruleset_id: None,
+                        applied: false,
+                    },
+                    immutable_releases: tsf_adapters::gh_rulesets::ImmutableReleasesOutcome {
+                        action: "enable".into(),
+                        applied: false,
+                    },
+                })
+                .collect())
+        }
+    }
+
     let ctx = McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_1")
         .with_turn_id(&tid)
         .with_repo("acme/demo")
         .with_workspace_root(&workspace)
         .with_state_dir(tmp.path());
-    let server = McpSessionServer::new(ctx, Arc::clone(&ledger));
+    let server = McpSessionServer::new(ctx, Arc::clone(&ledger))
+        .with_rulesets_preview_provider(Arc::new(StaticPreviewProvider));
 
     let valid_entry = json!({
         "project_id": "acme-demo",
@@ -8892,7 +8965,10 @@ tier = "hermetic"
         &[json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"acme/demo:projects.toml","base_sha":base_sha,"summary":"Enroll acme-demo","canonical_payload":valid_entry,"validation_evidence_sha256":"spoofed"}}})],
     )
     .await;
-    assert_eq!(ok_resps[0]["result"]["structuredContent"]["status"], "pending_approval");
+    assert_eq!(
+        ok_resps[0]["result"]["structuredContent"]["status"],
+        "pending_operator_approval"
+    );
 
     let guard = ledger.lock().unwrap();
     let approvals = guard.list_session_approvals(&sid, true).unwrap();
@@ -8905,4 +8981,396 @@ tier = "hermetic"
     );
     assert!(approvals[0].validation_evidence_sha256.as_deref().is_some_and(|s| s.len() == 64 && s != "spoofed"));
     assert!(approvals[0].policy_revision.as_deref().is_some_and(|s| s.starts_with("sha256:")));
+}
+
+#[tokio::test]
+async fn final_p1_2_mcp_propose_action_redacts_diff_text_unrelated_projects_and_nonce() {
+    use tsf_adapters::gh_rulesets::{
+        ImmutableReleasesOutcome, RepoProtectionReport, RulesetReconcileOutcome,
+    };
+    use tsf_adapters::mcp_session::OnboardingRulesetsPreviewProvider;
+
+    struct StaticPreview;
+    impl OnboardingRulesetsPreviewProvider for StaticPreview {
+        fn preview_rulesets(
+            &self,
+            entry: &tsf_policy::config::ProjectEntry,
+            _app_ids: &std::collections::BTreeMap<String, u64>,
+        ) -> Result<Vec<RepoProtectionReport>, String> {
+            Ok(entry
+                .repos
+                .iter()
+                .map(|r| RepoProtectionReport {
+                    repo: r.full_name(),
+                    role: r.role,
+                    dry_run: true,
+                    default_branch: RulesetReconcileOutcome {
+                        name: "tsf-default-branch".into(),
+                        action: "create".into(),
+                        ruleset_id: None,
+                        applied: false,
+                    },
+                    immutable_tags: RulesetReconcileOutcome {
+                        name: "tsf-immutable-tags".into(),
+                        action: "create".into(),
+                        ruleset_id: None,
+                        applied: false,
+                    },
+                    immutable_releases: ImmutableReleasesOutcome {
+                        action: "enable".into(),
+                        applied: false,
+                    },
+                })
+                .collect())
+        }
+    }
+
+    let (tmp, ledger) = open_temp_ledger();
+    // Seed an unrelated secret-named project in `projects.toml` so unified diff context lines
+    // contain `"secret-unrelated-project"`!
+    fs::write(
+        tmp.path().join("projects.toml"),
+        r#"version = 1
+
+[[projects]]
+project_id = "secret-unrelated-project"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "other-org"
+name = "classified-app"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let workspace = tmp.path().join("repo");
+    fs::create_dir_all(&workspace).unwrap();
+    let base_sha = "1122334455667788990011223344556677889900";
+    let tsf_toml = r#"version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 15
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+cmd = "cargo test"
+tier = "hermetic"
+"#;
+    fs::write(workspace.join(".tsf.toml"), tsf_toml).unwrap();
+    let tsf_sha = tsf_adapters::crypto::sha256_hex(tsf_toml.as_bytes());
+    let dry_run_dir = tmp.path().join("onboarding-dry-run");
+    fs::create_dir_all(&dry_run_dir).unwrap();
+    fs::write(
+        dry_run_dir.join(format!("acme__demo__{base_sha}.json")),
+        serde_json::to_vec_pretty(&json!({
+            "repo": "acme/demo",
+            "base_sha": base_sha,
+            "repo_toml_sha256": tsf_sha,
+            "pool": "linux-standard",
+            "runner_isolation": "disposable_runner",
+            "preflight_passed": true,
+            "checks_passed": true,
+            "passed_checks": ["unit"],
+            "completed_at_ms": 1_750_000_000_000i64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (sid, tid) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("acme/demo".into()),
+                workitem_id: None,
+                pinned_sha: Some(base_sha.into()),
+                harness: Some("agy".into()),
+                adapter_mode: "stream_json".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Enroll acme/demo".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("final-p1-2-sess".into()),
+                now_ms: 1_750_000_000_000,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "final-p1-2-turn".into(),
+                prompt: "Enroll acme/demo".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms: 1_750_000_000_000,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &sess.session_id,
+                &turn.turn_id,
+                "agy",
+                None,
+                "stream_json",
+                None,
+                false,
+                None,
+                1_750_000_000_000,
+            )
+            .unwrap();
+        (sess.session_id, turn.turn_id)
+    };
+
+    let entry = json!({
+        "project_id": "acme-demo",
+        "enabled": true,
+        "autonomy_mode": "human_merge",
+        "max_timeout_minutes": 30,
+        "max_concurrent_workitems": 2,
+        "explore_auto_ready": false,
+        "schedules_enabled": false,
+        "max_scheduled_runs_per_day": 4,
+        "scheduled_ticket_policy": "intake",
+        "repos": [{ "owner": "acme", "name": "demo", "role": "primary" }]
+    });
+
+    let ctx = McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+        .with_turn_id(&tid)
+        .with_repo("acme/demo")
+        .with_workspace_root(&workspace)
+        .with_state_dir(tmp.path());
+    let server = McpSessionServer::new(ctx, Arc::clone(&ledger))
+        .with_rulesets_preview_provider(Arc::new(StaticPreview));
+
+    let resps = run_stdio_exchange(
+        &server,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SESSION_PROPOSE_ACTION,
+                "arguments": {
+                    "proposal_kind": "config_change",
+                    "operation": "onboarding.enroll",
+                    "target": "acme-demo:acme/demo",
+                    "base_sha": base_sha,
+                    "summary": "Enroll acme-demo",
+                    "canonical_payload": entry
+                }
+            }
+        })],
+    )
+    .await;
+
+    let raw_resp_json = serde_json::to_string(&resps[0]).unwrap();
+    let sc = &resps[0]["result"]["structuredContent"];
+    assert_eq!(sc["executed"], json!(false));
+    assert_eq!(sc["status"], json!("pending_operator_approval"));
+    assert!(sc["proposal_id"].as_str().is_some());
+    assert!(sc["approval_id"].as_str().is_some());
+    assert_eq!(sc["operation"], json!("onboarding.enroll"));
+    assert_eq!(sc["target"], json!("acme-demo:acme/demo"));
+    assert_eq!(sc["required_authority"], json!("local_uds"));
+    assert!(sc["diff_sha256"].as_str().is_some_and(|s| s.len() == 64));
+    assert!(
+        sc["validation_evidence_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+    assert!(sc["expires_at_ms"].as_i64().is_some());
+
+    // ZERO nonce, ZERO diff_text, ZERO unrelated project names leaked to model!
+    assert!(
+        !raw_resp_json.contains("nonce"),
+        "P1 #2: MCP propose_action response MUST NOT expose approval nonce: {raw_resp_json}"
+    );
+    assert!(
+        !raw_resp_json.contains("diff_text"),
+        "P1 #2: MCP propose_action response MUST NOT expose diff_text: {raw_resp_json}"
+    );
+    assert!(
+        !raw_resp_json.contains("secret-unrelated-project")
+            && !raw_resp_json.contains("classified-app"),
+        "P1 #2: MCP propose_action response MUST NOT leak unrelated projects.toml lines: {raw_resp_json}"
+    );
+
+    // Meanwhile, RunsLedger holds the complete verified diff AND nonce for the local operator!
+    let guard = ledger.lock().unwrap();
+    let proposals = guard.list_session_proposals(&sid).unwrap();
+    assert_eq!(proposals.len(), 1);
+    let stored_diff = proposals[0].diff_text.as_deref().unwrap_or("");
+    assert!(stored_diff.contains("projects.toml"));
+    assert!(stored_diff.contains("acme-demo"));
+    let approvals = guard.list_session_approvals(&sid, true).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert!(!approvals[0].nonce.is_empty());
+    assert!(
+        !raw_resp_json.contains(&approvals[0].nonce),
+        "P1 #2: approval nonce value MUST NEVER appear in MCP response"
+    );
+}
+
+#[test]
+fn final_p2_9_host_facts_sanitizes_doctor_checks_strictly_via_allowlist() {
+    use tsf_adapters::host_checks::{CheckStatus, HostCheckResult};
+    use tsf_adapters::session_runtime::BootstrapStdioMcpMux;
+
+    let (tmp, ledger) = open_temp_ledger();
+    // Write malformed host.toml with sensitive-looking config text & path.
+    fs::write(
+        tmp.path().join("host.toml"),
+        "not_valid_toml = [\"LEAKED_INTERNAL_VALUE_999\"\n",
+    )
+    .unwrap();
+
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Check host facts",
+        "final-p2-9",
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(
+            &sid,
+            &tid,
+            "codex",
+            None,
+            "app_server",
+            None,
+            false,
+            None,
+            1_750_000_000_000,
+        )
+        .unwrap();
+
+    // 1. Live sync checks against malformed host.toml -> ZERO paths, ZERO TOML parse strings!
+    let bridge = BootstrapStdioMcpMux::new_for_turn(
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&ledger),
+        &sid,
+        &tid,
+        "device:dev_local_uds",
+        None,
+    );
+    let resp = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_host_facts", "arguments": {} }
+        }))
+        .unwrap();
+    let raw_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(raw_text).unwrap();
+    let state_dir_str = tmp.path().display().to_string();
+    assert!(
+        !raw_text.contains(&state_dir_str),
+        "P2 #9: get_host_facts MUST NOT leak host state_dir path: {raw_text}"
+    );
+    assert!(
+        !raw_text.contains("LEAKED_INTERNAL_VALUE_999"),
+        "P2 #9: get_host_facts MUST NOT leak raw TOML contents/parse errors: {raw_text}"
+    );
+    let checks = body["doctor"]["checks"].as_array().unwrap();
+    assert!(!checks.is_empty());
+    let allowed_keys: std::collections::BTreeSet<&str> = [
+        "name",
+        "status",
+        "category",
+        "summary_code",
+        "informational_only",
+    ]
+    .into_iter()
+    .collect();
+    for check in checks {
+        let obj = check.as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys, allowed_keys,
+            "P2 #9: doctor check MUST contain ONLY allowlisted keys (no detail): {obj:?}"
+        );
+        assert!(obj.get("detail").is_none());
+    }
+    let host_toml_check = checks
+        .iter()
+        .find(|c| c["name"] == "host_toml")
+        .expect("host_toml check present");
+    assert_eq!(host_toml_check["summary_code"], json!("invalid_config"));
+    bridge.shutdown();
+
+    // 2. Injected checks with paths & TOML errors -> still strictly sanitized!
+    let injected = Arc::new(|_sd: Option<&Path>, _ledger_ok: bool| {
+        vec![
+            HostCheckResult {
+                name: "host_toml".into(),
+                status: CheckStatus::Pass,
+                detail: "host.toml valid at /Users/secretuser/Library/Application Support/tsf/host.toml".into(),
+            },
+            HostCheckResult {
+                name: "free_ssd_floor".into(),
+                status: CheckStatus::Fail,
+                detail: "40 GiB free at /Users/secretuser/Library/Application Support/tsf (< 80 GiB floor)".into(),
+            },
+            HostCheckResult {
+                name: "softnet_suid".into(),
+                status: CheckStatus::Fail,
+                detail: "/opt/homebrew/opt/softnet/bin/softnet not found".into(),
+            },
+            HostCheckResult {
+                name: "temporal_grpc_endpoint".into(),
+                status: CheckStatus::Fail,
+                detail: "Temporal gRPC endpoint 127.0.0.1:7333 unreachable".into(),
+            },
+        ]
+    });
+    let bridge2 = BootstrapStdioMcpMux::new_for_turn_with_host_checks(
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&ledger),
+        &sid,
+        &tid,
+        "device:dev_local_uds",
+        None,
+        Some(injected),
+    );
+    let resp2 = bridge2
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "get_host_facts", "arguments": {} }
+        }))
+        .unwrap();
+    let text2 = resp2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text2.contains("/Users/secretuser") && !text2.contains("/opt/homebrew"),
+        "P2 #9: injected check paths MUST NEVER cross into get_host_facts response: {text2}"
+    );
+    let body2: Value = serde_json::from_str(text2).unwrap();
+    let checks2 = body2["doctor"]["checks"].as_array().unwrap();
+    assert_eq!(checks2[0]["summary_code"], json!("ok"));
+    assert_eq!(checks2[1]["summary_code"], json!("below_floor"));
+    assert_eq!(checks2[2]["summary_code"], json!("not_installed"));
+    assert_eq!(checks2[3]["summary_code"], json!("unreachable"));
+    bridge2.shutdown();
 }

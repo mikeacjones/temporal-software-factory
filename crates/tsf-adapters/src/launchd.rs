@@ -49,6 +49,9 @@ pub struct LaunchAgentConfig {
     /// Explicit Temporal CLI config file propagated into `TEMPORAL_CONFIG_FILE` for `tsf worker`
     /// and `tsf ingress` LaunchAgents (defaults to `~/.config/temporalio/temporal.toml`).
     pub temporal_config_file: Option<PathBuf>,
+    /// Temporal envconfig profile passed via `--profile <temporal_profile>` to `tsf worker`
+    /// and `tsf ingress` LaunchAgents when non-empty.
+    pub temporal_profile: Option<String>,
 }
 
 impl LaunchAgentConfig {
@@ -167,6 +170,15 @@ impl LaunchAgentSpec {
             args.push("--state-dir".to_string());
             args.push(cfg.state_dir.display().to_string());
         }
+        if let Some(profile) = cfg
+            .temporal_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            args.push("--profile".to_string());
+            args.push(profile.to_string());
+        }
 
         Self {
             label: WORKER_AGENT_LABEL.to_string(),
@@ -189,6 +201,15 @@ impl LaunchAgentSpec {
         if cfg.include_state_dir_arg {
             args.push("--state-dir".to_string());
             args.push(cfg.state_dir.display().to_string());
+        }
+        if let Some(profile) = cfg
+            .temporal_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            args.push("--profile".to_string());
+            args.push(profile.to_string());
         }
 
         Self {

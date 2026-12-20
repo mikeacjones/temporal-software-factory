@@ -525,7 +525,16 @@ impl UiConsoleState {
                     report.reconciled_failed += 1;
                 }
             }
-            ApprovalReconciliationOutcome::StillUncertain { .. } => {
+            ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+                if !diagnostic.trim().is_empty()
+                    && let Ok(guard) = self.ledger.lock()
+                {
+                    let _ = guard.record_uncertain_reconciliation_diagnostic(
+                        approval_id,
+                        op_id,
+                        &diagnostic,
+                    );
+                }
                 report.still_uncertain += 1;
             }
         }

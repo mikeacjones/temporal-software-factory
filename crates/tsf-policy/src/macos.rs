@@ -51,10 +51,64 @@ pub fn mobilebuildmcp_telemetry_disabled_env() -> Vec<(&'static str, &'static st
     ]
 }
 
+/// Returns `true` when `line` matches a `security find-identity` certificate line:
+/// `^\s*\d+\)\s+[0-9A-Fa-f]{40}\s+`.
+fn is_codesign_identity_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some((digits, after_paren)) = trimmed.split_once(')') else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if !after_paren.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return false;
+    }
+    let after_ws = after_paren.trim_start();
+    let bytes = after_ws.as_bytes();
+    bytes.len() > 40
+        && bytes[..40].iter().all(|b| b.is_ascii_hexdigit())
+        && bytes[40].is_ascii_whitespace()
+}
+
 /// Verify `security find-identity -v -p codesigning` output confirms zero Apple Developer
 /// or Apple Distribution signing certificates exist inside a disposable `macos-xcode` Runner.
+///
+/// Strictly parses every line:
+/// - Rejects any certificate identity line (`^\s*\d+\)\s+[0-9A-Fa-f]{40}\s+`).
+/// - Parses the complete integer count immediately preceding `" valid identities found"` on
+///   summary lines and rejects any non-zero count (including `"10 valid identities found"`,
+///   `"20 valid identities found"`, `"100 valid identities found"`, etc.).
+/// - Requires at least one exact `"0 valid identities found"` summary line.
 pub fn verify_zero_codesign_identities(security_output: &str) -> Result<(), String> {
-    if security_output.contains("0 valid identities found") {
+    let mut found_zero_summary = false;
+
+    for line in security_output.lines() {
+        if is_codesign_identity_line(line) {
+            return Err(format!(
+                "disposable Runner must contain zero Apple Developer signing identities, but `security find-identity` listed an identity: {}",
+                line.trim()
+            ));
+        }
+        let trimmed = line.trim();
+        if let Some(count_str) = trimmed.strip_suffix(" valid identities found") {
+            let count = count_str.parse::<u64>().map_err(|_| {
+                format!(
+                    "disposable Runner `security find-identity` summary line had unparseable identity count: {}",
+                    trimmed
+                )
+            })?;
+            if count != 0 {
+                return Err(format!(
+                    "disposable Runner must contain zero Apple Developer signing identities, but `security find-identity` reported {count} valid identities: {}",
+                    security_output.trim()
+                ));
+            }
+            found_zero_summary = true;
+        }
+    }
+
+    if found_zero_summary {
         return Ok(());
     }
     Err(format!(
@@ -185,4 +239,51 @@ pub fn plan_simulator_provisioning(
     }
 
     Ok(steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_zero_codesign_identities;
+
+    #[test]
+    fn verify_zero_codesign_identities_accepts_exact_zero_summary() {
+        assert!(verify_zero_codesign_identities("     0 valid identities found\n").is_ok());
+        assert!(verify_zero_codesign_identities("0 valid identities found").is_ok());
+    }
+
+    #[test]
+    fn verify_zero_codesign_identities_rejects_multi_digit_zero_suffix_counts() {
+        for count in [10, 20, 100, 1000] {
+            let out = format!("    {count} valid identities found\n");
+            let err = verify_zero_codesign_identities(&out)
+                .expect_err(&format!("must reject '{count} valid identities found'"));
+            assert!(
+                err.contains(&format!("{count} valid identities")),
+                "unexpected error for count={count}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_zero_codesign_identities_rejects_any_listed_identity_even_with_zero_summary() {
+        let spoofed = "\
+  1) 0123456789ABCDEF0123456789ABCDEF01234567 \"Apple Development: Test (TEAMID)\"\n\
+     0 valid identities found\n";
+        let err = verify_zero_codesign_identities(spoofed)
+            .expect_err("must reject output containing any SHA-1 identity line");
+        assert!(err.contains("listed an identity"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn verify_zero_codesign_identities_rejects_mixed_zero_and_nonzero_summary_lines() {
+        let mixed = "     0 valid identities found\n    10 valid identities found\n";
+        assert!(verify_zero_codesign_identities(mixed).is_err());
+    }
+
+    #[test]
+    fn verify_zero_codesign_identities_rejects_empty_or_garbage_output() {
+        assert!(verify_zero_codesign_identities("").is_err());
+        assert!(verify_zero_codesign_identities("error: keychain not found\n").is_err());
+        assert!(verify_zero_codesign_identities("foo 0 valid identities found\n").is_err());
+    }
 }

@@ -546,6 +546,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             logs_dir,
             include_state_dir_arg: true,
             temporal_config_file: args.temporal_config_path.clone(),
+            temporal_profile: Some(args.temporal_profile.clone()),
         };
         let specs = all_factory_launch_agents(&cfg);
         let installed = install_launch_agents(&agents_dir, &specs)?;

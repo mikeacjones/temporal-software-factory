@@ -52,7 +52,8 @@ use tsf_adapters::host_checks::{
     validate_isolated_signing_keychain_path_with_test_dir, validate_isolated_signing_user,
 };
 pub use tsf_adapters::host_checks::{
-    ConfigureIngressNetworkPayload, preview_ingress_host_config_diff, shell_single_quote,
+    ConfigureIngressNetworkPayload, HostConfigFlockGuard, preview_ingress_host_config_diff,
+    shell_single_quote,
 };
 use tsf_adapters::keychain::{FactoryKeychain, random_hex};
 use tsf_adapters::launchd::{
@@ -342,6 +343,8 @@ pub struct BootstrapProbeRequest {
     pub bootstrap_image: Option<String>,
     #[serde(default)]
     pub temporal_config_path: Option<String>,
+    #[serde(default)]
+    pub temporal_address: Option<String>,
 }
 
 /// Snapshot returned by [`BootstrapHostOpBackend::probe_status`].
@@ -1059,7 +1062,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 tart_bin: None,
                 tart_base_image: opts.tart_base_image.clone(),
                 ssd_floor_gib: Some(ssd_floor_gib),
-                temporal_address: None,
+                temporal_address: opts.temporal_address.clone(),
                 temporal_config_path: opts.temporal_config_path.as_deref().map(PathBuf::from),
                 verify_live: false,
                 github_api_base_url: None,
@@ -1812,29 +1815,24 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 logs_dir,
                 include_state_dir_arg: true,
                 temporal_config_file: Some(temporal_cfg_path.clone()),
+                temporal_profile: Some(profile.to_string()),
             };
             let specs = all_factory_launch_agents(&la_cfg);
             let installed = install_launch_agents(&agents_dir, &specs)
                 .map_err(|e| format!("install LaunchAgents: {e}"))?;
 
-            // 4. Typed launchctl bootstrap/kickstart for each LaunchAgent
+            // 4. Typed launchctl bootstrap/kickstart for each LaunchAgent (P2 #6: fail closed on
+            //    `launchctl bootstrap` errors unless `launchctl print` confirms the service is
+            //    already loaded, and always fail closed on `kickstart -k` errors!).
             let uid = unsafe { libc::geteuid() };
             let domain = format!("gui/{uid}");
             for (spec, plist_path) in specs.iter().zip(installed.iter()) {
-                let target = format!("{domain}/{}", spec.label);
-                let _ = Command::new("/bin/launchctl")
-                    .args(["bootstrap", &domain, &plist_path.display().to_string()])
-                    .output();
-                let kickstart = Command::new("/bin/launchctl")
-                    .args(["kickstart", "-k", &target])
-                    .output()
-                    .map_err(|e| format!("launchctl kickstart {target}: {e}"))?;
-                if !kickstart.status.success() {
-                    return Err(format!(
-                        "launchctl kickstart '{target}' failed: {}",
-                        String::from_utf8_lossy(&kickstart.stderr).trim()
-                    ));
-                }
+                bootstrap_and_kickstart_launch_agent(
+                    Path::new("/bin/launchctl"),
+                    &domain,
+                    &spec.label,
+                    plist_path,
+                )?;
             }
 
             // 5. Wait for Temporal :7333 and reconcile namespace/search attributes
@@ -1878,6 +1876,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
             //    propagating the exact resolved `temporal_cfg_path` written above (P2 #4).
             let probe_req = BootstrapProbeRequest {
                 temporal_config_path: Some(temporal_cfg_path.display().to_string()),
+                temporal_address: Some(temporal_addr.to_string()),
                 ..BootstrapProbeRequest::default()
             };
             let probe = self
@@ -2551,10 +2550,16 @@ fn validate_and_prepare_bootstrap_proposal_with_policy(
             })
         }
         BootstrapHostOpKind::ConfigureIngressNetwork => {
-            let parsed: ConfigureIngressNetworkPayload = serde_json::from_value(payload_or_obj)
+            let mut parsed: ConfigureIngressNetworkPayload = serde_json::from_value(payload_or_obj)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid host.configure_ingress_network payload: {e}")))?;
             let candidate_cfg = build_candidate_ingress_host_config(&parsed, state_dir)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+            let rendered_post_toml = toml::to_string_pretty(&candidate_cfg)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize candidate host.toml: {e}")))?;
+            // P2 #5: Pin the exact server-computed post-write `host.toml` SHA-256 inside the
+            // immutable approval payload so crash recovery verifies live `host.toml` directly
+            // against the approved post-write digest (never reconstructing from a mutated file).
+            parsed.resulting_host_toml_sha256 = Some(sha256_hex(rendered_post_toml.as_bytes()));
             let diff_text = render_ingress_host_config_diff(state_dir, &candidate_cfg)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let canonical_payload = canonical_json_string(&parsed)?;
@@ -3282,6 +3287,36 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            // P1 #4: Serialize all `host.toml` read-modify-write operations under the shared
+            // `<state_dir>/.host.toml.lock` `flock` guard and re-verify live `policy_revision`,
+            // `diff_sha256`, and `resulting_host_toml_sha256` INSIDE the lock before writing!
+            let _host_lock = match acquire_host_config_flock_async(state_dir).await {
+                Ok(g) => g,
+                Err(e) => {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B4",
+                        op_kind,
+                        mode,
+                        e,
+                        now_ms,
+                    );
+                }
+            };
+            if let Err(e) =
+                revalidate_policy_revision_under_host_lock(state_dir, expected_policy_revision)
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    e,
+                    now_ms,
+                );
+            }
             let cfg = match build_candidate_ingress_host_config(&req, Some(state_dir)) {
                 Ok(c) => c,
                 Err(e) => {
@@ -3296,9 +3331,9 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
-            // Round-7 P1 #3: Enforce `manifest.diff_sha256` against the CURRENT live `host.toml`
-            // BEFORE writing so any intervening modification to `host.toml` (e.g., tightened CIDR
-            // restriction or proxy list) fails closed instead of silently clobbering `host.toml`!
+            // Round-7 P1 #3 + Final P1 #4: Enforce `manifest.diff_sha256` against the CURRENT live
+            // `host.toml` INSIDE `.host.toml.lock` BEFORE writing so any intervening modification
+            // fails closed instead of silently clobbering `host.toml`!
             let live_diff = match render_ingress_host_config_diff(Some(state_dir), &cfg) {
                 Ok(d) => d,
                 Err(e) => {
@@ -3327,6 +3362,41 @@ pub async fn execute_bootstrap_host_operation(
                     ),
                     now_ms,
                 );
+            }
+            if let Some(expected_post_sha) = req
+                .resulting_host_toml_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let rendered_post = match toml::to_string_pretty(&cfg) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return fail_and_checkpoint(
+                            &ctx,
+                            op_kind.default_step_id(),
+                            "B4",
+                            op_kind,
+                            mode,
+                            format!("serialize candidate host.toml: {e}"),
+                            now_ms,
+                        );
+                    }
+                };
+                let actual_post_sha = sha256_hex(rendered_post.as_bytes());
+                if !actual_post_sha.eq_ignore_ascii_case(expected_post_sha) {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B4",
+                        op_kind,
+                        mode,
+                        format!(
+                            "host.toml post-write digest drift detected inside lock: expected '{expected_post_sha}', candidate '{actual_post_sha}'; re-draft and re-approve host.configure_ingress_network"
+                        ),
+                        now_ms,
+                    );
+                }
             }
             if let Err(e) = write_host_config_atomic_0600(state_dir, &cfg) {
                 return fail_and_checkpoint(
@@ -3359,6 +3429,7 @@ pub async fn execute_bootstrap_host_operation(
                     ),
                 };
             }
+            drop(_host_lock);
             let verify_details = json!({
                 "ui_bind": cfg.ingress.ui_bind,
                 "webhook_bind": cfg.ingress.webhook_bind,
@@ -3433,11 +3504,41 @@ pub async fn execute_bootstrap_host_operation(
                     now_ms,
                 );
             }
+            // P1 #4: Serialize `host.toml` updates under `.host.toml.lock` and revalidate
+            // `policy_revision` inside the lock before mutating Keychain / `host.toml`.
+            let _host_lock = match acquire_host_config_flock_async(state_dir).await {
+                Ok(g) => g,
+                Err(e) => {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B4",
+                        op_kind,
+                        mode,
+                        e,
+                        now_ms,
+                    );
+                }
+            };
+            if let Err(e) =
+                revalidate_policy_revision_under_host_lock(state_dir, expected_policy_revision)
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    e,
+                    now_ms,
+                );
+            }
             let res = ctx
                 .state
                 .bootstrap_backend
                 .init_keychain_and_signing(state_dir, &req)
                 .await;
+            drop(_host_lock);
             finalize_verify_result(
                 &ctx,
                 op_kind.default_step_id(),
@@ -3637,6 +3738,36 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            // P1 #4: Acquire `.host.toml.lock` BEFORE mutating Keychain or `host.toml` and
+            // re-verify `policy_revision` inside the lock so concurrent `host.toml` mutations
+            // never interleave or clobber one another!
+            let _host_lock = match acquire_host_config_flock_async(state_dir).await {
+                Ok(g) => g,
+                Err(e) => {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B4",
+                        op_kind,
+                        mode,
+                        e,
+                        now_ms,
+                    );
+                }
+            };
+            if let Err(e) =
+                revalidate_policy_revision_under_host_lock(state_dir, expected_policy_revision)
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    e,
+                    now_ms,
+                );
+            }
             let owner_key = req.owner.trim().to_ascii_lowercase();
             let import_res = match ctx
                 .state
@@ -3710,6 +3841,7 @@ pub async fn execute_bootstrap_host_operation(
                     ),
                 };
             }
+            drop(_host_lock);
 
             let mut pem_shredded = false;
             if req.delete_pem {
@@ -3951,11 +4083,25 @@ pub async fn execute_bootstrap_host_operation(
             if let Err(msg) = validate_install_and_start_services_payload(&req) {
                 return fail_and_checkpoint(&ctx, "B5", "B5", op_kind, mode, msg, now_ms);
             }
+            // P1 #4: Serialize service install/start against concurrent `host.toml` mutations
+            // and revalidate `policy_revision` inside `.host.toml.lock`.
+            let _host_lock = match acquire_host_config_flock_async(state_dir).await {
+                Ok(g) => g,
+                Err(e) => {
+                    return fail_and_checkpoint(&ctx, "B5", "B5", op_kind, mode, e, now_ms);
+                }
+            };
+            if let Err(e) =
+                revalidate_policy_revision_under_host_lock(state_dir, expected_policy_revision)
+            {
+                return fail_and_checkpoint(&ctx, "B5", "B5", op_kind, mode, e, now_ms);
+            }
             let res = ctx
                 .state
                 .bootstrap_backend
                 .install_and_start_services(state_dir, &req)
                 .await;
+            drop(_host_lock);
             finalize_verify_result(&ctx, "B5", "B5", op_kind, mode, res, true, None, now_ms)
         }
         BootstrapHostOpKind::SetupSigningKeychain => {
@@ -4755,17 +4901,24 @@ pub fn reconcile_bootstrap_operation_blocking(
     {
         match op_kind {
             BootstrapHostOpKind::ConfigureIngressNetwork => {
+                // P2 #5: Verify live `<state_dir>/host.toml` SHA-256 directly against the
+                // approved post-write digest (`resulting_host_toml_sha256`) persisted at proposal
+                // creation time (NEVER reconstructing expected state from the already-mutated
+                // live file!).
                 if let Ok(req) =
                     serde_json::from_str::<ConfigureIngressNetworkPayload>(canonical_payload)
-                    && let Ok(expected) =
-                        build_candidate_ingress_host_config(&req, Some(state_dir))
+                    && let Some(expected_post_sha) = req
+                        .resulting_host_toml_sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     && let Ok(raw) = fs::read_to_string(state_dir.join("host.toml"))
+                    && sha256_hex(raw.as_bytes()).eq_ignore_ascii_case(expected_post_sha)
                     && let Ok(live) = HostConfig::from_toml_str(&raw)
-                    && live == expected
                 {
                     return ApprovalReconciliationOutcome::Executed {
                         summary: format!(
-                            "reconciled from live host.toml state: op={operation_id} (ui_bind={}, ops_repo={})",
+                            "reconciled from live host.toml SHA-256 ({expected_post_sha}): op={operation_id} (ui_bind={}, ops_repo={})",
                             live.ingress.ui_bind, live.observability.ops_repo
                         ),
                     };
@@ -6075,6 +6228,70 @@ fn preview_testflight_projects_toml_diff(
         diff
     };
     Ok((diff, Some(current_rev)))
+}
+
+/// Run `launchctl bootstrap` + `launchctl kickstart -k` fail-closed (P2 #6).
+///
+/// Propagates `launchctl bootstrap` spawn and non-zero exit errors unless `launchctl print`
+/// confirms the service is already bootstrapped in `domain`, and always fails closed if
+/// `launchctl kickstart -k` fails.
+pub fn bootstrap_and_kickstart_launch_agent(
+    launchctl_bin: &Path,
+    domain: &str,
+    label: &str,
+    plist_path: &Path,
+) -> Result<(), String> {
+    let target = format!("{domain}/{label}");
+    let plist_str = plist_path.display().to_string();
+    let bootstrap = Command::new(launchctl_bin)
+        .args(["bootstrap", domain, &plist_str])
+        .output()
+        .map_err(|e| format!("launchctl bootstrap '{domain}' '{plist_str}': {e}"))?;
+    if !bootstrap.status.success() {
+        let already_loaded = Command::new(launchctl_bin)
+            .args(["print", &target])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !already_loaded {
+            let stderr = String::from_utf8_lossy(&bootstrap.stderr).trim().to_string();
+            return Err(format!(
+                "launchctl bootstrap '{domain}' '{plist_str}' failed (exit {:?}): {stderr}",
+                bootstrap.status.code()
+            ));
+        }
+    }
+    let kickstart = Command::new(launchctl_bin)
+        .args(["kickstart", "-k", &target])
+        .output()
+        .map_err(|e| format!("launchctl kickstart {target}: {e}"))?;
+    if !kickstart.status.success() {
+        return Err(format!(
+            "launchctl kickstart '{target}' failed: {}",
+            String::from_utf8_lossy(&kickstart.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+async fn acquire_host_config_flock_async(state_dir: &Path) -> Result<HostConfigFlockGuard, String> {
+    let dir = state_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || HostConfigFlockGuard::acquire(&dir))
+        .await
+        .map_err(|e| format!("failed to join host.toml flock task: {e}"))?
+}
+
+fn revalidate_policy_revision_under_host_lock(
+    state_dir: &Path,
+    expected_policy_revision: &str,
+) -> Result<(), String> {
+    let live_rev = compute_bootstrap_policy_revision(Some(state_dir))
+        .map_err(|e| format!("failed to compute live bootstrap policy_revision inside host.toml lock: {e}"))?;
+    if live_rev != expected_policy_revision {
+        return Err(format!(
+            "bootstrap policy_revision mismatch inside host.toml lock: manifest expects '{expected_policy_revision}', live host policy is '{live_rev}'"
+        ));
+    }
+    Ok(())
 }
 
 /// Atomically write `<state_dir>/host.toml` with `0600` permissions (temp + fsync + rename).

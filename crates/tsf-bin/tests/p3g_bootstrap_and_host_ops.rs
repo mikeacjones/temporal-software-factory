@@ -6748,7 +6748,7 @@ fn round9_p2_3_configure_ingress_network_reconcile_verifies_all_host_toml_fields
     use tsf_bin::ui::console_routes::ApprovalReconciliationOutcome;
 
     let tmp = TempDir::new().unwrap();
-    let payload = ConfigureIngressNetworkPayload {
+    let mut payload = ConfigureIngressNetworkPayload {
         bind_host: "127.0.0.1".into(),
         bind_port: 7334,
         webhook_port: 7335,
@@ -6760,7 +6760,11 @@ fn round9_p2_3_configure_ingress_network_reconcile_verifies_all_host_toml_fields
         ops_repo: Some("acme-org/tsf-ops".into()),
         committer_name: Some("Acme Factory Bot".into()),
         committer_email: Some("bot@acme.example".into()),
+        resulting_host_toml_sha256: None,
     };
+    let expected_post_cfg = build_candidate_ingress_host_config(&payload, None).unwrap();
+    let expected_post_toml = toml::to_string_pretty(&expected_post_cfg).unwrap();
+    payload.resulting_host_toml_sha256 = Some(sha256_hex(expected_post_toml.as_bytes()));
     let canonical_payload = serde_json::to_string(&payload).unwrap();
     let payload_sha = sha256_hex(canonical_payload.as_bytes());
     let manifest = ApprovalManifest {
@@ -6847,6 +6851,7 @@ async fn round9_p2_4_bootstrap_probe_honors_explicit_temporal_config_path() {
                 tart_base_image: None,
                 bootstrap_image: None,
                 temporal_config_path: Some(custom_temporal_cfg.display().to_string()),
+                temporal_address: None,
             },
         )
         .await
@@ -6960,4 +6965,289 @@ async fn round9_p2_10_wizard_bootstrap_policy_revision_derived_and_enforced_at_e
     .await;
     let body2 = read_body_json(resp2).await;
     assert_eq!(body2["status"], "executed", "fresh policy_revision MUST execute cleanly: {body2}");
+}
+
+#[tokio::test]
+async fn final_p1_4_host_toml_flock_serializes_competing_approvals_and_rejects_drift_inside_lock() {
+    use tsf_bin::ui::bootstrap_ops::HostConfigFlockGuard;
+
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBootstrapBackend::new(MockHostState::default());
+    let (state, _ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+
+    // Draft TWO separate `host.configure_ingress_network` approvals against the SAME initial
+    // state (no `host.toml` yet) — both share the same initial `policy_revision` and base diff!
+    let p1_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.configure_ingress_network".into(),
+            target: None,
+            summary: Some("Ingress config A".into()),
+            session_id: None,
+            canonical_payload: json!({
+                "bind_host": "0.0.0.0",
+                "bind_port": 7334,
+                "webhook_port": 7335,
+                "lan_ip": "10.88.0.10",
+                "allowed_cidrs": ["127.0.0.0/8", "10.88.0.0/24"],
+                "ops_repo": "acme/ops-a"
+            }),
+        }),
+    )
+    .await;
+    assert_eq!(p1_resp.status(), StatusCode::CREATED);
+    let p1: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p1_resp).await).unwrap();
+
+    let p2_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.configure_ingress_network".into(),
+            target: None,
+            summary: Some("Ingress config B".into()),
+            session_id: Some(p1.session_id.clone()),
+            canonical_payload: json!({
+                "bind_host": "0.0.0.0",
+                "bind_port": 7334,
+                "webhook_port": 7335,
+                "lan_ip": "10.99.0.20",
+                "allowed_cidrs": ["127.0.0.0/8", "10.99.0.0/24"],
+                "ops_repo": "acme/ops-b"
+            }),
+        }),
+    )
+    .await;
+    assert_eq!(p2_resp.status(), StatusCode::CREATED);
+    let p2: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p2_resp).await).unwrap();
+    assert_eq!(
+        p1.approval_manifest.policy_revision, p2.approval_manifest.policy_revision,
+        "both proposals were drafted against the same initial host state"
+    );
+
+    // Hold `.host.toml.lock` while spawning approval #2 so #2 passes the outer policy check,
+    // blocks waiting on `.host.toml.lock`, and meanwhile approval #1's host.toml write is simulated
+    // (or execute #1 then #2, AND test real flock contention!).
+    // 1. First, test sequential/concurrent race via real `.host.toml.lock` contention:
+    //    Hold the lock externally, launch approval #2, mutate `host.toml` via approval #1's
+    //    payload under the lock, then release the lock -> approval #2 MUST re-verify inside the
+    //    lock and FAIL CLOSED without clobbering `host.toml`!
+    let held_lock = HostConfigFlockGuard::acquire(tmp.path()).unwrap();
+
+    let state_for_p2 = Arc::clone(&state);
+    let caller_for_p2 = caller.clone();
+    let p2_manifest = p2.approval_manifest.clone();
+    let p2_rev = p2.writer_revision;
+    let p2_task = tokio::spawn(async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("idempotency-key", HeaderValue::from_static("idemp-final-p1-4-p2"));
+        let resp = handle_resolve_bootstrap_approval(
+            State(state_for_p2),
+            Extension(caller_for_p2),
+            headers,
+            AxumPath(p2_manifest.approval_id.clone()),
+            axum::Json(decision_from_manifest(
+                &p2_manifest,
+                p2_rev,
+                ApprovalDecision::Approve,
+            )),
+        )
+        .await;
+        read_body_json(resp).await
+    });
+
+    // Give p2_task time to pass the initial pre-lock check and block on `.host.toml.lock`.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert!(
+        !p2_task.is_finished(),
+        "P1 #4: host.configure_ingress_network MUST block on .host.toml.lock while held"
+    );
+
+    // While holding `.host.toml.lock`, commit config A to `host.toml`, then drop the lock!
+    let cfg_a = tsf_adapters::host_checks::build_candidate_ingress_host_config(
+        &serde_json::from_value(json!({
+            "bind_host": "0.0.0.0",
+            "bind_port": 7334,
+            "webhook_port": 7335,
+            "lan_ip": "10.88.0.10",
+            "allowed_cidrs": ["127.0.0.0/8", "10.88.0.0/24"],
+            "ops_repo": "acme/ops-a"
+        }))
+        .unwrap(),
+        Some(tmp.path()),
+    )
+    .unwrap();
+    tsf_bin::ui::bootstrap_ops::write_host_config_atomic_0600(tmp.path(), &cfg_a).unwrap();
+    drop(held_lock);
+
+    let p2_body = p2_task.await.unwrap();
+    assert_eq!(
+        p2_body["status"], "failed",
+        "P1 #4: second approval waking up after lock release MUST fail closed on policy_revision/diff drift inside lock: {p2_body}"
+    );
+    let err_msg = p2_body["execution_result"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("policy_revision mismatch") || err_msg.contains("diff_sha256"),
+        "expected policy_revision or diff_sha256 drift error, got: {err_msg}"
+    );
+
+    // Verify `host.toml` still holds config A (NOT overwritten by config B)!
+    let live_raw = fs::read_to_string(tmp.path().join("host.toml")).unwrap();
+    assert!(live_raw.contains("10.88.0.10"), "config A must remain intact: {live_raw}");
+    assert!(!live_raw.contains("10.99.0.20"), "config B must NOT overwrite config A: {live_raw}");
+    assert!(
+        tmp.path().join(".host.toml.lock").exists(),
+        ".host.toml.lock file must be created in state_dir"
+    );
+}
+
+#[test]
+fn final_p2_5_configure_ingress_crash_recovery_verifies_pinned_post_write_host_toml_sha256() {
+    use tsf_adapters::host_checks::{
+        ConfigureIngressNetworkPayload, build_candidate_ingress_host_config,
+    };
+    use tsf_bin::ui::bootstrap_ops::reconcile_bootstrap_operation_blocking;
+    use tsf_bin::ui::console_routes::ApprovalReconciliationOutcome;
+
+    let tmp = TempDir::new().unwrap();
+    let mut payload = ConfigureIngressNetworkPayload {
+        bind_host: "127.0.0.1".into(),
+        bind_port: 7334,
+        webhook_port: 7335,
+        lan_ip: "192.0.2.50".into(),
+        allowed_cidrs: vec!["127.0.0.0/8".into(), "192.0.2.0/24".into()],
+        webhook_url: None,
+        mirror_nas_host: None,
+        trusted_webhook_proxies: None,
+        ops_repo: Some("acme-org/tsf-ops".into()),
+        committer_name: Some("Acme Factory Bot".into()),
+        committer_email: Some("bot@acme.example".into()),
+        resulting_host_toml_sha256: None,
+    };
+    let approved_cfg = build_candidate_ingress_host_config(&payload, None).unwrap();
+    let approved_toml = toml::to_string_pretty(&approved_cfg).unwrap();
+    let approved_post_sha = sha256_hex(approved_toml.as_bytes());
+    payload.resulting_host_toml_sha256 = Some(approved_post_sha.clone());
+
+    let canonical_payload = serde_json::to_string(&payload).unwrap();
+    let manifest = ApprovalManifest {
+        approval_id: "apr_final_p2_5".into(),
+        proposal_id: "prop_final_p2_5".into(),
+        session_id: "sess_final_p2_5".into(),
+        operation: "host.configure_ingress_network".into(),
+        target: "host:host.toml".into(),
+        nonce: "nonce_final_p2_5".into(),
+        base_sha: None,
+        diff_sha256: "0".repeat(64),
+        payload_sha256: sha256_hex(canonical_payload.as_bytes()),
+        validation_evidence_sha256: None,
+        registry_revision: None,
+        policy_revision: None,
+        authorized_principal: "device:dev_local_uds".into(),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: 9_999_999_999_999,
+        status: tsf_policy::console_contracts::ApprovalStatus::ApprovedExecuting,
+    };
+
+    // 1. Live `host.toml` has ALL matching ingress fields, EXCEPT an unrelated field
+    //    (`signing.codesign_cert_sha1`) differs from what was approved!
+    //    Previously `build_candidate_ingress_host_config(&req, Some(state_dir))` copied the
+    //    live unrelated field and falsely reconciled! Now it MUST stay `StillUncertain`!
+    let mut unrelated_drift_cfg = approved_cfg.clone();
+    unrelated_drift_cfg.signing.codesign_cert_sha1 =
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
+    fs::write(
+        tmp.path().join("host.toml"),
+        toml::to_string_pretty(&unrelated_drift_cfg).unwrap(),
+    )
+    .unwrap();
+    let rec_drift = reconcile_bootstrap_operation_blocking(
+        "op_final_p2_5",
+        &manifest,
+        &canonical_payload,
+        tmp.path(),
+    );
+    assert!(
+        matches!(rec_drift, ApprovalReconciliationOutcome::StillUncertain { .. }),
+        "P2 #5: unrelated field drift in live host.toml MUST fail post-write SHA-256 verification and remain StillUncertain, got: {rec_drift:?}"
+    );
+
+    // 2. Exact approved post-write `host.toml` bytes -> reconciles to `Executed`!
+    fs::write(tmp.path().join("host.toml"), &approved_toml).unwrap();
+    let rec_exact = reconcile_bootstrap_operation_blocking(
+        "op_final_p2_5",
+        &manifest,
+        &canonical_payload,
+        tmp.path(),
+    );
+    assert!(
+        matches!(rec_exact, ApprovalReconciliationOutcome::Executed { ref summary } if summary.contains(&approved_post_sha)),
+        "P2 #5: exact approved post-write host.toml SHA-256 MUST reconcile to Executed, got: {rec_exact:?}"
+    );
+}
+
+#[test]
+fn final_p2_6_launchctl_bootstrap_errors_fail_closed_unless_service_already_loaded() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tsf_bin::ui::bootstrap_ops::bootstrap_and_kickstart_launch_agent;
+
+    let tmp = TempDir::new().unwrap();
+    let plist = tmp.path().join("com.mikeacjones.tsf.worker.plist");
+    fs::write(&plist, "<plist/>").unwrap();
+
+    // 1. Real `launchctl bootstrap` failure (`print` also fails) -> MUST fail closed!
+    let fake_fail = tmp.path().join("launchctl-bootstrap-fail.sh");
+    fs::write(
+        &fake_fail,
+        "#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then echo 'Bootstrap failed: 125: Domain does not support specified action' >&2; exit 125; fi\nif [ \"$1\" = \"print\" ]; then exit 113; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_fail, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = bootstrap_and_kickstart_launch_agent(
+        &fake_fail,
+        "gui/501",
+        "com.mikeacjones.tsf.worker",
+        &plist,
+    )
+    .expect_err("P2 #6: real launchctl bootstrap failure MUST NOT be silently ignored");
+    assert!(
+        err.contains("launchctl bootstrap") && err.contains("125"),
+        "unexpected bootstrap error: {err}"
+    );
+
+    // 2. Already-loaded service (`bootstrap` non-zero, `print` succeeds, `kickstart -k` succeeds) -> Ok!
+    let fake_loaded = tmp.path().join("launchctl-already-loaded.sh");
+    fs::write(
+        &fake_loaded,
+        "#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then echo 'already loaded' >&2; exit 5; fi\nif [ \"$1\" = \"print\" ]; then exit 0; fi\nif [ \"$1\" = \"kickstart\" ]; then exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_loaded, fs::Permissions::from_mode(0o755)).unwrap();
+    bootstrap_and_kickstart_launch_agent(
+        &fake_loaded,
+        "gui/501",
+        "com.mikeacjones.tsf.worker",
+        &plist,
+    )
+    .expect("already-loaded LaunchAgent with working kickstart should succeed");
+
+    // 3. `bootstrap` succeeds, `kickstart -k` fails -> MUST fail closed!
+    let fake_ks_fail = tmp.path().join("launchctl-kickstart-fail.sh");
+    fs::write(
+        &fake_ks_fail,
+        "#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then exit 0; fi\nif [ \"$1\" = \"kickstart\" ]; then echo 'Could not find service' >&2; exit 113; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ks_fail, fs::Permissions::from_mode(0o755)).unwrap();
+    let ks_err = bootstrap_and_kickstart_launch_agent(
+        &fake_ks_fail,
+        "gui/501",
+        "com.mikeacjones.tsf.worker",
+        &plist,
+    )
+    .expect_err("P2 #6: launchctl kickstart failure MUST fail closed");
+    assert!(ks_err.contains("launchctl kickstart"), "unexpected kickstart error: {ks_err}");
 }

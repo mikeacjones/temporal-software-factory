@@ -3439,6 +3439,49 @@ pub async fn handle_onboarding_dry_run(
         .timeout_minutes
         .clamp(1, effective_max_timeout);
 
+    // P2 #7: Invalidate any previously persisted passing receipt for this exact
+    // `(repo, base_sha, tsf_toml_sha256)` tuple BEFORE executing a dry-run rerun so a crash or
+    // mid-run disconnect can NEVER leave stale passing evidence behind. Propagate any
+    // non-NotFound I/O or task failure fail-closed (`500`).
+    {
+        let state_dir_for_inv = state_dir.clone();
+        let owner_inv = parsed_repo.owner.clone();
+        let repo_inv = parsed_repo.name.clone();
+        let sha_inv = base_sha.clone();
+        let toml_sha_inv = tsf_toml_sha256.clone();
+        match tokio::task::spawn_blocking(move || {
+            invalidate_onboarding_dry_run_check_receipt(
+                &state_dir_for_inv,
+                &owner_inv,
+                &repo_inv,
+                &sha_inv,
+                &toml_sha_inv,
+            )
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(inv_err)) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({
+                        "error": format!("failed to invalidate prior dry-run receipt before rerun: {inv_err}"),
+                        "code": "receipt_invalidation_failed",
+                    }),
+                );
+            }
+            Err(join_err) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({
+                        "error": format!("dry-run pre-rerun receipt invalidation task failed: {join_err}"),
+                        "code": "receipt_invalidation_failed",
+                    }),
+                );
+            }
+        }
+    }
+
     let exec_out = match state
         .onboarding_dry_run_executor
         .execute_dry_run(OnboardingDryRunExecutionInput {
@@ -3455,14 +3498,14 @@ pub async fn handle_onboarding_dry_run(
     {
         Ok(out) => out,
         Err(err) => {
-            // P2 #8: Invalidate any previously persisted passing receipt for this exact
-            // `(repo, base_sha, tsf_toml_sha256)` tuple when a rerun fails!
+            // P2 #7: Also invalidate any receipt on runner failure and fail closed (`500`) if
+            // invalidation fails instead of silently discarding the error.
             let state_dir_for_inv = state_dir.clone();
             let owner_inv = parsed_repo.owner.clone();
             let repo_inv = parsed_repo.name.clone();
             let sha_inv = base_sha.clone();
             let toml_sha_inv = tsf_toml_sha256.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 invalidate_onboarding_dry_run_check_receipt(
                     &state_dir_for_inv,
                     &owner_inv,
@@ -3471,7 +3514,28 @@ pub async fn handle_onboarding_dry_run(
                     &toml_sha_inv,
                 )
             })
-            .await;
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(inv_err)) => {
+                    return json_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({
+                            "error": format!("disposable runner failed and failed to invalidate dry-run receipt: {inv_err}"),
+                            "code": "receipt_invalidation_failed",
+                        }),
+                    );
+                }
+                Err(join_err) => {
+                    return json_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({
+                            "error": format!("disposable runner failed and receipt invalidation task failed: {join_err}"),
+                            "code": "receipt_invalidation_failed",
+                        }),
+                    );
+                }
+            }
             return json_no_store(
                 StatusCode::BAD_GATEWAY,
                 &json!({
@@ -4407,11 +4471,53 @@ pub fn probe_config_pr_for_reconciliation(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if ref_matches || head_sha.is_some() {
+            // P2 #8: Inspect the remote commit message (`Operation-Id: <operation_id>`) and
+            // single parent (`expected_base_sha`) before suggesting deletion. If ownership cannot
+            // be verified, explicitly instruct the operator to verify the remote commit first!
+            let verified_remote_commit = head_sha.is_some_and(|sha| {
+                let commit_endpoint = format!("repos/{full_repo}/commits/{sha}");
+                let Ok(commit_out) = Command::new(&bin)
+                    .args(["api", &commit_endpoint])
+                    .env("GH_PROMPT_DISABLED", "1")
+                    .output()
+                else {
+                    return false;
+                };
+                if !commit_out.status.success() {
+                    return false;
+                }
+                let Ok(commit_val) = serde_json::from_slice::<serde_json::Value>(&commit_out.stdout)
+                else {
+                    return false;
+                };
+                let msg_ok = commit_val
+                    .get("commit")
+                    .and_then(|c| c.get("message"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| m.contains(&marker));
+                let parent_ok = commit_val
+                    .get("parents")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|parents| {
+                        parents.len() == 1
+                            && parents[0]
+                                .get("sha")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(probe.expected_base_sha))
+                    });
+                msg_ok && parent_ok
+            });
             let sha_note = head_sha
                 .map(|s| format!(" (head {s})"))
                 .unwrap_or_default();
+            if verified_remote_commit {
+                return Err(format!(
+                    "branch '{}' exists on remote without an open PR{sha_note} (verified Operation-Id={} parent={}) — safe to open PR or delete branch",
+                    probe.expected_branch, probe.operation_id, probe.expected_base_sha
+                ));
+            }
             return Err(format!(
-                "branch '{}' exists on remote without an open PR{sha_note} — safe to open PR or delete branch",
+                "branch '{}' exists on remote without an open PR{sha_note} — unverified remote commit; verify remote commit before deleting or opening PR",
                 probe.expected_branch
             ));
         }

@@ -3512,11 +3512,21 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
     .await;
     assert_eq!(
         resp_onb["result"]["structuredContent"]["status"],
-        "pending_approval",
+        "pending_operator_approval",
         "MCP onboarding.open_config_pr failed: {resp_onb}"
     );
-    let onb_apr: tsf_policy::console_contracts::ApprovalManifest =
-        serde_json::from_value(resp_onb["result"]["structuredContent"]["approval"].clone()).unwrap();
+    let onb_apr_id = resp_onb["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    let onb_apr = state
+        .ledger
+        .lock()
+        .unwrap()
+        .get_approval(&onb_apr_id)
+        .unwrap()
+        .unwrap()
+        .manifest;
     assert!(onb_apr.validation_evidence_sha256.is_some());
     assert_ne!(
         onb_apr.validation_evidence_sha256.as_deref(),
@@ -3560,11 +3570,21 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
     .await;
     assert_eq!(
         resp_pa["result"]["structuredContent"]["status"],
-        "pending_approval",
+        "pending_operator_approval",
         "MCP pipeline.open_pr failed: {resp_pa}"
     );
-    let pa_apr: tsf_policy::console_contracts::ApprovalManifest =
-        serde_json::from_value(resp_pa["result"]["structuredContent"]["approval"].clone()).unwrap();
+    let pa_apr_id = resp_pa["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    let pa_apr = state
+        .ledger
+        .lock()
+        .unwrap()
+        .get_approval(&pa_apr_id)
+        .unwrap()
+        .unwrap()
+        .manifest;
     let (st_exec_pa, body_exec_pa) = post_local_json(
         &router,
         &format!("/local/v1/sessions/{pa_sid}/approvals/{}", pa_apr.approval_id),
@@ -4470,7 +4490,6 @@ async fn p3f_round3_finding2_config_pr_forbids_public_release_repo_at_proposal_a
 async fn p3f_round3_finding3_remote_pipeline_authoring_config_pr_rejected_remote_and_executes_on_local_uds()
 {
     use tsf_adapters::mcp_session::LOCAL_UDS_OPERATOR_PRINCIPAL;
-    use tsf_policy::console_contracts::ApprovalManifest;
 
     let h = build_test_harness();
     let tmp = &h.tmp;
@@ -4588,13 +4607,22 @@ async fn p3f_round3_finding3_remote_pipeline_authoring_config_pr_rejected_remote
     .await;
     assert_eq!(
         ok_prop["result"]["structuredContent"]["status"],
-        "pending_approval",
+        "pending_operator_approval",
         "MCP pipeline.open_pr proposal failed: {ok_prop}"
     );
-    let approval: ApprovalManifest = serde_json::from_value(
-        ok_prop["result"]["structuredContent"]["approval"].clone(),
-    )
-    .unwrap();
+    let apr_id = ok_prop["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    let approval = h
+        .state
+        .ledger
+        .lock()
+        .unwrap()
+        .get_approval(&apr_id)
+        .unwrap()
+        .unwrap()
+        .manifest;
     assert_eq!(approval.required_authority, RequiredAuthority::LocalUds);
     assert_eq!(
         approval.authorized_principal, LOCAL_UDS_OPERATOR_PRINCIPAL,
@@ -4659,7 +4687,6 @@ async fn p3f_round3_finding4_pre_enrollment_inspect_persists_pinned_snapshot_for
     use tsf_adapters::mcp_session::{
         TOOL_SESSION_READ_FILE, onboarding_pinned_workspace_dir,
     };
-    use tsf_policy::console_contracts::ApprovalManifest;
 
     let tmp = TempDir::new().unwrap();
     let bare = tmp.path().join("origin.git");
@@ -4868,20 +4895,28 @@ async fn p3f_round3_finding4_pre_enrollment_inspect_persists_pinned_snapshot_for
     .await;
     assert_eq!(
         prop_resp["result"]["structuredContent"]["status"],
-        "pending_approval",
+        "pending_operator_approval",
         "MCP onboarding proposal failed: {prop_resp}"
     );
-    let diff_text = prop_resp["result"]["structuredContent"]["proposal"]["diff_text"]
+    let apr_id = prop_resp["result"]["structuredContent"]["approval_id"]
         .as_str()
-        .unwrap();
+        .expect("approval_id")
+        .to_string();
+    let (diff_text, approval) = {
+        let guard = state.ledger.lock().unwrap();
+        let apr = guard.get_approval(&apr_id).unwrap().unwrap().manifest;
+        let prop = guard
+            .list_session_proposals(&onb_sid)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.proposal_id == apr.proposal_id)
+            .unwrap();
+        (prop.diff_text.unwrap_or_default(), apr)
+    };
     assert!(
         diff_text.contains("-timeout_minutes = 25") && diff_text.contains("+timeout_minutes = 35"),
         "diff MUST reflect modification against pinned existing .tsf.toml, got:\n{diff_text}"
     );
-    let approval: ApprovalManifest = serde_json::from_value(
-        prop_resp["result"]["structuredContent"]["approval"].clone(),
-    )
-    .unwrap();
 
     // 5. Approve over Local Mac UDS -> execution reads real pinned `.tsf.toml` from `bare` repo
     //    and verifies `diff_sha256` matches byte-for-byte!
@@ -6254,7 +6289,6 @@ async fn p3f_round4_finding5_remote_pipeline_authoring_schema_validated_open_pr_
         LOCAL_UDS_OPERATOR_PRINCIPAL, compute_pipeline_schema_validation_evidence_sha256,
     };
     use tsf_bin::ui::onboarding_routes::compute_extra_files_sha256;
-    use tsf_policy::console_contracts::ApprovalManifest;
 
     let h = build_test_harness();
     let tmp = &h.tmp;
@@ -6376,13 +6410,22 @@ async fn p3f_round4_finding5_remote_pipeline_authoring_schema_validated_open_pr_
     )
     .await;
     assert_eq!(
-        ok_prop["result"]["structuredContent"]["status"], "pending_approval",
+        ok_prop["result"]["structuredContent"]["status"], "pending_operator_approval",
         "remote pipeline_authoring schema-validated proposal MUST succeed without dry-run: {ok_prop}"
     );
-    let approval: ApprovalManifest = serde_json::from_value(
-        ok_prop["result"]["structuredContent"]["approval"].clone(),
-    )
-    .unwrap();
+    let apr_id = ok_prop["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    let approval = h
+        .state
+        .ledger
+        .lock()
+        .unwrap()
+        .get_approval(&apr_id)
+        .unwrap()
+        .unwrap()
+        .manifest;
     assert_eq!(approval.required_authority, RequiredAuthority::LocalUds);
     assert_eq!(approval.authorized_principal, LOCAL_UDS_OPERATOR_PRINCIPAL);
     let expected_schema_ev = compute_pipeline_schema_validation_evidence_sha256(
@@ -7007,7 +7050,7 @@ async fn p3f_round5_finding2_approval_diff_explicitly_represents_newly_created_e
         mcp_resp.get("error").is_none(),
         "MCP proposal creating new empty AGENTS.md must succeed: {mcp_resp}"
     );
-    let mcp_approval_id = mcp_resp["result"]["structuredContent"]["approval"]["approval_id"]
+    let mcp_approval_id = mcp_resp["result"]["structuredContent"]["approval_id"]
         .as_str()
         .expect("approval_id")
         .to_string();
@@ -8571,7 +8614,7 @@ async fn round9_p2_9_agent_mcp_onboarding_enroll_executes_cleanly_through_defaul
         AttachmentMode, SessionExecutionMode, SessionProfile,
     };
 
-    let TestHarness { tmp, state, .. } = build_test_harness();
+    let TestHarness { tmp, state, reconciler, .. } = build_test_harness();
     let workspace = tmp.path().join("agent-workspace");
     fs::create_dir_all(&workspace).unwrap();
     let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
@@ -8659,12 +8702,33 @@ async fn round9_p2_9_agent_mcp_onboarding_enroll_executes_cleanly_through_defaul
         (sess.session_id, turn.turn_id, att.writer_revision)
     };
 
+    struct HarnessRulesetsPreviewProvider {
+        reconciler: Arc<RecordingRulesetReconciler>,
+    }
+    impl tsf_adapters::mcp_session::OnboardingRulesetsPreviewProvider for HarnessRulesetsPreviewProvider {
+        fn preview_rulesets(
+            &self,
+            entry: &tsf_policy::config::ProjectEntry,
+            app_ids_by_owner: &std::collections::BTreeMap<String, u64>,
+        ) -> Result<Vec<tsf_adapters::gh_rulesets::RepoProtectionReport>, String> {
+            tsf_bin::ui::console_routes::preview_onboarding_rulesets(
+                entry,
+                self.reconciler.as_ref(),
+                app_ids_by_owner,
+            )
+            .map_err(|errs| errs.join("; "))
+        }
+    }
+
     let ctx = McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, caller.principal())
         .with_turn_id(&tid)
         .with_repo("mikeacjones/sample-rust")
         .with_workspace_root(&workspace)
         .with_state_dir(tmp.path());
-    let server = McpSessionServer::new(ctx, Arc::clone(&state.ledger));
+    let server = McpSessionServer::new(ctx, Arc::clone(&state.ledger))
+        .with_rulesets_preview_provider(Arc::new(HarnessRulesetsPreviewProvider {
+            reconciler: Arc::clone(&reconciler),
+        }));
     let entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 25);
 
     let req_line = json!({
@@ -8691,7 +8755,7 @@ async fn round9_p2_9_agent_mcp_onboarding_enroll_executes_cleanly_through_defaul
         .unwrap();
     let resp_val: Value = serde_json::from_slice(&out_buf).unwrap();
     assert_eq!(
-        resp_val["result"]["structuredContent"]["status"], "pending_approval",
+        resp_val["result"]["structuredContent"]["status"], "pending_operator_approval",
         "agent MCP onboarding.enroll proposal MUST succeed: {resp_val}"
     );
 
@@ -8762,11 +8826,11 @@ fn round9_p2_11_reconcile_surfaces_branch_only_push_and_closed_pr_diagnostics() 
         status: tsf_policy::console_contracts::ApprovalStatus::ApprovedExecuting,
     };
 
-    // Case A: Crash between `git push` and `gh pr create` — `gh pr list --state all` returns `[]`,
-    //         while `gh api repos/.../git/ref/heads/<expected_branch>` confirms the remote branch exists!
-    let gh_branch_only = tmp.path().join("fake-gh-branch-only.sh");
+    // Case A1: Crash between `git push` and `gh pr create` where remote commit cannot be verified
+    //          -> MUST explicitly instruct operator to verify remote commit BEFORE deleting/opening PR!
+    let gh_branch_unverified = tmp.path().join("fake-gh-branch-unverified.sh");
     write_executable_script(
-        &gh_branch_only,
+        &gh_branch_unverified,
         &format!(
             r#"#!/bin/sh
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
@@ -8781,23 +8845,67 @@ exit 1
 "#
         ),
     );
-    let outcome_branch = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
-        op_id,
-        &manifest,
-        &canonical_payload,
-        Some(tmp.path()),
-        Some(&gh_branch_only),
-    );
-    match outcome_branch {
+    let outcome_branch_unverified =
+        DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+            op_id,
+            &manifest,
+            &canonical_payload,
+            Some(tmp.path()),
+            Some(&gh_branch_unverified),
+        );
+    match outcome_branch_unverified {
         ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
             assert!(
                 diagnostic.contains(&format!(
                     "branch '{expected_branch}' exists on remote without an open PR"
-                )) && diagnostic.contains("safe to open PR or delete branch"),
-                "P2 #11: expected actionable branch-only diagnostic, got: {diagnostic}"
+                )) && diagnostic.contains("verify remote commit before deleting or opening PR")
+                    && !diagnostic.contains("safe to open PR or delete branch"),
+                "P2 #8: unverified remote branch commit MUST NOT blindly suggest deletion, got: {diagnostic}"
             );
         }
-        other => panic!("expected StillUncertain for branch-only push, got: {other:?}"),
+        other => panic!("expected StillUncertain for unverified branch-only push, got: {other:?}"),
+    }
+
+    // Case A2: Remote branch commit ownership IS verified (`Operation-Id` + single parent `base_sha`)
+    //          -> surfaces verified ownership diagnostic!
+    let gh_branch_verified = tmp.path().join("fake-gh-branch-verified.sh");
+    write_executable_script(
+        &gh_branch_verified,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    echo '[]'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/ref/heads/{expected_branch}" ]; then
+    echo '{{"ref":"refs/heads/{expected_branch}","object":{{"sha":"{MOCK_PR_HEAD_SHA}"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/commits/{MOCK_PR_HEAD_SHA}" ]; then
+    printf '%s\n' '{{"sha":"{MOCK_PR_HEAD_SHA}","commit":{{"message":"chore(tsf): onboard\n\nOperation-Id: {op_id}"}},"parents":[{{"sha":"{INITIAL_PINNED_SHA}"}}]}}'
+    exit 0
+fi
+exit 1
+"#
+        ),
+    );
+    let outcome_branch_verified =
+        DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+            op_id,
+            &manifest,
+            &canonical_payload,
+            Some(tmp.path()),
+            Some(&gh_branch_verified),
+        );
+    match outcome_branch_verified {
+        ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+            assert!(
+                diagnostic.contains(&format!("verified Operation-Id={op_id}"))
+                    && diagnostic.contains("safe to open PR or delete branch"),
+                "P2 #8: verified remote branch commit should confirm ownership, got: {diagnostic}"
+            );
+        }
+        other => panic!("expected StillUncertain for verified branch-only push, got: {other:?}"),
     }
 
     // Case B: A CLOSED PR exists on `<expected_branch>` -> surfaced explicitly in StillUncertain!
@@ -8832,4 +8940,568 @@ exit 1
         }
         other => panic!("expected StillUncertain for closed PR, got: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn final_p1_1_changed_github_rulesets_between_mcp_enroll_and_execution_fails_closed() {
+    use tsf_adapters::ledger_sessions::{
+        AttachSessionParams, CreateSessionParams, SubmitTurnParams,
+    };
+    use tsf_adapters::mcp_session::{
+        McpSessionContext, McpSessionServer, OnboardingRulesetsPreviewProvider,
+        TOOL_SESSION_PROPOSE_ACTION,
+    };
+    use tsf_bin::ui::console_routes::{
+        OnboardingDryRunCheckReceipt, write_onboarding_dry_run_check_receipt,
+    };
+    use tsf_policy::console_contracts::{AttachmentMode, SessionExecutionMode, SessionProfile};
+
+    struct ToggleRulesetReconciler {
+        action: Mutex<String>,
+        live_calls: Mutex<usize>,
+    }
+
+    impl RulesetProtectionReconciler for ToggleRulesetReconciler {
+        fn reconcile_protections(
+            &self,
+            req: &ReconcileRepoProtectionsRequest,
+        ) -> Result<RepoProtectionReport, String> {
+            if !req.dry_run {
+                *self.live_calls.lock().unwrap() += 1;
+            }
+            let action = self.action.lock().unwrap().clone();
+            Ok(RepoProtectionReport {
+                repo: format!("{}/{}", req.owner, req.repo),
+                role: req.role,
+                dry_run: req.dry_run,
+                default_branch: RulesetReconcileOutcome {
+                    name: "tsf-default-branch".into(),
+                    action,
+                    ruleset_id: Some(101),
+                    applied: !req.dry_run,
+                },
+                immutable_tags: RulesetReconcileOutcome {
+                    name: "tsf-immutable-tags".into(),
+                    action: "unchanged".into(),
+                    ruleset_id: Some(102),
+                    applied: !req.dry_run,
+                },
+                immutable_releases: ImmutableReleasesOutcome {
+                    action: "already_enabled".into(),
+                    applied: !req.dry_run,
+                },
+            })
+        }
+    }
+
+    struct TogglePreviewProvider {
+        reconciler: Arc<ToggleRulesetReconciler>,
+    }
+
+    impl OnboardingRulesetsPreviewProvider for TogglePreviewProvider {
+        fn preview_rulesets(
+            &self,
+            entry: &tsf_policy::config::ProjectEntry,
+            app_ids_by_owner: &std::collections::BTreeMap<String, u64>,
+        ) -> Result<Vec<RepoProtectionReport>, String> {
+            tsf_bin::ui::console_routes::preview_onboarding_rulesets(
+                entry,
+                self.reconciler.as_ref(),
+                app_ids_by_owner,
+            )
+            .map_err(|errs| errs.join("; "))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap();
+    let reconciler = Arc::new(ToggleRulesetReconciler {
+        action: Mutex::new("create".to_string()),
+        live_calls: Mutex::new(0),
+    });
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    let head_verifier = Arc::new(MockRepoHeadVerifier::new(POST_MERGE_SHA, &draft_toml));
+
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::new(Mutex::new(ledger)),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_ruleset_reconciler(reconciler.clone())
+        .with_repo_head_verifier(head_verifier),
+    );
+
+    let workspace = tmp.path().join("mcp-p1-1-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join(".tsf.toml"), &draft_toml).unwrap();
+    let tsf_sha = sha256_hex(draft_toml.as_bytes());
+    let parsed_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
+    let passed_checks: Vec<String> = parsed_cfg.checks.iter().map(|c| c.name.clone()).collect();
+    let receipt = OnboardingDryRunCheckReceipt {
+        repo: "mikeacjones/sample-rust".into(),
+        base_sha: POST_MERGE_SHA.into(),
+        repo_toml_sha256: tsf_sha,
+        pool: parsed_cfg.runner.pool.as_str().into(),
+        runner_isolation: "disposable_runner".into(),
+        preflight_passed: true,
+        checks_passed: true,
+        passed_checks,
+        completed_at_ms: 1_750_000_000_000,
+    };
+    write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
+
+    let caller = AuthenticatedCaller::local_uds();
+    let now_ms = tsf_adapters::time::current_unix_ms();
+    let (sid, tid, writer_rev) = {
+        let guard = state.ledger.lock().unwrap();
+        let (sess, _) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(POST_MERGE_SHA.into()),
+                harness: Some("agy".into()),
+                adapter_mode: "disposable_runner".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Enroll P1 #1".into(),
+                created_by_device: caller.device_id.clone(),
+                caller_authority: caller.authority,
+                idempotency_key: Some("final-p1-1-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let att = guard
+            .attach_session(&AttachSessionParams {
+                session_id: sess.session_id.clone(),
+                device_id: caller.device_id.clone(),
+                mode: AttachmentMode::Writer,
+                takeover: true,
+                expected_writer_revision: None,
+                caller_authority: caller.authority,
+                now_ms,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: caller.device_id.clone(),
+                writer_revision: att.writer_revision,
+                prompt: "Enroll".into(),
+                harness: "agy".into(),
+                model: None,
+                idempotency_key: "final-p1-1-turn".into(),
+                now_ms,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &sess.session_id,
+                &turn.turn_id,
+                "agy",
+                None,
+                "stream_json",
+                None,
+                false,
+                None,
+                now_ms,
+            )
+            .unwrap();
+        (sess.session_id, turn.turn_id, att.writer_revision)
+    };
+
+    let ctx = McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, caller.principal())
+        .with_turn_id(&tid)
+        .with_repo("mikeacjones/sample-rust")
+        .with_workspace_root(&workspace)
+        .with_state_dir(tmp.path());
+    let server = McpSessionServer::new(ctx, Arc::clone(&state.ledger))
+        .with_rulesets_preview_provider(Arc::new(TogglePreviewProvider {
+            reconciler: Arc::clone(&reconciler),
+        }));
+    let entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 25);
+
+    // 1. Draft MCP `onboarding.enroll` proposal while ruleset preview reports `action = "create"`.
+    let req_line = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_SESSION_PROPOSE_ACTION,
+            "arguments": {
+                "proposal_kind": "config_change",
+                "operation": "onboarding.enroll",
+                "target": "mikeacjones/sample-rust:projects.toml",
+                "base_sha": POST_MERGE_SHA,
+                "summary": "Enroll sample-rust",
+                "canonical_payload": entry,
+            }
+        }
+    });
+    let mut out_buf = Vec::new();
+    server
+        .serve_stdio(format!("{req_line}\n").as_bytes(), &mut out_buf)
+        .await
+        .unwrap();
+    let resp_val: Value = serde_json::from_slice(&out_buf).unwrap();
+    assert_eq!(
+        resp_val["result"]["structuredContent"]["status"],
+        "pending_operator_approval"
+    );
+    let manifest = {
+        let guard = state.ledger.lock().unwrap();
+        guard.list_session_approvals(&sid, true).unwrap()[0].clone()
+    };
+
+    // 2. MUTATE live GitHub Rulesets state between proposal creation and execution!
+    *reconciler.action.lock().unwrap() = "update".to_string();
+
+    // 3. Approval execution MUST FAIL CLOSED on `validation_evidence_sha256` mismatch (no live GitHub mutation, no projects.toml write)!
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let (exec_status, exec_body) = post_local_json(
+        &router,
+        &format!("/local/v1/sessions/{sid}/approvals/{}", manifest.approval_id),
+        &approve_body_for_rev(&manifest, writer_rev),
+        Some("idemp-final-p1-1-exec"),
+    )
+    .await;
+    assert_eq!(exec_status, StatusCode::CONFLICT, "{exec_body}");
+    assert_eq!(
+        exec_body["status"], "failed",
+        "P1 #1: changed GitHub Rulesets between MCP enroll proposal and execution MUST fail closed: {exec_body}"
+    );
+    assert!(
+        exec_body["execution_result"]
+            .as_str()
+            .or_else(|| exec_body["message"].as_str())
+            .unwrap_or("")
+            .contains("validation_evidence_sha256 mismatch"),
+        "expected validation_evidence_sha256 mismatch error, got: {exec_body}"
+    );
+    assert_eq!(
+        *reconciler.live_calls.lock().unwrap(),
+        0,
+        "live GitHub Rulesets reconciler MUST NOT be invoked after validation evidence drift"
+    );
+    assert!(
+        !tmp.path().join("projects.toml").exists(),
+        "projects.toml MUST NOT be written on rulesets drift"
+    );
+}
+
+#[tokio::test]
+async fn final_p2_7_dry_run_invalidates_receipt_before_rerun_and_fails_closed_on_invalidation_error() {
+    use std::path::PathBuf;
+    use tsf_bin::ui::console_routes::{
+        OnboardingDryRunCheckReceipt, write_onboarding_dry_run_check_receipt,
+    };
+
+    struct CheckingDryRunExecutor {
+        saw_receipt_gone_before_run: Mutex<bool>,
+        receipt_path: PathBuf,
+        should_error: Mutex<bool>,
+    }
+
+    impl OnboardingDryRunExecutor for CheckingDryRunExecutor {
+        fn execute_dry_run<'a>(
+            &'a self,
+            _input: OnboardingDryRunExecutionInput,
+        ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
+            let exists = self.receipt_path.exists();
+            *self.saw_receipt_gone_before_run.lock().unwrap() = !exists;
+            let err_mode = *self.should_error.lock().unwrap();
+            Box::pin(async move {
+                if err_mode {
+                    return Err("simulated runner crash".into());
+                }
+                Ok(OnboardingDryRunExecutionOutput {
+                    runner_isolation: "disposable_runner".into(),
+                    preflight_passed: true,
+                    checks_passed: true,
+                    check_results: vec![
+                        OnboardingDryRunCheckResult {
+                            name: "preflight".into(),
+                            kind: "preflight".into(),
+                            passed: true,
+                            exit_code: 0,
+                            duration_ms: 5,
+                            output: "ok".into(),
+                        },
+                        OnboardingDryRunCheckResult {
+                            name: "unit".into(),
+                            kind: "check".into(),
+                            passed: true,
+                            exit_code: 0,
+                            duration_ms: 10,
+                            output: "ok".into(),
+                        },
+                    ],
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap();
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    let tsf_sha = sha256_hex(draft_toml.as_bytes());
+    let parsed_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
+    let passed_checks: Vec<String> = parsed_cfg.checks.iter().map(|c| c.name.clone()).collect();
+    let receipt_path = tmp
+        .path()
+        .join("onboarding-dry-run")
+        .join(format!("mikeacjones__sample-rust__{INITIAL_PINNED_SHA}.json"));
+    let receipt = OnboardingDryRunCheckReceipt {
+        repo: "mikeacjones/sample-rust".into(),
+        base_sha: INITIAL_PINNED_SHA.into(),
+        repo_toml_sha256: tsf_sha,
+        pool: parsed_cfg.runner.pool.as_str().into(),
+        runner_isolation: "disposable_runner".into(),
+        preflight_passed: true,
+        checks_passed: true,
+        passed_checks,
+        completed_at_ms: 1_750_000_000_000,
+    };
+    write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
+    assert!(receipt_path.is_file());
+
+    let exec = Arc::new(CheckingDryRunExecutor {
+        saw_receipt_gone_before_run: Mutex::new(false),
+        receipt_path: receipt_path.clone(),
+        should_error: Mutex::new(true),
+    });
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::new(Mutex::new(ledger)),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_onboarding_dry_run_executor(exec.clone()),
+    );
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // 1. Trigger a failing rerun -> receipt MUST ALREADY be deleted BEFORE `execute_dry_run` runs!
+    let (status, body) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        *exec.saw_receipt_gone_before_run.lock().unwrap(),
+        "P2 #7: prior passing receipt MUST be invalidated BEFORE execute_dry_run starts!"
+    );
+    assert!(!receipt_path.exists());
+
+    // 2. Replace receipt path with a directory so `read_to_string` fails with a non-NotFound I/O error
+    //    -> MUST fail closed with `500 receipt_invalidation_failed` instead of silently discarding!
+    fs::create_dir_all(&receipt_path).unwrap();
+    let (status_err, body_err) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status_err,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "P2 #7: non-NotFound receipt invalidation failure MUST return 500 fail-closed: {body_err}"
+    );
+    assert_eq!(body_err["code"], json!("receipt_invalidation_failed"));
+}
+
+#[tokio::test]
+async fn final_p2_8_startup_reconciliation_persists_still_uncertain_diagnostic_to_ledger() {
+    use tsf_adapters::ledger_sessions::{
+        AttachSessionParams, ClaimApprovalParams, ClaimedApproval,
+        CreateProposalAndApprovalParams, CreateSessionParams,
+    };
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+        ApprovalReconciliationContext, ApprovalReconciliationOutcome,
+    };
+    use tsf_policy::console_contracts::{
+        ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus, AttachmentMode,
+        ProposalKind, ProposalOrigin, RequiredAuthority, SessionExecutionMode, SessionProfile,
+    };
+
+    struct DiagnosticUncertainExecutor;
+    impl ApprovalOperationExecutor for DiagnosticUncertainExecutor {
+        fn execute<'a>(
+            &'a self,
+            _ctx: ApprovalExecutionContext<'a>,
+        ) -> Pin<Box<dyn Future<Output = ApprovalExecutionOutcome> + Send + 'a>> {
+            Box::pin(async {
+                ApprovalExecutionOutcome::Uncertain {
+                    reason: "crash".into(),
+                }
+            })
+        }
+
+        fn reconcile_uncertain<'a>(
+            &'a self,
+            ctx: ApprovalReconciliationContext<'a>,
+        ) -> Pin<Box<dyn Future<Output = ApprovalReconciliationOutcome> + Send + 'a>> {
+            let op = ctx.operation_id.to_string();
+            Box::pin(async move {
+                ApprovalReconciliationOutcome::StillUncertain {
+                    diagnostic: format!(
+                        "closed PR found on branch 'tsf/onboard-test' for op={op} (PR #77) — inspect closed PR"
+                    ),
+                }
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let caller = AuthenticatedCaller::local_uds();
+    let now_ms = tsf_adapters::time::current_unix_ms();
+    let (apr_id, op_id) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, _) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("agy".into()),
+                adapter_mode: "disposable_runner".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Startup reconcile diagnostic".into(),
+                created_by_device: caller.device_id.clone(),
+                caller_authority: caller.authority,
+                idempotency_key: Some("p2-8-startup-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let att = guard
+            .attach_session(&AttachSessionParams {
+                session_id: sess.session_id.clone(),
+                device_id: caller.device_id.clone(),
+                mode: AttachmentMode::Writer,
+                takeover: true,
+                expected_writer_revision: None,
+                caller_authority: caller.authority,
+                now_ms,
+            })
+            .unwrap();
+        let (_prop, manifest) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.open_config_pr".into(),
+                target: "mikeacjones/sample-rust@main".into(),
+                base_sha: Some(INITIAL_PINNED_SHA.into()),
+                diff_text: Some("+version = 1\n".into()),
+                canonical_payload: "{}".into(),
+                validation_evidence_sha256: Some("a".repeat(64)),
+                registry_revision: None,
+                policy_revision: Some("sha256:pol".into()),
+                summary: "Open config PR".into(),
+                authorized_principal: caller.principal(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms,
+            })
+            .unwrap();
+        let claimed = guard
+            .claim_approval_for_execution(&ClaimApprovalParams {
+                session_id: sess.session_id.clone(),
+                approval_id: manifest.approval_id.clone(),
+                decision_idemp_key: "p2-8-startup-claim".into(),
+                caller_device_id: caller.device_id.clone(),
+                caller_principal: caller.principal(),
+                caller_authority: caller.authority,
+                request: ApprovalDecisionRequest {
+                    decision: ApprovalDecision::Approve,
+                    expected_nonce: manifest.nonce.clone(),
+                    expected_diff_sha256: manifest.diff_sha256.clone(),
+                    expected_base_sha: manifest.base_sha.clone(),
+                    expected_validation_evidence_sha256: manifest.validation_evidence_sha256.clone(),
+                    expected_registry_revision: manifest.registry_revision.clone(),
+                    expected_policy_revision: manifest.policy_revision.clone(),
+                    writer_revision: att.writer_revision,
+                },
+                now_ms,
+            })
+            .unwrap();
+        match claimed {
+            ClaimedApproval::Executing {
+                record,
+                operation_id,
+                ..
+            } => (record.manifest.approval_id, operation_id),
+            other => panic!("expected Executing, got: {other:?}"),
+        }
+    };
+
+    let state = UiConsoleState::new(UiConsoleConfig {
+        ledger: Arc::clone(&ledger),
+        projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+            version: 1,
+            projects: Vec::new(),
+        })),
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 25,
+        default_long_poll_timeout_ms: 500,
+    })
+    .with_state_dir(tmp.path().to_path_buf())
+    .with_approval_executor(Arc::new(DiagnosticUncertainExecutor));
+
+    let report = state.reconcile_interrupted_approvals().await;
+    assert_eq!(report.still_uncertain, 1);
+
+    let persisted = ledger
+        .lock()
+        .unwrap()
+        .get_approval(&apr_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.manifest.status, ApprovalStatus::UncertainReconciling);
+    let diag = persisted.execution_result.as_deref().unwrap_or("");
+    assert!(
+        diag.contains("closed PR found") && diag.contains(&op_id) && diag.contains("PR #77"),
+        "P2 #8: startup reconciliation MUST persist StillUncertain diagnostic to execution_result, got: {diag:?}"
+    );
 }
