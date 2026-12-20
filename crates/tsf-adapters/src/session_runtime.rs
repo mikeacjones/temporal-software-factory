@@ -80,8 +80,24 @@ pub const BOOTSTRAP_CONTAINER_IMAGE_ENV: &str = "TSF_BOOTSTRAP_CONTAINER_IMAGE";
 /// Default restricted provider-only Docker egress network for `BootstrapContainer` turns.
 pub const DEFAULT_BOOTSTRAP_EGRESS_NETWORK: &str = "tsf-bootstrap-egress";
 
+/// Prefix for per-turn exclusive isolated `BootstrapContainer` Docker bridge networks (#7).
+pub const BOOTSTRAP_TURN_NETWORK_PREFIX: &str = "tsf-bootstrap-turn-";
+
 /// Environment variable overriding the restricted provider-only egress network for `BootstrapContainer`.
 pub const BOOTSTRAP_EGRESS_NETWORK_ENV: &str = "TSF_BOOTSTRAP_EGRESS_NETWORK";
+
+/// Default non-root numeric `<uid>:<gid>` used to execute hardened `BootstrapContainer` turns (#8).
+pub const DEFAULT_BOOTSTRAP_CONTAINER_USER: &str = "65534:65534";
+
+/// Docker bridge option enforcing isolated IPv4 gateway mode (blocks host/gateway service reachability) (#7).
+pub const DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT: &str =
+    "com.docker.network.bridge.gateway_mode_ipv4";
+
+/// Required value for [`DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT`] on bootstrap egress networks (#7).
+pub const DOCKER_BRIDGE_GATEWAY_MODE_ISOLATED: &str = "isolated";
+
+/// Default bounded per-command timeout for sidecar / egress-network Docker subprocesses (#11).
+pub const DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default per-turn execution deadline (`20 minutes`, Spec §2.5) enforced on disposable session containers.
 pub const DEFAULT_SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -98,8 +114,9 @@ pub const MAX_SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(MAX_SESSION_T
 /// Return `true` iff `network` is an allowed dedicated restricted bootstrap egress network name.
 ///
 /// Strictly rejects `host`, `bridge`, `default`, `none`, `container:*`, and arbitrary network names
-/// fail-closed. Only permits [`DEFAULT_BOOTSTRAP_EGRESS_NETWORK`] (`tsf-bootstrap-egress`) or a
-/// validated `tsf-bootstrap-egress-<profile>` restricted profile name (`[a-z0-9_-]`, <= 64 chars).
+/// fail-closed. Only permits [`DEFAULT_BOOTSTRAP_EGRESS_NETWORK`] (`tsf-bootstrap-egress`),
+/// a validated `tsf-bootstrap-egress-<profile>` restricted profile name, or a per-turn exclusive
+/// `tsf-bootstrap-turn-<short_turn_id>` network (`[a-z0-9_-]`, <= 64 chars).
 pub fn is_valid_bootstrap_egress_network(network: &str) -> bool {
     let trimmed = network.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -111,6 +128,7 @@ pub fn is_valid_bootstrap_egress_network(network: &str) -> bool {
     let Some(suffix) = trimmed
         .strip_prefix("tsf-bootstrap-egress-")
         .or_else(|| trimmed.strip_prefix("tsf-bootstrap-egress_"))
+        .or_else(|| trimmed.strip_prefix(BOOTSTRAP_TURN_NETWORK_PREFIX))
     else {
         return false;
     };
@@ -118,6 +136,133 @@ pub fn is_valid_bootstrap_egress_network(network: &str) -> bool {
         && suffix
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Format a unique, valid Docker network name `tsf-bootstrap-turn-<short_turn_id>` for a single
+/// live `BootstrapContainer` turn (#7).
+pub fn format_bootstrap_turn_network_name(turn_id: &str) -> String {
+    let clean: String = turn_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let nonce_hex = sha256_hex(
+        format!(
+            "{turn_id}:{}:{}",
+            current_unix_ms(),
+            rand_u16_nonce()
+        )
+        .as_bytes(),
+    );
+    let short_hash = &nonce_hex[..10];
+    if clean.is_empty() {
+        format!("{BOOTSTRAP_TURN_NETWORK_PREFIX}{short_hash}")
+    } else {
+        format!("{BOOTSTRAP_TURN_NETWORK_PREFIX}{clean}-{short_hash}")
+    }
+}
+
+/// Strictly validate that a container `--user` specification is a non-root numeric `<uid>:<gid>`
+/// (`uid > 0 && gid > 0`), rejecting `root`, `0`, `0:0`, `0:<gid>`, `<uid>:0`, usernames, or empty
+/// values fail-closed (#8).
+pub fn validate_non_root_numeric_user(raw: &str) -> Result<(u32, u32), SessionRuntimeError> {
+    let trimmed = raw.trim();
+    let Some((uid_str, gid_str)) = trimmed.split_once(':') else {
+        return Err(SessionRuntimeError::Executor(format!(
+            "BootstrapContainer requires non-root numeric --user <uid>:<gid> (e.g. '{DEFAULT_BOOTSTRAP_CONTAINER_USER}'), rejecting '{raw}'"
+        )));
+    };
+    if uid_str.is_empty()
+        || gid_str.is_empty()
+        || !uid_str.bytes().all(|b| b.is_ascii_digit())
+        || !gid_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(SessionRuntimeError::Executor(format!(
+            "BootstrapContainer requires non-root numeric --user <uid>:<gid>, rejecting '{raw}'"
+        )));
+    }
+    let uid: u32 = uid_str.parse().map_err(|_| {
+        SessionRuntimeError::Executor(format!(
+            "BootstrapContainer invalid numeric uid in --user '{raw}'"
+        ))
+    })?;
+    let gid: u32 = gid_str.parse().map_err(|_| {
+        SessionRuntimeError::Executor(format!(
+            "BootstrapContainer invalid numeric gid in --user '{raw}'"
+        ))
+    })?;
+    if uid == 0 || gid == 0 {
+        return Err(SessionRuntimeError::Executor(format!(
+            "BootstrapContainer refuses root execution (--user '{raw}' has uid=0 or gid=0)"
+        )));
+    }
+    Ok((uid, gid))
+}
+
+/// Launch-time validator asserting hardened `BootstrapContainer` `docker run` argv invariants (#8, #10):
+/// - Non-root numeric `--user <uid>:<gid>` (`uid > 0 && gid > 0`)
+/// - `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`
+/// - Zero host mounts (`-v`, `--volume`, `--mount`)
+/// - Zero proxy credentials (`HTTPS_PROXY=` / `https_proxy=`) in process argv
+pub fn validate_bootstrap_container_run_args(args: &[String]) -> Result<(), SessionRuntimeError> {
+    let mut found_user: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--user" || arg == "-u" {
+            let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                SessionRuntimeError::Executor(
+                    "BootstrapContainer docker args missing value after --user".into(),
+                )
+            })?;
+            found_user = Some(val);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--user=") {
+            found_user = Some(val);
+        }
+        if matches!(arg, "-v" | "--volume" | "--mount")
+            || arg.starts_with("--volume=")
+            || arg.starts_with("--mount=")
+        {
+            return Err(SessionRuntimeError::Executor(format!(
+                "BootstrapContainer launch validation rejected host mount flag '{arg}'"
+            )));
+        }
+        if arg.starts_with("HTTPS_PROXY=") || arg.starts_with("https_proxy=") {
+            return Err(SessionRuntimeError::Executor(
+                "BootstrapContainer launch validation rejected HTTPS_PROXY/https_proxy in docker argv (must use 0600 --env-file)".into(),
+            ));
+        }
+        // Stop inspecting flags once we reach the container launcher shell script (`sh -c ...`).
+        if arg == "sh" && args.get(i + 1).map(String::as_str) == Some("-c") {
+            break;
+        }
+        i += 1;
+    }
+
+    let user_spec = found_user.ok_or_else(|| {
+        SessionRuntimeError::Executor(
+            "BootstrapContainer launch validation failed: missing mandatory non-root --user <uid>:<gid>"
+                .into(),
+        )
+    })?;
+    validate_non_root_numeric_user(user_spec)?;
+
+    for required in [
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+    ] {
+        if !args.iter().any(|a| a == required) {
+            return Err(SessionRuntimeError::Executor(format!(
+                "BootstrapContainer launch validation failed: missing mandatory hardening flag '{required}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Sanitized, secret-free host facts snapshot passed via prompt/stdin into zero-mount
@@ -497,6 +642,8 @@ pub struct BootstrapCheckpointFile {
     #[serde(default)]
     pub verified_bootstrap_egress_network: Option<String>,
     #[serde(default)]
+    pub b2_skipped: bool,
+    #[serde(default)]
     pub operations: BTreeMap<String, BootstrapCheckpointOpRecord>,
     #[serde(default)]
     pub updated_at_ms: i64,
@@ -560,6 +707,14 @@ pub fn write_bootstrap_checkpoint_file_atomic_0600(
     fs::rename(&tmp_path, &path)
         .map_err(|e| format!("rename bootstrap checkpoint '{}': {e}", path.display()))?;
     Ok(())
+}
+
+/// Return `true` iff `<state_dir>/bootstrap-checkpoint.json` records `b2_skipped == true` (#14).
+pub fn is_b2_skipped_in_checkpoint(state_dir: &Path) -> bool {
+    read_bootstrap_checkpoint_file(state_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|cp| cp.b2_skipped)
 }
 
 /// Return the Stage B1 verified digest-pinned `@sha256:` image recorded in
@@ -1279,17 +1434,139 @@ pub enum BootstrapEgressNetworkEnsureError {
     PostCreationVerification { network: String, reason: String },
 }
 
+/// Execute a synchronous subprocess with an explicit wall-clock deadline, isolating it in its own
+/// Unix process group so timeout kills both the child AND any grandchild processes holding pipes
+/// open, draining stdout and stderr concurrently without leaking blocking threads (#11).
+pub fn run_command_with_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::os::unix::process::CommandExt as _;
+    const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", program.display()))?;
+    let pgid = child.id() as libc::pid_t;
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.by_ref().take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.by_ref().take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let kill_pgid_and_reap = |child: &mut std::process::Child| {
+        if pgid > 0 {
+            // SAFETY: `pgid` was created as the child's own process group via `process_group(0)`
+            // and has not been reaped yet, so signaling `-pgid` only targets this subprocess tree.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_pgid_and_reap(&mut child);
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "command `{}` timed out after {}ms (process group killed)",
+                        program.display(),
+                        timeout.as_millis()
+                    ));
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(15));
+                std::thread::sleep(sleep_for);
+            }
+            Err(e) => {
+                kill_pgid_and_reap(&mut child);
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("wait failed for `{}`: {e}", program.display()));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn is_docker_not_found_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such container")
+        || lower.contains("no such network")
+        || lower.contains("not found")
+        || lower.contains("is already in progress")
+}
+
 /// Pure verifier evaluating `docker network inspect <name>` JSON output to confirm the network
-/// is a genuine kernel-enforced `--internal` Docker bridge carrying explicit TSF-managed
-/// `provider_only` + `chatgpt.com:443` egress policy metadata (#7, #12).
+/// is a genuine kernel-enforced `--internal` Docker bridge with `gateway_mode_ipv4=isolated`,
+/// explicit TSF-managed `provider_only` + `chatgpt.com:443` egress policy metadata, and ZERO
+/// unexpected attached containers (#7, #12).
 pub fn evaluate_bootstrap_egress_network_inspect_json(
     network_name: &str,
     inspect_stdout: &str,
 ) -> Result<(), String> {
+    evaluate_bootstrap_egress_network_inspect_json_with_allowed_containers(
+        network_name,
+        inspect_stdout,
+        &[],
+    )
+}
+
+/// Variant of [`evaluate_bootstrap_egress_network_inspect_json`] permitting only containers listed
+/// in `allowed_container_names` to be attached to `network_name` (#7).
+pub fn evaluate_bootstrap_egress_network_inspect_json_with_allowed_containers(
+    network_name: &str,
+    inspect_stdout: &str,
+    allowed_container_names: &[&str],
+) -> Result<(), String> {
     let net = network_name.trim();
     if !is_valid_bootstrap_egress_network(net) {
         return Err(format!(
-            "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'), rejecting '{network_name}'"
+            "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}', 'tsf-bootstrap-egress-<profile>', or 'tsf-bootstrap-turn-<id>'), rejecting '{network_name}'"
         ));
     }
     let parsed: Value = serde_json::from_str(inspect_stdout.trim()).map_err(|e| {
@@ -1334,15 +1611,24 @@ pub fn evaluate_bootstrap_egress_network_inspect_json(
             "bootstrap egress network '{net}' must be created with `--internal` (Internal=true) to block direct internet routing; refusing non-internal network"
         ));
     }
-    let is_default_bridge = entry
-        .get("Options")
-        .and_then(Value::as_object)
+    let options = entry.get("Options").and_then(Value::as_object);
+    let is_default_bridge = options
         .and_then(|opts| opts.get("com.docker.network.bridge.default_bridge"))
         .and_then(Value::as_str)
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     if is_default_bridge {
         return Err(format!(
             "bootstrap egress network '{net}' cannot be Docker's default unrestricted bridge"
+        ));
+    }
+    let gateway_mode = options
+        .and_then(|opts| opts.get(DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if gateway_mode != Some(DOCKER_BRIDGE_GATEWAY_MODE_ISOLATED) {
+        return Err(format!(
+            "bootstrap egress network '{net}' must set option '{DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT}={DOCKER_BRIDGE_GATEWAY_MODE_ISOLATED}' to block gateway/host service access, got {:?}",
+            gateway_mode
         ));
     }
 
@@ -1369,24 +1655,57 @@ pub fn evaluate_bootstrap_egress_network_inspect_json(
         ));
     }
 
+    if let Some(containers) = entry.get("Containers").and_then(Value::as_object) {
+        let mut unexpected = Vec::new();
+        for (cid, meta) in containers {
+            let cname = meta
+                .get("Name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cid.as_str());
+            if !allowed_container_names.contains(&cname) {
+                unexpected.push(cname.to_string());
+            }
+        }
+        if !unexpected.is_empty() {
+            unexpected.sort();
+            return Err(format!(
+                "bootstrap egress network '{net}' has unexpected attached container(s): {}",
+                unexpected.join(", ")
+            ));
+        }
+    }
+
     Ok(())
 }
 
-/// Inspect `<network_name>` via `<docker_bin> network inspect` and verify it is a kernel-enforced
-/// `--internal` TSF-managed `provider_only` (`chatgpt.com:443`) egress network (#7, #12).
+/// Inspect `<network_name>` via `<docker_bin> network inspect` with bounded timeout and verify it
+/// is a kernel-enforced `--internal` + `gateway_mode_ipv4=isolated` TSF-managed `provider_only`
+/// (`chatgpt.com:443`) egress network with zero unexpected attached containers (#7, #11, #12).
 pub fn verify_docker_bootstrap_egress_network(
     docker_bin: &Path,
     network_name: &str,
 ) -> Result<(), String> {
+    verify_docker_bootstrap_egress_network_with_timeout(
+        docker_bin,
+        network_name,
+        DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT,
+    )
+}
+
+pub fn verify_docker_bootstrap_egress_network_with_timeout(
+    docker_bin: &Path,
+    network_name: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let net = network_name.trim();
     if !is_valid_bootstrap_egress_network(net) {
         return Err(format!(
-            "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'), rejecting '{network_name}'"
+            "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}', 'tsf-bootstrap-egress-<profile>', or 'tsf-bootstrap-turn-<id>'), rejecting '{network_name}'"
         ));
     }
-    let out = std::process::Command::new(docker_bin)
-        .args(["network", "inspect", net])
-        .output()
+    let out = run_command_with_timeout(docker_bin, &["network", "inspect", net], timeout)
         .map_err(|e| format!("failed to run `{} network inspect {net}`: {e}", docker_bin.display()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1399,9 +1718,84 @@ pub fn verify_docker_bootstrap_egress_network(
     evaluate_bootstrap_egress_network_inspect_json(net, &stdout)
 }
 
-/// Verify (or provision if absent) the kernel-enforced `--internal` TSF-managed `provider_only`
-/// (`chatgpt.com:443`) bootstrap egress network, distinguishing pre-creation vs post-creation
-/// failures so Stage B1 can return `Uncertain` if a Docker network was already created (#7, #14).
+/// Create and immediately verify a per-turn exclusive isolated Docker bridge network
+/// (`tsf-bootstrap-turn-<short_turn_id>`, `--driver bridge --internal --opt
+/// com.docker.network.bridge.gateway_mode_ipv4=isolated` + all 3 `tsf.*` labels) (#7, #11).
+pub fn create_ephemeral_bootstrap_turn_network(
+    docker_bin: &Path,
+    turn_network: &str,
+    session_id: &str,
+    turn_id: &str,
+    cmd_timeout: Duration,
+) -> Result<(), SessionRuntimeError> {
+    let net = turn_network.trim();
+    if !net.starts_with(BOOTSTRAP_TURN_NETWORK_PREFIX) || !is_valid_bootstrap_egress_network(net) {
+        return Err(SessionRuntimeError::Executor(format!(
+            "invalid per-turn bootstrap network '{turn_network}'; expected '{BOOTSTRAP_TURN_NETWORK_PREFIX}<short_turn_id>'"
+        )));
+    }
+    let gateway_opt =
+        format!("{DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT}={DOCKER_BRIDGE_GATEWAY_MODE_ISOLATED}");
+    let lbl_managed = format!("{TSF_MANAGED_LABEL_KEY}=true");
+    let lbl_policy = format!("{TSF_EGRESS_POLICY_LABEL_KEY}={TSF_EGRESS_POLICY_PROVIDER_ONLY}");
+    let lbl_allowlist = format!("{TSF_EGRESS_ALLOWLIST_LABEL_KEY}={TSF_EGRESS_ALLOWLIST_CHATGPT_443}");
+    let lbl_sid = format!("tsf.session_id={session_id}");
+    let lbl_tid = format!("tsf.turn_id={turn_id}");
+
+    let create_out = run_command_with_timeout(
+        docker_bin,
+        &[
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--internal",
+            "--opt",
+            &gateway_opt,
+            "--label",
+            &lbl_managed,
+            "--label",
+            &lbl_policy,
+            "--label",
+            &lbl_allowlist,
+            "--label",
+            "tsf.role=bootstrap_turn_network",
+            "--label",
+            &lbl_sid,
+            "--label",
+            &lbl_tid,
+            net,
+        ],
+        cmd_timeout,
+    )
+    .map_err(|e| {
+        SessionRuntimeError::Executor(format!(
+            "failed to create per-turn isolated bootstrap network '{net}': {e}"
+        ))
+    })?;
+    if !create_out.status.success() {
+        let stderr = String::from_utf8_lossy(&create_out.stderr);
+        return Err(SessionRuntimeError::Executor(format!(
+            "failed to create per-turn isolated bootstrap network '{net}': {}",
+            stderr.trim()
+        )));
+    }
+
+    if let Err(reason) =
+        verify_docker_bootstrap_egress_network_with_timeout(docker_bin, net, cmd_timeout)
+    {
+        let _ = run_command_with_timeout(docker_bin, &["network", "rm", net], cmd_timeout);
+        return Err(SessionRuntimeError::Executor(format!(
+            "per-turn isolated bootstrap network '{net}' failed post-creation verification: {reason}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify (or provision if absent) the kernel-enforced `--internal` + `gateway_mode_ipv4=isolated`
+/// TSF-managed `provider_only` (`chatgpt.com:443`) bootstrap egress network, distinguishing
+/// pre-creation vs post-creation failures so Stage B1 can return `Uncertain` if a Docker network
+/// was already created (#7, #11, #14).
 pub fn ensure_docker_bootstrap_egress_network_detailed(
     docker_bin: &Path,
     network_name: &str,
@@ -1412,15 +1806,17 @@ pub fn ensure_docker_bootstrap_egress_network_detailed(
             "invalid bootstrap egress_network '{network_name}'; expected '{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'"
         )));
     }
-    let inspect = std::process::Command::new(docker_bin)
-        .args(["network", "inspect", net])
-        .output()
-        .map_err(|e| {
-            BootstrapEgressNetworkEnsureError::PreCreation(format!(
-                "failed to run `{} network inspect {net}`: {e}",
-                docker_bin.display()
-            ))
-        })?;
+    let inspect = run_command_with_timeout(
+        docker_bin,
+        &["network", "inspect", net],
+        DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT,
+    )
+    .map_err(|e| {
+        BootstrapEgressNetworkEnsureError::PreCreation(format!(
+            "failed to run `{} network inspect {net}`: {e}",
+            docker_bin.display()
+        ))
+    })?;
     if inspect.status.success() {
         let stdout = String::from_utf8_lossy(&inspect.stdout);
         evaluate_bootstrap_egress_network_inspect_json(net, &stdout)
@@ -1428,27 +1824,36 @@ pub fn ensure_docker_bootstrap_egress_network_detailed(
         return Ok(false);
     }
 
-    let create = std::process::Command::new(docker_bin)
-        .args([
+    let gateway_opt =
+        format!("{DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT}={DOCKER_BRIDGE_GATEWAY_MODE_ISOLATED}");
+    let lbl_managed = format!("{TSF_MANAGED_LABEL_KEY}=true");
+    let lbl_policy = format!("{TSF_EGRESS_POLICY_LABEL_KEY}={TSF_EGRESS_POLICY_PROVIDER_ONLY}");
+    let lbl_allowlist = format!("{TSF_EGRESS_ALLOWLIST_LABEL_KEY}={TSF_EGRESS_ALLOWLIST_CHATGPT_443}");
+    let create = run_command_with_timeout(
+        docker_bin,
+        &[
             "network",
             "create",
             "--driver",
             "bridge",
             "--internal",
+            "--opt",
+            &gateway_opt,
             "--label",
-            &format!("{TSF_MANAGED_LABEL_KEY}=true"),
+            &lbl_managed,
             "--label",
-            &format!("{TSF_EGRESS_POLICY_LABEL_KEY}={TSF_EGRESS_POLICY_PROVIDER_ONLY}"),
+            &lbl_policy,
             "--label",
-            &format!("{TSF_EGRESS_ALLOWLIST_LABEL_KEY}={TSF_EGRESS_ALLOWLIST_CHATGPT_443}"),
+            &lbl_allowlist,
             net,
-        ])
-        .output()
-        .map_err(|e| {
-            BootstrapEgressNetworkEnsureError::PreCreation(format!(
-                "failed to create restricted bootstrap egress network '{net}': {e}"
-            ))
-        })?;
+        ],
+        DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT,
+    )
+    .map_err(|e| {
+        BootstrapEgressNetworkEnsureError::PreCreation(format!(
+            "failed to create restricted bootstrap egress network '{net}': {e}"
+        ))
+    })?;
     if !create.status.success() {
         let stderr = String::from_utf8_lossy(&create.stderr);
         return Err(BootstrapEgressNetworkEnsureError::PreCreation(format!(
@@ -1855,20 +2260,28 @@ pub fn build_egress_proxy_sidecar_run_args(
 }
 
 /// RAII guard for a per-turn dual-homed strict `CONNECT chatgpt.com:443`-only HTTPS proxy sidecar
-/// bridging an `--internal` Docker network to `bridge` (#7).
+/// bridging an exclusive per-turn `--internal` (`gateway_mode_ipv4=isolated`) Docker network to
+/// `bridge` (#7, #11).
 ///
-/// Deterministically executes `docker rm -f <proxy_name>` on turn finish, timeout, cancellation,
-/// error, or drop.
+/// Deterministically executes bounded-timeout `docker rm -f <proxy_name>` followed by
+/// `docker network rm <turn_net>` (when owning an ephemeral per-turn network) on turn finish,
+/// timeout, cancellation, error, or drop. Only marks `cleaned_up = true` once BOTH resources have
+/// been confirmed removed so transient failures are automatically retried on subsequent `cleanup()`
+/// or `Drop`.
 pub struct BootstrapEgressProxySidecar {
     docker_bin: PathBuf,
     endpoint: BootstrapEgressProxyEndpoint,
+    ephemeral_turn_network: Option<String>,
+    cmd_timeout: Duration,
+    container_created: AtomicBool,
+    container_removed: AtomicBool,
+    network_removed: AtomicBool,
     cleaned_up: AtomicBool,
 }
 
 impl BootstrapEgressProxySidecar {
-    /// Start a hardened per-turn egress proxy sidecar attached to BOTH `internal_network`
-    /// (for the `BootstrapContainer`) and `bridge` (ONLY for allowlisted `chatgpt.com:443`
-    /// outbound tunnels).
+    /// Start a hardened per-turn egress proxy sidecar attached to `internal_network`
+    /// and `bridge`, using [`DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT`] per Docker subprocess (#7, #11).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         docker_bin: &Path,
@@ -1880,10 +2293,126 @@ impl BootstrapEgressProxySidecar {
         session_id: &str,
         turn_id: &str,
     ) -> Result<Self, SessionRuntimeError> {
+        Self::start_inner(
+            docker_bin,
+            scratch_root,
+            pinned_image,
+            internal_network,
+            None,
+            container_base_name,
+            owner_workflow_id,
+            session_id,
+            turn_id,
+            DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT,
+        )
+    }
+
+    /// Start a hardened per-turn egress proxy sidecar with an explicit per-command subprocess
+    /// timeout (#11).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_timeout(
+        docker_bin: &Path,
+        scratch_root: Option<&Path>,
+        pinned_image: &str,
+        internal_network: &str,
+        container_base_name: &str,
+        owner_workflow_id: &str,
+        session_id: &str,
+        turn_id: &str,
+        cmd_timeout: Duration,
+    ) -> Result<Self, SessionRuntimeError> {
+        Self::start_inner(
+            docker_bin,
+            scratch_root,
+            pinned_image,
+            internal_network,
+            None,
+            container_base_name,
+            owner_workflow_id,
+            session_id,
+            turn_id,
+            cmd_timeout,
+        )
+    }
+
+    /// Create an exclusive per-turn isolated Docker network (`tsf-bootstrap-turn-<short_turn_id>`,
+    /// `--internal` + `gateway_mode_ipv4=isolated`) AND launch the per-turn egress proxy sidecar
+    /// attached exclusively to that network + `bridge`, with bounded per-subprocess timeouts and
+    /// deterministic RAII cleanup of both container and network (#7, #11).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_for_turn_with_timeout(
+        docker_bin: &Path,
+        scratch_root: Option<&Path>,
+        pinned_image: &str,
+        container_base_name: &str,
+        owner_workflow_id: &str,
+        session_id: &str,
+        turn_id: &str,
+        cmd_timeout: Duration,
+    ) -> Result<Self, SessionRuntimeError> {
+        let turn_net = format_bootstrap_turn_network_name(turn_id);
+        create_ephemeral_bootstrap_turn_network(
+            docker_bin,
+            &turn_net,
+            session_id,
+            turn_id,
+            cmd_timeout,
+        )?;
+        Self::start_inner(
+            docker_bin,
+            scratch_root,
+            pinned_image,
+            &turn_net,
+            Some(turn_net.clone()),
+            container_base_name,
+            owner_workflow_id,
+            session_id,
+            turn_id,
+            cmd_timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        docker_bin: &Path,
+        scratch_root: Option<&Path>,
+        pinned_image: &str,
+        internal_network: &str,
+        ephemeral_turn_network: Option<String>,
+        container_base_name: &str,
+        owner_workflow_id: &str,
+        session_id: &str,
+        turn_id: &str,
+        cmd_timeout: Duration,
+    ) -> Result<Self, SessionRuntimeError> {
         let proxy_token = generate_256bit_hex_secret()?;
         let proxy_name = format!("{container_base_name}-egress-proxy");
-        let run_id = parse_tsf_runner_name(container_base_name)
-            .unwrap_or_else(|| RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce())));
+        let run_id = parse_tsf_runner_name(container_base_name).unwrap_or_else(|| {
+            RunId::from_parts(
+                current_unix_ms().max(0) as u64,
+                u128::from(rand_u16_nonce()),
+            )
+        });
+
+        // Construct RAII guard BEFORE launching container so if `ephemeral_turn_network` was
+        // created and any step below fails, `Drop` still cleans up the per-turn network (and the
+        // container once started)!
+        let mut guard = Self {
+            docker_bin: docker_bin.to_path_buf(),
+            endpoint: BootstrapEgressProxyEndpoint {
+                container_name: proxy_name.clone(),
+                internal_network: internal_network.to_string(),
+                proxy_ip: String::new(),
+                proxy_port: BOOTSTRAP_EGRESS_PROXY_PORT,
+                proxy_token: proxy_token.clone(),
+            },
+            ephemeral_turn_network,
+            cmd_timeout,
+            container_created: AtomicBool::new(false),
+            container_removed: AtomicBool::new(false),
+            network_removed: AtomicBool::new(false),
+            cleaned_up: AtomicBool::new(false),
+        };
 
         // Write per-turn 256-bit proxy auth secret into an ephemeral 0600 env-file (zero-shredded on drop).
         let env_base = match scratch_root {
@@ -1940,14 +2469,7 @@ impl BootstrapEgressProxySidecar {
         }
         impl Drop for ProxyEnvDirGuard {
             fn drop(&mut self) {
-                if let Ok(meta) = fs::metadata(&self.env_file.path)
-                    && let Ok(mut f) = fs::OpenOptions::new().write(true).open(&self.env_file.path)
-                {
-                    let zeros = vec![0u8; meta.len().min(65_536) as usize];
-                    let _ = f.write_all(&zeros);
-                    let _ = f.sync_all();
-                }
-                let _ = fs::remove_file(&self.env_file.path);
+                zero_shred_temp_file(&self.env_file.path);
                 let _ = fs::remove_dir_all(&self.env_dir);
             }
         }
@@ -1968,14 +2490,14 @@ impl BootstrapEgressProxySidecar {
             &run_id,
             &env_file_path,
         )?;
-        let run_out = std::process::Command::new(docker_bin)
-            .args(&run_args)
-            .output()
-            .map_err(|e| {
+        let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
+        let run_out = run_command_with_timeout(docker_bin, &run_arg_refs, cmd_timeout).map_err(
+            |e| {
                 SessionRuntimeError::Executor(format!(
                     "failed to launch bootstrap egress proxy sidecar '{proxy_name}': {e}"
                 ))
-            })?;
+            },
+        )?;
         if !run_out.status.success() {
             let stderr = String::from_utf8_lossy(&run_out.stderr);
             return Err(SessionRuntimeError::Executor(format!(
@@ -1983,32 +2505,21 @@ impl BootstrapEgressProxySidecar {
                 stderr.trim()
             )));
         }
-
-        // Construct RAII guard IMMEDIATELY after container creation so any failure during
-        // `network connect bridge` or IP inspection still runs `docker rm -f <proxy_name>`!
-        let mut guard = Self {
-            docker_bin: docker_bin.to_path_buf(),
-            endpoint: BootstrapEgressProxyEndpoint {
-                container_name: proxy_name.clone(),
-                internal_network: internal_network.to_string(),
-                proxy_ip: String::new(),
-                proxy_port: BOOTSTRAP_EGRESS_PROXY_PORT,
-                proxy_token,
-            },
-            cleaned_up: AtomicBool::new(false),
-        };
+        guard.container_created.store(true, Ordering::SeqCst);
 
         // Attach the sidecar's second NIC to `bridge` ONLY so it can open allowlisted
         // `chatgpt.com:443` outbound tunnels while the BootstrapContainer stays strictly
-        // isolated on `--internal`.
-        let connect_out = std::process::Command::new(docker_bin)
-            .args(["network", "connect", "bridge", &proxy_name])
-            .output()
-            .map_err(|e| {
-                SessionRuntimeError::Executor(format!(
-                    "failed to attach bootstrap egress proxy '{proxy_name}' to bridge: {e}"
-                ))
-            })?;
+        // isolated on the exclusive per-turn `--internal` network.
+        let connect_out = run_command_with_timeout(
+            docker_bin,
+            &["network", "connect", "bridge", &proxy_name],
+            cmd_timeout,
+        )
+        .map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed to attach bootstrap egress proxy '{proxy_name}' to bridge: {e}"
+            ))
+        })?;
         if !connect_out.status.success() {
             let stderr = String::from_utf8_lossy(&connect_out.stderr);
             return Err(SessionRuntimeError::Executor(format!(
@@ -2020,14 +2531,16 @@ impl BootstrapEgressProxySidecar {
         let inspect_fmt = format!(
             "{{{{with index .NetworkSettings.Networks \"{internal_network}\"}}}}{{{{.IPAddress}}}}{{{{end}}}}"
         );
-        let inspect_out = std::process::Command::new(docker_bin)
-            .args(["inspect", "--format", &inspect_fmt, &proxy_name])
-            .output()
-            .map_err(|e| {
-                SessionRuntimeError::Executor(format!(
-                    "failed to inspect bootstrap egress proxy '{proxy_name}' IP on '{internal_network}': {e}"
-                ))
-            })?;
+        let inspect_out = run_command_with_timeout(
+            docker_bin,
+            &["inspect", "--format", &inspect_fmt, &proxy_name],
+            cmd_timeout,
+        )
+        .map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed to inspect bootstrap egress proxy '{proxy_name}' IP on '{internal_network}': {e}"
+            ))
+        })?;
         if !inspect_out.status.success() {
             let stderr = String::from_utf8_lossy(&inspect_out.stderr);
             return Err(SessionRuntimeError::Executor(format!(
@@ -2035,7 +2548,9 @@ impl BootstrapEgressProxySidecar {
                 stderr.trim()
             )));
         }
-        let ip_raw = String::from_utf8_lossy(&inspect_out.stdout).trim().to_string();
+        let ip_raw = String::from_utf8_lossy(&inspect_out.stdout)
+            .trim()
+            .to_string();
         if ip_raw.parse::<IpAddr>().is_err() {
             return Err(SessionRuntimeError::Executor(format!(
                 "bootstrap egress proxy '{proxy_name}' reported invalid internal IP '{ip_raw}' on '{internal_network}'"
@@ -2053,20 +2568,87 @@ impl BootstrapEgressProxySidecar {
         &self.endpoint.container_name
     }
 
-    /// Deterministically force-remove the per-turn egress proxy sidecar (`docker rm -f`).
-    /// Safe to call multiple times (idempotent).
-    pub fn cleanup(&self) {
-        if !self.cleaned_up.swap(true, Ordering::SeqCst) {
-            let _ = std::process::Command::new(&self.docker_bin)
-                .args(["rm", "-f", &self.endpoint.container_name])
-                .output();
+    pub fn ephemeral_turn_network(&self) -> Option<&str> {
+        self.ephemeral_turn_network.as_deref()
+    }
+
+    /// Return `true` iff every resource owned by this guard (sidecar container AND per-turn
+    /// isolated network, when present) has been confirmed removed (#11).
+    pub fn is_cleaned_up(&self) -> bool {
+        self.cleaned_up.load(Ordering::SeqCst)
+    }
+
+    /// Deterministically force-remove the per-turn egress proxy sidecar (`docker rm -f`) AND its
+    /// exclusive per-turn isolated network (`docker network rm`), with bounded subprocess
+    /// timeouts. Only marks `cleaned_up = true` when BOTH removals succeed (or report not-found),
+    /// allowing transient failures to be retried on a subsequent call or `Drop` (#7, #11).
+    pub fn cleanup(&self) -> bool {
+        self.cleanup_with_timeout(self.cmd_timeout)
+    }
+
+    pub fn cleanup_with_timeout(&self, timeout: Duration) -> bool {
+        if self.cleaned_up.load(Ordering::SeqCst) {
+            return true;
+        }
+        let container_ok = if !self.container_created.load(Ordering::SeqCst)
+            || self.container_removed.load(Ordering::SeqCst)
+        {
+            true
+        } else {
+            match run_command_with_timeout(
+                &self.docker_bin,
+                &["rm", "-f", &self.endpoint.container_name],
+                timeout,
+            ) {
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if out.status.success() || is_docker_not_found_stderr(&stderr) {
+                        self.container_removed.store(true, Ordering::SeqCst);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            }
+        };
+
+        let network_ok = match self.ephemeral_turn_network.as_deref() {
+            None => true,
+            Some(_) if self.network_removed.load(Ordering::SeqCst) => true,
+            Some(turn_net) if container_ok => {
+                match run_command_with_timeout(
+                    &self.docker_bin,
+                    &["network", "rm", turn_net],
+                    timeout,
+                ) {
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        if out.status.success() || is_docker_not_found_stderr(&stderr) {
+                            self.network_removed.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                }
+            }
+            Some(_) => false,
+        };
+
+        if container_ok && network_ok {
+            self.cleaned_up.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
     }
 }
 
 impl Drop for BootstrapEgressProxySidecar {
     fn drop(&mut self) {
-        self.cleanup();
+        let _ = self.cleanup();
     }
 }
 
@@ -5648,6 +6230,7 @@ pub type BootstrapEgressNetworkVerifier =
 pub struct DockerSessionContainerConfig {
     pub docker_bin: PathBuf,
     pub bootstrap_image: String,
+    pub bootstrap_user: String,
     pub runner_image: String,
     pub egress_network: Option<String>,
     pub egress_network_verifier: Option<BootstrapEgressNetworkVerifier>,
@@ -5667,6 +6250,7 @@ impl std::fmt::Debug for DockerSessionContainerConfig {
         f.debug_struct("DockerSessionContainerConfig")
             .field("docker_bin", &self.docker_bin)
             .field("bootstrap_image", &self.bootstrap_image)
+            .field("bootstrap_user", &self.bootstrap_user)
             .field("runner_image", &self.runner_image)
             .field("egress_network", &self.egress_network)
             .field(
@@ -5705,6 +6289,7 @@ impl Default for DockerSessionContainerConfig {
         Self {
             docker_bin: PathBuf::from("docker"),
             bootstrap_image,
+            bootstrap_user: DEFAULT_BOOTSTRAP_CONTAINER_USER.to_string(),
             runner_image,
             egress_network,
             egress_network_verifier: None,
@@ -5729,6 +6314,11 @@ impl DockerSessionContainerConfig {
 
     pub fn with_bootstrap_image(mut self, image: impl Into<String>) -> Self {
         self.bootstrap_image = image.into();
+        self
+    }
+
+    pub fn with_bootstrap_user(mut self, user: impl Into<String>) -> Self {
+        self.bootstrap_user = user.into();
         self
     }
 
@@ -5940,40 +6530,64 @@ fn build_session_container_run_args_with_egress_proxy(
 
     match req.execution_mode {
         SessionExecutionMode::BootstrapContainer => {
-            // Strict BootstrapContainer isolation (#7, #14): digest-pinned image, dedicated
-            // kernel-enforced `--internal` egress network resolved from explicit config ->
-            // Stage B1 bootstrap-checkpoint.json -> default, authenticated strict CONNECT-only
-            // egress proxy sidecar (`chatgpt.com:443`), and ZERO host mounts!
-            let net = resolve_bootstrap_egress_network(
+            // Strict BootstrapContainer isolation (#7, #8, #10, #14):
+            // - Mandatory non-root numeric `--user <uid>:<gid>` (default `65534:65534`), rejecting root/0.
+            // - Digest-pinned image, dedicated kernel-enforced `--internal` + `gateway_mode_ipv4=isolated`
+            //   per-turn egress network, authenticated strict CONNECT-only proxy (`chatgpt.com:443`)
+            //   with proxy credentials strictly inside the `0600` zero-shredded `--env-file` (NEVER in argv),
+            //   owned tmpfs mounts (`/tmp`, `/run/tsf-home`, `/run/tsf-codex`), and ZERO host mounts!
+            let (uid, gid) = validate_non_root_numeric_user(&cfg.bootstrap_user)?;
+            let base_net = resolve_bootstrap_egress_network(
                 cfg.state_dir.as_deref(),
                 cfg.egress_network.as_deref(),
             )?;
+            let effective_net = if let Some(proxy) = egress_proxy {
+                if !is_valid_bootstrap_egress_network(&proxy.internal_network) {
+                    return Err(SessionRuntimeError::Executor(format!(
+                        "BootstrapContainer egress proxy internal network '{}' is invalid",
+                        proxy.internal_network
+                    )));
+                }
+                if !proxy.internal_network.starts_with(BOOTSTRAP_TURN_NETWORK_PREFIX)
+                    && proxy.internal_network != base_net
+                {
+                    return Err(SessionRuntimeError::Executor(format!(
+                        "BootstrapContainer egress proxy network mismatch: container net '{base_net}' vs proxy net '{}'",
+                        proxy.internal_network
+                    )));
+                }
+                if bootstrap_env_file.is_none() {
+                    return Err(SessionRuntimeError::Executor(
+                        "BootstrapContainer with egress proxy requires an ephemeral 0600 --env-file (proxy auth token must never be passed on docker argv)".into(),
+                    ));
+                }
+                proxy.internal_network.clone()
+            } else {
+                base_net
+            };
             args.extend([
-                format!("--network={net}"),
+                "--user".to_string(),
+                format!("{uid}:{gid}"),
+                format!("--network={effective_net}"),
                 "--memory=4g".to_string(),
                 "--memory-swap=4g".to_string(),
                 "--cpus=2".to_string(),
                 "--pids-limit=256".to_string(),
                 "--tmpfs".to_string(),
-                "/tmp:rw,noexec,nosuid,size=512m".to_string(),
+                format!("/tmp:rw,noexec,nosuid,size=512m,uid={uid},gid={gid},mode=0700"),
+                "--tmpfs".to_string(),
+                format!("/run/tsf-home:rw,noexec,nosuid,size=64m,uid={uid},gid={gid},mode=0700"),
+                "--tmpfs".to_string(),
+                format!("/run/tsf-codex:rw,noexec,nosuid,size=64m,uid={uid},gid={gid},mode=0700"),
                 "-e".to_string(),
-                "HOME=/tmp/tsf-home".to_string(),
+                "HOME=/run/tsf-home".to_string(),
                 "-e".to_string(),
-                "CODEX_HOME=/tmp/codex-home".to_string(),
+                "CODEX_HOME=/run/tsf-codex".to_string(),
             ]);
-            if let Some(proxy) = egress_proxy {
-                if proxy.internal_network != net {
-                    return Err(SessionRuntimeError::Executor(format!(
-                        "BootstrapContainer egress proxy network mismatch: container net '{net}' vs proxy net '{}'",
-                        proxy.internal_network
-                    )));
-                }
-                let proxy_url = proxy.proxy_url();
+            if egress_proxy.is_some() {
+                // Non-secret proxy overrides stay explicit; authenticated HTTPS_PROXY / https_proxy
+                // live strictly inside the 0600 zero-shredded `--env-file` (#10).
                 args.extend([
-                    "--env".to_string(),
-                    format!("HTTPS_PROXY={}", proxy_url.as_str()),
-                    "--env".to_string(),
-                    format!("https_proxy={}", proxy_url.as_str()),
                     "--env".to_string(),
                     "NO_PROXY=".to_string(),
                     "--env".to_string(),
@@ -6089,17 +6703,18 @@ fn build_session_container_run_args_with_egress_proxy(
     args.push(image);
 
     if req.execution_mode == SessionExecutionMode::BootstrapContainer {
-        // Materialize refreshless `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` inside container-local tmpfs
-        // `/tmp/codex-home/auth.json` (`umask 077`, `chmod 600`), unset the transport env var
-        // BEFORE exec'ing the CLI, set `CODEX_HOME=/tmp/codex-home`, and preserve zero host mounts!
+        // Materialize refreshless `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` inside container-local
+        // non-root-owned tmpfs `/run/tsf-codex/auth.json` (`umask 077`, `chmod 600`), unset the
+        // transport env var BEFORE exec'ing the CLI, set `HOME=/run/tsf-home` +
+        // `CODEX_HOME=/run/tsf-codex`, and preserve zero host mounts (#8)!
         let mut launcher = String::from(
-            "set -eu; umask 077; mkdir -p /tmp/tsf-home /tmp/codex-home; \
+            "set -eu; umask 077; mkdir -p /run/tsf-home /run/tsf-codex; \
 if [ -n \"${TSF_BOOTSTRAP_CODEX_AUTH_JSON:-}\" ]; then \
-printf '%s\\n' \"$TSF_BOOTSTRAP_CODEX_AUTH_JSON\" > /tmp/codex-home/auth.json; \
-chmod 600 /tmp/codex-home/auth.json; \
+printf '%s\\n' \"$TSF_BOOTSTRAP_CODEX_AUTH_JSON\" > /run/tsf-codex/auth.json; \
+chmod 600 /run/tsf-codex/auth.json; \
 unset TSF_BOOTSTRAP_CODEX_AUTH_JSON; \
 fi; \
-export HOME=/tmp/tsf-home CODEX_HOME=/tmp/codex-home; ",
+export HOME=/run/tsf-home CODEX_HOME=/run/tsf-codex; ",
         );
         for var in &invocation.env_unset {
             if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -6113,6 +6728,7 @@ export HOME=/tmp/tsf-home CODEX_HOME=/tmp/codex-home; ",
         args.push("tsf-bootstrap-launcher".to_string());
         args.push(invocation.program.clone());
         args.extend(invocation.args.iter().cloned());
+        validate_bootstrap_container_run_args(&args)?;
     } else {
         if !invocation.env_unset.is_empty() {
             args.push("env".to_string());
@@ -6311,44 +6927,79 @@ pub fn write_confined_file(
     Ok(())
 }
 
-/// RAII cleanup guard for an ephemeral `0600` `--env-file` delivering refreshless short-lived
-/// Codex credentials into a zero-mount `BootstrapContainer` (never contains `refresh_token`,
-/// never bind-mounted into the container, deleted immediately on Drop).
-struct EphemeralBootstrapEnvFile {
+fn zero_shred_temp_file(path: &Path) {
+    if let Ok(meta) = fs::metadata(path)
+        && let Ok(mut f) = fs::OpenOptions::new().write(true).open(path)
+    {
+        let zeros = vec![0u8; meta.len().min(1_048_576) as usize];
+        let _ = f.write_all(&zeros);
+        let _ = f.sync_all();
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// RAII cleanup guard for an ephemeral `0600` zero-shredded `--env-file` delivering per-turn
+/// authenticated egress proxy URLs (`HTTPS_PROXY` / `https_proxy`) and optional refreshless
+/// short-lived Codex credentials into a zero-mount `BootstrapContainer` (never contains
+/// `refresh_token`, never bind-mounted into the container, zero-shredded and unlinked on Drop)
+/// (#10, #14).
+pub struct EphemeralBootstrapEnvFile {
     path: PathBuf,
 }
 
 impl EphemeralBootstrapEnvFile {
-    fn create_refreshless_if_present(
+    /// Create an ephemeral `0600` zero-shredded `--env-file` for a `BootstrapContainer` turn.
+    ///
+    /// - Fails closed if `<state_dir>/bootstrap-checkpoint.json` records `b2_skipped == true` (#14).
+    /// - Writes authenticated `HTTPS_PROXY` / `https_proxy` when `egress_proxy` is present (#10).
+    /// - Writes refreshless `TSF_BOOTSTRAP_CODEX_AUTH_JSON` when Codex runner auth is present.
+    pub fn create_for_bootstrap_turn(
         scratch_root: Option<&Path>,
         state_dir: Option<&Path>,
         session_id: &str,
         turn_id: &str,
+        egress_proxy: Option<&BootstrapEgressProxyEndpoint>,
     ) -> Result<Option<Self>, SessionRuntimeError> {
-        let Some(sd) = state_dir else {
-            return Ok(None);
-        };
-        let auth_src = crate::codex_auth::codex_runner_auth_path(sd);
-        if !auth_src.is_file() {
+        if let Some(sd) = state_dir
+            && is_b2_skipped_in_checkpoint(sd)
+        {
+            return Err(SessionRuntimeError::Executor(
+                "B3 agent assist is disabled because B2 identity was skipped (complete host.configure_cli_auth to re-enable B3)".into(),
+            ));
+        }
+
+        let mut lines = Zeroizing::new(String::new());
+        if let Some(sd) = state_dir {
+            let auth_src = crate::codex_auth::codex_runner_auth_path(sd);
+            if auth_src.is_file() {
+                let refreshless = crate::codex_auth::synthesize_refreshless_codex_auth_json(sd)
+                    .map_err(|e| {
+                        SessionRuntimeError::Executor(format!(
+                            "failed to synthesize refreshless bootstrap codex auth.json: {e}"
+                        ))
+                    })?;
+                let compact_val: Value = serde_json::from_str(&refreshless).map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "failed to parse synthesized refreshless bootstrap auth.json: {e}"
+                    ))
+                })?;
+                let compact = serde_json::to_string(&compact_val).map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "failed to serialize compact refreshless bootstrap auth.json: {e}"
+                    ))
+                })?;
+                lines.push_str(&format!("TSF_BOOTSTRAP_CODEX_AUTH_JSON={compact}\n"));
+            }
+        }
+        if let Some(proxy) = egress_proxy {
+            let proxy_url = proxy.proxy_url();
+            lines.push_str(&format!("HTTPS_PROXY={}\n", proxy_url.as_str()));
+            lines.push_str(&format!("https_proxy={}\n", proxy_url.as_str()));
+        }
+        if lines.is_empty() {
             return Ok(None);
         }
-        let refreshless = crate::codex_auth::synthesize_refreshless_codex_auth_json(sd).map_err(
-            |e| {
-                SessionRuntimeError::Executor(format!(
-                    "failed to synthesize refreshless bootstrap codex auth.json: {e}"
-                ))
-            },
-        )?;
-        let compact_val: Value = serde_json::from_str(&refreshless).map_err(|e| {
-            SessionRuntimeError::Executor(format!(
-                "failed to parse synthesized refreshless bootstrap auth.json: {e}"
-            ))
-        })?;
-        let compact = serde_json::to_string(&compact_val).map_err(|e| {
-            SessionRuntimeError::Executor(format!(
-                "failed to serialize compact refreshless bootstrap auth.json: {e}"
-            ))
-        })?;
+
         let base = scratch_root
             .map(Path::to_path_buf)
             .unwrap_or_else(|| std::env::temp_dir().join("tsf-session-turns"));
@@ -6362,19 +7013,18 @@ impl EphemeralBootstrapEnvFile {
             rand_u16_nonce()
         );
         let path = base.join(&env_filename);
-        let content = format!("TSF_BOOTSTRAP_CODEX_AUTH_JSON={compact}\n");
-        write_confined_file(&base, Path::new(&env_filename), content.as_bytes(), 0o600)?;
+        write_confined_file(&base, Path::new(&env_filename), lines.as_bytes(), 0o600)?;
         Ok(Some(Self { path }))
     }
 
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
 impl Drop for EphemeralBootstrapEnvFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        zero_shred_temp_file(&self.path);
     }
 }
 
@@ -6837,15 +7487,28 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             let yield_signal = TurnYieldSignal::new();
 
             if is_bootstrap {
+                // Spec #14: Enforce B2 skip -> B3 skip invariant BEFORE staging any Codex
+                // credentials or creating per-turn networks/containers!
+                if let Some(sd) = self.config.state_dir.as_deref()
+                    && is_b2_skipped_in_checkpoint(sd)
+                {
+                    return Err(SessionRuntimeError::Executor(
+                        "B3 agent assist is disabled because B2 identity was skipped (complete host.configure_cli_auth to re-enable B3)".into(),
+                    ));
+                }
+
+                // Spec #8: Validate non-root numeric `--user` before touching Docker.
+                validate_non_root_numeric_user(&self.config.bootstrap_user)?;
+
                 // Validate digest-pinned bootstrap image before inspecting network or staging env.
                 let pinned_image = resolve_bootstrap_container_image(
                     Some(self.config.bootstrap_image.as_str()).filter(|s| !s.trim().is_empty()),
                     self.config.state_dir.as_deref(),
                 )?;
-                // Spec #7 & #14: Resolve restricted `--internal` egress network dynamically
+                // Spec #7 & #14: Resolve base restricted `--internal` egress network dynamically
                 // (explicit -> Stage B1 bootstrap-checkpoint.json -> default) and verify it
-                // carries `Internal=true`, `Driver=bridge`, `tsf.managed=true`,
-                // `tsf.egress_policy=provider_only`, and `tsf.egress_allowlist=chatgpt.com:443`.
+                // carries `Internal=true`, `gateway_mode_ipv4=isolated`, `Driver=bridge`,
+                // all 3 `tsf.*` labels, and zero unexpected attached containers.
                 let net = resolve_bootstrap_egress_network(
                     self.config.state_dir.as_deref(),
                     self.config.egress_network.as_deref(),
@@ -6861,9 +7524,14 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         ..Default::default()
                     });
                 }
+                let net_cmd_timeout = remaining_for_net.min(DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT);
                 let verify_task = tokio::task::spawn_blocking(move || match verifier {
                     Some(v) => v(&docker_bin, &net_for_verify),
-                    None => verify_docker_bootstrap_egress_network(&docker_bin, &net_for_verify),
+                    None => verify_docker_bootstrap_egress_network_with_timeout(
+                        &docker_bin,
+                        &net_for_verify,
+                        net_cmd_timeout,
+                    ),
                 });
                 match tokio::time::timeout(remaining_for_net, verify_task).await {
                     Ok(Ok(Ok(()))) => {}
@@ -6883,9 +7551,12 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     }
                 }
 
-                // Spec #7: Start per-turn dual-homed strict `CONNECT chatgpt.com:443`-only
-                // egress proxy sidecar attached to BOTH `<internal_net>` and `bridge`, backed
-                // by an RAII Drop guard that deterministically executes `docker rm -f <proxy>`.
+                // Spec #7 & #11: Create an exclusive per-turn isolated Docker network
+                // (`tsf-bootstrap-turn-<short_turn_id>`, `--internal` + `gateway_mode_ipv4=isolated`)
+                // and start the per-turn dual-homed strict `CONNECT chatgpt.com:443`-only egress
+                // proxy sidecar attached EXCLUSIVELY to that turn network + `bridge`, with bounded
+                // per-subprocess deadlines and deterministic retryable RAII cleanup of both the
+                // sidecar container and per-turn network!
                 let remaining_for_proxy =
                     attempt_deadline.saturating_duration_since(Instant::now());
                 if remaining_for_proxy.is_zero() {
@@ -6894,24 +7565,24 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         ..Default::default()
                     });
                 }
+                let proxy_cmd_timeout = remaining_for_proxy.min(DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT);
                 let proxy_docker_bin = self.config.docker_bin.clone();
                 let proxy_scratch = self.config.scratch_root.clone();
                 let proxy_image = pinned_image.clone();
-                let proxy_net = net.clone();
                 let proxy_base_name = req.container_name.clone();
                 let proxy_owner_wf = req.owner_workflow_id.clone();
                 let proxy_sid = req.session_id.clone();
                 let proxy_tid = req.turn_id.clone();
                 let proxy_task = tokio::task::spawn_blocking(move || {
-                    BootstrapEgressProxySidecar::start(
+                    BootstrapEgressProxySidecar::start_for_turn_with_timeout(
                         &proxy_docker_bin,
                         proxy_scratch.as_deref(),
                         &proxy_image,
-                        &proxy_net,
                         &proxy_base_name,
                         &proxy_owner_wf,
                         &proxy_sid,
                         &proxy_tid,
+                        proxy_cmd_timeout,
                     )
                 });
                 match tokio::time::timeout(remaining_for_proxy, proxy_task).await {
@@ -6934,11 +7605,16 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     }
                 }
 
-                bootstrap_env_file = EphemeralBootstrapEnvFile::create_refreshless_if_present(
+                // Spec #10 & #14: Stage authenticated HTTPS_PROXY / https_proxy (and optional
+                // refreshless Codex auth) strictly inside an ephemeral 0600 zero-shredded `--env-file`!
+                bootstrap_env_file = EphemeralBootstrapEnvFile::create_for_bootstrap_turn(
                     self.config.scratch_root.as_deref(),
                     self.config.state_dir.as_deref(),
                     &req.session_id,
                     &req.turn_id,
+                    egress_proxy_guard
+                        .as_ref()
+                        .map(BootstrapEgressProxySidecar::endpoint),
                 )?;
             } else {
                 let st = EphemeralTurnStagingDir::create(

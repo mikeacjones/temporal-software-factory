@@ -357,8 +357,10 @@ async fn temporal_endpoint_check_probes_tcp_reachability() {
     let pass_url = check_temporal_endpoint(&format!("http://{addr}"), Duration::from_secs(2)).await;
     assert_eq!(pass_url.status, CheckStatus::Pass, "detail: {}", pass_url.detail);
 
-    // Drop listener so port is closed -> Fail
+    // Drop listener so port is closed -> Fail (briefly yield so any sibling test thread's
+    // concurrent `fork()->exec()` finishes closing CLOEXEC FDs).
     drop(listener);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let fail = check_temporal_endpoint(&addr.to_string(), Duration::from_secs(2)).await;
     assert_eq!(fail.status, CheckStatus::Fail);
 }
@@ -554,4 +556,180 @@ fn release_staging_readiness_skips_when_disabled_and_verifies_asc_key_and_signin
     assert_eq!(pass_checks[1].status, CheckStatus::Pass, "detail: {}", pass_checks[1].detail);
     // Ensure key bytes never appear in doctor detail.
     assert!(!pass_checks[0].detail.contains("BEGIN PRIVATE KEY"));
+}
+
+#[test]
+fn round4_finding_9_readable_keychain_with_old_identity_still_requires_fresh_p12_receipt() {
+    use std::collections::BTreeMap;
+    use tsf_adapters::host_checks::{
+        check_release_staging_signing_with_expectation, signing_keychain_receipt_path,
+    };
+    use tsf_policy::config::{
+        AppleSigningMode, ProjectTestFlightConfig, ReleaseStagingTrigger,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let readable_kc = dir.path().join("tsf-release-signing.keychain-db");
+    fs::write(&readable_kc, b"readable-keychain-with-old-cert").unwrap();
+    fs::set_permissions(&readable_kc, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Fake `security` binary reports an OLD matching Apple Distribution identity already present!
+    let fake_sec = dir.path().join("fake-security-old-id.sh");
+    fs::write(
+        &fake_sec,
+        "#!/bin/sh\necho '  1) AABBCCDDEEFF00112233445566778899AABBCCDD \"Apple Distribution: Acme Corp (TEAM123456)\"'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_sec, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let tf = ProjectTestFlightConfig {
+        enabled: true,
+        trigger: ReleaseStagingTrigger::Explicit,
+        signing_user: "tsf-signer".into(),
+        signing_keychain_path: Some(readable_kc.display().to_string()),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        asc_app_id: "6500000001".into(),
+        asc_key_id: None,
+        asc_issuer_id: None,
+        asc_key_keychain_account: None,
+        bundle_id: "org.acme.DemoApp".into(),
+        scheme: "DemoApp".into(),
+        signing_mode: AppleSigningMode::Manual,
+        profiles: BTreeMap::from([("org.acme.DemoApp".into(), "Acme AppStore".into())]),
+        internal_only: false,
+        internal_group_ids: vec![],
+        processing_timeout_minutes: 45,
+        build_number_floor: 1,
+        export_method: "app-store-connect".into(),
+    };
+
+    let now_ms = 1_800_000_000_000i64;
+    let payload_sha = "a".repeat(64);
+    let p12_sha = "b".repeat(64);
+    let allowed_ops = vec!["op-r4-9".to_string()];
+    let expect_p12 = SigningReceiptExpectation {
+        allowed_operation_ids: Some(&allowed_ops),
+        expected_payload_sha256: Some(&payload_sha),
+        expected_p12_sha256: Some(&p12_sha),
+        require_p12_sha256: true,
+        min_verified_at_ms: Some(now_ms - 10_000),
+        now_ms: Some(now_ms),
+        max_age_ms: None,
+    };
+
+    // 1. Readable Keychain with existing identity WITHOUT a fresh replacement .p12 receipt
+    //    MUST NOT pass (returns Warn `replacement_p12_receipt_required`)!
+    let without_receipt = check_release_staging_signing_with_expectation(
+        "acme-app",
+        &tf,
+        &fake_sec,
+        false,
+        Some(dir.path()),
+        &expect_p12,
+    );
+    assert_eq!(
+        without_receipt.status,
+        CheckStatus::Warn,
+        "readable keychain without fresh replacement .p12 receipt MUST NOT pass: {without_receipt:?}"
+    );
+    assert!(without_receipt.detail.contains("replacement_p12_receipt_required"));
+
+    // 2. Once a fresh receipt matching `p12_sha256` + `payload_sha256` + `operation_id` +
+    //    `identity_fingerprint` is written, verification passes!
+    let receipt_path =
+        signing_keychain_receipt_path(dir.path(), "acme-app", &readable_kc.display().to_string());
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    let fresh = SigningKeychainVerificationReceipt {
+        project_id: "acme-app".into(),
+        keychain_path: readable_kc.display().to_string(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+            .into(),
+        operation_id: "op-r4-9".into(),
+        payload_sha256: payload_sha.clone(),
+        p12_sha256: Some(p12_sha.clone()),
+        verified_at_ms: now_ms,
+    };
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&fresh).unwrap()).unwrap();
+
+    let with_receipt = check_release_staging_signing_with_expectation(
+        "acme-app",
+        &tf,
+        &fake_sec,
+        false,
+        Some(dir.path()),
+        &expect_p12,
+    );
+    assert_eq!(
+        with_receipt.status,
+        CheckStatus::Pass,
+        "readable keychain WITH matching fresh .p12 receipt MUST pass: {with_receipt:?}"
+    );
+}
+
+#[test]
+fn round4_finding_12_orbstack_runtime_and_readiness_summary_evaluate_orbstack_and_ingress() {
+    use tsf_adapters::host_checks::{
+        HostCheckResult, check_orbstack_runtime_with_bins, evaluate_host_readiness_summary,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let fake_orb_ok = dir.path().join("orb-ok.sh");
+    fs::write(&fake_orb_ok, "#!/bin/sh\necho 'Running'\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_orb_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_fail = dir.path().join("fail.sh");
+    fs::write(&fake_fail, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&fake_fail, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_docker_ok = dir.path().join("docker-ok.sh");
+    fs::write(&fake_docker_ok, "#!/bin/sh\necho '27.5.1'\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_docker_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        check_orbstack_runtime_with_bins(&fake_orb_ok, &fake_fail).status,
+        CheckStatus::Pass
+    );
+    assert_eq!(
+        check_orbstack_runtime_with_bins(&fake_fail, &fake_docker_ok).status,
+        CheckStatus::Pass
+    );
+    assert_eq!(
+        check_orbstack_runtime_with_bins(&fake_fail, &fake_fail).status,
+        CheckStatus::Fail
+    );
+
+    // `evaluate_host_readiness_summary` MUST treat failing `orbstack` or `ingress_health` as
+    // `infrastructure_ready = false`, and treat `Skip` `ingress_health` (isolated test) as non-fatal!
+    let base = |orb: CheckStatus, ingress: CheckStatus| {
+        vec![
+            HostCheckResult {
+                name: "temporal_grpc_endpoint".into(),
+                status: CheckStatus::Pass,
+                detail: "ok".into(),
+            },
+            HostCheckResult {
+                name: "keychain_read".into(),
+                status: CheckStatus::Pass,
+                detail: "ok".into(),
+            },
+            HostCheckResult {
+                name: "orbstack".into(),
+                status: orb,
+                detail: "orb".into(),
+            },
+            HostCheckResult {
+                name: "ingress_health".into(),
+                status: ingress,
+                detail: "ingress".into(),
+            },
+        ]
+    };
+    assert!(evaluate_host_readiness_summary(&base(CheckStatus::Pass, CheckStatus::Pass)).infrastructure_ready);
+    assert!(evaluate_host_readiness_summary(&base(CheckStatus::Pass, CheckStatus::Skip)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&base(CheckStatus::Fail, CheckStatus::Pass)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&base(CheckStatus::Pass, CheckStatus::Fail)).infrastructure_ready);
 }

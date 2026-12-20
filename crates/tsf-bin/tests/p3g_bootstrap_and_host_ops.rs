@@ -3917,7 +3917,14 @@ async fn p3g_round3_finding_8_stale_or_mismatched_signing_receipt_never_shreds_n
     assert!(rendered_cmd.contains("payload_sha256"));
     assert!(rendered_cmd.contains(&"a".repeat(64)));
     assert!(rendered_cmd.contains("p12_sha256"));
-    assert!(rendered_cmd.contains(&p12_v1_sha));
+    assert!(rendered_cmd.contains("shasum -a 256"));
+    assert!(rendered_cmd.contains("openssl pkcs12"));
+    assert!(rendered_cmd.contains("CERT_FP"));
+    assert!(rendered_cmd.contains("find-certificate -a -Z"));
+    assert!(
+        !rendered_cmd.contains(&p12_v1_sha),
+        "guided script MUST compute P12_SHA live from the .p12 file rather than hardcoding the expected digest (#9): {rendered_cmd}"
+    );
 
     // 2. Complete signing setup for v1 (`waiting_human` -> fresh receipt -> `executed`, v1 shredded).
     let p1_resp = handle_create_bootstrap_proposal(
@@ -4639,4 +4646,523 @@ async fn p3g_round3_finding_16_codex_device_auth_propagates_shell_quoted_custom_
     assert!(waiting.waiting_human);
     assert_eq!(waiting.manual_instructions.as_deref(), Some(cmd.as_str()));
     assert_eq!(waiting.details["terminal_command"], json!(cmd));
+}
+
+// ---------------------------------------------------------------------------
+// Round-4 Test 33 (#9 & #13): Readable Keychain Replacement .p12 Proof & No Placeholder Op ID
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receipt_and_no_placeholder_op_id() {
+    use std::path::PathBuf;
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::host_checks::{
+        SigningKeychainVerificationReceipt, signing_keychain_receipt_path,
+    };
+    use tsf_bin::ui::bootstrap_ops::{
+        AscKeyImportResult, BootstrapHostOpBackend, BootstrapProbeRequest, BoxBootstrapFuture,
+        GitHubAppKeychainImportResult, HostOpVerifyResult, InitKeychainAndSigningPayload,
+        InstallAndStartServicesPayload, SigningKeychainVerifyBinding,
+        VerifyGitHubSshSigningKeyPayload, verify_release_signing_keychain_with_security_bin,
+    };
+
+    /// Backend delegating `verify_release_signing_keychain` to the exact live implementation
+    /// with an injected `fake_security` binary so tests never mutate global env vars.
+    struct FakeSecurityLiveBackend {
+        security_bin: PathBuf,
+    }
+    impl BootstrapHostOpBackend for FakeSecurityLiveBackend {
+        fn probe_status<'a>(
+            &'a self,
+            state_dir: Option<&'a Path>,
+            opts: &'a BootstrapProbeRequest,
+        ) -> BoxBootstrapFuture<'a, Result<BootstrapProbeSnapshot, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.probe_status(state_dir, opts)
+        }
+        fn verify_bootstrap_substrate<'a>(
+            &'a self,
+            req: &'a VerifyBootstrapSubstratePayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, BootstrapSubstrateError>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.verify_bootstrap_substrate(req)
+        }
+        fn verify_softnet_and_temporal_pin<'a>(
+            &'a self,
+            req: &'a VerifySoftnetAndTemporalPinPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.verify_softnet_and_temporal_pin(req)
+        }
+        fn init_keychain_and_signing<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a InitKeychainAndSigningPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.init_keychain_and_signing(state_dir, req)
+        }
+        fn verify_github_ssh_signing_key<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a VerifyGitHubSshSigningKeyPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend
+                .verify_github_ssh_signing_key(state_dir, req)
+        }
+        fn import_github_app_secrets<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            owner: &'a str,
+            pem_bytes: &'a [u8],
+            webhook_secret: &'a [u8],
+        ) -> BoxBootstrapFuture<'a, Result<GitHubAppKeychainImportResult, KeychainImportError>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.import_github_app_secrets(
+                state_dir,
+                owner,
+                pem_bytes,
+                webhook_secret,
+            )
+        }
+        fn configure_cli_auth<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a ConfigureCliAuthPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.configure_cli_auth(state_dir, req)
+        }
+        fn install_and_start_services<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a InstallAndStartServicesPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend
+                .install_and_start_services(state_dir, req)
+        }
+        fn verify_release_signing_keychain<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a SetupSigningKeychainPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            let sec = self.security_bin.clone();
+            Box::pin(async move {
+                verify_release_signing_keychain_with_security_bin(state_dir, req, None, &sec)
+            })
+        }
+        fn verify_release_signing_keychain_with_binding<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a SetupSigningKeychainPayload,
+            binding: SigningKeychainVerifyBinding<'a>,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            let sec = self.security_bin.clone();
+            Box::pin(async move {
+                verify_release_signing_keychain_with_security_bin(
+                    state_dir,
+                    req,
+                    Some(binding),
+                    &sec,
+                )
+            })
+        }
+        fn import_asc_key_secret<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            project_id: &'a str,
+            keychain_account: &'a str,
+            payload_bytes: &'a [u8],
+            asc_app_id: &'a str,
+            stored_key: &'a tsf_adapters::app_store_connect::StoredAscKey,
+        ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, KeychainImportError>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.import_asc_key_secret(
+                state_dir,
+                project_id,
+                keychain_account,
+                payload_bytes,
+                asc_app_id,
+                stored_key,
+            )
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    // Create a READABLE Keychain file (mode 0600, owned by current user) + fake `security` binary
+    // reporting an OLD existing matching Apple Distribution identity!
+    let readable_kc = tmp.path().join("tsf-release-readable.keychain-db");
+    fs::write(&readable_kc, b"readable-keychain-with-old-cert").unwrap();
+    fs::set_permissions(&readable_kc, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let fake_sec = tmp.path().join("fake-security-existing-id.sh");
+    fs::write(
+        &fake_sec,
+        "#!/bin/sh\necho '  1) AABBCCDDEEFF00112233445566778899AABBCCDD \"Apple Distribution: Acme Corp (TEAM123456)\"'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_sec, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let replacement_p12 = tmp.path().join("replacement-dist-cert.p12");
+    fs::write(&replacement_p12, b"REPLACEMENT_PKCS12_BYTES_R4_9").unwrap();
+    let replacement_p12_sha = sha256_hex(b"REPLACEMENT_PKCS12_BYTES_R4_9");
+
+    let (state, ledger) = build_test_state(
+        tmp.path(),
+        FakeSecurityLiveBackend {
+            security_bin: fake_sec,
+        },
+    );
+    let caller = local_uds_caller();
+
+    // 1. Finding #13: Proposal creation BEFORE approval MUST NEVER emit `pending-approval-operation`!
+    let p1_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": readable_kc.display().to_string(),
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": replacement_p12.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(p1_resp.status(), StatusCode::CREATED);
+    let prop1: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p1_resp).await).unwrap();
+    let prop1_diff = prop1.proposal.diff_text.as_deref().unwrap_or("");
+    assert!(
+        !prop1_diff.contains("pending-approval-operation"),
+        "proposal diff_text MUST NEVER emit unusable pending-approval-operation (#13): {prop1_diff}"
+    );
+    let preview_manual = prop1
+        .manual_instructions
+        .as_deref()
+        .expect("proposal must provide non-executable preview");
+    assert!(
+        !preview_manual.contains("pending-approval-operation"),
+        "proposal manual_instructions MUST NEVER emit pending-approval-operation (#13): {preview_manual}"
+    );
+    assert!(
+        preview_manual.contains("Preview only") && preview_manual.contains("waiting_human"),
+        "preview MUST clearly instruct operator to approve first to generate bound command: {preview_manual}"
+    );
+    assert!(
+        !preview_manual.contains("/usr/bin/security import"),
+        "pre-approval preview MUST NOT contain a runnable import command before operation_id exists: {preview_manual}"
+    );
+
+    // 2. Finding #9: Approving when readable Keychain has an OLD identity WITHOUT a fresh receipt
+    //    matching the replacement `.p12` MUST enter `waiting_human` and NEVER shred `replacement_p12`!
+    let mut h1 = HeaderMap::new();
+    h1.insert("idempotency-key", HeaderValue::from_static("idemp-r4-9-1"));
+    let r1 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h1,
+        AxumPath(prop1.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop1.approval_manifest,
+            prop1.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body1 = read_body_json(r1).await;
+    let real_op_id = body1["operation_id"].as_str().unwrap().to_string();
+    assert_ne!(
+        body1["status"], "executed",
+        "readable Keychain with old identity MUST NOT pass without fresh replacement .p12 receipt: {body1}"
+    );
+    assert!(
+        replacement_p12.exists(),
+        "replacement .p12 MUST NEVER be shredded without a fresh matching receipt (#9)!"
+    );
+
+    // Step MUST be `waiting_human` with the real runnable Terminal command containing `real_op_id`,
+    // `shasum -a 256`, `openssl pkcs12`, and `CERT_FP` (and NO `pending-approval-operation`!)
+    let step1 = ledger
+        .lock()
+        .unwrap()
+        .list_bootstrap_steps()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.op_kind == "release.setup_signing_keychain")
+        .unwrap();
+    assert_eq!(step1.status, "waiting_human");
+    let plan_raw = step1.plan_json.as_deref().unwrap_or("");
+    assert!(
+        plan_raw.contains(&real_op_id),
+        "waiting_human guided command MUST contain the real operation_id '{real_op_id}': {plan_raw}"
+    );
+    assert!(!plan_raw.contains("pending-approval-operation"));
+    assert!(plan_raw.contains("shasum -a 256"));
+    assert!(plan_raw.contains("openssl pkcs12"));
+    assert!(plan_raw.contains("CERT_FP"));
+
+    // 3. Once the operator writes a valid fresh receipt matching `real_op_id`, `payload_sha256`,
+    //    `replacement_p12_sha`, and a non-empty `identity_fingerprint`, re-verification succeeds
+    //    and shreds `replacement_p12`!
+    let receipt_path =
+        signing_keychain_receipt_path(tmp.path(), "acme-ios-app", &readable_kc.display().to_string());
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    let fresh_receipt = SigningKeychainVerificationReceipt {
+        project_id: "acme-ios-app".into(),
+        keychain_path: readable_kc.display().to_string(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+            .into(),
+        operation_id: real_op_id,
+        payload_sha256: prop1.approval_manifest.payload_sha256.clone(),
+        p12_sha256: Some(replacement_p12_sha),
+        verified_at_ms: tsf_adapters::time::current_unix_ms(),
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&fresh_receipt).unwrap(),
+    )
+    .unwrap();
+
+    let p2_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": readable_kc.display().to_string(),
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": replacement_p12.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    let prop2: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p2_resp).await).unwrap();
+    let mut h2 = HeaderMap::new();
+    h2.insert("idempotency-key", HeaderValue::from_static("idemp-r4-9-2"));
+    let r2 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        h2,
+        AxumPath(prop2.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop2.approval_manifest,
+            prop2.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(read_body_json(r2).await["status"], "executed");
+    assert!(
+        !replacement_p12.exists(),
+        "replacement .p12 MUST be zero-shredded once matching fresh receipt is verified"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-4 Test 34 (#12): `doctor_host` Includes `orbstack` & `ingress_health` Aligned with Bootstrap
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round4_finding_12_doctor_host_includes_orbstack_and_ingress_health() {
+    use tsf_bin::doctor_host::{HostDoctorOptions, collect_host_checks};
+
+    let tmp = TempDir::new().unwrap();
+    let opts = HostDoctorOptions {
+        state_dir: Some(tmp.path().to_path_buf()),
+        softnet_path: Some(tmp.path().join("missing-softnet")),
+        gh_bin: Some(tmp.path().join("missing-gh")),
+        tart_bin: Some(tmp.path().join("missing-tart")),
+        tart_base_image: Some("tsf-macos-xcode-27.2".into()),
+        ssd_floor_gib: Some(1),
+        temporal_address: Some("127.0.0.1:1".into()),
+        temporal_config_path: Some(tmp.path().join("missing-temporal.toml")),
+        verify_live: false,
+        github_api_base_url: None,
+        swag_webhook_url: String::new(),
+        json: true,
+    };
+
+    // 1. Isolated state_dir with NO `host.toml`: `orbstack` is checked and `ingress_health` is Skip!
+    let checks_no_host = collect_host_checks(&opts).await.unwrap();
+    assert!(
+        checks_no_host.iter().any(|c| c.name == "orbstack"),
+        "doctor_host MUST emit `orbstack` check: {checks_no_host:?}"
+    );
+    let ingress_no_host = checks_no_host
+        .iter()
+        .find(|c| c.name == "ingress_health")
+        .expect("doctor_host MUST emit `ingress_health` check");
+    assert_eq!(
+        ingress_no_host.status,
+        CheckStatus::Skip,
+        "isolated state_dir without host.toml MUST skip ingress_health cleanly: {ingress_no_host:?}"
+    );
+
+    // 2. Once `host.toml` is present pointing at an unbound fixed port (`127.0.0.1:1`),
+    //    `ingress_health` probes it and reports `Fail`!
+    let host_toml = r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:1"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+
+[signing]
+committer_name = "Test Operator"
+committer_email = "test@example.org"
+ssh_signing_keychain_account = "tsf-git-ssh-signing-key"
+codesign_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+
+[github]
+
+[observability]
+ops_repo = "acme/tsf-ops"
+desktop_notifications = true
+"#;
+    fs::write(tmp.path().join("host.toml"), host_toml).unwrap();
+    let checks_with_host = collect_host_checks(&opts).await.unwrap();
+    let ingress_with_host = checks_with_host
+        .iter()
+        .find(|c| c.name == "ingress_health")
+        .expect("doctor_host MUST emit `ingress_health` check when host.toml exists");
+    assert_eq!(
+        ingress_with_host.status,
+        CheckStatus::Fail,
+        "configured unreachable ingress port MUST fail ingress_health: {ingress_with_host:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-4 Test 35 (#14): Skipping B2 Persists B3 as Skipped & Sets `b2_skipped` Checkpoint
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round4_finding_14_skipping_b2_skips_b3_and_sets_checkpoint_flag() {
+    use tsf_adapters::session_runtime::{
+        is_b2_skipped_in_checkpoint, read_bootstrap_checkpoint_file,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let (state, ledger) = build_test_state(
+        tmp.path(),
+        MockBootstrapBackend::new(MockHostState {
+            infrastructure_ready: true,
+            ..Default::default()
+        }),
+    );
+    let caller = local_uds_caller();
+
+    // 1. Skip B2 via `POST /local/v1/bootstrap/steps/skip`!
+    let skip_resp = handle_bootstrap_step_skip(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(BootstrapStepSkipRequest {
+            step_id: "B2".into(),
+            reason: Some("pure 0-CLI Mac host".into()),
+        }),
+    )
+    .await;
+    assert_eq!(skip_resp.status(), StatusCode::OK);
+
+    // 2. Verify BOTH `B2` AND `B3` are persisted as `skipped` in SQLite `bootstrap_steps`!
+    let steps = ledger.lock().unwrap().list_bootstrap_steps().unwrap();
+    let b2 = steps.iter().find(|s| s.step_id == "B2").expect("B2 row present");
+    let b3 = steps.iter().find(|s| s.step_id == "B3").expect("B3 row auto-skipped");
+    assert_eq!(b2.status, "skipped");
+    assert_eq!(b3.status, "skipped");
+    assert!(
+        b3.verify_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("skipped automatically because B2 identity was skipped"),
+        "B3 skip reason must explain B2 skip invariant: {:?}",
+        b3.verify_json
+    );
+
+    // 3. Verify `<state_dir>/bootstrap-checkpoint.json` records `b2_skipped = true`!
+    assert!(
+        is_b2_skipped_in_checkpoint(tmp.path()),
+        "bootstrap-checkpoint.json MUST persist b2_skipped=true after skipping B2"
+    );
+    let cp = read_bootstrap_checkpoint_file(tmp.path())
+        .unwrap()
+        .expect("checkpoint file written");
+    assert!(cp.b2_skipped);
+
+    // 4. Completing `host.configure_cli_auth` later un-skips (`b2_skipped = false`)!
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.configure_cli_auth".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "skip": false,
+                "providers": ["codex"],
+                "stage": "B2",
+                "codex_device_auth": false,
+                "skip_probe": true
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("idempotency-key", HeaderValue::from_static("idemp-r4-14-unskip"));
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        hdrs,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(read_body_json(exec_resp).await["status"], "executed");
+    assert!(
+        !is_b2_skipped_in_checkpoint(tmp.path()),
+        "completing host.configure_cli_auth MUST clear b2_skipped=false to re-enable B3"
+    );
 }

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_GH_BIN, DEFAULT_SECURITY_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB,
     DEFAULT_TART_BIN, DEFAULT_TEMPORAL_ADDR, HostCheckResult, HostReadinessSummary,
     check_agy_credentials, check_codex_credentials, check_codex_quota_live, check_free_ssd_floor,
-    check_gh_auth_status, check_github_app_health, check_keychain_read,
+    check_gh_auth_status, check_github_app_health, check_keychain_read, check_orbstack_runtime,
     check_release_staging_asc_live, check_release_staging_readiness_with_state_dir,
     check_softnet_suid, check_swag_webhook_reachability, check_tart_base_image,
     check_temporal_endpoint, check_temporal_sqlite_wal, evaluate_host_readiness_summary,
@@ -251,6 +252,15 @@ pub async fn collect_host_checks_with_sudo_policy(
         }
     };
 
+    let orbstack_check = tokio::task::spawn_blocking(check_orbstack_runtime)
+        .await
+        .unwrap_or_else(|_| HostCheckResult {
+            name: "orbstack".into(),
+            status: CheckStatus::Fail,
+            detail: "OrbStack / Docker daemon health probe task failed".into(),
+        });
+    let ingress_health_check = check_local_ingress_health(host_cfg.as_ref()).await;
+
     let mut results = vec![
         check_keychain_read(&kc, ssh_account),
         check_softnet_suid(&softnet_path),
@@ -261,6 +271,8 @@ pub async fn collect_host_checks_with_sudo_policy(
         check_gh_auth_status(&gh_bin),
         check_temporal_sqlite_wal(&state_dir.join("temporal.db")),
         check_temporal_endpoint(&temporal_addr, Duration::from_secs(5)).await,
+        orbstack_check,
+        ingress_health_check,
     ];
 
     results.extend(check_release_staging_readiness_with_state_dir(
@@ -509,4 +521,140 @@ fn resolve_temporal_address(
     }
 
     DEFAULT_TEMPORAL_ADDR.to_string()
+}
+
+fn parse_ui_bind_port(ui_bind: &str) -> Option<u16> {
+    let trimmed = ui_bind.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return (sock.port() > 0).then_some(sock.port());
+    }
+    trimmed
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+}
+
+/// Shared local TLS ingress `/ui/health` check aligned across CLI `tsf doctor`, Console
+/// `/api/v1/doctor`, and Clean-Host Bootstrap (`bootstrap_ops.rs`) (#12).
+///
+/// In isolated test contexts where `state_dir` has no `host.toml` (or `ui_bind` has no fixed port),
+/// returns `CheckStatus::Skip` (non-fatal) so hermetic doctor tests remain clean.
+pub async fn check_local_ingress_health(host_cfg: Option<&HostConfig>) -> HostCheckResult {
+    let Some(cfg) = host_cfg else {
+        return HostCheckResult {
+            name: "ingress_health".into(),
+            status: CheckStatus::Skip,
+            detail: "host.toml not configured; skipping local ingress health check".into(),
+        };
+    };
+    let Some(port) = parse_ui_bind_port(&cfg.ingress.ui_bind) else {
+        return HostCheckResult {
+            name: "ingress_health".into(),
+            status: CheckStatus::Skip,
+            detail: format!(
+                "ingress ui_bind '{}' has no fixed port; skipping local ingress health check",
+                cfg.ingress.ui_bind
+            ),
+        };
+    };
+    if probe_local_ingress_health_port(port).await {
+        HostCheckResult {
+            name: "ingress_health".into(),
+            status: CheckStatus::Pass,
+            detail: format!("https://127.0.0.1:{port}/ui/health reachable"),
+        }
+    } else {
+        HostCheckResult {
+            name: "ingress_health".into(),
+            status: CheckStatus::Fail,
+            detail: format!("https://127.0.0.1:{port}/ui/health unreachable"),
+        }
+    }
+}
+
+/// Probe `https://127.0.0.1:<port>/ui/health` over loopback TLS (bounded timeout) (#12).
+pub async fn probe_local_ingress_health_port(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr))
+            .await
+    else {
+        return false;
+    };
+    let verifier = Arc::new(LoopbackHealthProbeVerifier);
+    let tls_cfg = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let Ok(server_name) = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()) else {
+        return false;
+    };
+    let Ok(Ok(mut tls)) =
+        tokio::time::timeout(Duration::from_millis(750), connector.connect(server_name, stream))
+            .await
+    else {
+        return false;
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let req = format!(
+        "GET /ui/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if tls.write_all(req.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(750), tls.read(&mut buf)).await
+    else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+#[derive(Debug)]
+struct LoopbackHealthProbeVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for LoopbackHealthProbeVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ED25519,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+        ]
+    }
 }

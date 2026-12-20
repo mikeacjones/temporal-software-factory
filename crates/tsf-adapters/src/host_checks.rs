@@ -1672,16 +1672,70 @@ pub fn check_release_staging_signing_with_expectation(
         format!(" [WARN: {}]", legacy_profile_warnings.join("; "))
     };
     match evaluate_codesign_identity_output(&stdout, &tf.signing_identity, &tf.team_id) {
-        Ok(count) => HostCheckResult {
-            name,
-            status: CheckStatus::Pass,
-            detail: format!(
-                "found {count} valid '{}' signing identity(ies) for team '{}' with {} configured profile(s){warning_suffix}",
-                tf.signing_identity,
-                tf.team_id,
-                tf.profiles.len()
-            ),
-        },
+        Ok(count) => {
+            // Spec #9: When a replacement `.p12` is present (`require_p12_sha256 == true`), a
+            // readable Keychain containing an OLD matching identity MUST NOT satisfy verification
+            // or authorize shredding the replacement `.p12` without a fresh operator verification
+            // receipt matching the pinned `p12_sha256`, `payload_sha256`, and non-empty
+            // `identity_fingerprint`!
+            if expectation.require_p12_sha256 {
+                let Some(sd) = state_dir else {
+                    return HostCheckResult {
+                        name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "replacement_p12_receipt_required: Keychain already contains {count} '{}' identity(ies) for team '{}', but state_dir is unavailable to verify a fresh replacement .p12 receipt; refusing to authorize shredding",
+                            tf.signing_identity, tf.team_id
+                        ),
+                    };
+                };
+                match load_and_verify_signing_keychain_receipt_with_expectation(
+                    sd,
+                    project_id,
+                    tf,
+                    expectation,
+                ) {
+                    Ok(Some(receipt)) => HostCheckResult {
+                        name,
+                        status: CheckStatus::Pass,
+                        detail: format!(
+                            "verified isolated signing Keychain ({count} '{}' identity(ies) for team '{}') and fresh replacement .p12 receipt (identity_fingerprint={}, operation_id={}, profiles={}){warning_suffix}",
+                            tf.signing_identity,
+                            tf.team_id,
+                            receipt.identity_fingerprint,
+                            receipt.operation_id,
+                            tf.profiles.len()
+                        ),
+                    },
+                    Ok(None) => HostCheckResult {
+                        name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "replacement_p12_receipt_required: readable Keychain already contains {count} '{}' identity(ies) for team '{}', but no fresh operator verification receipt proving the replacement .p12 was imported exists yet; run the guided Terminal command before shredding",
+                            tf.signing_identity, tf.team_id
+                        ),
+                    },
+                    Err(receipt_err) => HostCheckResult {
+                        name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "replacement_p12_receipt_required: replacement .p12 verification receipt invalid ({receipt_err}); re-run the guided Terminal command before shredding"
+                        ),
+                    },
+                }
+            } else {
+                HostCheckResult {
+                    name,
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "found {count} valid '{}' signing identity(ies) for team '{}' with {} configured profile(s){warning_suffix}",
+                        tf.signing_identity,
+                        tf.team_id,
+                        tf.profiles.len()
+                    ),
+                }
+            }
+        }
         Err(reason) => HostCheckResult {
             name,
             status: CheckStatus::Fail,
@@ -1881,4 +1935,57 @@ pub async fn check_release_staging_asc_live(
             tf.internal_group_ids.len()
         ),
     }
+}
+
+/// Shared OrbStack / Docker daemon health check consumed identically by CLI `tsf doctor`
+/// (`doctor_host.rs`), Console `/api/v1/doctor`, and Clean-Host Bootstrap (`bootstrap_ops.rs`) (#12).
+pub fn check_orbstack_runtime_with_bins(orb_bin: &Path, docker_bin: &Path) -> HostCheckResult {
+    let probe_timeout = Duration::from_secs(5);
+    if let Ok(out) =
+        crate::session_runtime::run_command_with_timeout(orb_bin, &["status"], probe_timeout)
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .to_ascii_lowercase()
+            .contains("running")
+    {
+        return HostCheckResult {
+            name: "orbstack".into(),
+            status: CheckStatus::Pass,
+            detail: "OrbStack / Docker daemon healthy".into(),
+        };
+    }
+    if let Ok(out) = crate::session_runtime::run_command_with_timeout(
+        docker_bin,
+        &["info", "--format", "{{.ServerVersion}}"],
+        probe_timeout,
+    ) && out.status.success()
+    {
+        let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if ver.is_empty() {
+            "OrbStack / Docker daemon healthy".to_string()
+        } else {
+            format!("OrbStack / Docker daemon healthy (server {ver})")
+        };
+        return HostCheckResult {
+            name: "orbstack".into(),
+            status: CheckStatus::Pass,
+            detail,
+        };
+    }
+    HostCheckResult {
+        name: "orbstack".into(),
+        status: CheckStatus::Fail,
+        detail: "OrbStack / Docker daemon unavailable".into(),
+    }
+}
+
+/// Default OrbStack / Docker daemon health check using `TSF_ORB_BIN`/`orb` and `TSF_DOCKER_BIN`/`docker` (#12).
+pub fn check_orbstack_runtime() -> HostCheckResult {
+    let orb_bin = std::env::var_os("TSF_ORB_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("orb"));
+    let docker_bin = std::env::var_os("TSF_DOCKER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("docker"));
+    check_orbstack_runtime_with_bins(&orb_bin, &docker_bin)
 }

@@ -7068,6 +7068,7 @@ async fn dynamic_post_bootstrap_temporal_detection_and_offline_interrupt_fail_cl
             verified_bootstrap_image: None,
             verified_bootstrap_image_digest: None,
             verified_bootstrap_egress_network: None,
+            b2_skipped: false,
             operations: b5_ops,
             updated_at_ms: now_ms + 30,
         },

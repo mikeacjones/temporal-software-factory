@@ -2643,8 +2643,17 @@ if [ "${{1:-}}" = "rm" ]; then
   printf '%s\n' "$*" >> "$CAPTURE_DIR/rm.log"
   exit 0
 fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  printf '%s\n' "$@" >> "$CAPTURE_DIR/net_create.argv"
+  echo "turn-net-id-1"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/net_rm.log"
+  exit 0
+fi
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
-  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{}}}}]\n' "$3"
+  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{}}}}]\n' "$3"
   exit 0
 fi
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
@@ -2661,6 +2670,13 @@ if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
   exit 0
 fi
 printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--env-file" ]; then
+    cp "$arg" "$CAPTURE_DIR/env_file.txt"
+  fi
+  PREV="$arg"
+done
 IFS= read -r _
 printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-boot"}}}}'
 IFS= read -r _
@@ -2803,14 +2819,26 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
     assert!(
         argv_lines
             .iter()
-            .any(|a| a == &format!("--network={DEFAULT_BOOTSTRAP_EGRESS_NETWORK}"))
+            .any(|a| a.starts_with("--network=tsf-bootstrap-turn-")),
+        "BootstrapContainer MUST attach to an exclusive per-turn isolated network: {argv_lines:?}"
+    );
+    assert!(
+        argv_lines.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"),
+        "BootstrapContainer MUST enforce non-root --user 65534:65534: {argv_lines:?}"
     );
     assert!(argv_lines.iter().any(|a| a == pinned_image));
     assert!(
-        argv_lines
+        !argv_lines
             .iter()
-            .any(|a| a.starts_with("HTTPS_PROXY=http://tsf:") && a.ends_with("@172.29.0.2:8888")),
-        "BootstrapContainer MUST wire authenticated HTTPS_PROXY to per-turn egress proxy sidecar: {argv_lines:?}"
+            .any(|a| a.starts_with("HTTPS_PROXY=") || a.starts_with("https_proxy=")),
+        "BootstrapContainer MUST NEVER pass HTTPS_PROXY credentials on docker argv (#10): {argv_lines:?}"
+    );
+    let env_file_raw = fs::read_to_string(capture_dir.join("env_file.txt")).unwrap();
+    assert!(
+        env_file_raw
+            .lines()
+            .any(|l| l.starts_with("HTTPS_PROXY=http://tsf:") && l.ends_with("@172.29.0.2:8888")),
+        "BootstrapContainer MUST deliver authenticated HTTPS_PROXY via 0600 --env-file (#10): {env_file_raw}"
     );
     assert!(
         argv_lines.iter().any(|a| a == "NO_PROXY="),
@@ -2824,6 +2852,11 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
     assert!(
         rm_log.contains("-egress-proxy"),
         "RAII guard MUST deterministically run `docker rm -f` on egress proxy sidecar: {rm_log}"
+    );
+    let net_rm_log = fs::read_to_string(capture_dir.join("net_rm.log")).unwrap_or_default();
+    assert!(
+        net_rm_log.contains("network rm tsf-bootstrap-turn-"),
+        "RAII guard MUST deterministically remove per-turn isolated network after container removal: {net_rm_log}"
     );
     assert!(
         !argv_lines.iter().any(|a| a == "-v" || a == "--volume" || a == "--mount"),
@@ -3416,8 +3449,17 @@ if [ "${{1:-}}" = "rm" ]; then
   printf '%s\n' "$*" >> "$CAPTURE_DIR/rm.log"
   exit 0
 fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  printf '%s\n' "$@" >> "$CAPTURE_DIR/net_create.argv"
+  echo "turn-net-id-2"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/net_rm.log"
+  exit 0
+fi
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
-  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{}}}}]\n' "$3"
+  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{}}}}]\n' "$3"
   exit 0
 fi
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
@@ -3536,11 +3578,11 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
         .expect("bootstrap turn succeeds");
     assert_eq!(out.state, SessionTurnState::Completed);
 
-    // Zero host mounts (`-v` / `--volume` / `--mount`)!
+    // Zero host mounts (`-v` / `--volume` / `--mount`) and exclusive per-turn isolated network!
     let argv = fs::read_to_string(capture_dir.join("argv.txt")).unwrap();
     let argv_lines: Vec<&str> = argv.lines().collect();
     assert!(!argv_lines.iter().any(|a| matches!(*a, "-v" | "--volume" | "--mount")));
-    assert!(argv_lines.contains(&"--network=tsf-bootstrap-egress-openai"));
+    assert!(argv_lines.iter().any(|a| a.starts_with("--network=tsf-bootstrap-turn-")));
     assert!(argv_lines.contains(&"--env-file"));
 
     // `--env-file` has refreshless access_token and ZERO refresh_token!
@@ -4119,11 +4161,11 @@ fn bootstrap_container_argv_materializes_auth_in_tmpfs_and_unsets_env_var() {
         "BootstrapContainer MUST have zero host mounts: {args:?}"
     );
     assert!(args.iter().any(|a| a == "--env-file"));
-    assert!(args.iter().any(|a| a == "CODEX_HOME=/tmp/codex-home"));
+    assert!(args.iter().any(|a| a == "CODEX_HOME=/run/tsf-codex"));
 
     // Verify POSIX `sh -c` launcher appears right after the image and materializes
-    // `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` into `/tmp/codex-home/auth.json` (`0600`), unsets
-    // `TSF_BOOTSTRAP_CODEX_AUTH_JSON`, sets `CODEX_HOME=/tmp/codex-home`, and exec's `codex app-server`.
+    // `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` into `/run/tsf-codex/auth.json` (`0600`), unsets
+    // `TSF_BOOTSTRAP_CODEX_AUTH_JSON`, sets `CODEX_HOME=/run/tsf-codex`, and exec's `codex app-server`.
     let img_idx = args
         .iter()
         .position(|a| a == pinned_image)
@@ -4132,10 +4174,10 @@ fn bootstrap_container_argv_materializes_auth_in_tmpfs_and_unsets_env_var() {
     assert_eq!(args.get(img_idx + 2).map(String::as_str), Some("-c"));
     let script = args.get(img_idx + 3).expect("launcher script present");
     assert!(script.contains("umask 077"));
-    assert!(script.contains("/tmp/codex-home/auth.json"));
-    assert!(script.contains("chmod 600 /tmp/codex-home/auth.json"));
+    assert!(script.contains("/run/tsf-codex/auth.json"));
+    assert!(script.contains("chmod 600 /run/tsf-codex/auth.json"));
     assert!(script.contains("unset TSF_BOOTSTRAP_CODEX_AUTH_JSON"));
-    assert!(script.contains("CODEX_HOME=/tmp/codex-home"));
+    assert!(script.contains("CODEX_HOME=/run/tsf-codex"));
     assert!(script.contains("exec \"$@\""));
     assert_eq!(
         args.get(img_idx + 4).map(String::as_str),
@@ -5248,6 +5290,7 @@ fn p3g_bootstrap_proposals_enforce_testflight_cas_and_safe_paths() {
                 "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
             ),
             verified_bootstrap_egress_network: None,
+            b2_skipped: false,
             operations: BTreeMap::new(),
             updated_at_ms: now_ms,
         },
@@ -5445,7 +5488,7 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
     // 4. Finding #7/#12: Generic unlabeled or non-internal bridge sharing allowed name MUST be
     //    rejected, while verified `--internal` `tsf.managed=true` + `tsf.egress_policy=provider_only`
     //    + `tsf.egress_allowlist=chatgpt.com:443` passes!
-    let unlabeled_bridge = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{},"Options":{}}]"#;
+    let unlabeled_bridge = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{}}]"#;
     let err_unlabeled =
         evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", unlabeled_bridge)
             .expect_err("unlabeled bridge sharing allowed name MUST be rejected");
@@ -5453,9 +5496,9 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
         err_unlabeled.contains("provider_only"),
         "expected provider_only policy error, got: {err_unlabeled}"
     );
-    let verified_net_json = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{}}]"#;
+    let verified_net_json = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{}}]"#;
     evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", verified_net_json)
-        .expect("verified internal provider_only egress network MUST pass");
+        .expect("verified internal isolated provider_only egress network MUST pass");
 
     // Verify `DockerSessionContainerExecutor` rejects BootstrapContainer launch when docker
     // reports an unlabeled bridge!
@@ -5464,7 +5507,7 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
         &unlabeled_docker,
         r#"#!/bin/sh
 if [ "${1:-}" = "network" ] && [ "${2:-}" = "inspect" ]; then
-  printf '[{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{},"Options":{}}]\n' "$3"
+  printf '[{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{}}]\n' "$3"
   exit 0
 fi
 exit 0
@@ -5528,7 +5571,7 @@ FLAG="{flag}"
 ARGS="{args}"
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
   if [ -f "$FLAG" ]; then
-    printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{}}}}]\n' "$3"
+    printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{}}}}]\n' "$3"
     exit 0
   fi
   echo "Error: No such network: $3" >&2
@@ -5586,13 +5629,13 @@ fn round3_finding_7_kernel_internal_egress_proxy_validator_and_sidecar_lifecycle
 
     // 1. `evaluate_bootstrap_egress_network_inspect_json` MUST reject `Internal: false`,
     //    missing `tsf.egress_allowlist=chatgpt.com:443`, and non-`bridge` drivers!
-    let non_internal = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":false,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}}]"#;
+    let non_internal = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":false,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{}}]"#;
     let err_non_internal =
         evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", non_internal)
             .expect_err("Internal: false network MUST be rejected");
     assert!(err_non_internal.contains("--internal"), "got: {err_non_internal}");
 
-    let missing_allowlist = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only"}}]"#;
+    let missing_allowlist = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{}}]"#;
     let err_allowlist =
         evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", missing_allowlist)
             .expect_err("missing tsf.egress_allowlist MUST be rejected");
@@ -5601,16 +5644,16 @@ fn round3_finding_7_kernel_internal_egress_proxy_validator_and_sidecar_lifecycle
         "got: {err_allowlist}"
     );
 
-    let wrong_driver = r#"[{"Name":"tsf-bootstrap-egress","Driver":"macvlan","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}}]"#;
+    let wrong_driver = r#"[{"Name":"tsf-bootstrap-egress","Driver":"macvlan","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{}}]"#;
     assert!(
         evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", wrong_driver)
             .is_err(),
         "non-bridge driver MUST be rejected"
     );
 
-    let valid_internal = r#"[{"Name":"tsf-bootstrap-egress-custom","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}}]"#;
+    let valid_internal = r#"[{"Name":"tsf-bootstrap-egress-custom","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{}}]"#;
     evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress-custom", valid_internal)
-        .expect("valid --internal bridge with allowlist label MUST pass");
+        .expect("valid --internal isolated bridge with allowlist label MUST pass");
 
     // 2. `validate_egress_proxy_connect_target`: ONLY `CONNECT chatgpt.com:443` with valid auth!
     assert_eq!(
@@ -5701,21 +5744,25 @@ fn round3_finding_7_kernel_internal_egress_proxy_validator_and_sidecar_lifecycle
         proxy_port: BOOTSTRAP_EGRESS_PROXY_PORT,
         proxy_token: Zeroizing::new("a".repeat(64)),
     };
-    let args = build_bootstrap_container_args(&req, &cfg, &inv, None, &proxy_ep)
+    let env_tmp = TempDir::new().unwrap();
+    let proxy_env_file = env_tmp.path().join("boot-proxy.env");
+    fs::write(&proxy_env_file, "HTTPS_PROXY=http://tsf:secret@172.30.0.9:8888\n").unwrap();
+    let args = build_bootstrap_container_args(&req, &cfg, &inv, Some(&proxy_env_file), &proxy_ep)
         .expect("build_bootstrap_container_args must succeed");
     assert!(args.iter().any(|a| a == "--network=tsf-bootstrap-egress-strict"));
-    assert!(args.iter().any(|a| {
-        a == &format!(
-            "HTTPS_PROXY=http://tsf:{}@172.30.0.9:8888",
-            "a".repeat(64)
-        )
-    }));
-    assert!(args.iter().any(|a| {
-        a == &format!(
-            "https_proxy=http://tsf:{}@172.30.0.9:8888",
-            "a".repeat(64)
-        )
-    }));
+    assert!(
+        args.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"),
+        "BootstrapContainer MUST enforce non-root --user 65534:65534: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|a| a.contains(&"a".repeat(64))),
+        "proxy auth secret MUST NEVER appear in docker argv (#10): {args:?}"
+    );
+    assert!(
+        !args.iter().any(|a| a.starts_with("HTTPS_PROXY=") || a.starts_with("https_proxy=")),
+        "HTTPS_PROXY / https_proxy MUST NOT appear in docker argv (#10): {args:?}"
+    );
+    assert!(args.windows(2).any(|w| w[0] == "--env-file" && w[1] == proxy_env_file.display().to_string()));
     assert!(args.iter().any(|a| a == "NO_PROXY="));
     assert!(args.iter().any(|a| a == "HTTP_PROXY="));
     assert!(
@@ -5870,6 +5917,7 @@ fn round3_finding_14_resolve_bootstrap_egress_network_propagates_from_checkpoint
             "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         ),
         verified_bootstrap_egress_network: Some("tsf-bootstrap-egress-lab".into()),
+        b2_skipped: false,
         operations: BTreeMap::new(),
         updated_at_ms: 1_800_000_000_000,
     };
@@ -5887,4 +5935,511 @@ fn round3_finding_14_resolve_bootstrap_egress_network_propagates_from_checkpoint
     );
     assert!(resolve_bootstrap_egress_network(Some(tmp.path()), Some("bridge")).is_err());
     assert!(resolve_bootstrap_egress_network(Some(tmp.path()), Some("   ")).is_err());
+}
+
+#[test]
+fn round4_finding_7_isolated_gateway_mode_container_check_and_per_turn_network() {
+    use tsf_adapters::session_runtime::{
+        DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT, DOCKER_BRIDGE_GATEWAY_MODE_ISOLATED,
+        BootstrapEgressProxySidecar, ensure_docker_bootstrap_egress_network_detailed,
+        evaluate_bootstrap_egress_network_inspect_json,
+    };
+
+    // 1. Missing `gateway_mode_ipv4=isolated` MUST be rejected!
+    let missing_gw_mode = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{},"Containers":{}}]"#;
+    let err_missing_gw =
+        evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", missing_gw_mode)
+            .expect_err("missing gateway_mode_ipv4=isolated MUST be rejected");
+    assert!(
+        err_missing_gw.contains(DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT)
+            && err_missing_gw.contains(DOCKER_BRIDGE_GATEWAY_MODE_ISOLATED),
+        "got: {err_missing_gw}"
+    );
+
+    // 2. Non-isolated `gateway_mode_ipv4=nat` MUST be rejected!
+    let wrong_gw_mode = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"nat"},"Containers":{}}]"#;
+    assert!(
+        evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", wrong_gw_mode)
+            .is_err(),
+        "gateway_mode_ipv4=nat MUST be rejected"
+    );
+
+    // 3. Unexpected attached container in `Containers` map MUST be rejected!
+    let unexpected_container = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":{"deadbeef1234":{"Name":"rogue-container"}}}]"#;
+    let err_containers = evaluate_bootstrap_egress_network_inspect_json(
+        "tsf-bootstrap-egress",
+        unexpected_container,
+    )
+    .expect_err("unexpected attached container MUST be rejected");
+    assert!(
+        err_containers.contains("rogue-container")
+            && err_containers.contains("unexpected attached container"),
+        "got: {err_containers}"
+    );
+
+    // 4. `ensure_docker_bootstrap_egress_network_detailed` passes `--opt com.docker.network.bridge.gateway_mode_ipv4=isolated`!
+    let tmp = TempDir::new().unwrap();
+    let flag = tmp.path().join("net-created.flag");
+    let create_log = tmp.path().join("net-create.argv");
+    let fake_docker = tmp.path().join("fake-docker-r4-7.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+FLAG="{flag}"
+LOG="{log}"
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  if [ -f "$FLAG" ]; then
+    printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{}}}}]\n' "$3"
+    exit 0
+  fi
+  echo "Error: No such network: $3" >&2
+  exit 1
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  printf '%s\n' "$@" > "$LOG"
+  touch "$FLAG"
+  echo "net-isolated-id"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "{rm_log}"
+  exit 0
+fi
+if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
+  echo "sidecar-cid"
+  exit 0
+fi
+if [ "${{1:-}}" = "inspect" ]; then
+  echo "172.31.0.5"
+  exit 0
+fi
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "{rm_log}"
+  exit 0
+fi
+exit 1
+"#,
+            flag = flag.display(),
+            log = create_log.display(),
+            rm_log = tmp.path().join("cleanup.log").display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        ensure_docker_bootstrap_egress_network_detailed(&fake_docker, "tsf-bootstrap-egress")
+            .expect("ensure creates isolated network")
+    );
+    let argv = fs::read_to_string(&create_log).unwrap();
+    assert!(
+        argv.lines()
+            .any(|l| l == "com.docker.network.bridge.gateway_mode_ipv4=isolated"),
+        "docker network create MUST pass gateway_mode_ipv4=isolated: {argv}"
+    );
+
+    // 5. `BootstrapEgressProxySidecar::start_for_turn_with_timeout` creates an exclusive
+    //    `tsf-bootstrap-turn-<short>` network and removes container BEFORE network on Drop!
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let turn_net_name: String;
+    {
+        let sidecar = BootstrapEgressProxySidecar::start_for_turn_with_timeout(
+            &fake_docker,
+            Some(tmp.path()),
+            pinned_img,
+            "tsf-boot-r4-7",
+            "session-turn/sess-r4-7/turn-r4-7",
+            "sess-r4-7",
+            "turn-r4-7",
+            Duration::from_secs(5),
+        )
+        .expect("per-turn isolated sidecar starts");
+        turn_net_name = sidecar
+            .ephemeral_turn_network()
+            .expect("must own per-turn network")
+            .to_string();
+        assert!(turn_net_name.starts_with("tsf-bootstrap-turn-"));
+        assert_eq!(sidecar.endpoint().internal_network, turn_net_name);
+    }
+    let cleanup_lines: Vec<String> = fs::read_to_string(tmp.path().join("cleanup.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(cleanup_lines.len(), 2, "expected container rm + network rm: {cleanup_lines:?}");
+    assert!(cleanup_lines[0].starts_with("rm -f tsf-boot-r4-7-egress-proxy"));
+    assert_eq!(cleanup_lines[1], format!("network rm {turn_net_name}"));
+}
+
+#[test]
+fn round4_finding_8_and_10_non_root_user_tmpfs_and_no_proxy_secret_in_argv() {
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_EGRESS_PROXY_PORT, BootstrapEgressProxyEndpoint, EphemeralBootstrapEnvFile,
+        build_bootstrap_container_args, build_cli_turn_invocation,
+        validate_bootstrap_container_run_args,
+    };
+    use zeroize::Zeroizing;
+
+    let tmp = TempDir::new().unwrap();
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let secret_token = "deadbeefcafe0123456789abcdef0123456789abcdef0123456789abcdef0123";
+    let proxy_ep = BootstrapEgressProxyEndpoint {
+        container_name: "tsf-boot-r4-8-egress-proxy".into(),
+        internal_network: "tsf-bootstrap-turn-r4test1234".into(),
+        proxy_ip: "172.30.0.19".into(),
+        proxy_port: BOOTSTRAP_EGRESS_PROXY_PORT,
+        proxy_token: Zeroizing::new(secret_token.to_string()),
+    };
+    let req = ExecuteTurnAttemptRequest {
+        session_id: "sess-r4-8".into(),
+        turn_id: "turn-r4-8".into(),
+        container_name: "tsf-boot-r4-8".into(),
+        owner_workflow_id: "session-turn/sess-r4-8/turn-r4-8".into(),
+        profile: SessionProfile::HostOnboarding,
+        execution_mode: SessionExecutionMode::BootstrapContainer,
+        adapter_kind: InteractiveCliAdapterKind::CodexAppServer,
+        model: None,
+        prompt: "probe".into(),
+        cli_session_ref: None,
+        restored_continuation: None,
+        resumed_from_summary: false,
+        fallback_reason: None,
+        timeout_secs: Some(60),
+        remaining_timeout: None,
+        project_id: None,
+        repo: None,
+        pinned_sha: None,
+        authorized_principal: None,
+    };
+    let inv = build_cli_turn_invocation(
+        InteractiveCliAdapterKind::CodexAppServer,
+        "probe",
+        None,
+        None,
+        60,
+    );
+
+    // 1. EphemeralBootstrapEnvFile writes 0600 env-file containing HTTPS_PROXY & https_proxy,
+    //    and zero-shreds/removes it on Drop!
+    let env_file_path: PathBuf;
+    {
+        let env_guard = EphemeralBootstrapEnvFile::create_for_bootstrap_turn(
+            Some(tmp.path()),
+            None,
+            "sess-r4-8",
+            "turn-r4-8",
+            Some(&proxy_ep),
+        )
+        .expect("create env-file")
+        .expect("env-file present when proxy configured");
+        env_file_path = env_guard.path().to_path_buf();
+        let mode = fs::metadata(&env_file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "bootstrap env-file MUST be mode 0600");
+        let raw = fs::read_to_string(&env_file_path).unwrap();
+        assert!(raw.contains(&format!("HTTPS_PROXY=http://tsf:{secret_token}@172.30.0.19:8888")));
+        assert!(raw.contains(&format!("https_proxy=http://tsf:{secret_token}@172.30.0.19:8888")));
+
+        // 2. Default `build_bootstrap_container_args` includes `--user 65534:65534`, owned tmpfs
+        //    mounts (`/tmp`, `/run/tsf-home`, `/run/tsf-codex`), and NEVER contains the proxy
+        //    auth secret anywhere in argv!
+        let cfg = DockerSessionContainerConfig::default().with_bootstrap_image(pinned_img);
+        let args = build_bootstrap_container_args(&req, &cfg, &inv, Some(env_guard.path()), &proxy_ep)
+            .expect("build_bootstrap_container_args succeeds");
+        assert!(args.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"));
+        assert!(args.iter().any(|a| a == "/tmp:rw,noexec,nosuid,size=512m,uid=65534,gid=65534,mode=0700"));
+        assert!(args.iter().any(|a| a == "/run/tsf-home:rw,noexec,nosuid,size=64m,uid=65534,gid=65534,mode=0700"));
+        assert!(args.iter().any(|a| a == "/run/tsf-codex:rw,noexec,nosuid,size=64m,uid=65534,gid=65534,mode=0700"));
+        assert!(args.iter().any(|a| a == "HOME=/run/tsf-home"));
+        assert!(args.iter().any(|a| a == "CODEX_HOME=/run/tsf-codex"));
+        assert!(
+            !args.iter().any(|a| a.contains(secret_token)),
+            "proxy auth token MUST NEVER appear anywhere in docker argv (#10): {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("HTTPS_PROXY=") || a.starts_with("https_proxy=")),
+            "HTTPS_PROXY / https_proxy MUST NOT appear in docker argv (#10): {args:?}"
+        );
+
+        // 3. Passing `bootstrap_env_file = None` with an egress proxy MUST fail closed (#10)!
+        let err_no_env = build_bootstrap_container_args(&req, &cfg, &inv, None, &proxy_ep)
+            .expect_err("omitting --env-file with egress proxy MUST fail closed");
+        assert!(err_no_env.to_string().contains("--env-file"), "got: {err_no_env}");
+
+        // 4. Custom non-root numeric UID:GID works and matches tmpfs ownership!
+        let custom_cfg = DockerSessionContainerConfig::default()
+            .with_bootstrap_image(pinned_img)
+            .with_bootstrap_user("10001:10002");
+        let custom_args = build_bootstrap_container_args(
+            &req,
+            &custom_cfg,
+            &inv,
+            Some(env_guard.path()),
+            &proxy_ep,
+        )
+        .expect("custom non-root numeric uid:gid succeeds");
+        assert!(custom_args.windows(2).any(|w| w[0] == "--user" && w[1] == "10001:10002"));
+        assert!(custom_args.iter().any(|a| a == "/run/tsf-codex:rw,noexec,nosuid,size=64m,uid=10001,gid=10002,mode=0700"));
+
+        // 5. Root or non-numeric `--user` MUST fail closed (#8)!
+        for bad_user in ["0:0", "0:65534", "65534:0", "root", "root:root", "nobody", "", "0"] {
+            let bad_cfg = DockerSessionContainerConfig::default()
+                .with_bootstrap_image(pinned_img)
+                .with_bootstrap_user(bad_user);
+            let err = build_bootstrap_container_args(
+                &req,
+                &bad_cfg,
+                &inv,
+                Some(env_guard.path()),
+                &proxy_ep,
+            )
+            .expect_err(&format!("bootstrap_user='{bad_user}' MUST fail closed"));
+            assert!(
+                err.to_string().contains("non-root") || err.to_string().contains("root"),
+                "bad_user='{bad_user}' unexpected error: {err}"
+            );
+        }
+
+        // 6. Launch validator rejects missing `--user` or root `--user` directly!
+        let missing_user_argv: Vec<String> = args
+            .iter()
+            .filter(|a| *a != "--user" && *a != "65534:65534")
+            .cloned()
+            .collect();
+        assert!(
+            validate_bootstrap_container_run_args(&missing_user_argv).is_err(),
+            "launch validator MUST reject missing --user"
+        );
+    }
+    assert!(
+        !env_file_path.exists(),
+        "EphemeralBootstrapEnvFile MUST be zero-shredded and deleted on Drop"
+    );
+}
+
+#[test]
+fn round4_finding_11_bounded_subprocess_timeout_and_retryable_sidecar_cleanup() {
+    use tsf_adapters::session_runtime::{BootstrapEgressProxySidecar, run_command_with_timeout};
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `run_command_with_timeout` kills a hung child process promptly (never hangs/leaks)!
+    let slow_script = tmp.path().join("slow-docker.sh");
+    fs::write(&slow_script, "#!/bin/sh\nsleep 30\n").unwrap();
+    fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let err = run_command_with_timeout(&slow_script, &[], Duration::from_millis(150))
+        .expect_err("hung subprocess MUST time out");
+    assert!(err.contains("timed out"), "got: {err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timed-out subprocess MUST be killed promptly, took {:?}",
+        started.elapsed()
+    );
+
+    // 2. Transient `docker rm -f` and `docker network rm` failures MUST leave `is_cleaned_up() == false`
+    //    so subsequent `cleanup()` / `Drop` retries and succeeds!
+    let rm_attempts = tmp.path().join("rm-attempts.txt");
+    let net_rm_attempts = tmp.path().join("net-rm-attempts.txt");
+    let fake_docker = tmp.path().join("fake-docker-flaky-cleanup.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+RM_LOG="{rm_log}"
+NET_RM_LOG="{net_rm_log}"
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  echo "net-id"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{}}}}]\n' "$3"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
+  exit 0
+fi
+if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
+  echo "proxy-cid"
+  exit 0
+fi
+if [ "${{1:-}}" = "inspect" ]; then
+  echo "172.30.0.22"
+  exit 0
+fi
+if [ "${{1:-}}" = "rm" ]; then
+  echo "try" >> "$RM_LOG"
+  COUNT=$(wc -l < "$RM_LOG" | tr -d ' ')
+  if [ "$COUNT" -eq 1 ]; then
+    echo "Error response from daemon: transient lock error" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "rm" ]; then
+  echo "try" >> "$NET_RM_LOG"
+  COUNT=$(wc -l < "$NET_RM_LOG" | tr -d ' ')
+  if [ "$COUNT" -eq 1 ]; then
+    echo "Error response from daemon: endpoint still active" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 1
+"#,
+            rm_log = rm_attempts.display(),
+            net_rm_log = net_rm_attempts.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    {
+        let sidecar = BootstrapEgressProxySidecar::start_for_turn_with_timeout(
+            &fake_docker,
+            Some(tmp.path()),
+            pinned_img,
+            "tsf-boot-r4-11",
+            "session-turn/sess-r4-11/turn-r4-11",
+            "sess-r4-11",
+            "turn-r4-11",
+            Duration::from_secs(5),
+        )
+        .expect("sidecar starts");
+
+        // Attempt 1: `docker rm -f` fails transiently -> NOT cleaned up!
+        assert!(!sidecar.cleanup());
+        assert!(!sidecar.is_cleaned_up());
+
+        // Attempt 2: `docker rm -f` succeeds, `docker network rm` fails transiently -> STILL NOT cleaned up!
+        assert!(!sidecar.cleanup());
+        assert!(!sidecar.is_cleaned_up());
+
+        // Drop runs attempt 3: `docker rm -f` is NOT re-run (already removed), `docker network rm` retries and succeeds!
+    }
+    assert_eq!(
+        fs::read_to_string(&rm_attempts).unwrap().lines().count(),
+        2,
+        "docker rm -f should run twice (1 transient fail + 1 success)"
+    );
+    assert_eq!(
+        fs::read_to_string(&net_rm_attempts).unwrap().lines().count(),
+        2,
+        "docker network rm should run twice (1 transient fail + 1 retry on Drop)"
+    );
+}
+
+#[tokio::test]
+async fn round4_finding_14_b2_skipped_blocks_b3_bootstrap_container_and_credential_staging() {
+    use tsf_adapters::session_runtime::{
+        BootstrapCheckpointFile, EphemeralBootstrapEnvFile, is_b2_skipped_in_checkpoint,
+        write_bootstrap_checkpoint_file_atomic_0600,
+    };
+
+    let (tmp, ledger) = open_temp_ledger();
+    let state_dir = tmp.path();
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Stage Codex auth AND mark `b2_skipped = true` in `bootstrap-checkpoint.json`.
+    let codex_auth_dir = state_dir.join("auth").join("codex-runner");
+    fs::create_dir_all(&codex_auth_dir).unwrap();
+    fs::write(
+        codex_auth_dir.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"acc","refresh_token":"rt","id_token":"id","account_id":"acct"}}"#,
+    )
+    .unwrap();
+    write_bootstrap_checkpoint_file_atomic_0600(
+        state_dir,
+        &BootstrapCheckpointFile {
+            version: 1,
+            verified_bootstrap_image: Some(pinned_img.into()),
+            verified_bootstrap_image_digest: Some(
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+            verified_bootstrap_egress_network: None,
+            b2_skipped: true,
+            operations: BTreeMap::new(),
+            updated_at_ms: 1_800_000_000_000,
+        },
+    )
+    .unwrap();
+    assert!(is_b2_skipped_in_checkpoint(state_dir));
+
+    // 1. Direct credential staging MUST fail closed when `b2_skipped == true`!
+    let stage_err = match EphemeralBootstrapEnvFile::create_for_bootstrap_turn(
+        Some(state_dir),
+        Some(state_dir),
+        "sess-r4-14",
+        "turn-r4-14",
+        None,
+    ) {
+        Ok(_) => panic!("credential staging MUST fail closed when b2_skipped=true"),
+        Err(e) => e,
+    };
+    assert!(
+        stage_err
+            .to_string()
+            .contains("B3 agent assist is disabled because B2 identity was skipped"),
+        "got: {stage_err}"
+    );
+
+    // 2. Full `DockerSessionContainerExecutor` B3 launch MUST fail closed BEFORE invoking Docker!
+    let marker = state_dir.join("docker-must-not-run.flag");
+    let fake_docker = state_dir.join("fake-docker-r4-14.sh");
+    fs::write(
+        &fake_docker,
+        format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Try B3 after B2 skip",
+        "boot-b2-skipped",
+    );
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        state_dir,
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_bootstrap_image(pinned_img)
+                .with_state_dir(state_dir)
+                .with_ledger(Arc::clone(&ledger)),
+        )),
+    );
+    let err = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid,
+            turn_id: tid,
+            run_id: None,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "Try B3 after B2 skip".into(),
+            timeout_secs: Some(30),
+        })
+        .await
+        .expect_err("B3 BootstrapContainer MUST fail closed when B2 was skipped");
+    assert!(
+        err.to_string()
+            .contains("B3 agent assist is disabled because B2 identity was skipped"),
+        "got: {err}"
+    );
+    assert!(
+        !marker.exists(),
+        "Docker MUST NOT be invoked when B2 was skipped!"
+    );
 }

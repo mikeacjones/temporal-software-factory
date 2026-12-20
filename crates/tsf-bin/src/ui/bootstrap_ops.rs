@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -42,8 +42,9 @@ use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_ren
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
     SigningReceiptExpectation, check_agy_credentials, check_codex_credentials,
-    check_free_ssd_floor, check_release_staging_signing_with_expectation, check_softnet_suid,
-    check_temporal_endpoint, evaluate_host_readiness_summary, signing_keychain_receipt_path,
+    check_free_ssd_floor, check_orbstack_runtime, check_release_staging_signing_with_expectation,
+    check_softnet_suid, check_temporal_endpoint, evaluate_host_readiness_summary,
+    load_and_verify_signing_keychain_receipt_with_expectation, signing_keychain_receipt_path,
     validate_allowlisted_softnet_path,
 };
 pub use tsf_adapters::host_checks::shell_single_quote;
@@ -59,11 +60,12 @@ use tsf_adapters::ledger_sessions::{
 };
 use tsf_adapters::session_runtime::{
     BootstrapCheckpointFile, BootstrapCheckpointOpRecord, BootstrapEgressNetworkEnsureError,
-    DEFAULT_BOOTSTRAP_EGRESS_NETWORK, PinnedShredTarget, TSF_EGRESS_POLICY_PROVIDER_ONLY,
-    compute_pinned_shred_target, ensure_docker_bootstrap_egress_network_detailed,
-    format_shred_target_line, is_valid_bootstrap_egress_network, parse_shred_target_lines,
-    read_bootstrap_checkpoint_file, resolve_agy_credential_sources,
-    validate_agy_credential_source_path, write_bootstrap_checkpoint_file_atomic_0600,
+    DEFAULT_BOOTSTRAP_CONTAINER_USER, DEFAULT_BOOTSTRAP_EGRESS_NETWORK, PinnedShredTarget,
+    TSF_EGRESS_POLICY_PROVIDER_ONLY, compute_pinned_shred_target,
+    ensure_docker_bootstrap_egress_network_detailed, format_shred_target_line,
+    is_valid_bootstrap_egress_network, parse_shred_target_lines, read_bootstrap_checkpoint_file,
+    resolve_agy_credential_sources, validate_agy_credential_source_path,
+    write_bootstrap_checkpoint_file_atomic_0600,
 };
 use tsf_adapters::signing::{SshCommitSigner, generate_ed25519_signing_key};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
@@ -81,7 +83,9 @@ use tsf_policy::webhook::CidrAllowlist;
 use zeroize::Zeroizing;
 
 use crate::auth::{DEFAULT_AGY_BIN, DEFAULT_CODEX_BIN, DEFAULT_SSH_SIGNING_ACCOUNT};
-use crate::doctor_host::{HostDoctorOptions, collect_host_checks_unprivileged};
+use crate::doctor_host::{
+    HostDoctorOptions, collect_host_checks_unprivileged, probe_local_ingress_health_port,
+};
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::console_routes::{
@@ -754,6 +758,22 @@ impl LiveHostOpBackend {
         binding: Option<SigningKeychainVerifyBinding<'a>>,
     ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
         Box::pin(async move {
+            let security_bin = std::env::var_os("TSF_SECURITY_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(tsf_adapters::host_checks::DEFAULT_SECURITY_BIN));
+            verify_release_signing_keychain_with_security_bin(state_dir, req, binding, &security_bin)
+        })
+    }
+}
+
+/// Core unprivileged release signing Keychain verifier with injectable `security_bin` for
+/// deterministic testing without mutating process-global env vars (#9).
+pub fn verify_release_signing_keychain_with_security_bin(
+    state_dir: &Path,
+    req: &SetupSigningKeychainPayload,
+    binding: Option<SigningKeychainVerifyBinding<'_>>,
+    security_bin: &Path,
+) -> Result<HostOpVerifyResult, String> {
             let tf = ProjectTestFlightConfig {
                 enabled: true,
                 signing_user: req.signing_user.clone(),
@@ -767,9 +787,6 @@ impl LiveHostOpBackend {
                 },
                 ..default_testflight_config()
             };
-            let security_bin = std::env::var_os("TSF_SECURITY_BIN")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(tsf_adapters::host_checks::DEFAULT_SECURITY_BIN));
             let expectation = match binding.as_ref() {
                 Some(b) => SigningReceiptExpectation {
                     allowed_operation_ids: Some(b.allowed_operation_ids),
@@ -785,13 +802,15 @@ impl LiveHostOpBackend {
                     ..Default::default()
                 },
             };
-            // Spec §5.3–§5.4 & #8/#11: helper MUST NEVER invoke `sudo` during signing Keychain
-            // verification; instead verify directly if unprivileged-readable OR accept a fresh,
-            // payload- & certificate-bound operator verification receipt!
+            // Spec §5.3–§5.4 & #8/#9/#11: helper MUST NEVER invoke `sudo` during signing Keychain
+            // verification; when `temp_p12_path` is present, ALWAYS require a fresh operator
+            // verification receipt matching the exact pinned `p12_sha256`, `payload_sha256`, and
+            // non-empty `identity_fingerprint` BEFORE allowing verification or shredding — even if
+            // the Keychain is readable by the current user!
             let check = check_release_staging_signing_with_expectation(
                 &req.project_id,
                 &tf,
-                &security_bin,
+                security_bin,
                 false,
                 Some(state_dir),
                 &expectation,
@@ -802,7 +821,45 @@ impl LiveHostOpBackend {
             let payload_sha256 = binding.as_ref().map(|b| b.payload_sha256);
             let p12_sha256 = binding.as_ref().and_then(|b| b.p12_sha256);
             let approval_created_at_ms = binding.as_ref().map(|b| b.min_verified_at_ms);
-            if check.status != CheckStatus::Pass {
+
+            // Belt-and-suspenders enforcement (#9): whenever `temp_p12_path` is present, explicitly
+            // confirm a valid fresh `SigningKeychainVerificationReceipt` exists matching the pinned
+            // `p12_sha256`, `payload_sha256`, and non-empty `identity_fingerprint` before returning
+            // `verified = true` (which authorizes shredding `temp_p12_path`).
+            let p12_receipt_check: Result<Option<String>, String> = if req.temp_p12_path.is_some() {
+                match load_and_verify_signing_keychain_receipt_with_expectation(
+                    state_dir,
+                    &req.project_id,
+                    &tf,
+                    &expectation,
+                ) {
+                    Ok(Some(receipt)) if !receipt.identity_fingerprint.trim().is_empty() => {
+                        Ok(Some(receipt.identity_fingerprint))
+                    }
+                    Ok(Some(_)) => Err(
+                        "replacement .p12 verification receipt is missing identity_fingerprint"
+                            .to_string(),
+                    ),
+                    Ok(None) => Err(
+                        "replacement .p12 requires a fresh operator verification receipt proving the new certificate was imported before shredding".to_string(),
+                    ),
+                    Err(e) => Err(format!(
+                        "replacement .p12 verification receipt invalid: {e}"
+                    )),
+                }
+            } else {
+                Ok(None)
+            };
+
+            let failed_detail = if check.status != CheckStatus::Pass {
+                Some(check.detail.clone())
+            } else if let Err(ref receipt_err) = p12_receipt_check {
+                Some(receipt_err.clone())
+            } else {
+                None
+            };
+
+            if let Some(detail) = failed_detail {
                 let manual = format_signer_sudo_instructions(
                     req,
                     Some(state_dir),
@@ -814,8 +871,7 @@ impl LiveHostOpBackend {
                     verified: false,
                     waiting_human: true,
                     summary: format!(
-                        "isolated release signing Keychain not ready: {}",
-                        check.detail
+                        "isolated release signing Keychain not ready: {detail}"
                     ),
                     manual_instructions: Some(manual),
                     details: json!({
@@ -828,10 +884,11 @@ impl LiveHostOpBackend {
                         "p12_sha256": p12_sha256,
                         "approval_created_at_ms": approval_created_at_ms,
                         "verified": false,
-                        "detail": check.detail,
+                        "detail": detail,
                     }),
                 });
             }
+            let verified_fp = p12_receipt_check.ok().flatten();
             Ok(HostOpVerifyResult {
                 verified: true,
                 waiting_human: false,
@@ -845,13 +902,12 @@ impl LiveHostOpBackend {
                     "operation_id": op_id,
                     "payload_sha256": payload_sha256,
                     "p12_sha256": p12_sha256,
+                    "identity_fingerprint": verified_fp,
                     "approval_created_at_ms": approval_created_at_ms,
                     "verified": true,
                     "detail": check.detail,
                 }),
             })
-        })
-    }
 }
 
 /// Pure helper evaluating whether Temporal gRPC endpoint doctor checks are passing (#6/#15).
@@ -993,7 +1049,16 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 });
 
             let host_toml_present = state_dir.is_some_and(|sd| sd.join("host.toml").is_file());
-            let orbstack_ready = probe_orbstack_running();
+            let orbstack_ready = if let Some(orb) =
+                doctor_checks.iter().find(|c| c.name == "orbstack")
+            {
+                orb.status == CheckStatus::Pass
+            } else {
+                let orb = check_orbstack_runtime();
+                let ok = orb.status == CheckStatus::Pass;
+                doctor_checks.push(orb);
+                ok
+            };
             let softnet_ready = check_softnet_suid(Path::new(DEFAULT_SOFTNET_PATH)).status
                 == CheckStatus::Pass;
             let tart_ready = probe_binary_version("tart", &["--version"]).is_some();
@@ -1012,7 +1077,50 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .ok()
                 .map(|b| (b as f64) / (1024.0 * 1024.0 * 1024.0));
 
-            let ingress_health_ok = probe_local_ingress_health(7334).await;
+            let ingress_health_ok = match doctor_checks
+                .iter()
+                .position(|c| c.name == "ingress_health")
+            {
+                Some(idx) if doctor_checks[idx].status == CheckStatus::Pass => true,
+                Some(idx) if doctor_checks[idx].status == CheckStatus::Fail => false,
+                Some(idx) => {
+                    // `doctor_host` returns `Skip` when `host.toml` is not written yet (B0);
+                    // still probe `:7334` so existing-host adoption detects a live ingress listener
+                    // and aligns `doctor_checks` in-place without duplicating `ingress_health` (#12).
+                    let reachable = probe_local_ingress_health_port(7334).await;
+                    doctor_checks[idx] = HostCheckResult {
+                        name: "ingress_health".into(),
+                        status: if reachable {
+                            CheckStatus::Pass
+                        } else {
+                            CheckStatus::Fail
+                        },
+                        detail: if reachable {
+                            "https://127.0.0.1:7334/ui/health reachable".into()
+                        } else {
+                            "https://127.0.0.1:7334/ui/health unreachable".into()
+                        },
+                    };
+                    reachable
+                }
+                None => {
+                    let reachable = probe_local_ingress_health_port(7334).await;
+                    doctor_checks.push(HostCheckResult {
+                        name: "ingress_health".into(),
+                        status: if reachable {
+                            CheckStatus::Pass
+                        } else {
+                            CheckStatus::Fail
+                        },
+                        detail: if reachable {
+                            "https://127.0.0.1:7334/ui/health reachable".into()
+                        } else {
+                            "https://127.0.0.1:7334/ui/health unreachable".into()
+                        },
+                    });
+                    reachable
+                }
+            };
             let ingress_sock_exists = state_dir
                 .is_some_and(|sd| default_ingress_control_socket_path(sd).exists());
             let existing_host_detected =
@@ -1022,45 +1130,21 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .iter()
                 .any(|c| c.name == "tart_base_image" && c.status == CheckStatus::Pass);
 
-            doctor_checks.push(HostCheckResult {
-                name: "host_toml".into(),
-                status: if host_toml_present {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
-                },
-                detail: if host_toml_present {
-                    "host.toml present".into()
-                } else {
-                    "host.toml missing".into()
-                },
-            });
-            doctor_checks.push(HostCheckResult {
-                name: "orbstack".into(),
-                status: if orbstack_ready {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
-                },
-                detail: if orbstack_ready {
-                    "OrbStack / Docker daemon healthy".into()
-                } else {
-                    "OrbStack / Docker daemon unavailable".into()
-                },
-            });
-            doctor_checks.push(HostCheckResult {
-                name: "ingress_health".into(),
-                status: if ingress_health_ok {
-                    CheckStatus::Pass
-                } else {
-                    CheckStatus::Fail
-                },
-                detail: if ingress_health_ok {
-                    "https://127.0.0.1:7334/ui/health reachable".into()
-                } else {
-                    "https://127.0.0.1:7334/ui/health unreachable".into()
-                },
-            });
+            if !doctor_checks.iter().any(|c| c.name == "host_toml") {
+                doctor_checks.push(HostCheckResult {
+                    name: "host_toml".into(),
+                    status: if host_toml_present {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    detail: if host_toml_present {
+                        "host.toml present".into()
+                    } else {
+                        "host.toml missing".into()
+                    },
+                });
+            }
 
             // Passive 0-token CLI detection aligned to NeonAstraHighV2.
             let detected_clis = detect_clis_passive(state_dir);
@@ -1218,6 +1302,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                     "egress_network": egress_network,
                     "egress_policy": TSF_EGRESS_POLICY_PROVIDER_ONLY,
                     "egress_network_created": egress_network_created,
+                    "enforced_non_root_user": DEFAULT_BOOTSTRAP_CONTAINER_USER,
                 }),
             })
         })
@@ -2047,12 +2132,55 @@ pub async fn handle_bootstrap_step_skip(
         updated_at_ms: now_ms,
     };
 
-    let res = {
+    let res = (|| {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.upsert_bootstrap_step(&row)
-    };
+        guard.upsert_bootstrap_step(&row)?;
+        // Spec #14: Skipping B2 identity MUST ALSO persist B3 agent assist as `skipped`
+        // (0-CLI deterministic mode invariant).
+        if stage == "B2" {
+            let b3_verify_json = serde_json::to_string(&json!({
+                "skipped": true,
+                "reason": "skipped automatically because B2 identity was skipped (0-CLI deterministic mode)",
+                "origin": "deterministic_wizard",
+                "auto_skipped_by": "B2",
+            }))
+            .ok();
+            let b3_row = BootstrapStepRow {
+                step_id: "B3".to_string(),
+                stage: "B3".to_string(),
+                op_kind: "host.agent_assist".to_string(),
+                status: "skipped".to_string(),
+                mode: "deterministic".to_string(),
+                session_id: None,
+                last_approval_id: None,
+                plan_json: None,
+                verify_json: b3_verify_json,
+                error_message: None,
+                updated_at_ms: now_ms,
+            };
+            guard.upsert_bootstrap_step(&b3_row)
+        } else {
+            Ok(())
+        }
+    })();
     if let Err(err) = res {
         return map_session_ledger_err(err);
+    }
+
+    // Spec #14: Persist `b2_skipped = true` in `<state_dir>/bootstrap-checkpoint.json` so
+    // `DockerSessionContainerExecutor` fails closed on any B3 `BootstrapContainer` launch or
+    // Codex credential staging attempt until `host.configure_cli_auth` is explicitly completed!
+    if stage == "B2"
+        && let Some(state_dir) = state.state_dir.as_deref()
+        && let Err(err) = set_bootstrap_checkpoint_b2_skipped(state_dir, true, now_ms)
+    {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "error": format!("failed to persist b2_skipped in bootstrap-checkpoint.json: {err}"),
+                "code": "bootstrap_checkpoint_write_failed",
+            }),
+        );
     }
 
     json_no_store(
@@ -3546,6 +3674,27 @@ pub async fn execute_bootstrap_host_operation(
                         ),
                     };
                 }
+                // Spec #14: Enforce B2 skip -> B3 skip invariant on approved `host.configure_cli_auth { skip: true }`.
+                if stage == "B2" {
+                    let b3_verify = json!({
+                        "skipped": true,
+                        "reason": "skipped automatically because B2 identity was skipped (0-CLI deterministic mode)",
+                        "origin": mode,
+                        "auto_skipped_by": "B2",
+                    });
+                    let _ = record_bootstrap_checkpoint(
+                        &ctx,
+                        "B3",
+                        "B3",
+                        op_kind,
+                        "skipped",
+                        mode,
+                        None,
+                        Some(b3_verify),
+                        None,
+                        now_ms,
+                    );
+                }
                 return ApprovalExecutionOutcome::Executed { summary };
             }
             let Some(state_dir) = ctx.state.state_dir.as_deref() else {
@@ -4732,6 +4881,13 @@ fn record_bootstrap_checkpoint_file(
         });
     cp.version = 1;
     cp.updated_at_ms = now_ms;
+    if stage == "B2" {
+        if status == "skipped" {
+            cp.b2_skipped = true;
+        } else if status == "verified" {
+            cp.b2_skipped = false;
+        }
+    }
     if let Some((image_ref, digest_hex, egress_network)) = b1_verified_substrate {
         cp.verified_bootstrap_image = Some(image_ref.to_string());
         cp.verified_bootstrap_image_digest = Some(format!("sha256:{digest_hex}"));
@@ -4755,6 +4911,23 @@ fn record_bootstrap_checkpoint_file(
             recorded_at_ms: now_ms,
         },
     );
+    write_bootstrap_checkpoint_file_atomic_0600(state_dir, &cp)
+}
+
+fn set_bootstrap_checkpoint_b2_skipped(
+    state_dir: &Path,
+    b2_skipped: bool,
+    now_ms: i64,
+) -> Result<(), String> {
+    let mut cp = read_bootstrap_checkpoint_file(state_dir)?.unwrap_or_else(|| {
+        BootstrapCheckpointFile {
+            version: 1,
+            ..Default::default()
+        }
+    });
+    cp.version = 1;
+    cp.b2_skipped = b2_skipped;
+    cp.updated_at_ms = now_ms;
     write_bootstrap_checkpoint_file_atomic_0600(state_dir, &cp)
 }
 
@@ -5016,28 +5189,47 @@ pub fn format_signer_sudo_instructions(
     let project_id = req.project_id.trim();
     let team_id = req.team_id.trim();
     let signing_identity = req.signing_identity.trim();
-    let op_id = operation_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("pending-approval-operation");
     let payload_sha = payload_sha256
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("");
-    let p12_sha_json = match p12_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sha) => serde_json::to_string(sha)
-            .map_err(|e| format!("serialize p12_sha256: {e}"))?,
-        None => "null".to_string(),
-    };
+    let temp_p12 = req
+        .temp_p12_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(p12) = temp_p12 {
+        validate_safe_abs_path("temp_p12_path", p12)?;
+    }
 
     let q_user = shell_single_quote(user)?;
+
+    // Spec #13: Before approval is executed (when no real `operation_id` exists yet), NEVER emit
+    // a runnable shell command with a bogus placeholder operation ID! Return a clear non-executable
+    // preview telling the operator to approve the card first so the real bound command (with the
+    // real `operation_id`, `payload_sha256`, and live `.p12` digest/certificate verification) is
+    // generated when the step enters `waiting_human`.
+    let Some(op_id) = operation_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        let p12_note = match (temp_p12, p12_sha256.map(str::trim).filter(|s| !s.is_empty())) {
+            (Some(p12), Some(sha)) => format!(
+                " Will import '{p12}' (pinned sha256:{sha}), verify its certificate fingerprint in '{kc}', and zero-shred the temporary .p12 only after a matching fresh receipt is verified."
+            ),
+            (Some(p12), None) => format!(
+                " Will import '{p12}', verify its certificate fingerprint in '{kc}', and zero-shred the temporary .p12 only after a matching fresh receipt is verified."
+            ),
+            (None, _) => format!(" Will verify signing identity '{signing_identity}' (team '{team_id}') in '{kc}'."),
+        };
+        return Ok(format!(
+            "Preview only (not executable yet): approve this proposal card to generate the bound `sudo -u {q_user}` Terminal command with the real operation_id and payload_sha256 ({payload_sha}). The step will enter `waiting_human` with the runnable command; run it in Terminal, then re-verify.{p12_note}"
+        ));
+    };
+
     let q_kc = shell_single_quote(kc)?;
     let q_project = shell_single_quote(project_id)?;
     let q_team = shell_single_quote(team_id)?;
     let q_ident = shell_single_quote(signing_identity)?;
     let q_op_id = shell_single_quote(op_id)?;
     let q_payload_sha = shell_single_quote(payload_sha)?;
-    let q_p12_sha_json = shell_single_quote(&p12_sha_json)?;
 
     let receipt_path = match state_dir {
         Some(sd) => signing_keychain_receipt_path(sd, project_id, kc),
@@ -5058,21 +5250,36 @@ pub fn format_signer_sudo_instructions(
     steps.push(format!(
         "sudo -u {q_user} /usr/bin/security unlock-keychain {q_kc}"
     ));
-    if let Some(p12) = req
-        .temp_p12_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        validate_safe_abs_path("temp_p12_path", p12)?;
+    if let Some(p12) = temp_p12 {
         let q_p12 = shell_single_quote(p12)?;
+        // Spec #9: Compute `P12_SHA` directly from the `.p12` file on disk via `shasum -a 256`
+        // (NEVER hardcoding the expected digest into the receipt), import the `.p12`, compute the
+        // imported certificate's actual SHA-256 fingerprint (`CERT_FP`) via `openssl pkcs12 | openssl x509`,
+        // verify `CERT_FP` is present in `{q_kc}` AND a matching codesigning identity exists, and
+        // write the live-computed `p12_sha256` + `identity_fingerprint` into the receipt JSON!
+        steps.push(format!(
+            "P12_SHA=$(/usr/bin/shasum -a 256 {q_p12} | awk '{{print $1}}') && test -n \"$P12_SHA\""
+        ));
         steps.push(format!(
             "sudo -u {q_user} /usr/bin/security import {q_p12} -k {q_kc} -T /usr/bin/codesign"
         ));
+        steps.push(format!(
+            "read -r -s -p 'Enter .p12 passphrase to verify imported certificate fingerprint (blank if none): ' P12_PASS && echo && CERT_FP=$(P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12 -in {q_p12} -clcerts -nokeys -passin env:P12_PASS | /usr/bin/openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test -n \"$CERT_FP\""
+        ));
+        steps.push(format!(
+            "sudo -u {q_user} /usr/bin/security find-certificate -a -Z {q_kc} | grep -qi \"$CERT_FP\""
+        ));
+        steps.push(format!(
+            "sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{found=1; exit}} END {{exit !found}}'"
+        ));
+        steps.push(format!(
+            "mkdir -p {q_receipt_dir} && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":%s,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$CERT_FP\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$P12_SHA\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
+        ));
+    } else {
+        steps.push(format!(
+            "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print $2; exit}}') && test -n \"$FP\" && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":null,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$FP\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
+        ));
     }
-    steps.push(format!(
-        "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print $2; exit}}') && test -n \"$FP\" && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":\"%s\",\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":%s,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$FP\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" {q_p12_sha_json} \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
-    ));
     Ok(steps.join(" && "))
 }
 
@@ -6392,18 +6599,7 @@ fn probe_binary_version(bin: &str, args: &[&str]) -> Option<String> {
 }
 
 fn probe_orbstack_running() -> bool {
-    if let Ok(out) = Command::new("orb").args(["status"]).output()
-        && out.status.success()
-        && String::from_utf8_lossy(&out.stdout)
-            .to_ascii_lowercase()
-            .contains("running")
-    {
-        return true;
-    }
-    Command::new("docker")
-        .args(["info", "--format", "{{.ServerVersion}}"])
-        .output()
-        .is_ok_and(|o| o.status.success())
+    check_orbstack_runtime().status == CheckStatus::Pass
 }
 
 fn detect_en0_ipv4() -> Option<String> {
@@ -6416,86 +6612,4 @@ fn detect_en0_ipv4() -> Option<String> {
     }
     let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
     ip.parse::<IpAddr>().ok().map(|_| ip)
-}
-
-async fn probe_local_ingress_health(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(Ok(stream)) =
-        tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr))
-            .await
-    else {
-        return false;
-    };
-    // Perform a quick TLS handshake on loopback only to verify `:7334/ui/health` responds 200.
-    let verifier = Arc::new(LoopbackHealthProbeVerifier);
-    let tls_cfg = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-    let Ok(server_name) = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()) else {
-        return false;
-    };
-    let Ok(Ok(mut tls)) =
-        tokio::time::timeout(Duration::from_millis(750), connector.connect(server_name, stream))
-            .await
-    else {
-        return false;
-    };
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let req = format!("GET /ui/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if tls.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 256];
-    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(750), tls.read(&mut buf)).await
-    else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
-}
-
-#[derive(Debug)]
-struct LoopbackHealthProbeVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for LoopbackHealthProbeVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls_pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
-        _server_name: &rustls_pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls_pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls_pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls_pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-        ]
-    }
 }
