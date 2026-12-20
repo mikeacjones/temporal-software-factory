@@ -1036,6 +1036,7 @@ mod helper_runtime_wiring_tests {
                 version: 1,
                 verified_bootstrap_image: Some(img.to_string()),
                 verified_bootstrap_image_digest: Some(digest.to_string()),
+                verified_bootstrap_egress_network: None,
                 operations: std::collections::BTreeMap::new(),
                 updated_at_ms: 1_765_400_000_000,
             };

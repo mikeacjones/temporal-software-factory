@@ -36,14 +36,16 @@ use tsf_adapters::ledger_sessions::{
 use tsf_bin::ui::auth::{AuthenticatedCaller, LOCAL_CAPABILITY_HEADER};
 use tsf_bin::ui::bootstrap_ops::{
     AscKeyImportResult, BootstrapHostOpBackend, BootstrapProbeRequest, BootstrapProbeResponse,
-    BootstrapProbeSnapshot, BootstrapStatusResponse, BootstrapStepSkipRequest, BoxBootstrapFuture,
-    ConfigureCliAuthPayload, CreateBootstrapProposalRequest, CreateBootstrapProposalResponse,
-    DetectedCliDto, GitHubAppKeychainImportResult, HostOpVerifyResult,
-    InitKeychainAndSigningPayload, InstallAndStartServicesPayload, KeychainImportError,
-    SetupSigningKeychainPayload, VerifyBootstrapSubstratePayload,
-    VerifyGitHubSshSigningKeyPayload, VerifySoftnetAndTemporalPinPayload, handle_bootstrap_probe,
+    BootstrapProbeSnapshot, BootstrapStatusResponse, BootstrapStepSkipRequest,
+    BootstrapSubstrateError, BoxBootstrapFuture, ConfigureCliAuthPayload,
+    CreateBootstrapProposalRequest, CreateBootstrapProposalResponse, DetectedCliDto,
+    GitHubAppKeychainImportResult, HostOpVerifyResult, InitKeychainAndSigningPayload,
+    InstallAndStartServicesPayload, KeychainImportError, SetupSigningKeychainPayload,
+    VerifyBootstrapSubstratePayload, VerifyGitHubSshSigningKeyPayload,
+    VerifySoftnetAndTemporalPinPayload, evaluate_softnet_and_temporal_pin_outcome,
+    format_codex_device_auth_command, format_signer_sudo_instructions, handle_bootstrap_probe,
     handle_bootstrap_status, handle_bootstrap_step_skip, handle_create_bootstrap_proposal,
-    handle_resolve_bootstrap_approval,
+    handle_resolve_bootstrap_approval, shell_single_quote,
 };
 use tsf_bin::ui::helper_uds::{send_http1_over_uds, spawn_console_helper_uds_server};
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
@@ -74,6 +76,10 @@ struct MockHostState {
     configured_cli_providers: Vec<String>,
     inject_secret_in_verify_details: bool,
     fail_github_app_second_write: bool,
+    fail_asc_pre_mutation: bool,
+    fail_asc_post_mutation: bool,
+    fail_b1_post_network_creation: bool,
+    b1_egress_network_created: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -173,18 +179,35 @@ impl BootstrapHostOpBackend for MockBootstrapBackend {
     fn verify_bootstrap_substrate<'a>(
         &'a self,
         req: &'a VerifyBootstrapSubstratePayload,
-    ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+    ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, BootstrapSubstrateError>> {
         Box::pin(async move {
-            let digest = tsf_bin::ui::bootstrap_ops::parse_pinned_image_digest(&req.image_ref)?;
+            let st = self.inner.lock().unwrap();
+            let digest = tsf_bin::ui::bootstrap_ops::parse_pinned_image_digest(&req.image_ref)
+                .map_err(BootstrapSubstrateError::PreMutation)?;
+            let egress_network = req
+                .egress_network
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(tsf_adapters::session_runtime::DEFAULT_BOOTSTRAP_EGRESS_NETWORK);
+            if st.fail_b1_post_network_creation {
+                return Err(BootstrapSubstrateError::PostMutationUncertain(format!(
+                    "created restricted bootstrap egress network '{egress_network}', but post-creation verification failed (simulated)"
+                )));
+            }
             Ok(HostOpVerifyResult {
                 verified: true,
                 waiting_human: false,
-                summary: format!("OrbStack healthy and digest sha256:{digest} verified"),
+                summary: format!(
+                    "OrbStack healthy, digest sha256:{digest} verified, and egress network '{egress_network}' verified"
+                ),
                 manual_instructions: None,
                 details: json!({
                     "orbstack_running": true,
                     "image_ref": req.image_ref,
                     "verified_digest_sha256": format!("sha256:{digest}"),
+                    "egress_network": egress_network,
+                    "egress_network_created": st.b1_egress_network_created,
                 }),
             })
         })
@@ -418,14 +441,24 @@ impl BootstrapHostOpBackend for MockBootstrapBackend {
         payload_bytes: &'a [u8],
         _asc_app_id: &'a str,
         _stored_key: &'a StoredAscKey,
-    ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, String>> {
+    ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, KeychainImportError>> {
         Box::pin(async move {
             let mut st = self.inner.lock().unwrap();
+            if st.fail_asc_pre_mutation {
+                return Err(KeychainImportError::PreMutation(
+                    "simulated live Apple GET /v1/apps probe 401 Unauthorized".into(),
+                ));
+            }
             st.imported_asc_keys.push((
                 project_id.to_string(),
                 keychain_account.to_string(),
                 payload_bytes.len(),
             ));
+            if st.fail_asc_post_mutation {
+                return Err(KeychainImportError::PostMutationUncertain(
+                    "simulated Keychain partition-list update failure after ASC item write".into(),
+                ));
+            }
             Ok(AscKeyImportResult {
                 keychain_account: keychain_account.to_string(),
                 asc_probe_ok: true,
@@ -3507,7 +3540,9 @@ async fn p3g_round2_finding_11_isolated_signing_completes_via_receipt_without_su
         ".p12 MUST NOT be shredded while still waiting_human"
     );
 
-    // Operator runs the guided Terminal command which writes the deterministic 0644 receipt JSON!
+    // Operator runs the guided Terminal command which writes the deterministic 0644 receipt JSON
+    // strictly bound to `operation_id`, `payload_sha256`, and `p12_sha256` (#8, #11)!
+    let p12_sha = sha256_hex(b"SECRET_PKCS12_BYTES_TO_SHRED");
     let receipt_path = signing_keychain_receipt_path(tmp.path(), "acme-ios-app", kc_path);
     fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
     let receipt = SigningKeychainVerificationReceipt {
@@ -3518,6 +3553,8 @@ async fn p3g_round2_finding_11_isolated_signing_completes_via_receipt_without_su
         team_id: Some("TEAM123456".into()),
         identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
         operation_id: op_id_1,
+        payload_sha256: prop1.approval_manifest.payload_sha256.clone(),
+        p12_sha256: Some(p12_sha),
         verified_at_ms: tsf_adapters::time::current_unix_ms(),
     };
     fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
@@ -3788,9 +3825,13 @@ async fn p3g_round2_finding_17_codex_device_auth_returns_guided_terminal_instruc
         .expect("codex_device_auth without tokens should return Ok(waiting_human)");
     assert!(!waiting.verified);
     assert!(waiting.waiting_human);
+    let expected_cmd = format!(
+        "tsf auth bootstrap --state-dir {} --login-codex --codex-device-auth",
+        shell_single_quote(&tmp.path().to_string_lossy()).unwrap()
+    );
     assert_eq!(
         waiting.manual_instructions.as_deref(),
-        Some("tsf auth bootstrap --login-codex --codex-device-auth")
+        Some(expected_cmd.as_str())
     );
 
     // 2. Once operator completes Terminal sign-in and valid access_token + refresh_token exist,
@@ -3833,4 +3874,769 @@ async fn p3g_round2_finding_17_codex_device_auth_returns_guided_terminal_instruc
     assert!(!verified.waiting_human);
     assert_eq!(verified.details["codex_ready"], json!(true));
     assert_eq!(verified.details["codex_device_auth"], json!(true));
+}
+
+// ---------------------------------------------------------------------------
+// Round-3 Test 27 (#8): Signing Receipt Freshness & Strict Payload / .p12 Binding
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round3_finding_8_stale_or_mismatched_signing_receipt_never_shreds_new_p12() {
+    use tsf_adapters::host_checks::{
+        SigningKeychainVerificationReceipt, signing_keychain_receipt_path,
+    };
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let p12_v1 = tmp.path().join("dist-cert-v1.p12");
+    fs::write(&p12_v1, b"PKCS12_CERT_V1_BYTES").unwrap();
+    let p12_v1_sha = sha256_hex(b"PKCS12_CERT_V1_BYTES");
+
+    let (state, ledger) = build_test_state(tmp.path(), LiveHostOpBackend);
+    let caller = local_uds_caller();
+    let kc_path = "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db";
+
+    // 1. Verify `format_signer_sudo_instructions` embeds payload_sha256 & p12_sha256!
+    let sample_req = SetupSigningKeychainPayload {
+        project_id: "acme-ios-app".into(),
+        signing_user: "tsf-signer".into(),
+        signing_keychain_path: kc_path.into(),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        temp_p12_path: Some(p12_v1.display().to_string()),
+        profiles: BTreeMap::from([("org.acme.DemoApp".into(), "Acme DemoApp AppStore".into())]),
+    };
+    let rendered_cmd = format_signer_sudo_instructions(
+        &sample_req,
+        Some(tmp.path()),
+        Some("op-sample"),
+        Some(&"a".repeat(64)),
+        Some(&p12_v1_sha),
+    )
+    .expect("format_signer_sudo_instructions must succeed");
+    assert!(rendered_cmd.contains("payload_sha256"));
+    assert!(rendered_cmd.contains(&"a".repeat(64)));
+    assert!(rendered_cmd.contains("p12_sha256"));
+    assert!(rendered_cmd.contains(&p12_v1_sha));
+
+    // 2. Complete signing setup for v1 (`waiting_human` -> fresh receipt -> `executed`, v1 shredded).
+    let p1_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": kc_path,
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": p12_v1.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(p1_resp.status(), StatusCode::CREATED);
+    let prop1: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p1_resp).await).unwrap();
+
+    let mut h1 = HeaderMap::new();
+    h1.insert("idempotency-key", HeaderValue::from_static("idemp-r3-8-1"));
+    let r1 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h1,
+        AxumPath(prop1.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop1.approval_manifest,
+            prop1.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let op_id_v1 = read_body_json(r1).await["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let receipt_path = signing_keychain_receipt_path(tmp.path(), "acme-ios-app", kc_path);
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    let v1_receipt = SigningKeychainVerificationReceipt {
+        project_id: "acme-ios-app".into(),
+        keychain_path: kc_path.into(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        operation_id: op_id_v1.clone(),
+        payload_sha256: prop1.approval_manifest.payload_sha256.clone(),
+        p12_sha256: Some(p12_v1_sha.clone()),
+        verified_at_ms: tsf_adapters::time::current_unix_ms(),
+    };
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&v1_receipt).unwrap()).unwrap();
+
+    let p1b_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": kc_path,
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": p12_v1.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    let prop1b: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p1b_resp).await).unwrap();
+    let mut h1b = HeaderMap::new();
+    h1b.insert("idempotency-key", HeaderValue::from_static("idemp-r3-8-1b"));
+    let r1b = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h1b,
+        AxumPath(prop1b.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop1b.approval_manifest,
+            prop1b.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(read_body_json(r1b).await["status"], "executed");
+    assert!(!p12_v1.exists(), "v1 .p12 must be shredded on v1 success");
+
+    // 3. Now operator rotates to a BRAND-NEW .p12 (`dist-cert-v2.p12`) while the old v1 receipt
+    //    (from an earlier `verified`/executed step & different .p12 SHA!) still sits on disk.
+    //    MUST reject the stale/mismatched receipt -> `waiting_human` and NEVER shred `v2.p12`!
+    let p12_v2 = tmp.path().join("dist-cert-v2.p12");
+    fs::write(&p12_v2, b"BRAND_NEW_PKCS12_CERT_V2_BYTES").unwrap();
+    let p12_v2_sha = sha256_hex(b"BRAND_NEW_PKCS12_CERT_V2_BYTES");
+
+    let p2_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": kc_path,
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": p12_v2.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(p2_resp.status(), StatusCode::CREATED);
+    let prop2: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p2_resp).await).unwrap();
+
+    let mut h2 = HeaderMap::new();
+    h2.insert("idempotency-key", HeaderValue::from_static("idemp-r3-8-2"));
+    let r2 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h2,
+        AxumPath(prop2.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop2.approval_manifest,
+            prop2.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body2 = read_body_json(r2).await;
+    let op_id_v2 = body2["operation_id"].as_str().unwrap().to_string();
+    assert_ne!(
+        body2["status"], "executed",
+        "stale v1 receipt from executed op MUST NOT satisfy new v2 .p12 approval: {body2}"
+    );
+    assert!(
+        p12_v2.exists(),
+        "brand-new v2 .p12 MUST NOT be shredded by an old receipt!"
+    );
+    let step_v2 = ledger
+        .lock()
+        .unwrap()
+        .list_bootstrap_steps()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.op_kind == "release.setup_signing_keychain")
+        .unwrap();
+    assert_eq!(step_v2.status, "waiting_human");
+
+    // 4. Even writing a receipt with `op_id_v2` and fresh timestamp, if `p12_sha256` still
+    //    points to v1 instead of v2, it MUST be rejected and NEVER shred `v2.p12`!
+    let wrong_p12_receipt = SigningKeychainVerificationReceipt {
+        project_id: "acme-ios-app".into(),
+        keychain_path: kc_path.into(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        operation_id: op_id_v2.clone(),
+        payload_sha256: prop2.approval_manifest.payload_sha256.clone(),
+        p12_sha256: Some(p12_v1_sha), // wrong .p12 hash!
+        verified_at_ms: tsf_adapters::time::current_unix_ms(),
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&wrong_p12_receipt).unwrap(),
+    )
+    .unwrap();
+
+    let p2_bad_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": kc_path,
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": p12_v2.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    let prop2_bad: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p2_bad_resp).await).unwrap();
+    let mut h2_bad = HeaderMap::new();
+    h2_bad.insert("idempotency-key", HeaderValue::from_static("idemp-r3-8-2b"));
+    let r2_bad = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h2_bad,
+        AxumPath(prop2_bad.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop2_bad.approval_manifest,
+            prop2_bad.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body2_bad = read_body_json(r2_bad).await;
+    assert_ne!(
+        body2_bad["status"], "executed",
+        "mismatched p12_sha256 MUST be rejected: {body2_bad}"
+    );
+    assert!(p12_v2.exists(), "v2 .p12 MUST NOT be shredded on p12_sha256 mismatch!");
+    let op_id_v2b = body2_bad["operation_id"].as_str().unwrap().to_string();
+
+    // 5. Finally, a fresh receipt matching the `waiting_human` op + payload_sha256 + v2 p12_sha256
+    //    succeeds cleanly and shreds `v2.p12`!
+    let fresh_v2_receipt = SigningKeychainVerificationReceipt {
+        project_id: "acme-ios-app".into(),
+        keychain_path: kc_path.into(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        operation_id: op_id_v2b,
+        payload_sha256: prop2_bad.approval_manifest.payload_sha256.clone(),
+        p12_sha256: Some(p12_v2_sha),
+        verified_at_ms: tsf_adapters::time::current_unix_ms(),
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&fresh_v2_receipt).unwrap(),
+    )
+    .unwrap();
+
+    let p2_ok_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": kc_path,
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": p12_v2.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    let prop2_ok: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p2_ok_resp).await).unwrap();
+    let mut h2_ok = HeaderMap::new();
+    h2_ok.insert("idempotency-key", HeaderValue::from_static("idemp-r3-8-2ok"));
+    let r2_ok = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        h2_ok,
+        AxumPath(prop2_ok.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop2_ok.approval_manifest,
+            prop2_ok.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(r2_ok.status(), StatusCode::OK);
+    let body2_ok = read_body_json(r2_ok).await;
+    assert_eq!(body2_ok["status"], "executed");
+    assert!(!p12_v2.exists(), "v2 .p12 MUST be shredded once fresh matching receipt verifies!");
+}
+
+// ---------------------------------------------------------------------------
+// Round-3 Test 28 (#9): ASC Keychain Partial Write Returns `Uncertain` (Not `Failed`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round3_finding_9_asc_keychain_post_mutation_error_transitions_to_uncertain() {
+    let tmp = TempDir::new().unwrap();
+    let p8_path = tmp.path().join("AuthKey_ABC1234567.p8");
+    fs::write(&p8_path, generate_test_es256_pkcs8_pem()).unwrap();
+
+    // Case 1: Pre-mutation live Apple probe failure -> terminal `Failed` (no Keychain mutation).
+    let pre_backend = MockBootstrapBackend::new(MockHostState {
+        fail_asc_pre_mutation: true,
+        ..Default::default()
+    });
+    let (pre_state, _pre_ledger) = build_test_state(tmp.path(), pre_backend);
+    let caller = local_uds_caller();
+    let pre_prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&pre_state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.import_asc_key".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "key_id": "ABC1234567",
+                "issuer_id": "11111111-2222-3333-4444-555555555555",
+                "asc_app_id": "1234567890",
+                "p8_path": p8_path.display().to_string(),
+                "shred_source": true
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(pre_prop_resp.status(), StatusCode::CREATED);
+    let pre_prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(pre_prop_resp).await).unwrap();
+    let mut h_pre = HeaderMap::new();
+    h_pre.insert("idempotency-key", HeaderValue::from_static("idemp-asc-pre"));
+    let pre_res = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&pre_state)),
+        Extension(caller.clone()),
+        h_pre,
+        AxumPath(pre_prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &pre_prop.approval_manifest,
+            pre_prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let pre_body = read_body_json(pre_res).await;
+    assert_eq!(
+        pre_body["status"], "failed",
+        "pre-mutation ASC probe error MUST remain terminal failed: {pre_body}"
+    );
+    assert!(p8_path.exists(), ".p8 must remain intact after pre-mutation failure");
+
+    // Case 2: Post-probe Keychain write / partition-list error -> `uncertain_reconciling`!
+    let post_dir = TempDir::new().unwrap();
+    let p8_post = post_dir.path().join("AuthKey_XYZ9876543.p8");
+    fs::write(&p8_post, generate_test_es256_pkcs8_pem()).unwrap();
+    let post_backend = MockBootstrapBackend::new(MockHostState {
+        fail_asc_post_mutation: true,
+        ..Default::default()
+    });
+    let (post_state, post_ledger) = build_test_state(post_dir.path(), post_backend);
+    let post_prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&post_state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.import_asc_key".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "key_id": "XYZ9876543",
+                "issuer_id": "11111111-2222-3333-4444-555555555555",
+                "asc_app_id": "1234567890",
+                "p8_path": p8_post.display().to_string(),
+                "shred_source": true
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(post_prop_resp.status(), StatusCode::CREATED);
+    let post_prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(post_prop_resp).await).unwrap();
+    let mut h_post = HeaderMap::new();
+    h_post.insert("idempotency-key", HeaderValue::from_static("idemp-asc-post"));
+    let post_res = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&post_state)),
+        Extension(caller),
+        h_post,
+        AxumPath(post_prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &post_prop.approval_manifest,
+            post_prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let post_body = read_body_json(post_res).await;
+    assert_eq!(
+        post_body["status"], "uncertain_reconciling",
+        "post-probe ASC Keychain write / partition-list failure MUST transition to uncertain_reconciling (NEVER failed!): {post_body}"
+    );
+    let approval_rec = post_ledger
+        .lock()
+        .unwrap()
+        .get_approval(&post_prop.approval_manifest.approval_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        approval_rec.manifest.status,
+        ApprovalStatus::UncertainReconciling
+    );
+    assert!(p8_post.exists(), ".p8 must NOT be shredded on uncertain Keychain write");
+}
+
+// ---------------------------------------------------------------------------
+// Round-3 Test 29 (#10): B4 Rendered `host.toml` Uses `DEFAULT_TART_BASE_IMAGE`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round3_finding_10_rendered_host_toml_tart_base_image_matches_doctor_host() {
+    use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
+    use tsf_bin::doctor_host::{HostDoctorOptions, collect_host_checks};
+
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBootstrapBackend::new(MockHostState::default());
+    let (state, _ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.configure_ingress_network".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "lan_ip": "10.99.0.10",
+                "bind_host": "127.0.0.1",
+                "bind_port": 7334,
+                "webhook_port": 7335,
+                "allowed_cidrs": ["127.0.0.0/8"],
+                "trusted_webhook_proxies": ["127.0.0.1"],
+                "ops_repo": "acme/tsf-ops"
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+
+    let mut h = HeaderMap::new();
+    h.insert("idempotency-key", HeaderValue::from_static("idemp-r3-10"));
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        h,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(exec_resp.status(), StatusCode::OK);
+    assert_eq!(read_body_json(exec_resp).await["status"], "executed");
+
+    let host_toml_raw = fs::read_to_string(tmp.path().join("host.toml")).unwrap();
+    assert!(
+        host_toml_raw.contains(&format!("tart_base_image = \"{DEFAULT_TART_BASE_IMAGE}\"")),
+        "rendered host.toml MUST emit tart_base_image = \"{DEFAULT_TART_BASE_IMAGE}\", got:\n{host_toml_raw}"
+    );
+    let host_cfg = HostConfig::from_toml_str(&host_toml_raw).unwrap();
+    assert_eq!(host_cfg.capacity.tart_base_image, "tsf-macos-xcode-27.2");
+
+    // Verify `doctor_host::collect_host_checks` reading this host.toml passes `tart_base_image`
+    // when `tart list -q` reports `tsf-macos-xcode-27.2`!
+    let fake_tart = tmp.path().join("fake-tart-ok");
+    fs::write(
+        &fake_tart,
+        "#!/bin/sh\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"-q\" ]; then echo 'tsf-macos-xcode-27.2'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_tart, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let checks = collect_host_checks(&HostDoctorOptions {
+        state_dir: Some(tmp.path().to_path_buf()),
+        softnet_path: Some(tmp.path().join("missing-softnet")),
+        gh_bin: Some(tmp.path().join("missing-gh")),
+        tart_bin: Some(fake_tart),
+        tart_base_image: None, // must pick up from rendered host.toml!
+        ssd_floor_gib: Some(1),
+        temporal_address: Some("127.0.0.1:1".into()),
+        temporal_config_path: Some(tmp.path().join("missing-temporal.toml")),
+        verify_live: false,
+        github_api_base_url: None,
+        swag_webhook_url: String::new(),
+        json: true,
+    })
+    .await
+    .unwrap();
+    let tart_check = checks.iter().find(|c| c.name == "tart_base_image").unwrap();
+    assert_eq!(
+        tart_check.status,
+        CheckStatus::Pass,
+        "doctor_host Tart check MUST pass with rendered host.toml default image: {tart_check:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-3 Test 30 (#14): B1 Custom Egress Network Checkpoint & Post-Creation `Uncertain`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round3_finding_14_b1_custom_egress_network_checkpoint_and_post_creation_uncertain() {
+    use tsf_adapters::session_runtime::{
+        read_bootstrap_checkpoint_file, resolve_bootstrap_egress_network,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let custom_net = "tsf-bootstrap-egress-custom";
+
+    // 1. B1 succeeds with a custom `egress_network` -> persisted into `bootstrap-checkpoint.json`
+    //    and dynamically resolved for B3!
+    let ok_backend = MockBootstrapBackend::new(MockHostState {
+        b1_egress_network_created: true,
+        ..Default::default()
+    });
+    let (state, _ledger) = build_test_state(tmp.path(), ok_backend);
+    let caller = local_uds_caller();
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.verify_bootstrap_substrate".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "image_ref": pinned_img,
+                "pull_if_missing": false,
+                "egress_network": custom_net
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+
+    let mut h1 = HeaderMap::new();
+    h1.insert("idempotency-key", HeaderValue::from_static("idemp-r3-14-ok"));
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h1,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(exec_resp.status(), StatusCode::OK);
+    assert_eq!(read_body_json(exec_resp).await["status"], "executed");
+
+    let cp = read_bootstrap_checkpoint_file(tmp.path())
+        .unwrap()
+        .expect("bootstrap-checkpoint.json must exist after B1");
+    assert_eq!(
+        cp.verified_bootstrap_egress_network.as_deref(),
+        Some(custom_net)
+    );
+    assert_eq!(
+        resolve_bootstrap_egress_network(Some(tmp.path()), None).unwrap(),
+        custom_net
+    );
+
+    // 2. Post-creation failure after Docker network creation in B1 -> `uncertain_reconciling`!
+    let tmp_unc = TempDir::new().unwrap();
+    let unc_backend = MockBootstrapBackend::new(MockHostState {
+        fail_b1_post_network_creation: true,
+        ..Default::default()
+    });
+    let (unc_state, unc_ledger) = build_test_state(tmp_unc.path(), unc_backend);
+    let unc_prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&unc_state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.verify_bootstrap_substrate".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "image_ref": pinned_img,
+                "pull_if_missing": false,
+                "egress_network": "tsf-bootstrap-egress-partial"
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(unc_prop_resp.status(), StatusCode::CREATED);
+    let unc_prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(unc_prop_resp).await).unwrap();
+
+    let mut h2 = HeaderMap::new();
+    h2.insert("idempotency-key", HeaderValue::from_static("idemp-r3-14-unc"));
+    let unc_exec = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&unc_state)),
+        Extension(caller),
+        h2,
+        AxumPath(unc_prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &unc_prop.approval_manifest,
+            unc_prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let unc_body = read_body_json(unc_exec).await;
+    assert_eq!(
+        unc_body["status"], "uncertain_reconciling",
+        "B1 failure AFTER Docker egress network creation MUST transition to uncertain_reconciling: {unc_body}"
+    );
+    let rec = unc_ledger
+        .lock()
+        .unwrap()
+        .get_approval(&unc_prop.approval_manifest.approval_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.manifest.status, ApprovalStatus::UncertainReconciling);
+}
+
+// ---------------------------------------------------------------------------
+// Round-3 Test 31 (#15): `pin_temporal=false` Truthfulness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p3g_round3_finding_15_pin_temporal_false_cannot_report_verified_when_unpinned() {
+    // 1. `pin_temporal == false` AND Temporal is NOT pinned -> MUST return `waiting_human=true`
+    //    and `verified=false` (NEVER falsely claiming B4 Temporal pin verified/Executed)!
+    let unpinned = evaluate_softnet_and_temporal_pin_outcome(
+        "/opt/homebrew/opt/softnet/bin/softnet",
+        false,
+        false,
+    )
+    .expect("unpinned with pin_temporal=false should return Ok(waiting_human)");
+    assert!(!unpinned.verified);
+    assert!(unpinned.waiting_human);
+    assert_eq!(
+        unpinned.manual_instructions.as_deref(),
+        Some("brew pin temporal")
+    );
+    assert_eq!(unpinned.details["temporal_pinned"], json!(false));
+
+    // 2. `pin_temporal == true` AND Temporal is NOT pinned -> Err!
+    assert!(
+        evaluate_softnet_and_temporal_pin_outcome(
+            "/opt/homebrew/opt/softnet/bin/softnet",
+            true,
+            false
+        )
+        .is_err()
+    );
+
+    // 3. `pin_temporal == false` AND Temporal IS already pinned -> `verified=true`!
+    let pinned = evaluate_softnet_and_temporal_pin_outcome(
+        "/opt/homebrew/opt/softnet/bin/softnet",
+        false,
+        true,
+    )
+    .expect("already pinned with pin_temporal=false should succeed");
+    assert!(pinned.verified);
+    assert!(!pinned.waiting_human);
+    assert_eq!(pinned.details["temporal_pinned"], json!(true));
+}
+
+// ---------------------------------------------------------------------------
+// Round-3 Test 32 (#16): Guided Codex Device Auth `--state-dir` Shell-Quoted Propagation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round3_finding_16_codex_device_auth_propagates_shell_quoted_custom_state_dir() {
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let custom_dir = tmp.path().join("my custom 'tsf' state dir");
+    fs::create_dir_all(&custom_dir).unwrap();
+
+    let expected_quoted = shell_single_quote(&custom_dir.to_string_lossy()).unwrap();
+    let cmd = format_codex_device_auth_command(&custom_dir).unwrap();
+    assert_eq!(
+        cmd,
+        format!("tsf auth bootstrap --state-dir {expected_quoted} --login-codex --codex-device-auth")
+    );
+    assert!(cmd.contains("'\\''tsf'\\''"));
+
+    let live = LiveHostOpBackend;
+    let waiting = live
+        .configure_cli_auth(
+            &custom_dir,
+            &ConfigureCliAuthPayload {
+                skip: false,
+                providers: vec!["codex".into()],
+                stage: Some("B2".into()),
+                codex_device_auth: true,
+                agy_token_src: None,
+                agy_scope_src: None,
+                skip_probe: true,
+            },
+        )
+        .await
+        .expect("configure_cli_auth without tokens must return waiting_human");
+    assert!(!waiting.verified);
+    assert!(waiting.waiting_human);
+    assert_eq!(waiting.manual_instructions.as_deref(), Some(cmd.as_str()));
+    assert_eq!(waiting.details["terminal_command"], json!(cmd));
 }

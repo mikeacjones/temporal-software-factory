@@ -254,16 +254,21 @@ pub fn validate_allowlisted_softnet_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Pure evaluation of `softnet` ownership & SUID bits (`st_uid == 0 && (st_mode & 0o4000) != 0`).
-pub fn evaluate_softnet_permissions(uid: u32, mode: u32, resolved_path: &Path) -> HostCheckResult {
-    let has_suid = (mode & 0o4000) != 0;
+/// Pure evaluation of `softnet` ownership & SUID bits:
+/// strictly requires `root:wheel` (`st_uid == 0 && st_gid == 0`) AND exact mode `0o4755` (#15).
+pub fn evaluate_softnet_permissions(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    resolved_path: &Path,
+) -> HostCheckResult {
     let mode_octal = mode & 0o7777;
-    if uid == 0 && has_suid {
+    if uid == 0 && gid == 0 && mode_octal == 0o4755 {
         HostCheckResult {
             name: "softnet_suid".into(),
             status: CheckStatus::Pass,
             detail: format!(
-                "{} owned by root (uid=0) with mode {:04o}",
+                "{} owned by root:wheel (uid=0, gid=0) with exact mode {:04o}",
                 resolved_path.display(),
                 mode_octal
             ),
@@ -283,16 +288,18 @@ pub fn evaluate_softnet_permissions(uid: u32, mode: u32, resolved_path: &Path) -
             name: "softnet_suid".into(),
             status: CheckStatus::Fail,
             detail: format!(
-                "{} has uid={} mode={:04o}; expected uid=0 and SUID bit (04755). {remediation}",
+                "{} has uid={} gid={} mode={:04o}; expected root:wheel (uid=0, gid=0) and exact mode 04755. {remediation}",
                 resolved_path.display(),
                 uid,
+                gid,
                 mode_octal,
             ),
         }
     }
 }
 
-/// Check `softnet` binary canonical target for `root` ownership (`st_uid == 0`) and SUID bit (`0o4000`).
+/// Check `softnet` binary canonical target for `root:wheel` (`st_uid == 0 && st_gid == 0`)
+/// and exact SUID permission mode (`0o4755`) (#15).
 pub fn check_softnet_suid(path: &Path) -> HostCheckResult {
     let resolved = match fs::canonicalize(path) {
         Ok(p) => p,
@@ -306,7 +313,7 @@ pub fn check_softnet_suid(path: &Path) -> HostCheckResult {
     };
 
     match fs::metadata(&resolved) {
-        Ok(meta) => evaluate_softnet_permissions(meta.uid(), meta.mode(), &resolved),
+        Ok(meta) => evaluate_softnet_permissions(meta.uid(), meta.gid(), meta.mode(), &resolved),
         Err(err) => HostCheckResult {
             name: "softnet_suid".into(),
             status: CheckStatus::Fail,
@@ -1079,9 +1086,16 @@ pub fn check_release_staging_signing(
 /// discovery/verification flows per Spec §5.3–§5.4), `/usr/bin/sudo` is NEVER executed.
 /// If the Keychain file is readable by the current unprivileged user, `security_bin` is
 /// invoked directly without `sudo`; otherwise an explicit `unprivileged_check_required`
+/// Maximum age of an operator signing Keychain verification receipt (`24 hours`) (#8).
+pub const SIGNING_RECEIPT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Maximum tolerated future clock skew on a signing Keychain verification receipt (`60 seconds`) (#8).
+pub const SIGNING_RECEIPT_MAX_FUTURE_SKEW_MS: i64 = 60 * 1_000;
+
 /// Deterministic read-only verification receipt written by the operator's guided
 /// `sudo -u <signing_user>` Terminal flow so the unprivileged helper can verify an isolated
-/// signer-owned Keychain without EVER invoking `sudo` (#11).
+/// signer-owned Keychain without EVER invoking `sudo`, while binding strictly to the approved
+/// payload & `.p12` certificate identity (#8, #11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningKeychainVerificationReceipt {
     pub project_id: String,
@@ -1093,7 +1107,29 @@ pub struct SigningKeychainVerificationReceipt {
     pub team_id: Option<String>,
     pub identity_fingerprint: String,
     pub operation_id: String,
+    #[serde(default)]
+    pub payload_sha256: String,
+    #[serde(default)]
+    pub p12_sha256: Option<String>,
     pub verified_at_ms: i64,
+}
+
+/// Strict freshness and approval-binding expectations enforced when verifying a
+/// [`SigningKeychainVerificationReceipt`] (#8).
+#[derive(Debug, Clone, Default)]
+pub struct SigningReceiptExpectation<'a> {
+    pub allowed_operation_ids: Option<&'a [String]>,
+    pub expected_payload_sha256: Option<&'a str>,
+    pub expected_p12_sha256: Option<&'a str>,
+    /// When `true`, `receipt.p12_sha256` MUST be present and match `expected_p12_sha256`
+    /// (required whenever `temp_p12_path` is present on the approved request).
+    pub require_p12_sha256: bool,
+    /// Minimum allowed `verified_at_ms` (e.g., matching approval's `created_at_ms`).
+    pub min_verified_at_ms: Option<i64>,
+    /// Current wall-clock time in epoch milliseconds (`None` defaults to `current_unix_ms()`).
+    pub now_ms: Option<i64>,
+    /// Maximum allowed receipt age in milliseconds (`None` defaults to [`SIGNING_RECEIPT_MAX_AGE_MS`]).
+    pub max_age_ms: Option<i64>,
 }
 
 /// Compute the deterministic receipt path inside `<state_dir>/signing-keychain-receipts/<sha>.json`
@@ -1112,12 +1148,32 @@ pub fn signing_keychain_receipt_path(
 }
 
 /// Read and strictly validate an operator-produced [`SigningKeychainVerificationReceipt`]
-/// without following symlinks (`O_NOFOLLOW` + regular-file check) (#11).
+/// without following symlinks (`O_NOFOLLOW` + regular-file check), enforcing freshness and
+/// optional payload / `.p12` certificate identity binding (#8, #11).
 pub fn load_and_verify_signing_keychain_receipt(
     state_dir: &Path,
     project_id: &str,
     tf: &ProjectTestFlightConfig,
     allowed_operation_ids: Option<&[String]>,
+) -> Result<Option<SigningKeychainVerificationReceipt>, String> {
+    load_and_verify_signing_keychain_receipt_with_expectation(
+        state_dir,
+        project_id,
+        tf,
+        &SigningReceiptExpectation {
+            allowed_operation_ids,
+            ..Default::default()
+        },
+    )
+}
+
+/// Strict receipt loader/verifier enforcing bounded freshness (`<= 24h`, `>= min_verified_at_ms`,
+/// `<= now_ms + 60s`), `operation_id` allowlist, `payload_sha256`, and `p12_sha256` (#8).
+pub fn load_and_verify_signing_keychain_receipt_with_expectation(
+    state_dir: &Path,
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    expectation: &SigningReceiptExpectation<'_>,
 ) -> Result<Option<SigningKeychainVerificationReceipt>, String> {
     let Some(kc_path) = tf
         .signing_keychain_path
@@ -1225,13 +1281,89 @@ pub fn load_and_verify_signing_keychain_receipt(
     if receipt.verified_at_ms <= 0 {
         return Err("signing receipt verified_at_ms must be > 0".into());
     }
-    if let Some(allowed) = allowed_operation_ids
+
+    // Strict freshness window enforcement (#8):
+    // 1. Not in the future beyond 60s skew.
+    // 2. Within bounded max age (default 24h).
+    // 3. Not older than the matching approval's creation timestamp (`min_verified_at_ms`).
+    let now_ms = expectation
+        .now_ms
+        .unwrap_or_else(crate::time::current_unix_ms);
+    let max_age_ms = expectation
+        .max_age_ms
+        .unwrap_or(SIGNING_RECEIPT_MAX_AGE_MS);
+    if receipt.verified_at_ms > now_ms.saturating_add(SIGNING_RECEIPT_MAX_FUTURE_SKEW_MS) {
+        return Err(format!(
+            "signing receipt verified_at_ms ({}) is too far in the future (now_ms={now_ms}, max_skew_ms={SIGNING_RECEIPT_MAX_FUTURE_SKEW_MS})",
+            receipt.verified_at_ms
+        ));
+    }
+    if now_ms.saturating_sub(receipt.verified_at_ms) > max_age_ms {
+        return Err(format!(
+            "signing receipt is stale (verified_at_ms={}, now_ms={now_ms}, max_age_ms={max_age_ms})",
+            receipt.verified_at_ms
+        ));
+    }
+    if let Some(min_ts) = expectation.min_verified_at_ms
+        && receipt.verified_at_ms < min_ts
+    {
+        return Err(format!(
+            "signing receipt verified_at_ms ({}) predates the matching approval creation timestamp ({min_ts})",
+            receipt.verified_at_ms
+        ));
+    }
+
+    if let Some(allowed) = expectation.allowed_operation_ids
         && !allowed.iter().any(|a| a.trim() == op_id)
     {
         return Err(format!(
-            "signing receipt operation_id '{op_id}' does not match any approved operation for this step"
+            "signing receipt operation_id '{op_id}' does not match any approved waiting_human operation for this step"
         ));
     }
+
+    // Strict payload_sha256 binding (#8).
+    if let Some(expected_payload) = expectation.expected_payload_sha256 {
+        let actual_payload = receipt.payload_sha256.trim();
+        if actual_payload.is_empty() || !actual_payload.eq_ignore_ascii_case(expected_payload.trim())
+        {
+            return Err(format!(
+                "signing receipt payload_sha256 ('{actual_payload}') does not match approved payload_sha256 ('{}')",
+                expected_payload.trim()
+            ));
+        }
+    }
+
+    // Strict p12_sha256 binding (#8).
+    let actual_p12 = receipt
+        .p12_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(expected_p12) = expectation.expected_p12_sha256 {
+        match actual_p12 {
+            Some(actual) if actual.eq_ignore_ascii_case(expected_p12.trim()) => {}
+            Some(actual) => {
+                return Err(format!(
+                    "signing receipt p12_sha256 ('{actual}') does not match approved .p12 sha256 ('{}')",
+                    expected_p12.trim()
+                ));
+            }
+            None => {
+                return Err(
+                    "signing receipt is missing required p12_sha256 binding for temp_p12_path"
+                        .into(),
+                );
+            }
+        }
+    } else if expectation.require_p12_sha256 {
+        return Err("signing receipt verification expected p12_sha256 but none was provided".into());
+    } else if expectation.expected_payload_sha256.is_some() && actual_p12.is_some() {
+        return Err(
+            "signing receipt carries a p12_sha256 binding that does not match a non-.p12 approval"
+                .into(),
+        );
+    }
+
     Ok(Some(receipt))
 }
 
@@ -1254,14 +1386,6 @@ pub fn check_release_staging_signing_with_policy(
 
 /// Unprivileged-capable release signing Keychain verifier supporting operator-generated
 /// verification receipts in `<state_dir>/signing-keychain-receipts/<sha>.json` (#11).
-///
-/// When `allow_sudo_probes == false`:
-/// - NEVER invokes `sudo`.
-/// - Verifies reverse-DNS profile configuration (`tf.profiles` non-empty & valid).
-/// - Verifies the Keychain file (when metadata is visible) is a regular non-symlink file without
-///   world-writable permissions.
-/// - Succeeds iff EITHER unprivileged `security_bin` verifies the Keychain directly (same-user
-///   readable keychain) OR a valid matching [`SigningKeychainVerificationReceipt`] exists!
 pub fn check_release_staging_signing_with_receipt(
     project_id: &str,
     tf: &ProjectTestFlightConfig,
@@ -1269,6 +1393,38 @@ pub fn check_release_staging_signing_with_receipt(
     allow_sudo_probes: bool,
     state_dir: Option<&Path>,
     allowed_operation_ids: Option<&[String]>,
+) -> HostCheckResult {
+    check_release_staging_signing_with_expectation(
+        project_id,
+        tf,
+        security_bin,
+        allow_sudo_probes,
+        state_dir,
+        &SigningReceiptExpectation {
+            allowed_operation_ids,
+            ..Default::default()
+        },
+    )
+}
+
+/// Unprivileged-capable release signing Keychain verifier enforcing strict freshness and
+/// approval payload/certificate receipt binding (#8, #11).
+///
+/// When `allow_sudo_probes == false`:
+/// - NEVER invokes `sudo`.
+/// - Verifies reverse-DNS profile configuration (`tf.profiles` non-empty & valid).
+/// - Verifies the Keychain file (when metadata is visible) is a regular non-symlink file without
+///   world-writable permissions.
+/// - Succeeds iff EITHER unprivileged `security_bin` verifies the Keychain directly (same-user
+///   readable keychain) OR a fresh, payload- & certificate-bound matching
+///   [`SigningKeychainVerificationReceipt`] exists!
+pub fn check_release_staging_signing_with_expectation(
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    security_bin: &Path,
+    allow_sudo_probes: bool,
+    state_dir: Option<&Path>,
+    expectation: &SigningReceiptExpectation<'_>,
 ) -> HostCheckResult {
     let name = format!("release_staging_signing:{project_id}");
 
@@ -1379,11 +1535,11 @@ pub fn check_release_staging_signing_with_receipt(
                                 ),
                             };
                         }
-                        match load_and_verify_signing_keychain_receipt(
+                        match load_and_verify_signing_keychain_receipt_with_expectation(
                             sd,
                             project_id,
                             tf,
-                            allowed_operation_ids,
+                            expectation,
                         ) {
                             Ok(Some(receipt)) => {
                                 return HostCheckResult {

@@ -7,10 +7,12 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tsf_adapters::host_checks::{
-    CheckStatus, GIB_BYTES, check_agy_credentials, check_codex_credentials, check_free_ssd_floor,
-    check_gh_auth_status,
-    check_keychain_read, check_softnet_suid, check_temporal_endpoint, check_temporal_sqlite_wal,
-    evaluate_softnet_permissions, evaluate_ssd_floor, free_bytes_at,
+    CheckStatus, GIB_BYTES, SIGNING_RECEIPT_MAX_AGE_MS, SigningKeychainVerificationReceipt,
+    SigningReceiptExpectation, check_agy_credentials, check_codex_credentials,
+    check_free_ssd_floor, check_gh_auth_status, check_keychain_read, check_softnet_suid,
+    check_temporal_endpoint, check_temporal_sqlite_wal, evaluate_softnet_permissions,
+    evaluate_ssd_floor, free_bytes_at, load_and_verify_signing_keychain_receipt_with_expectation,
+    signing_keychain_receipt_path,
 };
 use tsf_adapters::keychain::FactoryKeychain;
 
@@ -19,19 +21,35 @@ fn softnet_suid_evaluation_requires_root_and_suid_bit() {
     let p = Path::new("/opt/homebrew/Cellar/softnet/0.26.0/bin/softnet");
 
     // Non-root without SUID -> Fail
-    let non_root = evaluate_softnet_permissions(501, 0o100555, p);
+    let non_root = evaluate_softnet_permissions(501, 20, 0o100555, p);
     assert_eq!(non_root.status, CheckStatus::Fail);
 
     // Non-root with SUID -> Fail
-    let non_root_suid = evaluate_softnet_permissions(501, 0o104755, p);
+    let non_root_suid = evaluate_softnet_permissions(501, 0, 0o104755, p);
     assert_eq!(non_root_suid.status, CheckStatus::Fail);
 
     // Root without SUID -> Fail
-    let root_no_suid = evaluate_softnet_permissions(0, 0o100755, p);
+    let root_no_suid = evaluate_softnet_permissions(0, 0, 0o100755, p);
     assert_eq!(root_no_suid.status, CheckStatus::Fail);
 
-    // Root with SUID (0o4755) -> Pass
-    let ok = evaluate_softnet_permissions(0, 0o104755, p);
+    // Round-3 #15: Root with wrong group (gid != 0 / not wheel) -> Fail!
+    let wrong_gid = evaluate_softnet_permissions(0, 20, 0o104755, p);
+    assert_eq!(wrong_gid.status, CheckStatus::Fail);
+    assert!(wrong_gid.detail.contains("gid=20"));
+
+    // Round-3 #15: Root:wheel with overly permissive SUID modes (04777, 04775, 06755) -> Fail!
+    for bad_mode in [0o104777, 0o104775, 0o106755, 0o104555, 0o104700] {
+        let res = evaluate_softnet_permissions(0, 0, bad_mode, p);
+        assert_eq!(
+            res.status,
+            CheckStatus::Fail,
+            "mode {:04o} MUST fail exact 04755 check",
+            bad_mode & 0o7777
+        );
+    }
+
+    // Root:wheel (uid=0, gid=0) with exact 0o4755 -> Pass
+    let ok = evaluate_softnet_permissions(0, 0, 0o104755, p);
     assert_eq!(ok.status, CheckStatus::Pass);
 
     // Real non-root file in tempdir fails check_softnet_suid
@@ -40,6 +58,150 @@ fn softnet_suid_evaluation_requires_root_and_suid_bit() {
     fs::write(&fake_softnet, b"bin").unwrap();
     fs::set_permissions(&fake_softnet, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(check_softnet_suid(&fake_softnet).status, CheckStatus::Fail);
+}
+
+#[test]
+fn signing_receipt_enforces_freshness_and_payload_p12_binding() {
+    use std::collections::BTreeMap;
+    use tsf_policy::config::{AppleSigningMode, ProjectTestFlightConfig, ReleaseStagingTrigger};
+
+    let dir = TempDir::new().unwrap();
+    let kc_path = "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db";
+    let tf = ProjectTestFlightConfig {
+        enabled: true,
+        trigger: ReleaseStagingTrigger::Explicit,
+        signing_user: "tsf-signer".into(),
+        team_id: "TEAM123456".into(),
+        asc_app_id: "1234567890".into(),
+        bundle_id: "org.acme.Demo".into(),
+        scheme: "Demo".into(),
+        signing_mode: AppleSigningMode::Manual,
+        internal_only: true,
+        internal_group_ids: vec!["grp-1".into()],
+        processing_timeout_minutes: 30,
+        build_number_floor: 1,
+        profiles: BTreeMap::from([("org.acme.Demo".into(), "Acme Demo".into())]),
+        asc_key_id: Some("ABC1234567".into()),
+        asc_issuer_id: Some("11111111-2222-3333-4444-555555555555".into()),
+        asc_key_keychain_account: Some("asc-key-acme".into()),
+        signing_identity: "Apple Distribution".into(),
+        signing_keychain_path: Some(kc_path.into()),
+        export_method: "app-store-connect".into(),
+    };
+
+    let receipt_path = signing_keychain_receipt_path(dir.path(), "acme-app", kc_path);
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    let now_ms = 1_800_000_000_000_i64;
+    let payload_sha = "a".repeat(64);
+    let p12_sha = "b".repeat(64);
+    let ops = vec!["op-fresh-1".to_string()];
+
+    let base_receipt = SigningKeychainVerificationReceipt {
+        project_id: "acme-app".into(),
+        keychain_path: kc_path.into(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        operation_id: "op-fresh-1".into(),
+        payload_sha256: payload_sha.clone(),
+        p12_sha256: Some(p12_sha.clone()),
+        verified_at_ms: now_ms - 5_000,
+    };
+
+    let expect_ok = SigningReceiptExpectation {
+        allowed_operation_ids: Some(&ops),
+        expected_payload_sha256: Some(&payload_sha),
+        expected_p12_sha256: Some(&p12_sha),
+        require_p12_sha256: true,
+        min_verified_at_ms: Some(now_ms - 60_000),
+        now_ms: Some(now_ms),
+        max_age_ms: None,
+    };
+
+    // 1. Fresh matching receipt passes.
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&base_receipt).unwrap(),
+    )
+    .unwrap();
+    let ok = load_and_verify_signing_keychain_receipt_with_expectation(
+        dir.path(),
+        "acme-app",
+        &tf,
+        &expect_ok,
+    )
+    .expect("fresh bound receipt must pass");
+    assert!(ok.is_some());
+
+    // 2. Stale receipt (> 24h old) rejected.
+    let mut stale = base_receipt.clone();
+    stale.verified_at_ms = now_ms - SIGNING_RECEIPT_MAX_AGE_MS - 1_000;
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+    let err_stale = load_and_verify_signing_keychain_receipt_with_expectation(
+        dir.path(),
+        "acme-app",
+        &tf,
+        &expect_ok,
+    )
+    .expect_err("stale >24h receipt MUST be rejected");
+    assert!(err_stale.contains("stale"), "got: {err_stale}");
+
+    // 3. Receipt predating approval creation timestamp (`min_verified_at_ms`) rejected.
+    let mut predates = base_receipt.clone();
+    predates.verified_at_ms = now_ms - 120_000;
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&predates).unwrap()).unwrap();
+    let err_pre = load_and_verify_signing_keychain_receipt_with_expectation(
+        dir.path(),
+        "acme-app",
+        &tf,
+        &expect_ok,
+    )
+    .expect_err("receipt predating approval creation MUST be rejected");
+    assert!(err_pre.contains("predates"), "got: {err_pre}");
+
+    // 4. Future-skewed receipt (> 60s) rejected.
+    let mut future = base_receipt.clone();
+    future.verified_at_ms = now_ms + 120_000;
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&future).unwrap()).unwrap();
+    let err_fut = load_and_verify_signing_keychain_receipt_with_expectation(
+        dir.path(),
+        "acme-app",
+        &tf,
+        &expect_ok,
+    )
+    .expect_err("future-skewed receipt MUST be rejected");
+    assert!(err_fut.contains("future"), "got: {err_fut}");
+
+    // 5. Mismatched p12_sha256 rejected.
+    let mut bad_p12 = base_receipt.clone();
+    bad_p12.p12_sha256 = Some("c".repeat(64));
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&bad_p12).unwrap()).unwrap();
+    let err_p12 = load_and_verify_signing_keychain_receipt_with_expectation(
+        dir.path(),
+        "acme-app",
+        &tf,
+        &expect_ok,
+    )
+    .expect_err("mismatched p12_sha256 MUST be rejected");
+    assert!(err_p12.contains("p12_sha256"), "got: {err_p12}");
+
+    // 6. Mismatched payload_sha256 rejected.
+    let mut bad_payload = base_receipt;
+    bad_payload.payload_sha256 = "d".repeat(64);
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&bad_payload).unwrap(),
+    )
+    .unwrap();
+    let err_pay = load_and_verify_signing_keychain_receipt_with_expectation(
+        dir.path(),
+        "acme-app",
+        &tf,
+        &expect_ok,
+    )
+    .expect_err("mismatched payload_sha256 MUST be rejected");
+    assert!(err_pay.contains("payload_sha256"), "got: {err_pay}");
 }
 
 #[test]

@@ -91,8 +91,11 @@ pub async fn run_host_doctor(args: HostDoctorOptions) -> Result<(), DoctorHostEr
     let report = build_host_doctor_report(checks);
 
     if args.json {
-        let rendered = serde_json::to_string_pretty(&report)
-            .expect("HostDoctorReport JSON serialization cannot fail");
+        // Spec #11: Preserve backwards-compatible JSON array of `HostCheckResult` on stdout for
+        // CLI scripts and existing contract tests (`auth_and_doctor`, `ingress_and_replay`), while
+        // keeping `build_host_doctor_report` / `HostReadinessSummary` as the shared Rust API.
+        let rendered = serde_json::to_string_pretty(&report.checks)
+            .expect("HostCheckResult JSON serialization cannot fail");
         println!("{rendered}");
     } else {
         for check in &report.checks {

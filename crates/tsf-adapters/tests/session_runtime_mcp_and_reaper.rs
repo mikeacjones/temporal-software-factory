@@ -2639,9 +2639,25 @@ async fn bootstrap_container_enforces_digest_pin_egress_network_and_zero_host_mo
             r#"#!/bin/sh
 set -eu
 CAPTURE_DIR="{capture}"
-if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/rm.log"
+  exit 0
+fi
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
-  printf '[{{"Name":"%s","Driver":"bridge","Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only"}},"Options":{{"com.docker.network.bridge.enable_icc":"false"}}}}]\n' "$3"
+  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{}}}}]\n' "$3"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/connect.log"
+  exit 0
+fi
+if [ "${{1:-}}" = "inspect" ]; then
+  printf '172.29.0.2\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
+  printf '%s\n' "$@" > "$CAPTURE_DIR/proxy_argv.txt"
+  echo "proxy-container-id-1"
   exit 0
 fi
 printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
@@ -2790,6 +2806,25 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
             .any(|a| a == &format!("--network={DEFAULT_BOOTSTRAP_EGRESS_NETWORK}"))
     );
     assert!(argv_lines.iter().any(|a| a == pinned_image));
+    assert!(
+        argv_lines
+            .iter()
+            .any(|a| a.starts_with("HTTPS_PROXY=http://tsf:") && a.ends_with("@172.29.0.2:8888")),
+        "BootstrapContainer MUST wire authenticated HTTPS_PROXY to per-turn egress proxy sidecar: {argv_lines:?}"
+    );
+    assert!(
+        argv_lines.iter().any(|a| a == "NO_PROXY="),
+        "BootstrapContainer MUST clear NO_PROXY: {argv_lines:?}"
+    );
+    assert!(
+        argv_lines.iter().any(|a| a == "HTTP_PROXY="),
+        "BootstrapContainer MUST clear HTTP_PROXY: {argv_lines:?}"
+    );
+    let rm_log = fs::read_to_string(capture_dir.join("rm.log")).unwrap_or_default();
+    assert!(
+        rm_log.contains("-egress-proxy"),
+        "RAII guard MUST deterministically run `docker rm -f` on egress proxy sidecar: {rm_log}"
+    );
     assert!(
         !argv_lines.iter().any(|a| a == "-v" || a == "--volume" || a == "--mount"),
         "BootstrapContainer MUST mount ZERO host directories or sockets: {argv_lines:?}"
@@ -3377,9 +3412,25 @@ async fn bootstrap_container_strict_egress_allowlist_refreshless_env_file_and_st
             r#"#!/bin/sh
 set -eu
 CAPTURE_DIR="{capture}"
-if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/rm.log"
+  exit 0
+fi
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
-  printf '[{{"Name":"%s","Driver":"bridge","Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only"}},"Options":{{"com.docker.network.bridge.enable_icc":"false"}}}}]\n' "$3"
+  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{}}}}]\n' "$3"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/connect.log"
+  exit 0
+fi
+if [ "${{1:-}}" = "inspect" ]; then
+  printf '172.29.0.2\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
+  printf '%s\n' "$@" > "$CAPTURE_DIR/proxy_argv.txt"
+  echo "proxy-container-id-1"
   exit 0
 fi
 printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
@@ -5196,6 +5247,7 @@ fn p3g_bootstrap_proposals_enforce_testflight_cas_and_safe_paths() {
             verified_bootstrap_image_digest: Some(
                 "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
             ),
+            verified_bootstrap_egress_network: None,
             operations: BTreeMap::new(),
             updated_at_ms: now_ms,
         },
@@ -5382,7 +5434,7 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
         "host_checks MUST NOT use double-quoted shell interpolation: {}",
         check_weird.detail
     );
-    let eval_ctrl = evaluate_softnet_permissions(501, 0o100755, Path::new("/tmp/bad\npath"));
+    let eval_ctrl = evaluate_softnet_permissions(501, 20, 0o100755, Path::new("/tmp/bad\npath"));
     assert_eq!(eval_ctrl.status, CheckStatus::Fail);
     assert!(
         !eval_ctrl.detail.contains("sudo chown"),
@@ -5390,9 +5442,10 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
         eval_ctrl.detail
     );
 
-    // 4. Finding #12: Generic unlabeled bridge sharing allowed name MUST be rejected, while
-    //    verified `tsf.managed=true` + `tsf.egress_policy=provider_only` passes!
-    let unlabeled_bridge = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Labels":{},"Options":{}}]"#;
+    // 4. Finding #7/#12: Generic unlabeled or non-internal bridge sharing allowed name MUST be
+    //    rejected, while verified `--internal` `tsf.managed=true` + `tsf.egress_policy=provider_only`
+    //    + `tsf.egress_allowlist=chatgpt.com:443` passes!
+    let unlabeled_bridge = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{},"Options":{}}]"#;
     let err_unlabeled =
         evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", unlabeled_bridge)
             .expect_err("unlabeled bridge sharing allowed name MUST be rejected");
@@ -5400,9 +5453,9 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
         err_unlabeled.contains("provider_only"),
         "expected provider_only policy error, got: {err_unlabeled}"
     );
-    let verified_net_json = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only"},"Options":{"com.docker.network.bridge.enable_icc":"false"}}]"#;
+    let verified_net_json = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{}}]"#;
     evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", verified_net_json)
-        .expect("verified provider_only egress network MUST pass");
+        .expect("verified internal provider_only egress network MUST pass");
 
     // Verify `DockerSessionContainerExecutor` rejects BootstrapContainer launch when docker
     // reports an unlabeled bridge!
@@ -5411,7 +5464,7 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
         &unlabeled_docker,
         r#"#!/bin/sh
 if [ "${1:-}" = "network" ] && [ "${2:-}" = "inspect" ]; then
-  printf '[{"Name":"%s","Driver":"bridge","Labels":{},"Options":{}}]\n' "$3"
+  printf '[{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{},"Options":{}}]\n' "$3"
   exit 0
 fi
 exit 0
@@ -5458,47 +5511,380 @@ exit 0
         "expected provider_only rejection, got: {net_err}"
     );
 
-    // Verify `ensure_docker_bootstrap_egress_network` provisions missing labeled network cleanly
-    // and rejects pre-existing unlabeled bridges!
+    // Verify `ensure_docker_bootstrap_egress_network` provisions missing `--internal` labeled network
+    // cleanly and rejects pre-existing unlabeled bridges!
     assert!(
         ensure_docker_bootstrap_egress_network(&unlabeled_docker, "tsf-bootstrap-egress").is_err(),
         "ensure MUST fail closed on pre-existing unlabeled bridge"
     );
     let net_state_file = tmp.path().join("created-net.flag");
+    let create_args_file = tmp.path().join("create-net-args.txt");
     let provisioning_docker = tmp.path().join("fake-docker-provision.sh");
     fs::write(
         &provisioning_docker,
         format!(
             r#"#!/bin/sh
 FLAG="{flag}"
+ARGS="{args}"
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
   if [ -f "$FLAG" ]; then
-    printf '[{{"Name":"%s","Driver":"bridge","Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only"}},"Options":{{"com.docker.network.bridge.enable_icc":"false"}}}}]\n' "$3"
+    printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{}}}}]\n' "$3"
     exit 0
   fi
   echo "Error: No such network: $3" >&2
   exit 1
 fi
 if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  printf '%s\n' "$@" > "$ARGS"
   touch "$FLAG"
   echo "net-id-123"
   exit 0
 fi
 exit 0
 "#,
-            flag = net_state_file.display()
+            flag = net_state_file.display(),
+            args = create_args_file.display(),
         ),
     )
     .unwrap();
     fs::set_permissions(&provisioning_docker, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         ensure_docker_bootstrap_egress_network(&provisioning_docker, "tsf-bootstrap-egress")
-            .expect("missing restricted network MUST be provisioned with labels"),
+            .expect("missing restricted network MUST be provisioned with --internal and labels"),
         "first call should report created=true"
+    );
+    let create_argv = fs::read_to_string(&create_args_file).unwrap();
+    assert!(
+        create_argv.lines().any(|l| l == "--internal"),
+        "docker network create MUST pass --internal: {create_argv}"
+    );
+    assert!(
+        create_argv
+            .lines()
+            .any(|l| l == "tsf.egress_allowlist=chatgpt.com:443"),
+        "docker network create MUST label tsf.egress_allowlist=chatgpt.com:443: {create_argv}"
     );
     assert!(
         !ensure_docker_bootstrap_egress_network(&provisioning_docker, "tsf-bootstrap-egress")
             .expect("already-provisioned restricted network MUST verify cleanly"),
         "second call should report created=false"
     );
+}
+
+#[test]
+fn round3_finding_7_kernel_internal_egress_proxy_validator_and_sidecar_lifecycle() {
+    use std::net::IpAddr;
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_EGRESS_PROXY_PORT, BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT,
+        BootstrapEgressNetworkEnsureError, BootstrapEgressProxyEndpoint,
+        BootstrapEgressProxySidecar, build_bootstrap_container_args,
+        build_cli_turn_invocation, ensure_docker_bootstrap_egress_network_detailed,
+        evaluate_bootstrap_egress_network_inspect_json, is_allowed_egress_resolved_ip,
+        validate_egress_proxy_connect_target,
+    };
+    use zeroize::Zeroizing;
+
+    // 1. `evaluate_bootstrap_egress_network_inspect_json` MUST reject `Internal: false`,
+    //    missing `tsf.egress_allowlist=chatgpt.com:443`, and non-`bridge` drivers!
+    let non_internal = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":false,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}}]"#;
+    let err_non_internal =
+        evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", non_internal)
+            .expect_err("Internal: false network MUST be rejected");
+    assert!(err_non_internal.contains("--internal"), "got: {err_non_internal}");
+
+    let missing_allowlist = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only"}}]"#;
+    let err_allowlist =
+        evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", missing_allowlist)
+            .expect_err("missing tsf.egress_allowlist MUST be rejected");
+    assert!(
+        err_allowlist.contains("chatgpt.com:443"),
+        "got: {err_allowlist}"
+    );
+
+    let wrong_driver = r#"[{"Name":"tsf-bootstrap-egress","Driver":"macvlan","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}}]"#;
+    assert!(
+        evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", wrong_driver)
+            .is_err(),
+        "non-bridge driver MUST be rejected"
+    );
+
+    let valid_internal = r#"[{"Name":"tsf-bootstrap-egress-custom","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}}]"#;
+    evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress-custom", valid_internal)
+        .expect("valid --internal bridge with allowlist label MUST pass");
+
+    // 2. `validate_egress_proxy_connect_target`: ONLY `CONNECT chatgpt.com:443` with valid auth!
+    assert_eq!(
+        validate_egress_proxy_connect_target("CONNECT", "chatgpt.com:443", true).unwrap(),
+        ("chatgpt.com".to_string(), 443)
+    );
+    assert_eq!(
+        validate_egress_proxy_connect_target("CONNECT", "ChatGPT.COM:443", true).unwrap(),
+        ("chatgpt.com".to_string(), 443)
+    );
+    for (method, target, auth_ok) in [
+        ("CONNECT", "evil.com:443", true),
+        ("CONNECT", "sub.chatgpt.com:443", true),
+        ("CONNECT", "chatgpt.com:80", true),
+        ("CONNECT", "1.1.1.1:443", true),
+        ("CONNECT", "[::1]:443", true),
+        ("GET", "https://chatgpt.com/", true),
+        ("POST", "chatgpt.com:443", true),
+        ("CONNECT", "chatgpt.com:443", false),
+    ] {
+        let err = validate_egress_proxy_connect_target(method, target, auth_ok)
+            .expect_err(&format!("({method}, {target}, auth={auth_ok}) MUST be rejected"));
+        assert!(err.contains("403"), "expected 403 error, got: {err}");
+    }
+
+    // 3. Resolved IP check rejects private/loopback/link-local/CGNAT/ULA and accepts public IPs!
+    for bad_ip in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let parsed: IpAddr = bad_ip.parse().unwrap();
+        assert!(
+            !is_allowed_egress_resolved_ip(parsed),
+            "non-public IP '{bad_ip}' MUST be rejected"
+        );
+    }
+    assert!(is_allowed_egress_resolved_ip("104.18.32.47".parse().unwrap()));
+    assert!(is_allowed_egress_resolved_ip("2606:4700::1".parse().unwrap()));
+
+    // 4. `build_bootstrap_container_args` includes `--network=<internal_net>`, `HTTPS_PROXY`,
+    //    cleared `NO_PROXY`/`HTTP_PROXY`, and ZERO host mounts!
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let cfg = DockerSessionContainerConfig::default()
+        .with_bootstrap_image(pinned_img)
+        .with_egress_network("tsf-bootstrap-egress-strict");
+    let req = ExecuteTurnAttemptRequest {
+        session_id: "sess-r3-7".into(),
+        turn_id: "turn-r3-7".into(),
+        container_name: "tsf-boot-r3-7".into(),
+        owner_workflow_id: "session-turn/sess-r3-7/turn-r3-7".into(),
+        profile: SessionProfile::HostOnboarding,
+        execution_mode: SessionExecutionMode::BootstrapContainer,
+        adapter_kind: InteractiveCliAdapterKind::CodexAppServer,
+        model: None,
+        prompt: "probe".into(),
+        cli_session_ref: None,
+        restored_continuation: None,
+        resumed_from_summary: false,
+        fallback_reason: None,
+        timeout_secs: Some(60),
+        remaining_timeout: None,
+        project_id: None,
+        repo: None,
+        pinned_sha: None,
+        authorized_principal: None,
+    };
+    let inv = build_cli_turn_invocation(
+        InteractiveCliAdapterKind::CodexAppServer,
+        "probe",
+        None,
+        None,
+        60,
+    );
+    let proxy_ep = BootstrapEgressProxyEndpoint {
+        container_name: "tsf-boot-r3-7-egress-proxy".into(),
+        internal_network: "tsf-bootstrap-egress-strict".into(),
+        proxy_ip: "172.30.0.9".into(),
+        proxy_port: BOOTSTRAP_EGRESS_PROXY_PORT,
+        proxy_token: Zeroizing::new("a".repeat(64)),
+    };
+    let args = build_bootstrap_container_args(&req, &cfg, &inv, None, &proxy_ep)
+        .expect("build_bootstrap_container_args must succeed");
+    assert!(args.iter().any(|a| a == "--network=tsf-bootstrap-egress-strict"));
+    assert!(args.iter().any(|a| {
+        a == &format!(
+            "HTTPS_PROXY=http://tsf:{}@172.30.0.9:8888",
+            "a".repeat(64)
+        )
+    }));
+    assert!(args.iter().any(|a| {
+        a == &format!(
+            "https_proxy=http://tsf:{}@172.30.0.9:8888",
+            "a".repeat(64)
+        )
+    }));
+    assert!(args.iter().any(|a| a == "NO_PROXY="));
+    assert!(args.iter().any(|a| a == "HTTP_PROXY="));
+    assert!(
+        !args.iter().any(|a| matches!(a.as_str(), "-v" | "--volume" | "--mount")),
+        "BootstrapContainer MUST mount zero host paths: {args:?}"
+    );
+
+    // 5. `BootstrapEgressProxySidecar` starts with hardened flags + zero host mounts, connects
+    //    to `bridge`, inspects internal IP, and deterministically calls `docker rm -f` on Drop!
+    let tmp = TempDir::new().unwrap();
+    let log_dir = tmp.path().join("sidecar-log");
+    fs::create_dir_all(&log_dir).unwrap();
+    let fake_docker = tmp.path().join("fake-docker-sidecar.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+LOG="{log}"
+if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
+  printf '%s\n' "$@" > "$LOG/run.argv"
+  echo "cid-sidecar"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
+  printf '%s\n' "$*" > "$LOG/connect.log"
+  exit 0
+fi
+if [ "${{1:-}}" = "inspect" ]; then
+  printf '172.30.0.9\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$LOG/rm.log"
+  exit 0
+fi
+exit 1
+"#,
+            log = log_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    {
+        let sidecar = BootstrapEgressProxySidecar::start(
+            &fake_docker,
+            Some(tmp.path()),
+            pinned_img,
+            "tsf-bootstrap-egress-strict",
+            "tsf-boot-r3-7",
+            "session-turn/sess-r3-7/turn-r3-7",
+            "sess-r3-7",
+            "turn-r3-7",
+        )
+        .expect("sidecar starts cleanly");
+        assert_eq!(sidecar.endpoint().proxy_ip, "172.30.0.9");
+        assert_eq!(sidecar.endpoint().proxy_port, 8888);
+        assert_eq!(sidecar.endpoint().proxy_token.len(), 64);
+    }
+    let run_argv = fs::read_to_string(log_dir.join("run.argv")).unwrap();
+    assert!(run_argv.lines().any(|l| l == "--read-only"));
+    assert!(run_argv.lines().any(|l| l == "--cap-drop=ALL"));
+    assert!(run_argv.lines().any(|l| l == "--security-opt=no-new-privileges:true"));
+    assert!(run_argv.lines().any(|l| l == "--user"));
+    assert!(run_argv.lines().any(|l| l == "--network=tsf-bootstrap-egress-strict"));
+    assert!(run_argv.lines().any(|l| l == pinned_img));
+    assert!(!run_argv.lines().any(|l| matches!(l, "-v" | "--volume" | "--mount")));
+    let connect_log = fs::read_to_string(log_dir.join("connect.log")).unwrap();
+    assert!(connect_log.contains("network connect bridge tsf-boot-r3-7-egress-proxy"));
+    let rm_log = fs::read_to_string(log_dir.join("rm.log")).unwrap();
+    assert!(rm_log.contains("rm -f tsf-boot-r3-7-egress-proxy"));
+
+    // 6. Verify `ensure_docker_bootstrap_egress_network_detailed` classifies post-creation
+    //    verification failure distinctly (`PostCreationVerification`) for #14!
+    let post_fail_docker = tmp.path().join("fake-docker-postfail.sh");
+    fs::write(
+        &post_fail_docker,
+        r#"#!/bin/sh
+if [ "${1:-}" = "network" ] && [ "${2:-}" = "inspect" ]; then
+  echo "Error: No such network" >&2
+  exit 1
+fi
+if [ "${1:-}" = "network" ] && [ "${2:-}" = "create" ]; then
+  echo "net-created-id"
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&post_fail_docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let err_post = ensure_docker_bootstrap_egress_network_detailed(
+        &post_fail_docker,
+        "tsf-bootstrap-egress-postfail",
+    )
+    .expect_err("post-create inspect failure must error");
+    assert!(
+        matches!(
+            err_post,
+            BootstrapEgressNetworkEnsureError::PostCreationVerification { .. }
+        ),
+        "expected PostCreationVerification, got: {err_post:?}"
+    );
+
+    // 7. Embedded Python3 proxy script compiles cleanly when python3 is installed.
+    if let Ok(out) = std::process::Command::new("python3")
+        .args(["-c", "import sys; compile(sys.stdin.read(), '<egress_proxy>', 'exec')"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT.as_bytes())?;
+            child.wait_with_output()
+        })
+    {
+        assert!(
+            out.status.success(),
+            "embedded Python3 proxy script failed syntax check: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn round3_finding_14_resolve_bootstrap_egress_network_propagates_from_checkpoint() {
+    use tsf_adapters::session_runtime::{
+        BootstrapCheckpointFile, resolve_bootstrap_egress_network,
+        write_bootstrap_checkpoint_file_atomic_0600,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    // 1. Without checkpoint or explicit override -> default `tsf-bootstrap-egress`.
+    assert_eq!(
+        resolve_bootstrap_egress_network(Some(tmp.path()), None).unwrap(),
+        DEFAULT_BOOTSTRAP_EGRESS_NETWORK
+    );
+
+    // 2. Stage B1 persists custom verified egress_network in `bootstrap-checkpoint.json` ->
+    //    Stage B3 resolves it dynamically without restart!
+    let cp = BootstrapCheckpointFile {
+        version: 1,
+        verified_bootstrap_image: Some(
+            "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .into(),
+        ),
+        verified_bootstrap_image_digest: Some(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        ),
+        verified_bootstrap_egress_network: Some("tsf-bootstrap-egress-lab".into()),
+        operations: BTreeMap::new(),
+        updated_at_ms: 1_800_000_000_000,
+    };
+    write_bootstrap_checkpoint_file_atomic_0600(tmp.path(), &cp).unwrap();
+    assert_eq!(
+        resolve_bootstrap_egress_network(Some(tmp.path()), None).unwrap(),
+        "tsf-bootstrap-egress-lab"
+    );
+
+    // 3. Explicit override wins if valid, and fails closed if disallowed!
+    assert_eq!(
+        resolve_bootstrap_egress_network(Some(tmp.path()), Some("tsf-bootstrap-egress-override"))
+            .unwrap(),
+        "tsf-bootstrap-egress-override"
+    );
+    assert!(resolve_bootstrap_egress_network(Some(tmp.path()), Some("bridge")).is_err());
+    assert!(resolve_bootstrap_egress_network(Some(tmp.path()), Some("   ")).is_err());
 }

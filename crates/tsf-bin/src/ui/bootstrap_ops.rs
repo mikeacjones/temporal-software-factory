@@ -41,9 +41,9 @@ use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
-    check_agy_credentials, check_codex_credentials, check_free_ssd_floor,
-    check_release_staging_signing_with_receipt, check_softnet_suid, check_temporal_endpoint,
-    evaluate_host_readiness_summary, signing_keychain_receipt_path,
+    SigningReceiptExpectation, check_agy_credentials, check_codex_credentials,
+    check_free_ssd_floor, check_release_staging_signing_with_expectation, check_softnet_suid,
+    check_temporal_endpoint, evaluate_host_readiness_summary, signing_keychain_receipt_path,
     validate_allowlisted_softnet_path,
 };
 pub use tsf_adapters::host_checks::shell_single_quote;
@@ -58,23 +58,24 @@ use tsf_adapters::ledger_sessions::{
     scrub_json_value, scrub_secrets,
 };
 use tsf_adapters::session_runtime::{
-    BootstrapCheckpointFile, BootstrapCheckpointOpRecord, DEFAULT_BOOTSTRAP_EGRESS_NETWORK,
-    PinnedShredTarget, TSF_EGRESS_POLICY_PROVIDER_ONLY, compute_pinned_shred_target,
-    ensure_docker_bootstrap_egress_network, format_shred_target_line,
-    is_valid_bootstrap_egress_network, parse_shred_target_lines, read_bootstrap_checkpoint_file,
-    resolve_agy_credential_sources, validate_agy_credential_source_path,
-    write_bootstrap_checkpoint_file_atomic_0600,
+    BootstrapCheckpointFile, BootstrapCheckpointOpRecord, BootstrapEgressNetworkEnsureError,
+    DEFAULT_BOOTSTRAP_EGRESS_NETWORK, PinnedShredTarget, TSF_EGRESS_POLICY_PROVIDER_ONLY,
+    compute_pinned_shred_target, ensure_docker_bootstrap_egress_network_detailed,
+    format_shred_target_line, is_valid_bootstrap_egress_network, parse_shred_target_lines,
+    read_bootstrap_checkpoint_file, resolve_agy_credential_sources,
+    validate_agy_credential_source_path, write_bootstrap_checkpoint_file_atomic_0600,
 };
 use tsf_adapters::signing::{SshCommitSigner, generate_ed25519_signing_key};
+use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_policy::config::{
     CapacityHostConfig, GitHubAppConfig, GitHubHostConfig, HostConfig, IngressHostConfig,
     ObservabilityHostConfig, ProjectTestFlightConfig, ProjectsConfig, SigningHostConfig,
     TemporalHostConfig,
 };
 use tsf_policy::console_contracts::{
-    ACTIVE_ROUTING_POLICY_VERSION, ApprovalDecisionRequest, ApprovalManifest, AttachmentMode,
-    CallerAuthority, ConsoleOperation, ProposalKind, ProposalOrigin, RequiredAuthority,
-    SessionExecutionMode, SessionProfile, SessionProposalDto,
+    ACTIVE_ROUTING_POLICY_VERSION, APPROVAL_MANIFEST_TTL_MS, ApprovalDecisionRequest,
+    ApprovalManifest, AttachmentMode, CallerAuthority, ConsoleOperation, ProposalKind,
+    ProposalOrigin, RequiredAuthority, SessionExecutionMode, SessionProfile, SessionProposalDto,
 };
 use tsf_policy::webhook::CidrAllowlist;
 use zeroize::Zeroizing;
@@ -605,9 +606,9 @@ pub struct GitHubAppKeychainImportResult {
     pub webhook_secret_generated: bool,
 }
 
-/// Typed error distinguishing failures BEFORE any Keychain write begins (safe to terminate as
-/// `Failed`) from failures AFTER the first Keychain write begins/succeeds (MUST transition to
-/// `ApprovalExecutionOutcome::Uncertain`, NEVER terminal `Failed`) (#10).
+/// Typed error distinguishing failures BEFORE any host mutation begins (safe to terminate as
+/// `Failed`) from failures AFTER a host mutation has started/succeeded (MUST transition to
+/// `ApprovalExecutionOutcome::Uncertain`, NEVER terminal `Failed`) (#9, #10, #14).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeychainImportError {
     PreMutation(String),
@@ -620,6 +621,34 @@ impl std::fmt::Display for KeychainImportError {
             Self::PreMutation(msg) | Self::PostMutationUncertain(msg) => f.write_str(msg),
         }
     }
+}
+
+/// Typed error for Stage B1 `host.verify_bootstrap_substrate` distinguishing pre-mutation
+/// validation/probe errors from failures occurring AFTER a Docker egress network was created (#14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapSubstrateError {
+    PreMutation(String),
+    PostMutationUncertain(String),
+}
+
+impl std::fmt::Display for BootstrapSubstrateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreMutation(msg) | Self::PostMutationUncertain(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Strict receipt freshness and payload/certificate binding parameters passed when verifying
+/// `release.setup_signing_keychain` (#8).
+#[derive(Debug, Clone)]
+pub struct SigningKeychainVerifyBinding<'a> {
+    pub operation_id: &'a str,
+    pub allowed_operation_ids: &'a [String],
+    pub payload_sha256: &'a str,
+    pub p12_sha256: Option<&'a str>,
+    pub min_verified_at_ms: i64,
+    pub now_ms: i64,
 }
 
 /// Result of importing an App Store Connect ES256 `.p8` key into Keychain.
@@ -642,7 +671,7 @@ pub trait BootstrapHostOpBackend: Send + Sync {
     fn verify_bootstrap_substrate<'a>(
         &'a self,
         req: &'a VerifyBootstrapSubstratePayload,
-    ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>>;
+    ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, BootstrapSubstrateError>>;
 
     fn verify_softnet_and_temporal_pin<'a>(
         &'a self,
@@ -687,17 +716,17 @@ pub trait BootstrapHostOpBackend: Send + Sync {
         req: &'a SetupSigningKeychainPayload,
     ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>>;
 
-    /// Variant of [`Self::verify_release_signing_keychain`] carrying the current `operation_id`
-    /// and allowed prior `waiting_human` operation IDs so isolated signer verification receipts
-    /// can be bound strictly to this approval workflow without ever running `sudo` (#11).
-    fn verify_release_signing_keychain_with_ops<'a>(
+    /// Variant of [`Self::verify_release_signing_keychain`] carrying strict approval binding
+    /// (`operation_id`, allowed `waiting_human` operation IDs, `payload_sha256`, `p12_sha256`,
+    /// and bounded freshness window) so isolated signer verification receipts can NEVER replay
+    /// across operations or authorize shredding a different `.p12` (#8, #11).
+    fn verify_release_signing_keychain_with_binding<'a>(
         &'a self,
         state_dir: &'a Path,
         req: &'a SetupSigningKeychainPayload,
-        operation_id: &'a str,
-        allowed_operation_ids: &'a [String],
+        binding: SigningKeychainVerifyBinding<'a>,
     ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
-        let _ = (operation_id, allowed_operation_ids);
+        let _ = binding;
         self.verify_release_signing_keychain(state_dir, req)
     }
 
@@ -710,7 +739,7 @@ pub trait BootstrapHostOpBackend: Send + Sync {
         payload_bytes: &'a [u8],
         asc_app_id: &'a str,
         stored_key: &'a StoredAscKey,
-    ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, String>>;
+    ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, KeychainImportError>>;
 }
 
 /// Live Mac Studio implementation of [`BootstrapHostOpBackend`].
@@ -722,8 +751,7 @@ impl LiveHostOpBackend {
         &'a self,
         state_dir: &'a Path,
         req: &'a SetupSigningKeychainPayload,
-        operation_id: Option<&'a str>,
-        allowed_operation_ids: Option<&'a [String]>,
+        binding: Option<SigningKeychainVerifyBinding<'a>>,
     ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
         Box::pin(async move {
             let tf = ProjectTestFlightConfig {
@@ -742,21 +770,46 @@ impl LiveHostOpBackend {
             let security_bin = std::env::var_os("TSF_SECURITY_BIN")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(tsf_adapters::host_checks::DEFAULT_SECURITY_BIN));
-            // Spec §5.3–§5.4 & #11: helper MUST NEVER invoke `sudo` during signing Keychain
-            // verification; instead verify directly if unprivileged-readable OR accept a matching
-            // operator-written verification receipt in `<state_dir>/signing-keychain-receipts/`.
-            let check = check_release_staging_signing_with_receipt(
+            let expectation = match binding.as_ref() {
+                Some(b) => SigningReceiptExpectation {
+                    allowed_operation_ids: Some(b.allowed_operation_ids),
+                    expected_payload_sha256: Some(b.payload_sha256),
+                    expected_p12_sha256: b.p12_sha256,
+                    require_p12_sha256: req.temp_p12_path.is_some(),
+                    min_verified_at_ms: Some(b.min_verified_at_ms),
+                    now_ms: Some(b.now_ms),
+                    max_age_ms: None,
+                },
+                None => SigningReceiptExpectation {
+                    require_p12_sha256: req.temp_p12_path.is_some(),
+                    ..Default::default()
+                },
+            };
+            // Spec §5.3–§5.4 & #8/#11: helper MUST NEVER invoke `sudo` during signing Keychain
+            // verification; instead verify directly if unprivileged-readable OR accept a fresh,
+            // payload- & certificate-bound operator verification receipt!
+            let check = check_release_staging_signing_with_expectation(
                 &req.project_id,
                 &tf,
                 &security_bin,
                 false,
                 Some(state_dir),
-                allowed_operation_ids,
+                &expectation,
             );
             let receipt_path =
                 signing_keychain_receipt_path(state_dir, &req.project_id, &req.signing_keychain_path);
+            let op_id = binding.as_ref().map(|b| b.operation_id);
+            let payload_sha256 = binding.as_ref().map(|b| b.payload_sha256);
+            let p12_sha256 = binding.as_ref().and_then(|b| b.p12_sha256);
+            let approval_created_at_ms = binding.as_ref().map(|b| b.min_verified_at_ms);
             if check.status != CheckStatus::Pass {
-                let manual = format_signer_sudo_instructions(req, Some(state_dir), operation_id)?;
+                let manual = format_signer_sudo_instructions(
+                    req,
+                    Some(state_dir),
+                    op_id,
+                    payload_sha256,
+                    p12_sha256,
+                )?;
                 return Ok(HostOpVerifyResult {
                     verified: false,
                     waiting_human: true,
@@ -770,7 +823,10 @@ impl LiveHostOpBackend {
                         "signing_user": req.signing_user,
                         "signing_keychain_path": req.signing_keychain_path,
                         "receipt_path": receipt_path.display().to_string(),
-                        "operation_id": operation_id,
+                        "operation_id": op_id,
+                        "payload_sha256": payload_sha256,
+                        "p12_sha256": p12_sha256,
+                        "approval_created_at_ms": approval_created_at_ms,
                         "verified": false,
                         "detail": check.detail,
                     }),
@@ -786,7 +842,10 @@ impl LiveHostOpBackend {
                     "signing_user": req.signing_user,
                     "signing_keychain_path": req.signing_keychain_path,
                     "receipt_path": receipt_path.display().to_string(),
-                    "operation_id": operation_id,
+                    "operation_id": op_id,
+                    "payload_sha256": payload_sha256,
+                    "p12_sha256": p12_sha256,
+                    "approval_created_at_ms": approval_created_at_ms,
                     "verified": true,
                     "detail": check.detail,
                 }),
@@ -826,7 +885,12 @@ pub fn evaluate_infrastructure_ready(
         && ssd_ok
 }
 
-/// Shared live App Store Connect probe + Keychain import helper.
+/// Shared live App Store Connect probe + Keychain import helper (#9).
+///
+/// Mirrors `host.import_github_app`'s `KeychainImportError::{PreMutation, PostMutationUncertain}`:
+/// - Pre-mutation validation & live Apple `GET /v1/apps/{id}` probe failures return `PreMutation`.
+/// - Once Keychain write (`set_generic_password` / partition-list update) begins, ANY error
+///   returns `PostMutationUncertain` so the approval transitions to `Uncertain` (NEVER terminal `Failed`).
 ///
 /// In production [`LiveHostOpBackend`], `test_asc_api_base_url` is ALWAYS `None`, locking
 /// bearer JWT transmission strictly to [`DEFAULT_ASC_API_BASE_URL`] (`https://api.appstoreconnect.apple.com`).
@@ -839,16 +903,16 @@ pub async fn execute_live_import_asc_key_secret(
     stored_key: &StoredAscKey,
     test_asc_api_base_url: Option<&str>,
     skip_keychain_write_for_test: bool,
-) -> Result<AscKeyImportResult, String> {
+) -> Result<AscKeyImportResult, KeychainImportError> {
     let app_id = asc_app_id.trim();
     if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
+        return Err(KeychainImportError::PreMutation(format!(
             "asc_app_id '{asc_app_id}' must be a non-empty numeric App Store Connect app ID"
-        ));
+        )));
     }
 
     let mut client = AppStoreConnectClient::from_stored_key(stored_key.clone())
-        .map_err(|e| format!("construct AppStoreConnectClient: {e}"))?;
+        .map_err(|e| KeychainImportError::PreMutation(format!("construct AppStoreConnectClient: {e}")))?;
     let effective_base = test_asc_api_base_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -860,16 +924,27 @@ pub async fn execute_live_import_asc_key_secret(
         .verify_app_access(app_id, now_secs)
         .await
         .map_err(|e| {
-            format!("live App Store Connect verification for asc_app_id '{app_id}' failed: {e}")
+            KeychainImportError::PreMutation(format!(
+                "live App Store Connect verification for asc_app_id '{app_id}' failed: {e}"
+            ))
         })?;
 
     if !skip_keychain_write_for_test {
-        let bin_path = std::env::current_exe()
-            .map_err(|e| format!("resolve current tsf binary path: {e}"))?;
+        let bin_path = std::env::current_exe().map_err(|e| {
+            KeychainImportError::PreMutation(format!("resolve current tsf binary path: {e}"))
+        })?;
         let kc = FactoryKeychain::in_dir(state_dir);
-        kc.init().map_err(|e| format!("keychain init failed: {e}"))?;
+        kc.init().map_err(|e| {
+            KeychainImportError::PreMutation(format!("keychain init failed: {e}"))
+        })?;
+        // Spec #9: Once Keychain item write / partition-list update starts, ANY failure MUST
+        // return `PostMutationUncertain` -> `ApprovalExecutionOutcome::Uncertain` (NEVER `Failed`!).
         kc.set_generic_password(keychain_account, payload_bytes, &[bin_path.as_path()])
-            .map_err(|e| format!("store ASC key in Keychain: {e}"))?;
+            .map_err(|e| {
+                KeychainImportError::PostMutationUncertain(format!(
+                    "store ASC key / partition list in Keychain: {e}"
+                ))
+            })?;
     }
 
     Ok(AscKeyImportResult {
@@ -1035,9 +1110,10 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
     fn verify_bootstrap_substrate<'a>(
         &'a self,
         req: &'a VerifyBootstrapSubstratePayload,
-    ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+    ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, BootstrapSubstrateError>> {
         Box::pin(async move {
-            let pinned_digest = parse_pinned_image_digest(&req.image_ref)?;
+            let pinned_digest = parse_pinned_image_digest(&req.image_ref)
+                .map_err(BootstrapSubstrateError::PreMutation)?;
             if !probe_orbstack_running() {
                 return Ok(HostOpVerifyResult {
                     verified: false,
@@ -1058,13 +1134,17 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 let pull = Command::new("docker")
                     .args(["pull", &req.image_ref])
                     .output()
-                    .map_err(|e| format!("failed to run docker pull: {e}"))?;
+                    .map_err(|e| {
+                        BootstrapSubstrateError::PreMutation(format!(
+                            "failed to run docker pull: {e}"
+                        ))
+                    })?;
                 if !pull.status.success() {
-                    return Err(format!(
+                    return Err(BootstrapSubstrateError::PreMutation(format!(
                         "docker pull '{}' failed: {}",
                         req.image_ref,
                         String::from_utf8_lossy(&pull.stderr).trim()
-                    ));
+                    )));
                 }
             }
 
@@ -1077,27 +1157,32 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                     &req.image_ref,
                 ])
                 .output()
-                .map_err(|e| format!("failed to inspect bootstrap image: {e}"))?;
+                .map_err(|e| {
+                    BootstrapSubstrateError::PreMutation(format!(
+                        "failed to inspect bootstrap image: {e}"
+                    ))
+                })?;
             if !inspect.status.success() {
-                return Err(format!(
+                return Err(BootstrapSubstrateError::PreMutation(format!(
                     "bootstrap image '{}' not present locally: {}",
                     req.image_ref,
                     String::from_utf8_lossy(&inspect.stderr).trim()
-                ));
+                )));
             }
             let stdout = String::from_utf8_lossy(&inspect.stdout);
             let digests: Vec<String> = serde_json::from_str(stdout.trim()).unwrap_or_default();
             let digest_suffix = format!("@sha256:{pinned_digest}");
             let matched = digests.iter().any(|d| d.ends_with(&digest_suffix));
             if !matched {
-                return Err(format!(
+                return Err(BootstrapSubstrateError::PreMutation(format!(
                     "bootstrap image '{}' digest mismatch: expected sha256:{pinned_digest}, found {:?}",
                     req.image_ref, digests
-                ));
+                )));
             }
 
-            // Spec #12: Verify or provision the dedicated TSF-managed `provider_only` bootstrap
-            // egress network (NEVER accepting an unlabeled generic bridge!).
+            // Spec #7 & #14: Verify or provision the kernel-enforced `--internal` TSF-managed
+            // `provider_only` (`chatgpt.com:443`) bootstrap egress network. If network creation
+            // succeeded and post-creation verification fails, return `PostMutationUncertain`!
             let egress_network = req
                 .egress_network
                 .as_deref()
@@ -1105,7 +1190,18 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(DEFAULT_BOOTSTRAP_EGRESS_NETWORK);
             let egress_network_created =
-                ensure_docker_bootstrap_egress_network(Path::new("docker"), egress_network)?;
+                ensure_docker_bootstrap_egress_network_detailed(Path::new("docker"), egress_network)
+                    .map_err(|err| match err {
+                        BootstrapEgressNetworkEnsureError::PreCreation(msg) => {
+                            BootstrapSubstrateError::PreMutation(msg)
+                        }
+                        BootstrapEgressNetworkEnsureError::PostCreationVerification {
+                            network,
+                            reason,
+                        } => BootstrapSubstrateError::PostMutationUncertain(format!(
+                            "created restricted bootstrap egress network '{network}', but post-creation verification failed: {reason}"
+                        )),
+                    })?;
 
             Ok(HostOpVerifyResult {
                 verified: true,
@@ -1159,7 +1255,6 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
             }
 
             // NEVER invoke sudo. `brew pin temporal` is unprivileged.
-            let mut temporal_pinned = false;
             if req.pin_temporal {
                 let pin_out = Command::new("brew")
                     .args(["pin", "temporal"])
@@ -1171,30 +1266,18 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                         return Err(format!("`brew pin temporal` failed: {}", stderr.trim()));
                     }
                 }
-                let list_out = Command::new("brew")
-                    .args(["list", "--pinned"])
-                    .output()
-                    .map_err(|e| format!("failed to run `brew list --pinned`: {e}"))?;
-                let pinned_list = String::from_utf8_lossy(&list_out.stdout);
-                temporal_pinned = pinned_list.lines().any(|l| l.trim() == "temporal");
-                if !temporal_pinned {
-                    return Err("temporal is not listed in `brew list --pinned`".into());
-                }
             }
-
-            Ok(HostOpVerifyResult {
-                verified: true,
-                waiting_human: false,
-                summary: format!(
-                    "verified softnet root:wheel 4755 at '{softnet_str}' and temporal brew pin={temporal_pinned}"
-                ),
-                manual_instructions: None,
-                details: json!({
-                    "softnet_path": softnet_str,
-                    "softnet_suid_ok": true,
-                    "temporal_pinned": temporal_pinned,
-                }),
-            })
+            let list_out = Command::new("brew")
+                .args(["list", "--pinned"])
+                .output()
+                .map_err(|e| format!("failed to run `brew list --pinned`: {e}"))?;
+            if !list_out.status.success() {
+                let stderr = String::from_utf8_lossy(&list_out.stderr);
+                return Err(format!("`brew list --pinned` failed: {}", stderr.trim()));
+            }
+            let pinned_list = String::from_utf8_lossy(&list_out.stdout);
+            let temporal_pinned = pinned_list.lines().any(|l| l.trim() == "temporal");
+            evaluate_softnet_and_temporal_pin_outcome(&softnet_str, req.pin_temporal, temporal_pinned)
         })
     }
 
@@ -1437,15 +1520,14 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                                     .ok()
                                     .is_some_and(|s| s.has_access_token && s.has_refresh_token);
                             if !existing_ok {
-                                let manual_cmd =
-                                    "tsf auth bootstrap --login-codex --codex-device-auth";
+                                let manual_cmd = format_codex_device_auth_command(state_dir)?;
                                 return Ok(HostOpVerifyResult {
                                     verified: false,
                                     waiting_human: true,
                                     summary: format!(
                                         "Codex device authentication requires interactive Terminal sign-in; run `{manual_cmd}` in Terminal and then re-verify"
                                     ),
-                                    manual_instructions: Some(manual_cmd.to_string()),
+                                    manual_instructions: Some(manual_cmd.clone()),
                                     details: json!({
                                         "provider": "codex",
                                         "codex_device_auth": true,
@@ -1716,22 +1798,16 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
         state_dir: &'a Path,
         req: &'a SetupSigningKeychainPayload,
     ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
-        self.verify_release_signing_keychain_inner(state_dir, req, None, None)
+        self.verify_release_signing_keychain_inner(state_dir, req, None)
     }
 
-    fn verify_release_signing_keychain_with_ops<'a>(
+    fn verify_release_signing_keychain_with_binding<'a>(
         &'a self,
         state_dir: &'a Path,
         req: &'a SetupSigningKeychainPayload,
-        operation_id: &'a str,
-        allowed_operation_ids: &'a [String],
+        binding: SigningKeychainVerifyBinding<'a>,
     ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
-        self.verify_release_signing_keychain_inner(
-            state_dir,
-            req,
-            Some(operation_id),
-            Some(allowed_operation_ids),
-        )
+        self.verify_release_signing_keychain_inner(state_dir, req, Some(binding))
     }
 
     fn import_asc_key_secret<'a>(
@@ -1742,7 +1818,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
         payload_bytes: &'a [u8],
         asc_app_id: &'a str,
         stored_key: &'a StoredAscKey,
-    ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, String>> {
+    ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, KeychainImportError>> {
         Box::pin(async move {
             execute_live_import_asc_key_secret(
                 state_dir,
@@ -2454,16 +2530,31 @@ fn validate_and_prepare_bootstrap_proposal(
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid release.setup_signing_keychain payload: {e}")))?;
             validate_setup_signing_keychain_payload(&parsed)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-            let manual = format_signer_sudo_instructions(&parsed, state_dir, None)
-                .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let canonical_payload = canonical_json_string(&parsed)?;
+            let payload_sha256 = sha256_hex(canonical_payload.as_bytes());
+            let pinned_p12 = match parsed
+                .temp_p12_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(p) => Some(
+                    compute_pinned_shred_target("temp_p12_path", p, ".p12")
+                        .map_err(|m| (StatusCode::BAD_REQUEST, m))?,
+                ),
+                None => None,
+            };
+            let manual = format_signer_sudo_instructions(
+                &parsed,
+                state_dir,
+                None,
+                Some(&payload_sha256),
+                pinned_p12.as_ref().map(|p| p.sha256.as_str()),
+            )
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated isolated signing keychain setup");
-            let temp_p12_line = match parsed.temp_p12_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(p) => {
-                    let pinned = compute_pinned_shred_target("temp_p12_path", p, ".p12")
-                        .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-                    format!("{}\n", format_shred_target_line(&pinned))
-                }
+            let temp_p12_line = match pinned_p12.as_ref() {
+                Some(pinned) => format!("{}\n", format_shred_target_line(pinned)),
                 None => "+ temp_p12_path_to_shred = none\n".to_string(),
             };
             Ok(PreparedBootstrapProposal {
@@ -2793,22 +2884,88 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             }
-            let res = ctx
+            let egress_network = req
+                .egress_network
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_BOOTSTRAP_EGRESS_NETWORK);
+            if !is_valid_bootstrap_egress_network(egress_network) {
+                return fail_and_checkpoint(
+                    &ctx,
+                    "B1",
+                    "B1",
+                    op_kind,
+                    mode,
+                    format!(
+                        "invalid egress_network '{egress_network}'; expected '{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'"
+                    ),
+                    now_ms,
+                );
+            }
+            match ctx
                 .state
                 .bootstrap_backend
                 .verify_bootstrap_substrate(&req)
-                .await;
-            finalize_verify_result(
-                &ctx,
-                "B1",
-                "B1",
-                op_kind,
-                mode,
-                res,
-                false,
-                Some((req.image_ref.trim(), pinned_digest.as_str())),
-                now_ms,
-            )
+                .await
+            {
+                Ok(verify) => {
+                    let created_net = verify
+                        .details
+                        .get("egress_network_created")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let verified_net = verify
+                        .details
+                        .get("egress_network")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_valid_bootstrap_egress_network(s))
+                        .unwrap_or(egress_network)
+                        .to_string();
+                    finalize_verify_result(
+                        &ctx,
+                        "B1",
+                        "B1",
+                        op_kind,
+                        mode,
+                        Ok(verify),
+                        created_net,
+                        Some((
+                            req.image_ref.trim(),
+                            pinned_digest.as_str(),
+                            verified_net.as_str(),
+                        )),
+                        now_ms,
+                    )
+                }
+                Err(BootstrapSubstrateError::PreMutation(err)) => {
+                    fail_and_checkpoint(&ctx, "B1", "B1", op_kind, mode, err, now_ms)
+                }
+                Err(BootstrapSubstrateError::PostMutationUncertain(err)) => {
+                    // Spec #14: Docker egress network creation already mutated host Docker state;
+                    // subsequent verification/checkpoint failure MUST return `Uncertain` (NEVER `Failed`).
+                    let clean = scrub_secrets(&err);
+                    let _ = record_bootstrap_checkpoint(
+                        &ctx,
+                        "B1",
+                        "B1",
+                        op_kind,
+                        "failed",
+                        mode,
+                        None,
+                        None,
+                        Some(clean.clone()),
+                        now_ms,
+                    );
+                    ApprovalExecutionOutcome::Uncertain {
+                        reason: format!(
+                            "op={}: Stage B1 egress network mutation encountered a post-creation failure: {clean}",
+                            ctx.operation_id
+                        ),
+                    }
+                }
+            }
         }
         BootstrapHostOpKind::VerifySoftnetAndTemporalPin => {
             let req: VerifySoftnetAndTemporalPinPayload = match serde_json::from_value(payload_val)
@@ -3520,9 +3677,26 @@ pub async fn execute_bootstrap_host_operation(
             } else {
                 None
             };
-            // Spec #11: Collect current operation_id plus any prior waiting_human operation_id
-            // recorded for this step so the operator's Terminal receipt verifies cleanly on retry.
+            // Spec #8 & #11: Only include a prior `operation_id` when the prior `bootstrap_steps`
+            // row is strictly in `waiting_human` status AND matches `(project_id, keychain_path,
+            // signer_user, payload_sha256, p12_sha256)`! Never allow an old `verified`/executed
+            // receipt or a receipt from a different payload/.p12 to authorize shredding a new `.p12`.
+            let current_approval_created_at_ms = {
+                let guard = ctx.state.ledger.lock().expect("runs-ledger mutex");
+                guard
+                    .get_approval(&ctx.manifest.approval_id)
+                    .ok()
+                    .flatten()
+                    .map(|rec| rec.created_at_ms)
+                    .unwrap_or_else(|| {
+                        ctx.manifest
+                            .expires_at_ms
+                            .saturating_sub(APPROVAL_MANIFEST_TTL_MS)
+                    })
+            };
+            let current_p12_sha256 = pinned_p12.as_ref().map(|p| p.sha256.as_str());
             let mut allowed_operation_ids = vec![ctx.operation_id.to_string()];
+            let mut min_verified_at_ms = current_approval_created_at_ms;
             if let Ok(rows) = ctx
                 .state
                 .ledger
@@ -3532,23 +3706,66 @@ pub async fn execute_bootstrap_host_operation(
                 && let Some(prev) = rows
                     .into_iter()
                     .find(|r| r.step_id == op_kind.default_step_id())
+                && prev.status == "waiting_human"
                 && let Some(raw_verify) = prev.verify_json
                 && let Ok(val) = serde_json::from_str::<Value>(&raw_verify)
-                && let Some(prev_op) = val.get("operation_id").and_then(Value::as_str)
-                && !prev_op.trim().is_empty()
-                && !allowed_operation_ids.iter().any(|s| s == prev_op)
             {
-                allowed_operation_ids.push(prev_op.to_string());
+                let prev_project_ok = val
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim() == req.project_id.trim());
+                let prev_kc_ok = val
+                    .get("signing_keychain_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim() == req.signing_keychain_path.trim());
+                let prev_user_ok = val
+                    .get("signing_user")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim() == req.signing_user.trim());
+                let prev_payload_ok = val
+                    .get("payload_sha256")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(&ctx.manifest.payload_sha256));
+                let prev_p12_opt = val
+                    .get("p12_sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let prev_p12_ok = match (current_p12_sha256, prev_p12_opt) {
+                    (Some(cur), Some(prev_sha)) => cur.eq_ignore_ascii_case(prev_sha),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if prev_project_ok
+                    && prev_kc_ok
+                    && prev_user_ok
+                    && prev_payload_ok
+                    && prev_p12_ok
+                    && let Some(prev_op) = val.get("operation_id").and_then(Value::as_str)
+                    && !prev_op.trim().is_empty()
+                {
+                    if !allowed_operation_ids.iter().any(|s| s == prev_op) {
+                        allowed_operation_ids.push(prev_op.to_string());
+                    }
+                    if let Some(prev_created) =
+                        val.get("approval_created_at_ms").and_then(Value::as_i64)
+                    {
+                        min_verified_at_ms = min_verified_at_ms.min(prev_created);
+                    }
+                }
             }
+            let binding = SigningKeychainVerifyBinding {
+                operation_id: ctx.operation_id,
+                allowed_operation_ids: &allowed_operation_ids,
+                payload_sha256: &ctx.manifest.payload_sha256,
+                p12_sha256: current_p12_sha256,
+                min_verified_at_ms,
+                now_ms,
+            };
             let mut res = ctx
                 .state
                 .bootstrap_backend
-                .verify_release_signing_keychain_with_ops(
-                    state_dir,
-                    &req,
-                    ctx.operation_id,
-                    &allowed_operation_ids,
-                )
+                .verify_release_signing_keychain_with_binding(state_dir, &req, binding)
                 .await;
 
             // Security fix (Spec §5.4, #4/#8/#11): zero-shred approved temporary .p12 copy via
@@ -3784,7 +4001,7 @@ pub async fn execute_bootstrap_host_operation(
                 .await
             {
                 Ok(r) => r,
-                Err(e) => {
+                Err(KeychainImportError::PreMutation(e)) => {
                     return fail_and_checkpoint(
                         &ctx,
                         op_kind.default_step_id(),
@@ -3794,6 +4011,18 @@ pub async fn execute_bootstrap_host_operation(
                         e,
                         now_ms,
                     );
+                }
+                Err(KeychainImportError::PostMutationUncertain(e)) => {
+                    // Spec #9: Once ASC Keychain write / partition-list mutation begins, NEVER
+                    // terminate as `Failed`! Enter `uncertain_reconciling`.
+                    return ApprovalExecutionOutcome::Uncertain {
+                        reason: format!(
+                            "op={}: partial or ambiguous ASC Keychain write for '{}': {}",
+                            ctx.operation_id,
+                            req.project_id.trim(),
+                            scrub_secrets(&e)
+                        ),
+                    };
                 }
             };
 
@@ -4265,7 +4494,7 @@ fn finalize_verify_result(
     mode: &str,
     res: Result<HostOpVerifyResult, String>,
     mutates_host_state: bool,
-    b1_verified_image: Option<(&str, &str)>,
+    b1_verified_substrate: Option<(&str, &str, &str)>,
     now_ms: i64,
 ) -> ApprovalExecutionOutcome {
     match res {
@@ -4283,7 +4512,7 @@ fn finalize_verify_result(
                 &ctx.manifest.target,
                 "verified",
                 &summary,
-                b1_verified_image,
+                b1_verified_substrate,
                 now_ms,
             ) {
                 return ApprovalExecutionOutcome::Uncertain {
@@ -4414,7 +4643,7 @@ fn persist_post_mutation_records(
     evidence_target_label: &str,
     evidence_resulting_state: &str,
     summary: &str,
-    b1_verified_image: Option<(&str, &str)>,
+    b1_verified_substrate: Option<(&str, &str, &str)>,
     now_ms: i64,
 ) -> Result<(), String> {
     record_bootstrap_checkpoint(
@@ -4437,7 +4666,7 @@ fn persist_post_mutation_records(
             stage,
             status,
             summary,
-            b1_verified_image,
+            b1_verified_substrate,
             now_ms,
         )?;
         record_bootstrap_evidence(ctx, state_dir, evidence_target_label, evidence_resulting_state)?;
@@ -4493,7 +4722,7 @@ fn record_bootstrap_checkpoint_file(
     stage: &str,
     status: &str,
     summary: &str,
-    b1_verified_image: Option<(&str, &str)>,
+    b1_verified_substrate: Option<(&str, &str, &str)>,
     now_ms: i64,
 ) -> Result<(), String> {
     let mut cp = read_bootstrap_checkpoint_file(state_dir)?
@@ -4503,9 +4732,12 @@ fn record_bootstrap_checkpoint_file(
         });
     cp.version = 1;
     cp.updated_at_ms = now_ms;
-    if let Some((image_ref, digest_hex)) = b1_verified_image {
+    if let Some((image_ref, digest_hex, egress_network)) = b1_verified_substrate {
         cp.verified_bootstrap_image = Some(image_ref.to_string());
         cp.verified_bootstrap_image_digest = Some(format!("sha256:{digest_hex}"));
+        if is_valid_bootstrap_egress_network(egress_network) {
+            cp.verified_bootstrap_egress_network = Some(egress_network.to_string());
+        }
     }
     cp.operations.insert(
         ctx.operation_id.to_string(),
@@ -4700,6 +4932,62 @@ pub fn parse_pinned_image_digest(image_ref: &str) -> Result<String, String> {
     Ok(digest_part.to_string())
 }
 
+/// Pure truthfulness evaluator for Stage B4 `host.verify_softnet_and_temporal_pin` (#15).
+///
+/// Even when `pin_temporal == false`, NEVER report B4 Temporal pin verified / `Executed` if
+/// Temporal is not actually pinned in `brew list --pinned` — return `waiting_human: true` with
+/// explicit `brew pin temporal` manual instructions instead!
+pub fn evaluate_softnet_and_temporal_pin_outcome(
+    softnet_str: &str,
+    pin_temporal: bool,
+    temporal_pinned: bool,
+) -> Result<HostOpVerifyResult, String> {
+    if !temporal_pinned {
+        if pin_temporal {
+            return Err("temporal is not listed in `brew list --pinned`".into());
+        }
+        return Ok(HostOpVerifyResult {
+            verified: false,
+            waiting_human: true,
+            summary: format!(
+                "softnet root:wheel 04755 verified at '{softnet_str}', but Temporal Homebrew formula is not pinned (`pin_temporal=false`); run `brew pin temporal` in Terminal or re-run with `pin_temporal: true`"
+            ),
+            manual_instructions: Some("brew pin temporal".to_string()),
+            details: json!({
+                "softnet_path": softnet_str,
+                "softnet_suid_ok": true,
+                "pin_temporal": false,
+                "temporal_pinned": false,
+            }),
+        });
+    }
+
+    Ok(HostOpVerifyResult {
+        verified: true,
+        waiting_human: false,
+        summary: format!(
+            "verified softnet root:wheel 4755 at '{softnet_str}' and temporal brew pin=true"
+        ),
+        manual_instructions: None,
+        details: json!({
+            "softnet_path": softnet_str,
+            "softnet_suid_ok": true,
+            "pin_temporal": pin_temporal,
+            "temporal_pinned": true,
+        }),
+    })
+}
+
+/// Format the guided Terminal command for interactive Codex device authentication, propagating
+/// `--state-dir` with strict POSIX single-quoting so custom state directories always write
+/// credentials to the exact directory the helper monitors (#16).
+pub fn format_codex_device_auth_command(state_dir: &Path) -> Result<String, String> {
+    let quoted_dir = shell_single_quote(&state_dir.to_string_lossy())?;
+    Ok(format!(
+        "tsf auth bootstrap --state-dir {quoted_dir} --login-codex --codex-device-auth"
+    ))
+}
+
 fn format_softnet_sudo_command(softnet_path: &str) -> Result<String, String> {
     let validated = validate_allowlisted_softnet_path(softnet_path)?;
     let quoted = shell_single_quote(&validated.to_string_lossy())?;
@@ -4708,10 +4996,12 @@ fn format_softnet_sudo_command(softnet_path: &str) -> Result<String, String> {
     ))
 }
 
-fn format_signer_sudo_instructions(
+pub fn format_signer_sudo_instructions(
     req: &SetupSigningKeychainPayload,
     state_dir: Option<&Path>,
     operation_id: Option<&str>,
+    payload_sha256: Option<&str>,
+    p12_sha256: Option<&str>,
 ) -> Result<String, String> {
     let user = req.signing_user.trim();
     if user.is_empty()
@@ -4730,6 +5020,15 @@ fn format_signer_sudo_instructions(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("pending-approval-operation");
+    let payload_sha = payload_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let p12_sha_json = match p12_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sha) => serde_json::to_string(sha)
+            .map_err(|e| format!("serialize p12_sha256: {e}"))?,
+        None => "null".to_string(),
+    };
 
     let q_user = shell_single_quote(user)?;
     let q_kc = shell_single_quote(kc)?;
@@ -4737,6 +5036,8 @@ fn format_signer_sudo_instructions(
     let q_team = shell_single_quote(team_id)?;
     let q_ident = shell_single_quote(signing_identity)?;
     let q_op_id = shell_single_quote(op_id)?;
+    let q_payload_sha = shell_single_quote(payload_sha)?;
+    let q_p12_sha_json = shell_single_quote(&p12_sha_json)?;
 
     let receipt_path = match state_dir {
         Some(sd) => signing_keychain_receipt_path(sd, project_id, kc),
@@ -4770,7 +5071,7 @@ fn format_signer_sudo_instructions(
         ));
     }
     steps.push(format!(
-        "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print $2; exit}}') && test -n \"$FP\" && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":\"%s\",\"operation_id\":%s,\"verified_at_ms\":%s000}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$FP\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(date +%s)\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
+        "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print $2; exit}}') && test -n \"$FP\" && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":\"%s\",\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":%s,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$FP\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" {q_p12_sha_json} \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
     ));
     Ok(steps.join(" && "))
 }
@@ -5472,7 +5773,7 @@ fn parameterized_neutral_host_config(
             linux_pool_gib: 48,
             macos_slot_gib: 24,
             macos_slots: 1,
-            tart_base_image: "tsf-macos-base".into(),
+            tart_base_image: DEFAULT_TART_BASE_IMAGE.into(),
             runner_cache_ceiling_gib: 40,
             run_archive_ceiling_gib: 10,
             free_ssd_floor_gib: 80,
