@@ -111,6 +111,20 @@ pub enum ProjectCliError {
         actual: String,
     },
 
+    #[error(
+        "bare mirror for enrolled repository '{repo}' points to mismatched remote '{remote_url}'; refusing to validate or graduate against a different repository"
+    )]
+    MirrorRemoteIdentityMismatch { repo: String, remote_url: String },
+
+    #[error(
+        "{cause}; WARNING: GitHub protection rollback/verification to restore prior autonomy mode failed: {rollback_errors}"
+    )]
+    AutonomyRollbackFailed {
+        #[source]
+        cause: Box<ProjectCliError>,
+        rollback_errors: String,
+    },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

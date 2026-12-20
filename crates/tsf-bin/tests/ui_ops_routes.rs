@@ -1782,3 +1782,198 @@ async fn codex_r2_p1_1_console_demote_autonomy_blocks_on_registry_flock_before_g
     .unwrap();
     assert_eq!(updated.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
 }
+
+#[tokio::test]
+async fn codex_r3_p1_6_emergency_demotion_rejects_intervening_projects_toml_edit_with_409() {
+    struct InterveningEditReconciler {
+        state_dir: std::path::PathBuf,
+    }
+    impl RulesetProtectionReconciler for InterveningEditReconciler {
+        fn reconcile_protections(
+            &self,
+            req: &ReconcileRepoProtectionsRequest,
+        ) -> Result<RepoProtectionReport, String> {
+            // Simulate an intervening edit flipping `enabled = false` while GitHub reconciliation runs.
+            let mut paused_cfg = sample_projects_toml("autonomous_squash", true);
+            paused_cfg.projects[0].enabled = false;
+            fs::write(
+                self.state_dir.join("projects.toml"),
+                paused_cfg.to_toml_string().unwrap(),
+            )
+            .unwrap();
+            Ok(RepoProtectionReport {
+                repo: format!("{}/{}", req.owner, req.repo),
+                role: req.role,
+                dry_run: req.dry_run,
+                default_branch: RulesetReconcileOutcome {
+                    name: "tsf-default-branch".into(),
+                    ruleset_id: Some(1),
+                    action: "update".into(),
+                    applied: true,
+                },
+                immutable_tags: RulesetReconcileOutcome {
+                    name: "tsf-immutable-tags".into(),
+                    ruleset_id: Some(2),
+                    action: "unchanged".into(),
+                    applied: true,
+                },
+                immutable_releases: ImmutableReleasesOutcome {
+                    action: "already_enabled".into(),
+                    applied: true,
+                },
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = sample_projects_toml("autonomous_squash", true);
+    write_projects_toml_atomic(tmp.path(), &cfg).unwrap();
+
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let (state, auth) = make_console_state(tmp.path(), ledger);
+    let console = Arc::new(state.with_ruleset_reconciler(Arc::new(InterveningEditReconciler {
+        state_dir: tmp.path().to_path_buf(),
+    })));
+    let router = build_test_router(console);
+
+    let resp = router
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/projects/temporal-sdk-zig/demote-autonomy",
+            "127.0.0.1",
+            &[
+                ("host", "127.0.0.1:7334"),
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+            ],
+            br#"{"reason":"p1-6-cas-test"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "P1 #6: emergency demotion MUST return HTTP 409 Conflict when projects.toml changed during GitHub reconciliation!"
+    );
+    let body = read_body_json(resp).await;
+    assert_eq!(
+        body["code"], "registry_conflict",
+        "P1 #6: response body MUST carry code=\"registry_conflict\", got: {body}"
+    );
+    let live = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !live.projects[0].enabled,
+        "P1 #6: intervening enabled=false edit MUST be preserved and NOT overwritten!"
+    );
+}
+
+#[tokio::test]
+async fn codex_r3_p2_10_emergency_demotion_reloads_rotated_app_ids_under_host_config_flock() {
+    use std::time::Duration;
+    use tsf_adapters::host_checks::HostConfigFlockGuard;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = sample_projects_toml("autonomous_squash", true);
+    write_projects_toml_atomic(tmp.path(), &cfg).unwrap();
+
+    // Write rotated App ID (`777888`) into live `host.toml` while `UiConsoleState` holds stale `111222`.
+    fs::write(
+        tmp.path().join("host.toml"),
+        r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+
+[signing]
+committer_name = "Test Operator"
+committer_email = "test@example.com"
+ssh_signing_keychain_account = "github-ssh-signing-ed25519"
+codesign_cert_sha1 = "a0842f8d64a90604d6eb5ecf412c265bffca4d79"
+
+[github.apps.mikeacjones]
+app_slug = "tsf-test-app"
+app_id = 777888
+installation_id = 444555
+private_key_keychain_account = "github-app-pem-mikeacjones"
+webhook_secret_keychain_account = "github-webhook-secret-mikeacjones"
+
+[observability]
+ops_repo = "mikeacjones/temporal-software-factory"
+desktop_notifications = false
+"#,
+    )
+    .unwrap();
+
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let reconciler = Arc::new(RecordingRulesetReconciler::default());
+    let (state, auth) = make_console_state(tmp.path(), ledger);
+    let console = Arc::new(
+        state
+            .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+            .with_app_ids_by_owner(BTreeMap::from([("mikeacjones".to_string(), 111222)])),
+    );
+    let router = build_test_router(console);
+
+    // Hold `HostConfigFlockGuard` BEFORE dispatching demotion -> MUST block before GitHub reconciliation!
+    let held_host_lock = HostConfigFlockGuard::acquire(tmp.path()).unwrap();
+    let router_task = router.clone();
+    let auth_task = auth.clone();
+    let demote_task = tokio::spawn(async move {
+        router_task
+            .oneshot(req_with_peer(
+                Method::POST,
+                "/api/v1/projects/temporal-sdk-zig/demote-autonomy",
+                "127.0.0.1",
+                &[
+                    ("host", "127.0.0.1:7334"),
+                    ("authorization", &auth_task),
+                    ("content-type", "application/json"),
+                ],
+                br#"{"reason":"p2-10-live-app-id-test"}"#.to_vec(),
+            ))
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        reconciler.calls.lock().unwrap().is_empty(),
+        "P2 #10: emergency demotion MUST acquire HostConfigFlockGuard BEFORE GitHub reconciliation!"
+    );
+
+    drop(held_host_lock);
+    let resp = demote_task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let calls = reconciler.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].app_integration_id,
+        Some(777888),
+        "P2 #10: emergency demotion MUST use live rotated App ID from host.toml (777888), NOT stale cached 111222!"
+    );
+}

@@ -46,8 +46,8 @@ use tsf_adapters::host_checks::{
     check_release_staging_signing_with_expectation, check_softnet_suid, check_temporal_endpoint,
     compute_bootstrap_policy_revision, evaluate_host_readiness_summary,
     load_and_verify_signing_keychain_receipt_with_expectation, load_or_parameterized_host_config,
-    render_ingress_host_config_diff, resolve_pinned_temporal_config_path_str,
-    signing_keychain_receipt_path, validate_allowlisted_softnet_path,
+    render_ingress_host_config_diff, resolve_pinned_temporal_config_path_str_with_default,
+    resolve_temporal_config_file_path, signing_keychain_receipt_path, validate_allowlisted_softnet_path,
     validate_isolated_signing_account_and_keychain,
     validate_isolated_signing_keychain_path_with_test_dir, validate_isolated_signing_user,
 };
@@ -655,6 +655,14 @@ pub trait BootstrapHostOpBackend: Send + Sync {
     /// directly inside `state_dir`. Production (`LiveHostOpBackend`) ALWAYS returns `false`.
     fn allow_test_keychain_path_in_state_dir(&self) -> bool {
         false
+    }
+
+    /// Resolve the default `temporal.toml` file path when a B5 `host.install_and_start_services`
+    /// proposal omits `temporal_config_path`. Production (`LiveHostOpBackend`) uses
+    /// [`resolve_temporal_config_file_path`]; tests can override per-instance without mutating
+    /// process-global `TEMPORAL_CONFIG_FILE` (P2 #5).
+    fn resolve_default_temporal_config_path(&self) -> Option<PathBuf> {
+        resolve_temporal_config_file_path(None)
     }
 
     fn probe_status<'a>(
@@ -2294,11 +2302,15 @@ pub async fn handle_create_bootstrap_proposal(
         .allow_test_keychain_path_in_state_dir()
         .then(|| state.state_dir.as_deref())
         .flatten();
+    let default_temporal_cfg_path = state
+        .bootstrap_backend
+        .resolve_default_temporal_config_path();
     let prepared = match validate_and_prepare_bootstrap_proposal_with_policy(
         op_kind,
         &req.canonical_payload,
         state.state_dir.as_deref(),
         allowed_test_kc_dir,
+        default_temporal_cfg_path.as_deref(),
     ) {
         Ok(p) => p,
         Err((status, msg)) => {
@@ -2462,6 +2474,7 @@ fn validate_and_prepare_bootstrap_proposal_with_policy(
     raw_payload: &Value,
     state_dir: Option<&Path>,
     allowed_test_kc_dir: Option<&Path>,
+    default_temporal_config_path: Option<&Path>,
 ) -> Result<PreparedBootstrapProposal, (StatusCode, String)> {
     let payload_or_obj = if raw_payload.is_null() {
         json!({})
@@ -2735,9 +2748,11 @@ fn validate_and_prepare_bootstrap_proposal_with_policy(
             // P2 #10: Resolve and bind exact absolute `temporal_config_path` AT PROPOSAL CREATION
             // TIME so restarting the helper with a different `TEMPORAL_CONFIG_FILE` env can NEVER
             // redirect an approved write.
-            let pinned_temporal_cfg =
-                resolve_pinned_temporal_config_path_str(parsed.temporal_config_path.as_deref())
-                    .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+            let pinned_temporal_cfg = resolve_pinned_temporal_config_path_str_with_default(
+                parsed.temporal_config_path.as_deref(),
+                default_temporal_config_path,
+            )
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             parsed.temporal_config_path = Some(pinned_temporal_cfg.clone());
             validate_install_and_start_services_payload(&parsed)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;

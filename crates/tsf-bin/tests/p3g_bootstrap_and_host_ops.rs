@@ -7377,9 +7377,13 @@ async fn codex_r2_p2_10_b5_proposal_pins_absolute_temporal_config_path_at_creati
     let cfg_second = tmp.path().join("second-env").join("temporal.toml");
 
     struct RecordingB5Backend {
+        default_temporal_config_path: Arc<Mutex<std::path::PathBuf>>,
         seen_temporal_paths: Arc<Mutex<Vec<Option<String>>>>,
     }
     impl BootstrapHostOpBackend for RecordingB5Backend {
+        fn resolve_default_temporal_config_path(&self) -> Option<std::path::PathBuf> {
+            Some(self.default_temporal_config_path.lock().unwrap().clone())
+        }
         fn probe_status<'a>(
             &'a self,
             state_dir: Option<&'a Path>,
@@ -7483,21 +7487,16 @@ async fn codex_r2_p2_10_b5_proposal_pins_absolute_temporal_config_path_at_creati
         }
     }
 
+    let default_temporal_path = Arc::new(Mutex::new(cfg_first.clone()));
     let seen_paths = Arc::new(Mutex::new(Vec::new()));
     let (state, ledger) = build_test_state(
         tmp.path(),
         RecordingB5Backend {
+            default_temporal_config_path: Arc::clone(&default_temporal_path),
             seen_temporal_paths: Arc::clone(&seen_paths),
         },
     );
     let caller = AuthenticatedCaller::local_uds();
-
-    // Save/restore TEMPORAL_CONFIG_FILE safely inside this test.
-    let prev_env = std::env::var_os("TEMPORAL_CONFIG_FILE");
-    // SAFETY: test sets TEMPORAL_CONFIG_FILE before proposal creation and restores it before return.
-    unsafe {
-        std::env::set_var("TEMPORAL_CONFIG_FILE", &cfg_first);
-    }
 
     let resp = handle_create_bootstrap_proposal(
         State(Arc::clone(&state)),
@@ -7543,10 +7542,10 @@ async fn codex_r2_p2_10_b5_proposal_pins_absolute_temporal_config_path_at_creati
         body.proposal.diff_text
     );
 
-    // 2. Simulate restarting the helper with a DIFFERENT `TEMPORAL_CONFIG_FILE` env var BEFORE execution!
-    unsafe {
-        std::env::set_var("TEMPORAL_CONFIG_FILE", &cfg_second);
-    }
+    // 2. Simulate restarting the helper with a DIFFERENT default `temporal_config_path`
+    //    (e.g. a different `TEMPORAL_CONFIG_FILE`) BEFORE execution — with ZERO process-global env
+    //    mutation (P2 #5)!
+    *default_temporal_path.lock().unwrap() = cfg_second.clone();
 
     let dec = decision_from_manifest(
         &body.approval_manifest,
@@ -7565,14 +7564,6 @@ async fn codex_r2_p2_10_b5_proposal_pins_absolute_temporal_config_path_at_creati
         axum::Json(dec),
     )
     .await;
-
-    // Restore original env before asserting so panics never leak env state.
-    unsafe {
-        match prev_env {
-            Some(v) => std::env::set_var("TEMPORAL_CONFIG_FILE", v),
-            None => std::env::remove_var("TEMPORAL_CONFIG_FILE"),
-        }
-    }
 
     assert_eq!(exec_resp.status(), StatusCode::OK);
     let seen = seen_paths.lock().unwrap();

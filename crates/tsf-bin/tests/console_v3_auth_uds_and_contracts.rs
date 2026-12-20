@@ -8544,3 +8544,492 @@ role = "primary"
     let rec = ledger.lock().unwrap().get_approval(&approval_id).unwrap().unwrap();
     assert_eq!(rec.manifest.status, ApprovalStatus::UncertainReconciling);
 }
+
+#[tokio::test]
+async fn codex_r3_p2_7_and_p2_8_companion_head_move_with_deleted_toml_and_malformed_concurrent_registry_return_409()
+{
+    use std::os::unix::fs::PermissionsExt as _;
+    use tsf_activities::automerge::RulesetProtectionReconciler;
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::gh_rulesets::{
+        ImmutableReleasesOutcome, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+        RulesetReconcileOutcome,
+    };
+    use tsf_adapters::ledger_sessions::{CreateProposalAndApprovalParams, CreateSessionParams};
+    use tsf_adapters::time::current_unix_ms;
+    use tsf_bin::ui::auth::AuthenticatedCaller;
+    use tsf_bin::ui::console_routes::{
+        LiveGhOnboardingRepoHeadVerifier, OnboardingDryRunCheckReceipt,
+        OnboardingRepoHeadVerifier, compute_enrollment_policy_revision,
+        compute_enrollment_validation_evidence_with_companions, dry_run_onboarding_registry_merge,
+        preview_onboarding_rulesets, render_projects_toml_canonical_diff,
+        write_onboarding_dry_run_check_receipt,
+    };
+    use tsf_policy::config::{
+        AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole,
+        ScheduledTicketPolicy,
+    };
+    use tsf_policy::console_contracts::{
+        ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus, ProposalKind, ProposalOrigin,
+        RequiredAuthority, SessionExecutionMode, SessionProfile,
+    };
+    use zeroize::Zeroizing;
+
+    const VALID_TSF: &str = r#"version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+"#;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let primary_sha = "1111111111111111111111111111111111111111";
+    let comp_sha_1 = "2222222222222222222222222222222222222222";
+    let comp_sha_2 = "3333333333333333333333333333333333333333";
+    let toml_sha = sha256_hex(VALID_TSF.as_bytes());
+
+    let gh_mode_path = tmp.path().join("gh_companion_mode.txt");
+    fs::write(&gh_mode_path, "initial").unwrap();
+    let tsf_fixture_path = tmp.path().join("valid_tsf.toml");
+    fs::write(&tsf_fixture_path, VALID_TSF).unwrap();
+
+    // Real fake `gh` CLI exercised through `LiveGhOnboardingRepoHeadVerifier`!
+    // When `gh_mode_path` contains `"moved_deleted"`, companion HEAD moves to `comp_sha_2` AND
+    // fetching `contents/.tsf.toml?ref=comp_sha_2` returns HTTP 404 (deleted `.tsf.toml`)!
+    let fake_gh = tmp.path().join("fake_gh_p2_7.py");
+    fs::write(
+        &fake_gh,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+MODE_FILE = {mode_file:?}
+TSF_FILE = {tsf_file:?}
+PRIMARY_SHA = {primary_sha:?}
+COMP_SHA_1 = {comp_sha_1:?}
+COMP_SHA_2 = {comp_sha_2:?}
+
+args = sys.argv[1:]
+endpoint = args[-1].lstrip("/")
+mode = open(MODE_FILE).read().strip()
+
+if endpoint in ("repos/mikeacjones/p27-primary", "repos/mikeacjones/p27-companion"):
+    sys.stdout.write(json.dumps({{"default_branch": "main"}}))
+    sys.exit(0)
+
+if endpoint == "repos/mikeacjones/p27-primary/git/ref/heads/main":
+    sys.stdout.write(json.dumps({{"ref": "refs/heads/main", "object": {{"type": "commit", "sha": PRIMARY_SHA}}}}))
+    sys.exit(0)
+
+if endpoint == "repos/mikeacjones/p27-companion/git/ref/heads/main":
+    sha = COMP_SHA_2 if mode == "moved_deleted" else COMP_SHA_1
+    sys.stdout.write(json.dumps({{"ref": "refs/heads/main", "object": {{"type": "commit", "sha": sha}}}}))
+    sys.exit(0)
+
+if endpoint == f"repos/mikeacjones/p27-primary/contents/.tsf.toml?ref={{PRIMARY_SHA}}":
+    sys.stdout.write(open(TSF_FILE).read())
+    sys.exit(0)
+
+if endpoint == f"repos/mikeacjones/p27-companion/contents/.tsf.toml?ref={{COMP_SHA_1}}":
+    sys.stdout.write(open(TSF_FILE).read())
+    sys.exit(0)
+
+if endpoint == f"repos/mikeacjones/p27-companion/contents/.tsf.toml?ref={{COMP_SHA_2}}":
+    sys.stderr.write("gh: Not Found (HTTP 404)\n")
+    sys.exit(1)
+
+sys.stderr.write(f"unexpected endpoint: {{endpoint}}\n")
+sys.exit(1)
+"#,
+            mode_file = gh_mode_path.to_str().unwrap(),
+            tsf_file = tsf_fixture_path.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let initial_projects = r#"version = 1
+
+[[projects]]
+project_id = "existing-app"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "existing-app"
+role = "primary"
+"#;
+    fs::write(state_dir.join("projects.toml"), initial_projects).unwrap();
+    let rev0 = format!("sha256:{}", sha256_hex(initial_projects.as_bytes()));
+
+    let entry = ProjectEntry {
+        project_id: "p27-proj".into(),
+        enabled: true,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        max_timeout_minutes: 35,
+        max_concurrent_workitems: 2,
+        explore_auto_ready: false,
+        schedules_enabled: false,
+        max_scheduled_runs_per_day: 2,
+        scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+        repos: vec![
+            ProjectRepoEntry {
+                owner: "mikeacjones".into(),
+                name: "p27-primary".into(),
+                role: RepoRole::Primary,
+            },
+            ProjectRepoEntry {
+                owner: "mikeacjones".into(),
+                name: "p27-companion".into(),
+                role: RepoRole::CompanionWorking,
+            },
+        ],
+        public_sanitization: None,
+        testflight: None,
+        feature_planning: None,
+    };
+
+    let dry_run_checks_sha = write_onboarding_dry_run_check_receipt(
+        &state_dir,
+        &OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/p27-primary".into(),
+            base_sha: primary_sha.into(),
+            repo_toml_sha256: toml_sha.clone(),
+            pool: "linux-standard".into(),
+            runner_isolation: "disposable_runner".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["unit".into()],
+            completed_at_ms: current_unix_ms(),
+            attempt_generation: 0,
+        },
+    )
+    .unwrap();
+
+    enum ReconcileHook {
+        None,
+        MoveCompanionAndDeleteToml(PathBuf),
+        CorruptProjectsToml(PathBuf, String),
+    }
+    struct HookedReconciler {
+        hook: Mutex<ReconcileHook>,
+    }
+    impl RulesetProtectionReconciler for HookedReconciler {
+        fn reconcile_protections(
+            &self,
+            req: &ReconcileRepoProtectionsRequest,
+        ) -> Result<RepoProtectionReport, String> {
+            // Trigger hook only during live reconciliation (never dry_run preview).
+            if !req.dry_run && req.repo == "p27-companion" {
+                match &*self.hook.lock().unwrap() {
+                    ReconcileHook::None => {}
+                    ReconcileHook::MoveCompanionAndDeleteToml(mode_file) => {
+                        fs::write(mode_file, "moved_deleted").unwrap();
+                    }
+                    ReconcileHook::CorruptProjectsToml(path, bad_toml) => {
+                        fs::write(path, bad_toml).unwrap();
+                    }
+                }
+            }
+            Ok(RepoProtectionReport {
+                repo: format!("{}/{}", req.owner, req.repo),
+                role: req.role,
+                dry_run: req.dry_run,
+                default_branch: RulesetReconcileOutcome {
+                    name: "tsf-default-branch".into(),
+                    ruleset_id: Some(1),
+                    action: "create".into(),
+                    applied: !req.dry_run,
+                },
+                immutable_tags: RulesetReconcileOutcome {
+                    name: "tsf-immutable-tags".into(),
+                    ruleset_id: Some(2),
+                    action: "create".into(),
+                    applied: !req.dry_run,
+                },
+                immutable_releases: ImmutableReleasesOutcome {
+                    action: "enable".into(),
+                    applied: !req.dry_run,
+                },
+            })
+        }
+    }
+
+    let reconciler = Arc::new(HookedReconciler {
+        hook: Mutex::new(ReconcileHook::None),
+    });
+
+    let app_ids = BTreeMap::from([("mikeacjones".to_string(), 111111_u64)]);
+    let policy_rev = compute_enrollment_policy_revision(&entry, &app_ids);
+    let existing_cfg = ProjectsConfig::from_toml_str(initial_projects).unwrap();
+    let mut after_cfg = existing_cfg.clone();
+    after_cfg.projects.push(entry.clone());
+    let after_toml = after_cfg.to_toml_string().unwrap();
+    let enroll_diff = render_projects_toml_canonical_diff(initial_projects, &after_toml);
+    let enroll_payload = serde_json::to_string(&entry).unwrap();
+    let dry_run_sha = dry_run_onboarding_registry_merge(&state_dir, &entry).unwrap();
+    let ruleset_preview = preview_onboarding_rulesets(&entry, reconciler.as_ref(), &app_ids).unwrap();
+    let companion_evidence = vec![(
+        "mikeacjones/p27-companion".to_string(),
+        comp_sha_1.to_string(),
+        toml_sha.clone(),
+    )];
+    let validation_sha = compute_enrollment_validation_evidence_with_companions(
+        VALID_TSF,
+        &entry,
+        &ruleset_preview,
+        &dry_run_sha,
+        &dry_run_checks_sha,
+        &companion_evidence,
+    )
+    .unwrap();
+
+    *reconciler.hook.lock().unwrap() =
+        ReconcileHook::MoveCompanionAndDeleteToml(gh_mode_path.clone());
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_app_ids_by_owner(app_ids)
+        .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+        .with_repo_head_verifier(
+            Arc::new(LiveGhOnboardingRepoHeadVerifier::new(&fake_gh))
+                as Arc<dyn OnboardingRepoHeadVerifier>,
+        ),
+    );
+    let local_caller = AuthenticatedCaller::local_uds();
+    let cap = Zeroizing::new("cap-r3-p2-7-8-secret".to_string());
+    let now_ms = current_unix_ms();
+
+    // ── P2 #7: Companion HEAD moves to a commit that DELETES `.tsf.toml` -> HTTP 409 `head_moved`
+    //    (NOT HTTP 202!) and ledger preserves `uncertain_reconciling`!
+    let (sid_7, apr_7, nonce_7, rev_7) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: Some("p27-proj".into()),
+                repo: Some("mikeacjones/p27-primary".into()),
+                workitem_id: None,
+                pinned_sha: Some(primary_sha.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "P2 #7 companion HEAD move + deleted .tsf.toml".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r3-p2-7-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.enroll".into(),
+                target: "p27-proj:mikeacjones/p27-primary".into(),
+                summary: "Enroll p27-proj".into(),
+                diff_text: Some(enroll_diff.clone()),
+                canonical_payload: enroll_payload.clone(),
+                base_sha: Some(primary_sha.into()),
+                validation_evidence_sha256: Some(validation_sha.clone()),
+                registry_revision: Some(rev0.clone()),
+                policy_revision: Some(policy_rev.clone()),
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: local_caller.principal(),
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (sess.session_id, apr.approval_id, apr.nonce, att.writer_revision)
+    };
+
+    let router = tsf_bin::ui::helper_uds::build_local_helper_router(Arc::clone(&state), cap.clone());
+    let dec_7 = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: nonce_7,
+        expected_diff_sha256: sha256_hex(enroll_diff.as_bytes()),
+        expected_base_sha: Some(primary_sha.into()),
+        expected_validation_evidence_sha256: Some(validation_sha.clone()),
+        expected_registry_revision: Some(rev0.clone()),
+        expected_policy_revision: Some(policy_rev.clone()),
+        writer_revision: rev_7,
+    };
+    let resp_7 = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/local/v1/sessions/{sid_7}/approvals/{apr_7}"))
+                .header("x-tsf-local-capability", cap.as_str())
+                .header("idempotency-key", "idemp-r3-p2-7")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&dec_7).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_7.status(),
+        StatusCode::CONFLICT,
+        "P2 #7: companion HEAD move deleting .tsf.toml MUST return HTTP 409 Conflict (NOT 202)!"
+    );
+    let body_7: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_7.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body_7["code"], "head_moved",
+        "P2 #7: response body MUST carry code=\"head_moved\", got: {body_7}"
+    );
+    assert_eq!(
+        body_7["status"], "uncertain_reconciling",
+        "P2 #7: response body MUST preserve uncertain_reconciling, got: {body_7}"
+    );
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_approval(&apr_7)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .status,
+        ApprovalStatus::UncertainReconciling
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_projects
+    );
+
+    // ── P2 #8: Malformed concurrent `projects.toml` write during reconciliation MUST return
+    //    HTTP 409 Conflict (`code = "registry_conflict"`) (NOT HTTP 202!) and NEVER overwrite!
+    fs::write(&gh_mode_path, "initial").unwrap();
+    let malformed_toml = "[[[malformed concurrent edit ====\n";
+    *reconciler.hook.lock().unwrap() = ReconcileHook::CorruptProjectsToml(
+        state_dir.join("projects.toml"),
+        malformed_toml.to_string(),
+    );
+
+    let (sid_8, apr_8, nonce_8, rev_8) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: Some("p27-proj".into()),
+                repo: Some("mikeacjones/p27-primary".into()),
+                workitem_id: None,
+                pinned_sha: Some(primary_sha.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "P2 #8 malformed concurrent projects.toml".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r3-p2-8-sess".into()),
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.enroll".into(),
+                target: "p27-proj:mikeacjones/p27-primary".into(),
+                summary: "Enroll p27-proj".into(),
+                diff_text: Some(enroll_diff.clone()),
+                canonical_payload: enroll_payload.clone(),
+                base_sha: Some(primary_sha.into()),
+                validation_evidence_sha256: Some(validation_sha.clone()),
+                registry_revision: Some(rev0.clone()),
+                policy_revision: Some(policy_rev.clone()),
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: local_caller.principal(),
+                now_ms: now_ms + 30,
+            })
+            .unwrap();
+        (sess.session_id, apr.approval_id, apr.nonce, att.writer_revision)
+    };
+
+    let router_8 =
+        tsf_bin::ui::helper_uds::build_local_helper_router(Arc::clone(&state), cap.clone());
+    let dec_8 = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: nonce_8,
+        expected_diff_sha256: sha256_hex(enroll_diff.as_bytes()),
+        expected_base_sha: Some(primary_sha.into()),
+        expected_validation_evidence_sha256: Some(validation_sha.clone()),
+        expected_registry_revision: Some(rev0.clone()),
+        expected_policy_revision: Some(policy_rev.clone()),
+        writer_revision: rev_8,
+    };
+    let resp_8 = router_8
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/local/v1/sessions/{sid_8}/approvals/{apr_8}"))
+                .header("x-tsf-local-capability", cap.as_str())
+                .header("idempotency-key", "idemp-r3-p2-8")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&dec_8).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_8.status(),
+        StatusCode::CONFLICT,
+        "P2 #8: malformed concurrent projects.toml edit MUST return HTTP 409 Conflict (NOT 202)!"
+    );
+    let body_8: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_8.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body_8["code"], "registry_conflict",
+        "P2 #8: response body MUST carry code=\"registry_conflict\", got: {body_8}"
+    );
+    assert_eq!(
+        body_8["status"], "uncertain_reconciling",
+        "P2 #8: response body MUST preserve uncertain_reconciling, got: {body_8}"
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        malformed_toml,
+        "P2 #8: malformed concurrent projects.toml MUST NOT be overwritten!"
+    );
+}

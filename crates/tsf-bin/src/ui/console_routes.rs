@@ -2916,7 +2916,7 @@ pub fn compute_enrollment_validation_evidence(
 /// (failing closed if `host.toml` exists on disk but cannot be read/parsed), otherwise falling
 /// back to `cached`. Prevents stale in-memory App IDs from bypassing `policy_revision` drift checks
 /// after `host.toml` rotation in a long-running `tsf ingress` or `tsf console helper` process.
-fn resolve_live_app_ids_by_owner(
+pub(crate) fn resolve_live_app_ids_by_owner(
     state_dir: Option<&Path>,
     cached: &BTreeMap<String, u64>,
 ) -> Result<BTreeMap<String, u64>, String> {
@@ -5436,23 +5436,23 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 }
                             })?;
                             let projects_path = state_dir.join("projects.toml");
-                            let (mut cfg, current_raw, current_rev) = if projects_path.exists() {
-                                read_projects_toml_raw_and_rev(&state_dir).map_err(
-                                    |(status, message)| ProjectsMutationError::PreCommit {
-                                        status,
-                                        message,
-                                    },
-                                )?
-                            } else {
-                                (
-                                    ProjectsConfig {
-                                        version: 1,
-                                        projects: Vec::new(),
-                                    },
-                                    String::new(),
-                                    format!("sha256:{}", sha256_hex(b"")),
-                                )
+                            let pre_bytes_opt = match fs::read(&projects_path) {
+                                Ok(bytes) => Some(bytes),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                                Err(e) => {
+                                    return Err(ProjectsMutationError::PreCommit {
+                                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                                        message: format!(
+                                            "failed to read '{}': {e}",
+                                            projects_path.display()
+                                        ),
+                                    });
+                                }
                             };
+                            let current_rev = format!(
+                                "sha256:{}",
+                                sha256_hex(pre_bytes_opt.as_deref().unwrap_or(b""))
+                            );
                             if manifest_rev != current_rev {
                                 return Err(ProjectsMutationError::PreCommit {
                                     status: StatusCode::CONFLICT,
@@ -5461,6 +5461,30 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     ),
                                 });
                             }
+                            let (mut cfg, current_raw) = match pre_bytes_opt {
+                                Some(bytes) => {
+                                    let raw = String::from_utf8(bytes).map_err(|e| {
+                                        ProjectsMutationError::PreCommit {
+                                            status: StatusCode::INTERNAL_SERVER_ERROR,
+                                            message: format!("invalid UTF-8 in projects.toml: {e}"),
+                                        }
+                                    })?;
+                                    let parsed = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+                                        ProjectsMutationError::PreCommit {
+                                            status: StatusCode::INTERNAL_SERVER_ERROR,
+                                            message: format!("invalid projects.toml: {e}"),
+                                        }
+                                    })?;
+                                    (parsed, raw)
+                                }
+                                None => (
+                                    ProjectsConfig {
+                                        version: 1,
+                                        projects: Vec::new(),
+                                    },
+                                    String::new(),
+                                ),
+                            };
                             if cfg
                                 .projects
                                 .iter()
@@ -5835,31 +5859,61 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     ),
                                 });
                             }
-                            // P1 #5: Also re-verify EVERY `CompanionWorking` repo's pinned HEAD
-                            // and `.tsf.toml` digest AFTER GitHub Rulesets reconciliation (under
-                            // `RegistryFlockGuard`) so companion drift during reconciliation cannot
-                            // slip into `projects.toml`.
+                            // P1 #5 & P2 #7: Also re-verify EVERY `CompanionWorking` repo's pinned
+                            // HEAD FIRST (passing `expected_comp_sha` so `verify_live_head_and_tsf_toml`
+                            // checks `live_head_sha == expected_comp_sha` BEFORE fetching/parsing
+                            // `.tsf.toml`) and `.tsf.toml` digest AFTER GitHub Rulesets reconciliation
+                            // (under `RegistryFlockGuard`). Even if the moved commit deleted or
+                            // broke `.tsf.toml`, companion HEAD movement MUST return HTTP `409 Conflict`
+                            // (`code = "head_moved"`) and preserve `uncertain_reconciling`!
                             for (comp_owner, comp_name, expected_comp_sha, expected_comp_toml_sha) in
                                 &verified_companions
                             {
                                 let comp_slug = format!("{comp_owner}/{comp_name}");
                                 let rechecked_comp = runtime_handle
-                                    .block_on(
-                                        repo_head_verifier
-                                            .verify_companion_repo_tsf_toml(comp_owner, comp_name),
-                                    )
-                                    .map_err(|reason| ProjectsMutationError::PostCommitUncertain {
-                                        message: format!(
-                                            "post-reconciliation companion_working '{comp_slug}' HEAD recheck failed after reconciling {:?}: {reason}",
-                                            reconciled_repos
-                                        ),
+                                    .block_on(repo_head_verifier.verify_live_head_and_tsf_toml(
+                                        comp_owner,
+                                        comp_name,
+                                        expected_comp_sha,
+                                    ))
+                                    .map_err(|reason| {
+                                        if reason.contains("HEAD")
+                                            && (reason.contains("moved")
+                                                || reason.contains("advanced")
+                                                || reason.contains("does not match"))
+                                        {
+                                            ProjectsMutationError::PostCommitUncertainConflict {
+                                                code: "head_moved",
+                                                message: format!(
+                                                    "post-reconciliation companion_working '{comp_slug}' HEAD moved after reconciling {:?}: {reason}",
+                                                    reconciled_repos
+                                                ),
+                                            }
+                                        } else {
+                                            ProjectsMutationError::PostCommitUncertain {
+                                                message: format!(
+                                                    "post-reconciliation companion_working '{comp_slug}' HEAD recheck failed after reconciling {:?}: {reason}",
+                                                    reconciled_repos
+                                                ),
+                                            }
+                                        }
                                     })?;
-                                let rechecked_comp_toml_sha =
-                                    sha256_hex(rechecked_comp.tsf_toml_raw.as_bytes());
                                 if !rechecked_comp
                                     .head_sha
                                     .eq_ignore_ascii_case(expected_comp_sha)
-                                    || rechecked_comp_toml_sha != *expected_comp_toml_sha
+                                {
+                                    return Err(ProjectsMutationError::PostCommitUncertainConflict {
+                                        code: "head_moved",
+                                        message: format!(
+                                            "companion_working '{comp_slug}' drifted during GitHub rulesets reconciliation (expected head '{expected_comp_sha}', observed head '{}'; reconciled {:?}, projects.toml not modified)",
+                                            rechecked_comp.head_sha,
+                                            reconciled_repos
+                                        ),
+                                    });
+                                }
+                                let rechecked_comp_toml_sha =
+                                    sha256_hex(rechecked_comp.tsf_toml_raw.as_bytes());
+                                if rechecked_comp_toml_sha != *expected_comp_toml_sha
                                     || !rechecked_comp
                                         .tsf_toml_sha256
                                         .eq_ignore_ascii_case(expected_comp_toml_sha)
@@ -5928,31 +5982,28 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 });
                             }
 
-                            // P1 #2: IMMEDIATELY BEFORE atomic replacement of `projects.toml`
-                            // (still inside `RegistryFlockGuard`), re-read `projects.toml` from
-                            // disk, verify `sha256_hex(live_bytes) == manifest.registry_revision`,
-                            // and upsert onto THAT freshly read live `ProjectsConfig` (failing
-                            // closed with 409 Conflict if an intervening edit changed
-                            // `projects.toml` — NEVER silently discarding a concurrent edit!).
-                            let (mut fresh_cfg, _fresh_raw, fresh_rev) = if projects_path.exists() {
-                                read_projects_toml_raw_and_rev(&state_dir).map_err(
-                                    |(_status, message)| ProjectsMutationError::PostCommitUncertain {
+                            // P1 #2 & P2 #8: IMMEDIATELY BEFORE atomic replacement of `projects.toml`
+                            // (still inside `RegistryFlockGuard`), read RAW BYTES of `projects.toml`
+                            // FIRST and compare `sha256_hex(&live_bytes)` against `manifest_rev`
+                            // BEFORE calling UTF-8 decoding or `ProjectsConfig::from_toml_str`, so
+                            // ANY concurrent edit (including malformed TOML!) deterministically
+                            // returns HTTP `409 Conflict` (`code = "registry_conflict"`).
+                            let live_bytes_opt = match fs::read(&projects_path) {
+                                Ok(bytes) => Some(bytes),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                                Err(e) => {
+                                    return Err(ProjectsMutationError::PostCommitUncertain {
                                         message: format!(
-                                            "failed to re-read live projects.toml before enrollment commit after reconciling {:?}: {message}",
+                                            "failed to re-read live projects.toml before enrollment commit after reconciling {:?}: {e}",
                                             reconciled_repos
                                         ),
-                                    },
-                                )?
-                            } else {
-                                (
-                                    ProjectsConfig {
-                                        version: 1,
-                                        projects: Vec::new(),
-                                    },
-                                    String::new(),
-                                    format!("sha256:{}", sha256_hex(b"")),
-                                )
+                                    });
+                                }
                             };
+                            let fresh_rev = format!(
+                                "sha256:{}",
+                                sha256_hex(live_bytes_opt.as_deref().unwrap_or(b""))
+                            );
                             if fresh_rev != manifest_rev {
                                 return Err(ProjectsMutationError::PostCommitUncertainConflict {
                                     code: "registry_conflict",
@@ -5962,6 +6013,30 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     ),
                                 });
                             }
+                            let mut fresh_cfg = match live_bytes_opt {
+                                Some(bytes) => {
+                                    let raw = String::from_utf8(bytes).map_err(|e| {
+                                        ProjectsMutationError::PostCommitUncertain {
+                                            message: format!(
+                                                "invalid UTF-8 in live projects.toml before enrollment commit after reconciling {:?}: {e}",
+                                                reconciled_repos
+                                            ),
+                                        }
+                                    })?;
+                                    ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+                                        ProjectsMutationError::PostCommitUncertain {
+                                            message: format!(
+                                                "invalid live projects.toml before enrollment commit after reconciling {:?}: {e}",
+                                                reconciled_repos
+                                            ),
+                                        }
+                                    })?
+                                }
+                                None => ProjectsConfig {
+                                    version: 1,
+                                    projects: Vec::new(),
+                                },
+                            };
                             if fresh_cfg
                                 .projects
                                 .iter()

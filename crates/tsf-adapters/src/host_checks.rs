@@ -296,9 +296,19 @@ pub fn resolve_temporal_config_file_path(
 /// `host.install_and_start_services` proposal at creation time (P2 #10), so restarting the helper
 /// with a different `TEMPORAL_CONFIG_FILE` environment variable can never redirect an approved write.
 pub fn resolve_pinned_temporal_config_path_str(explicit: Option<&str>) -> Result<String, String> {
+    let default_path = resolve_temporal_config_file_path(None);
+    resolve_pinned_temporal_config_path_str_with_default(explicit, default_path.as_deref())
+}
+
+/// Variant of [`resolve_pinned_temporal_config_path_str`] accepting an explicit injected default
+/// path so callers and tests need not mutate process-global `TEMPORAL_CONFIG_FILE` (P2 #5).
+pub fn resolve_pinned_temporal_config_path_str_with_default(
+    explicit: Option<&str>,
+    default_path: Option<&Path>,
+) -> Result<String, String> {
     let resolved = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => PathBuf::from(p),
-        None => resolve_temporal_config_file_path(None).ok_or_else(|| {
+        None => default_path.map(Path::to_path_buf).ok_or_else(|| {
             "HOME / TEMPORAL_CONFIG_FILE unavailable to resolve temporal_config_path".to_string()
         })?,
     };

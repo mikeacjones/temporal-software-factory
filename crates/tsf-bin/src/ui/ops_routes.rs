@@ -32,10 +32,12 @@ use tsf_adapters::archive_inspect::{
     RunArchiveSummary, inspect_check_log_zst, inspect_run_archive_summary, inspect_transcript_zst,
     validate_run_ulid,
 };
+use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_rulesets::ReconcileRepoProtectionsRequest;
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::GitHubError;
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
+use tsf_adapters::host_checks::HostConfigFlockGuard;
 use tsf_adapters::github_review::ReviewPullRequestDetail;
 use tsf_adapters::ledger::{
     LedgerError, ProjectRollupRow, RunDetail, RunListFilter, RunRecord, RunSearchFilter,
@@ -61,6 +63,7 @@ use crate::schedule::{
     verify_project_allows_schedule_resume,
 };
 use crate::ui::UiConsoleState;
+use crate::ui::console_routes::resolve_live_app_ids_by_owner;
 
 const DEFAULT_RUNS_LIST_LIMIT: usize = 50;
 const MAX_RUNS_LIST_LIMIT: usize = 200;
@@ -1061,18 +1064,59 @@ pub async fn handle_demote_project_autonomy(
         );
     }
 
-    let app_ids_by_owner = state.app_ids_by_owner.clone();
+    let cached_app_ids_by_owner = state.app_ids_by_owner.clone();
     let project_id_cl = project_id.clone();
     let reason = trim_non_empty(req.reason);
-    // P1 #1: Acquire `RegistryFlockGuard` BEFORE reading `projects.toml` and BEFORE running live
-    // GitHub Rulesets reconciliation, and hold that SAME lock continuously across reading live
-    // `projects.toml`, reconciling GitHub to `human_merge`, and atomically writing `projects.toml`.
+    // Strict global lock order (P1 #1, P1 #6, P2 #10):
+    // 1. Acquire `HostConfigFlockGuard` FIRST and reload authoritative `app_ids_by_owner` from
+    //    live `host.toml` (falling back to cached only when `host.toml` is absent).
+    // 2. Acquire `RegistryFlockGuard` SECOND, capture the initial raw bytes + SHA-256 digest of
+    //    `projects.toml`, and hold BOTH locks continuously across GitHub Rulesets reconciliation
+    //    and final `projects.toml` commit.
+    // 3. Immediately before writing `projects.toml`, re-read raw bytes FIRST and verify
+    //    `sha256_hex(&live_bytes) == initial_digest` BEFORE parsing TOML or writing, failing
+    //    closed with HTTP `409 Conflict` (`code = "registry_conflict"`) on any intervening edit.
     let demote_res =
         tokio::task::spawn_blocking(move || -> Result<(usize, AutonomyMode, bool), Response> {
+            let _host_lock = HostConfigFlockGuard::acquire(&state_dir).map_err(|e| {
+                json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
+            })?;
+            let app_ids_by_owner =
+                resolve_live_app_ids_by_owner(Some(&state_dir), &cached_app_ids_by_owner).map_err(
+                    |e| json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+                )?;
             let lock = RegistryFlockGuard::acquire(&state_dir).map_err(|e| {
                 json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
             })?;
-            let mut cfg = load_projects_toml_from_state_dir(&state_dir)?;
+            let projects_path = state_dir.join("projects.toml");
+            let initial_bytes = match fs::read(&projects_path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(json_no_store(
+                        StatusCode::NOT_FOUND,
+                        &json!({ "error": "projects.toml not found in state_dir" }),
+                    ));
+                }
+                Err(e) => {
+                    return Err(json_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": format!("failed to read projects.toml: {e}") }),
+                    ));
+                }
+            };
+            let initial_digest = sha256_hex(&initial_bytes);
+            let initial_raw = String::from_utf8(initial_bytes).map_err(|e| {
+                json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("invalid UTF-8 in projects.toml: {e}") }),
+                )
+            })?;
+            let mut cfg = ProjectsConfig::from_toml_str(&initial_raw).map_err(|e| {
+                json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("invalid projects.toml: {e}") }),
+                )
+            })?;
             let Some(proj_idx) = cfg.projects.iter().position(|p| p.project_id == project_id_cl)
             else {
                 return Err(json_no_store(
@@ -1107,6 +1151,40 @@ pub async fn handle_demote_project_autonomy(
                         )
                     })?;
                 reconciled += 1;
+            }
+            // P1 #6: Re-read raw bytes of `projects.toml` FIRST (before parsing or writing) and
+            // fail closed with HTTP 409 (`registry_conflict`) if any intervening edit occurred.
+            let live_bytes = match fs::read(&projects_path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(json_no_store(
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "error": format!(
+                                "projects.toml was removed during emergency autonomy demotion (expected sha256:{initial_digest}); refusing to recreate"
+                            ),
+                            "code": "registry_conflict",
+                        }),
+                    ));
+                }
+                Err(e) => {
+                    return Err(json_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": format!("failed to re-read projects.toml before demotion write: {e}") }),
+                    ));
+                }
+            };
+            let live_digest = sha256_hex(&live_bytes);
+            if live_digest != initial_digest {
+                return Err(json_no_store(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": format!(
+                            "projects.toml changed concurrently during emergency autonomy demotion (expected sha256:{initial_digest}, observed sha256:{live_digest}); refusing to overwrite concurrent edits"
+                        ),
+                        "code": "registry_conflict",
+                    }),
+                ));
             }
             let project = &mut cfg.projects[proj_idx];
             let previous = project.autonomy_mode;

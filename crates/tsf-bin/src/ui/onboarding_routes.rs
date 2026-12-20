@@ -891,36 +891,41 @@ pub fn resolve_operator_push_git_auth(
 }
 
 /// Parse both `ref: refs/heads/<branch>\tHEAD` and `<40-hex>\tHEAD` from
-/// `git ls-remote --symref origin HEAD` stdout.
+/// `git ls-remote --symref origin HEAD` stdout using literal `\t` field splitting (NEVER
+/// `split_whitespace()`, which would silently truncate branch names containing non-ASCII
+/// whitespace like `main\u{00a0}other` to `main`, P2 #9).
 fn parse_ls_remote_default_branch_and_head(stdout: &str) -> (Option<String>, Option<String>) {
     let mut branch: Option<String> = None;
     let mut head_sha: Option<String> = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/") {
-            if let Some(b) = rest.split_whitespace().next()
-                && is_safe_git_branch_name(b)
-            {
+    for raw_line in stdout.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let Some((lhs, rhs)) = line.split_once('\t') else {
+            continue;
+        };
+        if rhs != "HEAD" {
+            continue;
+        }
+        if let Some(b) = lhs.strip_prefix("ref: refs/heads/") {
+            if is_safe_git_branch_name(b) {
                 branch = Some(b.to_string());
+            } else {
+                branch = None;
             }
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        if let (Some(sha), Some(ref_name)) = (parts.next(), parts.next())
-            && ref_name == "HEAD"
-            && is_valid_40_hex_sha(sha)
-        {
-            head_sha = Some(sha.to_ascii_lowercase());
+        if is_valid_40_hex_sha(lhs) {
+            head_sha = Some(lhs.to_ascii_lowercase());
         }
     }
     (branch, head_sha)
 }
 
-/// Parse `<40-hex>\t<expected_ref>` from `git ls-remote origin <expected_ref>` stdout.
+/// Parse `<40-hex>\t<expected_ref>` from `git ls-remote origin <expected_ref>` stdout using
+/// literal `\t` field splitting (P2 #9).
 fn parse_ls_remote_ref_sha(stdout: &str, expected_ref: &str) -> Option<String> {
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(sha), Some(ref_name)) = (parts.next(), parts.next())
+    for raw_line in stdout.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((sha, ref_name)) = line.split_once('\t')
             && ref_name == expected_ref
             && is_valid_40_hex_sha(sha)
         {
@@ -4923,11 +4928,15 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                 run_git(&["remote", "add", "origin", &remote_url], &GitAuth::None)
                     .map_err(OpenConfigPrError::PreMutation)?;
 
-                // P1 #1 & #2: Verify actual live remote default branch AND its live HEAD SHA
-                // before checkout or push so zero unrelated/side-branch commits can be smuggled!
+                // P1 #1, #2 & P2 #9: Verify actual live remote default branch AND its live HEAD SHA
+                // using raw untrimmed `git ls-remote --symref` stdout before checkout or push so
+                // zero unrelated/side-branch commits can be smuggled and whitespace in branch names
+                // is never truncated!
                 let (verified_default_branch, verified_default_head_sha) =
                     resolve_remote_default_branch_and_head(&req.owner, &req.repo, |args| {
-                        run_git(args, &fetch_auth).or_else(|_| run_git(args, &push_auth))
+                        run_git_raw_bytes(args, &fetch_auth)
+                            .or_else(|_| run_git_raw_bytes(args, &push_auth))
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     })
                     .map_err(OpenConfigPrError::PreMutation)?;
                 if verified_default_branch != req.default_branch {
@@ -6722,4 +6731,52 @@ pub(crate) fn manifest_target_matches_config_pr(
         return repo_part.eq_ignore_ascii_case(slug) && rhs == branch;
     }
     false
+}
+
+#[cfg(test)]
+mod symref_parsing_tests {
+    use super::*;
+
+    #[test]
+    fn codex_r3_p2_9_ls_remote_symref_uses_tab_delimiter_and_never_truncates_nbsp_branch() {
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let nbsp_stdout = format!("ref: refs/heads/main\u{00a0}other\tHEAD\n{sha}\tHEAD\n");
+        let (branch, head_sha) = parse_ls_remote_default_branch_and_head(&nbsp_stdout);
+        assert_eq!(
+            branch, None,
+            "P2 #9: symref branch containing NBSP ('main\\u{{00a0}}other') MUST NOT be truncated to 'main'!"
+        );
+        assert_eq!(head_sha.as_deref(), Some(sha));
+
+        let err = resolve_remote_default_branch_and_head("mikeacjones", "demo", |_args| {
+            Ok(nbsp_stdout.clone())
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("unable to verify remote default branch"),
+            "expected fail-closed default branch rejection, got: {err}"
+        );
+
+        let ascii_space_stdout = format!("ref: refs/heads/main other\tHEAD\n{sha}\tHEAD\n");
+        assert_eq!(
+            parse_ls_remote_default_branch_and_head(&ascii_space_stdout).0,
+            None,
+            "P2 #9: symref branch containing ASCII space MUST NOT be truncated to 'main'!"
+        );
+
+        // Valid tab-delimited symref lines (including CRLF and nested branch names) parse cleanly.
+        let ok_stdout = format!("ref: refs/heads/release/v1.0\tHEAD\r\n{sha}\tHEAD\r\n");
+        let (ok_branch, ok_sha) = parse_ls_remote_default_branch_and_head(&ok_stdout);
+        assert_eq!(ok_branch.as_deref(), Some("release/v1.0"));
+        assert_eq!(ok_sha.as_deref(), Some(sha));
+
+        // `parse_ls_remote_ref_sha` must also split on literal `\t` and never match truncated refs.
+        let nbsp_ref_out = format!("{sha}\trefs/heads/main\u{00a0}other\n");
+        assert_eq!(parse_ls_remote_ref_sha(&nbsp_ref_out, "refs/heads/main"), None);
+        assert_eq!(
+            parse_ls_remote_ref_sha(&format!("{sha}\trefs/heads/main\n"), "refs/heads/main")
+                .as_deref(),
+            Some(sha)
+        );
+    }
 }

@@ -130,6 +130,64 @@ pub fn resolve_remote_default_head(
     })
 }
 
+/// Fetch `commit_sha` from `remote_url` into a private ephemeral `0700` temporary bare repository
+/// and read `file_path` at `commit_sha` without creating or mutating any persistent host mirror.
+/// The temporary directory is cleaned up automatically before returning.
+pub fn read_remote_blob_at_commit_ephemeral(
+    remote_url: &str,
+    auth: &GitAuth,
+    commit_sha: &str,
+    file_path: &str,
+) -> Result<Option<Vec<u8>>, GitMirrorError> {
+    let tmp = TempDir::new()?;
+    let tmp_path = tmp.path();
+    fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o700))?;
+
+    let mut init = git_command(&GitAuth::None, false);
+    init.args(["init", "--bare", "--quiet"]).arg(tmp_path);
+    run_git_checked(init, "init --bare (ephemeral)")?;
+
+    let is_local = is_local_git_url(remote_url);
+    let mut fetch_sha = git_command(auth, is_local);
+    fetch_sha
+        .arg("--git-dir")
+        .arg(tmp_path)
+        .args(["fetch", "--quiet", "--no-tags", "--depth", "1"]);
+    if is_local {
+        fetch_sha.args([
+            "--upload-pack",
+            "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+        ]);
+    }
+    fetch_sha.arg(remote_url).arg(commit_sha);
+
+    if run_git_checked(fetch_sha, &format!("fetch --depth 1 {remote_url} {commit_sha}")).is_err()
+        || !git_commit_exists(tmp_path, commit_sha)
+    {
+        let mut fetch_head = git_command(auth, is_local);
+        fetch_head.arg("--git-dir").arg(tmp_path).args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--depth",
+            "1",
+            remote_url,
+            "HEAD",
+        ]);
+        run_git_checked(fetch_head, &format!("fetch --depth 1 {remote_url} HEAD"))?;
+        if !git_commit_exists(tmp_path, commit_sha) {
+            return Err(GitMirrorError::GitCommandFailed {
+                args: format!("fetch --depth 1 {remote_url} {commit_sha}"),
+                stderr: format!(
+                    "commit '{commit_sha}' was not present at remote '{remote_url}' during ephemeral read-only fetch"
+                ),
+            });
+        }
+    }
+
+    read_blob_from_git_dir(tmp_path, commit_sha, file_path)
+}
+
 /// Record of one synced cached submodule bare mirror.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedSubmodule {
@@ -1040,4 +1098,87 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod ephemeral_read_tests {
+    use super::*;
+
+    #[test]
+    fn codex_r3_p2_3_read_remote_blob_at_commit_ephemeral_reads_newer_commit_without_mirror() {
+        let tmp = TempDir::new().unwrap();
+        let origin = tmp.path().join("origin-mikeacjones-eph.git");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "--initial-branch=main"])
+                .arg(&origin)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "--initial-branch=main"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(["config", k, v])
+                    .current_dir(&work)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(work.join(".tsf.toml"), "version = 1\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", ".tsf.toml"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let remote_url = format!("file://{}", origin.display());
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", &remote_url])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["push", "-u", "origin", "main"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha = resolve_remote_default_head(&remote_url, &GitAuth::None).unwrap();
+        let bytes = read_remote_blob_at_commit_ephemeral(&remote_url, &GitAuth::None, &sha, ".tsf.toml")
+            .unwrap()
+            .expect("expected .tsf.toml blob at pinned sha");
+        assert_eq!(String::from_utf8(bytes).unwrap(), "version = 1\n");
+    }
 }

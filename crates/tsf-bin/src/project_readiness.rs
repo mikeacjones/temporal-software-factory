@@ -50,11 +50,31 @@ pub fn evaluate_enrolled_project_readiness_read_only(
 
 /// Evaluate Rung 1–3 readiness while reading each working repo's `.tsf.toml` at an explicitly
 /// pinned commit SHA (`pinned_revs`, keyed by lowercased `owner/repo`) when supplied (P1 #4).
+#[allow(dead_code)]
 pub(crate) fn evaluate_enrolled_project_readiness_at_revs(
     state_dir: &Path,
     project_id: &str,
     read_only: bool,
     pinned_revs: &BTreeMap<String, String>,
+) -> Result<ProjectReadinessReport, ProjectCliError> {
+    evaluate_enrolled_project_readiness_with_pinned_configs(
+        state_dir,
+        project_id,
+        read_only,
+        pinned_revs,
+        &BTreeMap::new(),
+    )
+}
+
+/// Evaluate Rung 1–3 readiness using pre-validated working-repo `.tsf.toml` configs at pinned
+/// remote commits (`pinned_configs`, keyed by lowercased `owner/repo`) when supplied so `--dry-run`
+/// evaluates newer remote commits accurately without mutating persistent local mirrors (P2 #3).
+pub(crate) fn evaluate_enrolled_project_readiness_with_pinned_configs(
+    state_dir: &Path,
+    project_id: &str,
+    read_only: bool,
+    pinned_revs: &BTreeMap<String, String>,
+    pinned_configs: &BTreeMap<String, RepoConfig>,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
     let projects_path = state_dir.join("projects.toml");
     if !projects_path.exists() {
@@ -81,10 +101,11 @@ pub(crate) fn evaluate_enrolled_project_readiness_at_revs(
     if read_only {
         if !ledger_path.exists() {
             let (has_non_empty_checks, adversarial_stage1_enabled, adversarial_stage2_enabled) =
-                inspect_project_repo_readiness_flags_at_revs(
+                inspect_project_repo_readiness_flags_with_pinned(
                     Some(&mirror_store),
                     project,
                     pinned_revs,
+                    pinned_configs,
                 )?;
             let metrics = ProjectReadinessMetrics {
                 project_id: project.project_id.clone(),
@@ -112,21 +133,23 @@ pub(crate) fn evaluate_enrolled_project_readiness_at_revs(
         let ledger = RunsLedger::open_read_only(&ledger_path).map_err(|e| {
             ProjectCliError::Serialize(format!("failed to open runs-ledger.db read-only: {e}"))
         })?;
-        return evaluate_project_readiness_with_ledger_at_revs(
+        return evaluate_project_readiness_with_ledger_and_pinned(
             &ledger,
             Some(&mirror_store),
             project,
             pinned_revs,
+            pinned_configs,
         );
     }
 
     let ledger = RunsLedger::open(&ledger_path)
         .map_err(|e| ProjectCliError::Serialize(format!("failed to open runs-ledger.db: {e}")))?;
-    evaluate_project_readiness_with_ledger_at_revs(
+    evaluate_project_readiness_with_ledger_and_pinned(
         &ledger,
         Some(&mirror_store),
         project,
         pinned_revs,
+        pinned_configs,
     )
 }
 
@@ -135,15 +158,22 @@ pub(crate) fn inspect_project_repo_readiness_flags(
     mirror_store: Option<&BareMirrorStore>,
     project: &ProjectEntry,
 ) -> Result<(bool, bool, bool), ProjectCliError> {
-    inspect_project_repo_readiness_flags_at_revs(mirror_store, project, &BTreeMap::new())
+    inspect_project_repo_readiness_flags_with_pinned(
+        mirror_store,
+        project,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
 /// Inspect working-repo `.tsf.toml` readiness flags at pinned commit SHAs (`pinned_revs`, keyed by
-/// lowercased `owner/repo`), defaulting to `"HEAD"` when not explicitly pinned (P1 #4).
-pub(crate) fn inspect_project_repo_readiness_flags_at_revs(
+/// lowercased `owner/repo`) or pre-validated `pinned_configs`, defaulting to `"HEAD"` when not
+/// explicitly pinned (P1 #4, P2 #3).
+pub(crate) fn inspect_project_repo_readiness_flags_with_pinned(
     mirror_store: Option<&BareMirrorStore>,
     project: &ProjectEntry,
     pinned_revs: &BTreeMap<String, String>,
+    pinned_configs: &BTreeMap<String, RepoConfig>,
 ) -> Result<(bool, bool, bool), ProjectCliError> {
     let working_repos: Vec<_> = project
         .repos
@@ -155,13 +185,48 @@ pub(crate) fn inspect_project_repo_readiness_flags_at_revs(
     let mut adversarial_stage1_enabled = !working_repos.is_empty();
     let mut adversarial_stage2_enabled = !working_repos.is_empty();
 
-    let Some(mirror_store) = mirror_store else {
-        return Ok((false, false, false));
+    let apply_repo_cfg = |repo_cfg: &RepoConfig,
+                          has_non_empty_checks: &mut bool,
+                          adversarial_stage1_enabled: &mut bool,
+                          adversarial_stage2_enabled: &mut bool| {
+        *has_non_empty_checks &= !repo_cfg.checks.is_empty();
+        let adv_s1 = repo_cfg.adversarial.as_ref().is_some_and(|a| a.enabled);
+        let adv_s2 = repo_cfg.adversarial.as_ref().is_some_and(|a| {
+            a.enabled
+                && match project.autonomy_mode {
+                    AutonomyMode::HumanMerge => a.probe == AdversarialProbeMode::Always,
+                    AutonomyMode::AutonomousSquash => matches!(
+                        a.probe,
+                        AdversarialProbeMode::AutonomousOnly | AdversarialProbeMode::Always
+                    ),
+                }
+        });
+        *adversarial_stage1_enabled &= adv_s1;
+        *adversarial_stage2_enabled &= adv_s2;
     };
 
     for repo in working_repos {
+        let slug_key = repo.full_name().to_ascii_lowercase();
+        if let Some(repo_cfg) = pinned_configs.get(&slug_key) {
+            repo_cfg.validate_against_project(project).map_err(|err| {
+                ProjectCliError::InvalidRepoConfig {
+                    repo: repo.full_name(),
+                    message: err.to_string(),
+                }
+            })?;
+            apply_repo_cfg(
+                repo_cfg,
+                &mut has_non_empty_checks,
+                &mut adversarial_stage1_enabled,
+                &mut adversarial_stage2_enabled,
+            );
+            continue;
+        }
+        let Some(mirror_store) = mirror_store else {
+            return Ok((false, false, false));
+        };
         let rev = pinned_revs
-            .get(&repo.full_name().to_ascii_lowercase())
+            .get(&slug_key)
             .map(String::as_str)
             .unwrap_or("HEAD");
         match mirror_store.read_blob(&repo.owner, &repo.name, rev, ".tsf.toml") {
@@ -183,21 +248,12 @@ pub(crate) fn inspect_project_repo_readiness_flags_at_revs(
                         message: err.to_string(),
                     }
                 })?;
-                has_non_empty_checks &= !repo_cfg.checks.is_empty();
-                let adv_s1 = repo_cfg.adversarial.as_ref().is_some_and(|a| a.enabled);
-                let adv_s2 = repo_cfg.adversarial.as_ref().is_some_and(|a| {
-                    a.enabled
-                        && match project.autonomy_mode {
-                            AutonomyMode::HumanMerge => a.probe == AdversarialProbeMode::Always,
-                            AutonomyMode::AutonomousSquash => matches!(
-                                a.probe,
-                                AdversarialProbeMode::AutonomousOnly
-                                    | AdversarialProbeMode::Always
-                            ),
-                        }
-                });
-                adversarial_stage1_enabled &= adv_s1;
-                adversarial_stage2_enabled &= adv_s2;
+                apply_repo_cfg(
+                    &repo_cfg,
+                    &mut has_non_empty_checks,
+                    &mut adversarial_stage1_enabled,
+                    &mut adversarial_stage2_enabled,
+                );
             }
             Ok(None) | Err(_) => {
                 has_non_empty_checks = false;
@@ -220,17 +276,29 @@ pub fn evaluate_project_readiness_with_ledger(
     mirror_store: Option<&BareMirrorStore>,
     project: &ProjectEntry,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
-    evaluate_project_readiness_with_ledger_at_revs(ledger, mirror_store, project, &BTreeMap::new())
+    evaluate_project_readiness_with_ledger_and_pinned(
+        ledger,
+        mirror_store,
+        project,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
-fn evaluate_project_readiness_with_ledger_at_revs(
+fn evaluate_project_readiness_with_ledger_and_pinned(
     ledger: &RunsLedger,
     mirror_store: Option<&BareMirrorStore>,
     project: &ProjectEntry,
     pinned_revs: &BTreeMap<String, String>,
+    pinned_configs: &BTreeMap<String, RepoConfig>,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
     let (has_non_empty_checks, adversarial_stage1_enabled, adversarial_stage2_enabled) =
-        inspect_project_repo_readiness_flags_at_revs(mirror_store, project, pinned_revs)?;
+        inspect_project_repo_readiness_flags_with_pinned(
+            mirror_store,
+            project,
+            pinned_revs,
+            pinned_configs,
+        )?;
     evaluate_project_readiness_with_flags(
         ledger,
         &project.project_id,

@@ -390,6 +390,10 @@ pub struct RunsLedger {
     pub(crate) ui_notify: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) ui_in_proc_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) session_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Private `0700` ephemeral WAL-recovery directory used by [`RunsLedger::open_read_only`]
+    /// when a live database has a non-empty `-wal` sidecar without `-shm` (P2 #4). Declared AFTER
+    /// `conn` so SQLite closes the connection before `TempDir` removes the snapshot directory.
+    pub(crate) _temp_snapshot_dir: Option<tempfile::TempDir>,
 }
 
 /// Construct a SQLite read-only immutable URI (`file:<encoded>?mode=ro&immutable=1`) for opening
@@ -436,29 +440,71 @@ impl RunsLedger {
 
     /// Open an existing file-backed `runs-ledger.db` strictly read-only
     /// (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`) with zero file creation and zero
-    /// schema migration writes (P2 #6).
+    /// schema migration writes (P2 #6, P2 #4).
     ///
-    /// When neither `-wal` nor `-shm` sidecar exists on disk (closed WAL or rollback-journal DB),
-    /// opens via SQLite URI `file:<encoded>?mode=ro&immutable=1` (`SQLITE_OPEN_READ_ONLY |
-    /// SQLITE_OPEN_URI`) so SQLite creates ZERO `-wal`/`-shm` sidecar files on `--dry-run`.
-    /// Falls back to standard `SQLITE_OPEN_READ_ONLY` when an active `-wal` or `-shm` already exists.
+    /// - When `-wal` does NOT exist or is 0 bytes: opens via SQLite URI
+    ///   `file:<encoded>?mode=ro&immutable=1` (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI`) so
+    ///   SQLite creates ZERO `-wal`/`-shm` sidecar files on `--dry-run`.
+    /// - When non-empty `-wal` AND `-shm` both exist: opens standard `SQLITE_OPEN_READ_ONLY`.
+    /// - When non-empty `-wal` exists WITHOUT `-shm`: copies `<db>` and `<db>-wal` into a private
+    ///   `0700` `tempfile::TempDir` held on `RunsLedger`, replays WAL against the private copy,
+    ///   and enforces `PRAGMA query_only = ON` so read-only callers observe the latest WAL state
+    ///   while creating ZERO `-shm` sidecar next to the live database.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let path = path.as_ref();
         let mut wal_os = path.as_os_str().to_os_string();
         wal_os.push("-wal");
         let mut shm_os = path.as_os_str().to_os_string();
         shm_os.push("-shm");
-        let has_wal_sidecar = Path::new(&wal_os).exists() || Path::new(&shm_os).exists();
+        let wal_path = Path::new(&wal_os);
+        let shm_path = Path::new(&shm_os);
+        let wal_len = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
+        let shm_exists = shm_path.exists();
 
-        let conn = if !has_wal_sidecar
-            && let Some(uri) = sqlite_read_only_immutable_uri(path)
-        {
-            Connection::open_with_flags(
-                uri,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-            )?
+        let (conn, temp_snapshot_dir) = if wal_len == 0 {
+            let conn = if let Some(uri) = sqlite_read_only_immutable_uri(path) {
+                Connection::open_with_flags(
+                    uri,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                )?
+            } else {
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            };
+            (conn, None)
+        } else if shm_exists {
+            let conn =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            (conn, None)
         } else {
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            let tmp = tempfile::TempDir::new()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("runs-ledger.db");
+            let tmp_db = tmp.path().join(file_name);
+            let tmp_wal = tmp.path().join(format!("{file_name}-wal"));
+            std::fs::copy(path, &tmp_db)?;
+            std::fs::copy(wal_path, &tmp_wal)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&tmp_db, std::fs::Permissions::from_mode(0o600))?;
+                std::fs::set_permissions(&tmp_wal, std::fs::Permissions::from_mode(0o600))?;
+            }
+            // Open the private ephemeral copy read-write solely so SQLite can recover `-wal` into
+            // a temp `-shm` inside `tmp`, force WAL recovery via a read query, then lock the
+            // connection strictly read-only with `PRAGMA query_only = ON`.
+            let conn =
+                Connection::open_with_flags(&tmp_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+            let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+            (conn, Some(tmp))
         };
         conn.execute_batch(
             "PRAGMA query_only = ON;
@@ -469,6 +515,7 @@ impl RunsLedger {
             ui_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             ui_in_proc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             session_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            _temp_snapshot_dir: temp_snapshot_dir,
         })
     }
 
@@ -490,6 +537,7 @@ impl RunsLedger {
             ui_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             ui_in_proc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             session_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            _temp_snapshot_dir: None,
         };
         ledger.migrate()?;
         Ok(ledger)
@@ -2791,3 +2839,108 @@ CREATE TABLE IF NOT EXISTS human_only_blockers (
 );
 CREATE INDEX IF NOT EXISTS idx_blockers_status ON human_only_blockers(status, created_at_ms DESC);
 ";
+
+#[cfg(test)]
+mod wal_read_only_tests {
+    use super::*;
+
+    #[test]
+    fn codex_r3_p2_4_open_read_only_replays_wal_without_shm_leaving_zero_shm_in_state_dir() {
+        let src_dir = tempfile::TempDir::new().unwrap();
+        let src_db = src_dir.path().join("runs-ledger.db");
+        let src_wal = src_dir.path().join("runs-ledger.db-wal");
+
+        // Keep an active WAL writer open with `wal_autocheckpoint = 0` so the inserted row lives
+        // exclusively in `-wal` and NOT yet in the main `.db` file.
+        let writer = RunsLedger::open(&src_db).unwrap();
+        writer
+            .conn
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        writer
+            .record_merged_delivery_pr(
+                "wal-only-proj",
+                "workitem/mikeacjones/wal-only/issue/1",
+                101,
+                true,
+                1_780_000_000_000,
+            )
+            .unwrap();
+        let wal_len = std::fs::metadata(&src_wal).unwrap().len();
+        assert!(
+            wal_len > 0,
+            "precondition: uncheckpointed WAL file must be non-empty"
+        );
+
+        // Snapshot ONLY `<db>` and `<db>-wal` (WITHOUT `<db>-shm`) into a clean state_dir and
+        // mark both read-only (`0444`) to prove live files are never mutated or given a `-shm`.
+        let live_dir = tempfile::TempDir::new().unwrap();
+        let live_db = live_dir.path().join("runs-ledger.db");
+        let live_wal = live_dir.path().join("runs-ledger.db-wal");
+        let live_shm = live_dir.path().join("runs-ledger.db-shm");
+        std::fs::copy(&src_db, &live_db).unwrap();
+        std::fs::copy(&src_wal, &live_wal).unwrap();
+        drop(writer);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&live_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&live_wal, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        assert!(live_db.exists() && live_wal.exists() && !live_shm.exists());
+
+        let ro = RunsLedger::open_read_only(&live_db)
+            .expect("P2 #4: open_read_only must replay -wal into private TempDir when -shm is absent");
+        let metrics = ro
+            .query_project_readiness_metrics("wal-only-proj", true, true, true)
+            .unwrap();
+        assert_eq!(
+            metrics.merged_delivery_prs, 1,
+            "P2 #4: open_read_only MUST observe uncheckpointed rows stored only in -wal!"
+        );
+        assert!(
+            !live_shm.exists(),
+            "P2 #4: open_read_only MUST NOT create runs-ledger.db-shm next to the live database!"
+        );
+        // Connection must still enforce PRAGMA query_only = ON.
+        assert!(
+            ro.record_merged_delivery_pr(
+                "wal-only-proj",
+                "workitem/mikeacjones/wal-only/issue/2",
+                102,
+                true,
+                1_780_000_000_001,
+            )
+            .is_err(),
+            "P2 #4: read-only WAL snapshot connection must reject writes"
+        );
+        let temp_dir_path = ro
+            ._temp_snapshot_dir
+            .as_ref()
+            .expect("expected private temp snapshot dir")
+            .path()
+            .to_path_buf();
+        assert!(temp_dir_path.exists());
+        drop(ro);
+        assert!(
+            !temp_dir_path.exists(),
+            "P2 #4: private temp snapshot dir must be removed on RunsLedger drop"
+        );
+        assert!(!live_shm.exists());
+
+        // Also verify 0-byte `-wal` without `-shm` opens via immutable=1 and creates zero `-shm`.
+        let zero_wal_dir = tempfile::TempDir::new().unwrap();
+        let zero_db = zero_wal_dir.path().join("runs-ledger.db");
+        {
+            let _l = RunsLedger::open(&zero_db).unwrap();
+        }
+        std::fs::write(zero_wal_dir.path().join("runs-ledger.db-wal"), b"").unwrap();
+        let ro_zero = RunsLedger::open_read_only(&zero_db).unwrap();
+        assert!(ro_zero._temp_snapshot_dir.is_none());
+        assert!(ro_zero.get_project_rollup("wal-only-proj").unwrap().is_none());
+        assert!(
+            !zero_wal_dir.path().join("runs-ledger.db-shm").exists(),
+            "P2 #4: 0-byte -wal without -shm must not create -shm"
+        );
+    }
+}

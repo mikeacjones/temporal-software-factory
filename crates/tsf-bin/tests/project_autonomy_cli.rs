@@ -1290,3 +1290,642 @@ role = "primary"
         .expect("P2 #6: open_read_only must fall back cleanly when active WAL sidecar exists");
     assert!(ro.get_project_rollup("wal-demo").unwrap().is_none());
 }
+
+#[test]
+fn codex_r3_p1_1_failed_graduation_rolls_back_and_verifies_github_protections() {
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, gh_state_path, gh_log_path) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo-rb"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-rb"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "demo-rb", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "demo-rb", "mikeacjones/demo-rb");
+    let work = state_dir.join("work-mikeacjones-demo-rb");
+
+    // Pre-seed GitHub protections at `human_merge` (`required_approving_review_count == 1`).
+    let init_human = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "demo-rb",
+            "human_merge",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init_human.status.success());
+    fs::write(&gh_log_path, "").unwrap();
+
+    let gh_entered = tmp.path().join("r3-p1-1-entered.marker");
+    let gh_release = tmp.path().join("r3-p1-1-release.marker");
+    let gating_gh = tmp.path().join("r3-p1-1-gating-gh.sh");
+    // Pause on the first `PUT` (which relaxes approvals 1 -> 0), let it apply, so remote HEAD
+    // advances before the post-reconciliation recheck!
+    fs::write(
+        &gating_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{entered}' ]; then
+    for arg in "$@"; do
+        if [ "$arg" = "PUT" ]; then
+            touch '{entered}'
+            while [ ! -f '{release}' ]; do
+                sleep 0.02
+            done
+            break
+        fi
+    done
+fi
+exec '{inner}' "$@"
+"#,
+            entered = gh_entered.display(),
+            release = gh_release.display(),
+            inner = fake_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gating_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let child = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "demo-rb",
+            "autonomous_squash",
+            "--gh-bin",
+            gating_gh.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let start = Instant::now();
+    while !gh_entered.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Advance remote default branch HEAD while graduation is applying the 0-approval PUT!
+    fs::write(work.join("CHANGELOG.md"), "moved during graduation\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "CHANGELOG.md"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "advance HEAD during graduation"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    fs::write(&gh_release, "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "P1 #1: graduation MUST fail when remote HEAD moved during GitHub reconciliation"
+    );
+
+    // 1. Verify live GitHub protections in `gh_state.json` were ROLLED BACK to 1 approval!
+    let gh_state: Value =
+        serde_json::from_str(&fs::read_to_string(&gh_state_path).unwrap()).unwrap();
+    let rulesets = gh_state["repos"]["mikeacjones/demo-rb"]["rulesets"]
+        .as_object()
+        .unwrap();
+    let default_branch_rs = rulesets
+        .values()
+        .find(|rs| rs["name"] == "tsf-default-branch")
+        .expect("tsf-default-branch ruleset must exist");
+    let pr_rule = default_branch_rs["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "pull_request")
+        .expect("pull_request rule must exist");
+    assert_eq!(
+        pr_rule["parameters"]["required_approving_review_count"], 1,
+        "P1 #1: failed graduation MUST roll back GitHub protections to 1 required approval, got: {pr_rule}"
+    );
+
+    // 2. Verify call log shows: PUT(0 approvals) -> rollback PUT(1 approval) -> verification GETs AFTER rollback PUT!
+    let calls = read_calls(&gh_log_path);
+    let mut put_approval_counts: Vec<(usize, u64)> = Vec::new();
+    for (idx, call) in calls.iter().enumerate() {
+        if call["method"] == "PUT"
+            && call["endpoint"]
+                .as_str()
+                .is_some_and(|e| e.contains("/rulesets/"))
+            && call["body"]["name"] == "tsf-default-branch"
+            && let Some(pr) = call["body"]["rules"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["type"] == "pull_request"))
+            && let Some(cnt) = pr["parameters"]["required_approving_review_count"].as_u64()
+        {
+            put_approval_counts.push((idx, cnt));
+        }
+    }
+    assert_eq!(
+        put_approval_counts.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+        vec![0, 1],
+        "P1 #1: expected graduation PUT(0) followed immediately by rollback PUT(1), got: {put_approval_counts:?}"
+    );
+    let rollback_put_idx = put_approval_counts[1].0;
+    let verified_after_rollback = calls[rollback_put_idx + 1..].iter().any(|c| {
+        c["method"] == "GET"
+            && c["endpoint"]
+                .as_str()
+                .is_some_and(|e| e.contains("repos/mikeacjones/demo-rb/rulesets"))
+    });
+    assert!(
+        verified_after_rollback,
+        "P1 #1: rollback MUST re-fetch and verify remote GitHub protections AFTER restoring 1 approval!"
+    );
+
+    // 3. `projects.toml` remains `human_merge`.
+    let after = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+}
+
+#[test]
+fn codex_r3_p1_2_graduation_rejects_mirror_repointed_to_different_repository() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "enrolled-no-toml"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "enrolled-no-toml"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    // Seed a decoy repo WITH valid `.tsf.toml`, and seed the enrolled repo WITHOUT `.tsf.toml`.
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "decoy-valid", valid_tsf);
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "enrolled-no-toml", valid_tsf);
+    let enrolled_work = state_dir.join("work-mikeacjones-enrolled-no-toml");
+    assert!(
+        Command::new("git")
+            .args(["rm", ".tsf.toml"])
+            .current_dir(&enrolled_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "remove .tsf.toml from enrolled repo"])
+            .current_dir(&enrolled_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&enrolled_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    seed_full_rung3_ledger(
+        &state_dir,
+        "enrolled-no-toml",
+        "mikeacjones/enrolled-no-toml",
+    );
+
+    // Repoint enrolled repo's bare mirror `remote.origin.url` to the DECOY repo that has valid `.tsf.toml`!
+    let enrolled_mirror = BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "enrolled-no-toml")
+        .unwrap();
+    let decoy_remote_url = format!(
+        "file://{}",
+        state_dir.join("origin-mikeacjones-decoy-valid.git").display()
+    );
+    assert!(
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(&enrolled_mirror)
+            .args(["remote", "set-url", "origin", &decoy_remote_url])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Both `--dry-run` and live graduation MUST fail closed and make ZERO `gh` calls!
+    for extra_args in [&["--dry-run"][..], &[][..]] {
+        let mut cmd = Command::new(TSF_BIN);
+        cmd.args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "enrolled-no-toml",
+            "autonomous_squash",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+        ]);
+        cmd.args(extra_args);
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "P1 #2: graduation with repointed mirror origin MUST fail closed (extra_args={extra_args:?})!"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("mismatched remote") && stderr.contains("enrolled-no-toml"),
+            "P1 #2: expected MirrorRemoteIdentityMismatch diagnostic, got: {stderr}"
+        );
+    }
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P1 #2: zero gh calls allowed when mirror origin does not match enrolled repo!"
+    );
+    let after = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+}
+
+#[test]
+fn codex_r3_p2_3_dry_run_evaluates_valid_newer_remote_commit_without_mutating_mirror() {
+    use tsf_adapters::git_mirror::git_commit_exists;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "dry-newer"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "dry-newer"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "dry-newer", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "dry-newer", "mikeacjones/dry-newer");
+
+    let mirror_store = BareMirrorStore::in_state_dir(&state_dir);
+    let mirror_path = mirror_store
+        .repo_mirror_path("mikeacjones", "dry-newer")
+        .unwrap();
+    let c1_sha = mirror_store
+        .resolve_commit_sha("mikeacjones", "dry-newer", "HEAD")
+        .unwrap();
+
+    // Advance remote default branch to a NEW valid commit C2 WITHOUT fetching into persistent local mirror!
+    let work = state_dir.join("work-mikeacjones-dry-newer");
+    fs::write(work.join("README.md"), "newer valid remote commit\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "newer commit c2"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let c2_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    let c2_sha = String::from_utf8(c2_out.stdout).unwrap().trim().to_string();
+    assert_ne!(c1_sha, c2_sha);
+    assert!(
+        !git_commit_exists(&mirror_path, &c2_sha),
+        "precondition: persistent local mirror must NOT contain newer remote commit C2 yet"
+    );
+
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "dry-newer",
+            "autonomous_squash",
+            "--dry-run",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "P2 #3: --dry-run MUST pass readiness for valid newer remote commit absent from persistent mirror! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["readiness"]["rung3"]["passed"], true);
+    let non_empty_checks_passed = report["readiness"]["rung1"]["criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "non_empty_checks")
+        .and_then(|c| c["passed"].as_bool())
+        .unwrap_or(false);
+    assert!(
+        non_empty_checks_passed,
+        "P2 #3: non_empty_checks must be true for valid newer remote commit in --dry-run!"
+    );
+
+    // Persistent local mirror MUST remain completely untouched!
+    assert!(
+        !git_commit_exists(&mirror_path, &c2_sha),
+        "P2 #3: --dry-run MUST NOT fetch newer commit C2 into persistent local mirror!"
+    );
+    assert_eq!(
+        mirror_store
+            .resolve_commit_sha("mikeacjones", "dry-newer", "HEAD")
+            .unwrap(),
+        c1_sha,
+        "P2 #3: persistent local mirror HEAD must remain unchanged after --dry-run!"
+    );
+}
+
+#[test]
+fn codex_r3_p2_4_dry_run_with_wal_without_shm_reads_wal_and_creates_zero_shm() {
+    let tmp = TempDir::new().unwrap();
+    let staging_dir = tmp.path().join("staging");
+    let state_dir = tmp.path().join("live-state");
+    fs::create_dir_all(&staging_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "wal-noshm"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "wal-noshm"
+role = "primary"
+"#;
+    fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "wal-noshm", valid_tsf);
+
+    // Build a full Rung-3 ledger in staging, keeping all rows uncheckpointed in `-wal` by
+    // disabling autocheckpoint before inserting, then copy ONLY `<db>` and `<db>-wal` (NO `-shm`)!
+    let src_db = staging_dir.join("runs-ledger.db");
+    let src_wal = staging_dir.join("runs-ledger.db-wal");
+    {
+        // Initialize schema first, then disable autocheckpoint and seed Rung 3 rows into `-wal`.
+        let _init = RunsLedger::open(&src_db).unwrap();
+    }
+    let raw_conn = rusqlite::Connection::open(&src_db).unwrap();
+    raw_conn
+        .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    drop(raw_conn);
+    // Keep a writer open while seeding so `-wal` stays uncheckpointed during copy!
+    let holder = rusqlite::Connection::open(&src_db).unwrap();
+    holder
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; BEGIN DEFERRED; SELECT count(*) FROM sqlite_master;")
+        .unwrap();
+    seed_full_rung3_ledger(&staging_dir, "wal-noshm", "mikeacjones/wal-noshm");
+    assert!(
+        fs::metadata(&src_wal).unwrap().len() > 0,
+        "precondition: staged -wal must contain uncheckpointed Rung 3 rows"
+    );
+    fs::copy(&src_db, state_dir.join("runs-ledger.db")).unwrap();
+    fs::copy(&src_wal, state_dir.join("runs-ledger.db-wal")).unwrap();
+    drop(holder);
+
+    let live_shm = state_dir.join("runs-ledger.db-shm");
+    assert!(!live_shm.exists());
+
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "wal-noshm",
+            "autonomous_squash",
+            "--dry-run",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "P2 #4: set-autonomy --dry-run MUST read uncheckpointed Rung-3 rows from -wal without -shm! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["readiness"]["rung3"]["passed"], true);
+    assert!(
+        !live_shm.exists(),
+        "P2 #4: set-autonomy --dry-run MUST NOT create runs-ledger.db-shm in state_dir!"
+    );
+}
