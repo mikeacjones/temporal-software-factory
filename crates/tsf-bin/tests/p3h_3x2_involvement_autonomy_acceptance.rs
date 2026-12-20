@@ -41,7 +41,8 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use temporalio_client::{
-    Client, ClientOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    Client, ClientOptions, WorkflowGetResultOptions, WorkflowQueryOptions, WorkflowSignalOptions,
+    WorkflowStartOptions,
 };
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
@@ -49,15 +50,22 @@ use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, Wor
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::LocalSet;
 use tokio_rustls::TlsConnector;
 use tower::ServiceExt as _;
+use tsf_activities::adversarial::{
+    AdversarialEffectsPublisher, AdversarialStage1Executor, AdversarialStage2ContextFetcher,
+};
 use tsf_activities::agent::AgentRunExecutor;
-use tsf_activities::automerge::RulesetProtectionReconciler;
+use tsf_activities::automerge::{AutonomousMergeExecutor, RulesetProtectionReconciler};
+use tsf_activities::check::{CheckEffectsPublisher, CheckRunExecutor};
 use tsf_activities::decompose::{
     DecomposeExecutor, HumanBlockerVerifier, sync_feature_ledger_state_with_ledger,
 };
+use tsf_activities::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
+use tsf_activities::review::{ReviewContextFetcher, ReviewEffectsPublisher};
+use tsf_activities::rework::ReworkContextFetcher;
 use tsf_activities::webhook::{
     FileProjectsProvider, ProjectsProvider, StaticProjectsProvider, WebhookProcessor,
     WebhookTriggerClient,
@@ -80,8 +88,9 @@ use tsf_bin::ui::actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
 use tsf_bin::ui::auth::LOCAL_CAPABILITY_HEADER;
 use tsf_bin::ui::helper_uds::{send_http1_over_uds, spawn_console_helper_uds_server};
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
+use tsf_policy::adversarial::{RedOnBaseFailureKind, Stage2UiRuntimeToolGrant};
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::{AutonomyMode, CheckTier, ProjectsConfig, RepoRole};
+use tsf_policy::config::{AutonomyMode, CheckTier, ProjectsConfig, RepoRole, RunnerPool};
 use tsf_policy::console_contracts::{
     CallerAuthority, CheckpointPackageDto, ConsoleDevicePlatform, ConsoleFeaturePlanningLimits,
     ConsoleHumanOnlyBlockerStatus, ConsoleMetaResponse, ConsolePlanAuthorizationState,
@@ -89,7 +98,7 @@ use tsf_policy::console_contracts::{
     PairExchangeResponse, RequestFeaturePlanChangesResponse, RevokeDeviceResponse,
     SessionEventKind,
 };
-use tsf_policy::contract::{ContractCheck, VerificationContract};
+use tsf_policy::contract::{ContractCheck, VerificationContract, compute_contract_sha256};
 use tsf_policy::decompose::{
     ReconciledDecomposeNodeSummary, initial_decompose_child_label_with_plan_auth,
 };
@@ -99,30 +108,42 @@ use tsf_policy::feature::{
     PlanAuthorization, VerificationRequirement,
 };
 use tsf_policy::harness::{HarnessKind, ModelFamily, QuotaReserves, UsageStats};
+use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, ChildSpec, DecomposePlanProposal, RunProposal, WayfinderAction,
-    WayfinderTurnProposal,
+    AdversarialProbeOutcome, AdversarialProbeProposal, AgentTaskRole, ChangeKind, ChildSpec,
+    CodeChangeProposal, DecomposePlanProposal, ReviewVerdictProposal, RunProposal,
+    SimplifyOutcomeProposal, WayfinderAction, WayfinderTurnProposal,
 };
 use tsf_policy::readiness::{
     AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge,
 };
 use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::triage::BaseCheckResult;
 use tsf_policy::webhook::CidrAllowlist;
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, BrokerContextSnapshot,
-    DecomposeEffectKind, EnsureFeatureParentIssueInput, EnsureFeatureParentIssueOutput,
-    ExecuteAgentRunInput, ExecuteAgentRunOutput, FetchDecomposeContextInput,
-    FetchDecomposeContextOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
-    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput,
-    SyncFeatureLedgerStateOutput, VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
+    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, AutonomousMergeDisposition,
+    BrokerContextSnapshot, DecomposeEffectKind, EnsureFeatureParentIssueInput,
+    EnsureFeatureParentIssueOutput, ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output,
+    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteAutonomousMergeInput,
+    ExecuteAutonomousMergeOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    FetchAdversarialStage2ContextInput, FetchAdversarialStage2ContextOutput,
+    FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchReviewContextInput,
+    FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
+    LookupBaseCheckCacheInput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishDecomposeEffectsInput,
+    PublishDecomposeEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, ReconcileFeatureFrontierInput,
+    ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput, SyncFeatureLedgerStateOutput,
+    VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::workitem::{
-    FeaturePlanningStatus, NotifyChildMergedSignal, ParkBranchBlockerSignal,
-    RequestFeaturePlanChangesSignal, WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput,
-    workitem_issue_workflow_id,
+    ApproveFeaturePlanSignal, FeaturePlanningStatus, NotifyChildMergedSignal,
+    ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal, WorkItemSignal, WorkItemWorkflow,
+    WorkItemWorkflowInput, workitem_issue_workflow_id,
 };
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
@@ -434,6 +455,13 @@ struct P3hActivityState {
     verified_merged_prs: BTreeSet<u64>,
     merged_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
     promoted_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
+    // Real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) activity state keyed by `workitem_id`:
+    delivery_fail_check_workitems: BTreeSet<String>,
+    delivery_check_runs: BTreeMap<String, u32>,
+    delivery_adversarial_stage1_runs: BTreeMap<String, u32>,
+    delivery_adversarial_stage2_runs: BTreeMap<String, u32>,
+    delivery_review_runs: BTreeMap<String, u32>,
+    delivery_automerge_calls: BTreeMap<String, Vec<ExecuteAutonomousMergeInput>>,
 }
 
 struct P3hAgentExecutor {
@@ -635,12 +663,735 @@ impl AgentRunExecutor for P3hAgentExecutor {
                     started_at_ms: 100,
                     finished_at_ms: 110,
                 }),
+                AgentTaskRole::Implement | AgentTaskRole::Rework => Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(HarnessKind::Agy),
+                    model: Some("gemini-4-neon-high".into()),
+                    observed_model_family: Some(ModelFamily::Gemini),
+                    rebind_cli_slot: None,
+                    proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
+                        pr_title: "feat: implement child delivery slice".into(),
+                        summary_md: "Implemented child ticket slice with verification tests.".into(),
+                        evidence_md: "All hermetic verification checks executed.".into(),
+                        merge_danger_md: "Low risk scoped to slice module.".into(),
+                        change_kind: ChangeKind::NewFeature,
+                        review_replies: vec![],
+                    })),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: Some("/tmp/p3h-bundle".into()),
+                    proposal_path: Some("/tmp/p3h-proposal.json".into()),
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: vec![],
+                    discoveries_recorded: 0,
+                    num_turns: 2,
+                    usage: UsageStats::default(),
+                    duration_ms: 15,
+                    started_at_ms: 100,
+                    finished_at_ms: 115,
+                }),
+                AgentTaskRole::AdversarialVerify => {
+                    let key = input.workitem_id.clone().unwrap_or_default();
+                    *self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .delivery_adversarial_stage2_runs
+                        .entry(key)
+                        .or_insert(0) += 1;
+                    Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: true,
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("gpt-6.3-astra".into()),
+                        observed_model_family: Some(ModelFamily::OpenAi),
+                        rebind_cli_slot: None,
+                        proposal: Some(RunProposal::AdversarialProbeResult(
+                            AdversarialProbeProposal {
+                                outcome: AdversarialProbeOutcome::Survived,
+                                test_diff: None,
+                                failing_step: None,
+                                failure_excerpt: None,
+                            },
+                        )),
+                        failure_bucket: None,
+                        fault_code: None,
+                        error_detail: None,
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 1,
+                        usage: UsageStats::default(),
+                        duration_ms: 15,
+                        started_at_ms: 200,
+                        finished_at_ms: 215,
+                    })
+                }
+                AgentTaskRole::AutomatedReview => {
+                    let key = input.workitem_id.clone().unwrap_or_default();
+                    *self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .delivery_review_runs
+                        .entry(key)
+                        .or_insert(0) += 1;
+                    Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: true,
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("gpt-6.3-astra".into()),
+                        observed_model_family: Some(ModelFamily::OpenAi),
+                        rebind_cli_slot: None,
+                        proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
+                            blocking: vec![],
+                            judgement_calls: vec![],
+                        })),
+                        failure_bucket: None,
+                        fault_code: None,
+                        error_detail: None,
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 1,
+                        usage: UsageStats::default(),
+                        duration_ms: 10,
+                        started_at_ms: 250,
+                        finished_at_ms: 260,
+                    })
+                }
+                AgentTaskRole::Simplify => Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(HarnessKind::Agy),
+                    model: Some("gemini-4-neon-high".into()),
+                    observed_model_family: Some(ModelFamily::Gemini),
+                    rebind_cli_slot: None,
+                    proposal: Some(RunProposal::SimplifyOutcome(SimplifyOutcomeProposal {
+                        changed: false,
+                        summary: "No simplification needed.".into(),
+                        changes_made: vec![],
+                    })),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: vec![],
+                    discoveries_recorded: 0,
+                    num_turns: 1,
+                    usage: UsageStats::default(),
+                    duration_ms: 10,
+                    started_at_ms: 270,
+                    finished_at_ms: 280,
+                }),
                 other => Err(ActivityError::application(
                     ApplicationFailure::non_retryable(format!("unexpected test role {other:?}")),
                 )),
             }
         })
     }
+}
+
+struct P3hDeliveryExecutor {
+    state: Arc<Mutex<P3hActivityState>>,
+}
+
+impl CheckRunExecutor for P3hDeliveryExecutor {
+    fn execute_check<'a>(
+        &'a self,
+        _ctx: ActivityContext,
+        input: ExecuteCheckRunInput,
+        _drain_deadline_expired: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExecuteCheckRunOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let wf_key = input.workitem_id.clone().unwrap_or_default();
+            let should_fail = {
+                let mut st = self.state.lock().unwrap();
+                *st.delivery_check_runs.entry(wf_key.clone()).or_insert(0) += 1;
+                st.delivery_fail_check_workitems.contains(&wf_key)
+            };
+            Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: !should_fail,
+                check_config_sha: "cfg-p3h-delivery".into(),
+                flaky_reruns_allowed: 0,
+                failing_step: should_fail.then(|| "unit".to_string()),
+                exit_code: Some(if should_fail { 1 } else { 0 }),
+                raw_excerpt: if should_fail {
+                    "synthetic failing check brake for P3H acceptance".into()
+                } else {
+                    "all check brakes green".into()
+                },
+                preflight_failure: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                duration_ms: 10,
+                step_results: vec![],
+                archive_path: None,
+                started_at_ms: 100,
+                finished_at_ms: 110,
+                adversarial_enabled: true,
+                force_human_merge: false,
+                policy_floor_relaxations: vec![],
+                forbidden_path_failure: None,
+                climb_measurement: None,
+                executed_tests: Some(5),
+                perf_guard_results: vec![],
+                perf_evidence: None,
+            })
+        })
+    }
+}
+
+impl AdversarialStage1Executor for P3hDeliveryExecutor {
+    fn execute_adversarial_stage1<'a>(
+        &'a self,
+        _ctx: ActivityContext,
+        input: ExecuteAdversarialStage1Input,
+        _drain_deadline_expired: Arc<AtomicBool>,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ExecuteAdversarialStage1Output, ActivityError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            *self
+                .state
+                .lock()
+                .unwrap()
+                .delivery_adversarial_stage1_runs
+                .entry(input.workitem_id.clone())
+                .or_insert(0) += 1;
+            Ok(ExecuteAdversarialStage1Output {
+                run_id: input.run_id,
+                passed: true,
+                evaluated_change_kind: ChangeKind::NewFeature,
+                untested_exempt: false,
+                base_executed_tests: Some(4),
+                head_executed_tests: Some(5),
+                red_on_base_exit_code: Some(1),
+                red_on_base_classification: Some(RedOnBaseFailureKind::RuntimeTestFailure),
+                deleted_assertions: vec![],
+                newly_added_skips: vec![],
+                transplanted_test_paths: vec!["tests/slice.rs".into()],
+                expect_fail_on_base_results: vec![],
+                summary: "Stage-1 0-token adversarial check passed".into(),
+                failure_reasons: vec![],
+                raw_excerpt: "ok".into(),
+                force_human_merge: false,
+                policy_floor_relaxations: vec![],
+                forbidden_path_failure: None,
+                preflight_failure: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                archive_path: None,
+                duration_ms: 10,
+                started_at_ms: 150,
+                finished_at_ms: 160,
+                stage2_required: true,
+                stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
+            })
+        })
+    }
+}
+
+impl WorkItemContextFetcher for P3hDeliveryExecutor {
+    fn fetch_workitem_context<'a>(
+        &'a self,
+        input: FetchWorkItemContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let contract = sample_contract(&format!("cargo test child_{}", input.issue_number));
+            let contract_sha = compute_contract_sha256(&contract);
+            Ok(FetchWorkItemContextOutput {
+                issue_number: input.issue_number,
+                issue_title: format!("Child Delivery Slice #{}", input.issue_number),
+                issue_body_sha256: compute_issue_body_sha256(&format!(
+                    "Child delivery slice #{} spec",
+                    input.issue_number
+                )),
+                open_blockers: 0,
+                base_branch: "main".into(),
+                base_sha: "base000000000000".into(),
+                branch_name: format!("tsf/issue-{}", input.issue_number),
+                existing_pr_number: None,
+                existing_head_sha: None,
+                prompt_packet_md: "# Child Delivery Packet\n".into(),
+                included_discoveries: 0,
+                stripped_bot_comments: 0,
+                broker_context: BrokerContextSnapshot::default(),
+                contract_sha256: Some(contract_sha),
+                verification_contract: Some(contract),
+            })
+        })
+    }
+}
+
+impl ImplementEffectsPublisher for P3hDeliveryExecutor {
+    fn publish_implement_effects<'a>(
+        &'a self,
+        input: PublishImplementEffectsInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let pr_num = 10_000 + input.issue_number;
+            match &input.effect {
+                ImplementEffectKind::CodeChange {
+                    base_sha,
+                    branch_name,
+                    ..
+                } => Ok(PublishImplementEffectsOutput {
+                    run_id: input.run_id,
+                    published_pr: true,
+                    pr_number: Some(pr_num),
+                    pr_url: Some(format!(
+                        "https://github.com/{}/{}/pull/{pr_num}",
+                        input.owner, input.repo
+                    )),
+                    head_sha: Some(format!("head-sha-{}", input.issue_number)),
+                    base_sha: Some(base_sha.clone()),
+                    branch_name: Some(branch_name.clone()),
+                    pinned_comment_id: Some(8800 + input.issue_number),
+                    fault_code: None,
+                    fault_detail: None,
+                    observed_remote_head_sha: None,
+                    published_repos: vec![],
+                    force_human_merge: false,
+                }),
+                _ => Ok(PublishImplementEffectsOutput {
+                    run_id: input.run_id,
+                    published_pr: false,
+                    pr_number: Some(pr_num),
+                    pr_url: None,
+                    head_sha: None,
+                    base_sha: None,
+                    branch_name: None,
+                    pinned_comment_id: Some(8800 + input.issue_number),
+                    fault_code: None,
+                    fault_detail: None,
+                    observed_remote_head_sha: None,
+                    published_repos: vec![],
+                    force_human_merge: false,
+                }),
+            }
+        })
+    }
+}
+
+impl CheckEffectsPublisher for P3hDeliveryExecutor {
+    fn lookup_base_check_cache<'a>(
+        &'a self,
+        _input: LookupBaseCheckCacheInput,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BaseCheckResult>, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(Some(BaseCheckResult::Passed)) })
+    }
+
+    fn publish_check_effects<'a>(
+        &'a self,
+        input: PublishCheckEffectsInput,
+    ) -> Pin<Box<dyn Future<Output = Result<PublishCheckEffectsOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(PublishCheckEffectsOutput {
+                run_id: input.run_id,
+                check_run_id: Some(7001),
+                ledger_recorded: true,
+                base_cache_written: false,
+                pinned_comment_id: Some(8801),
+            })
+        })
+    }
+}
+
+impl AdversarialEffectsPublisher for P3hDeliveryExecutor {
+    fn publish_adversarial_effects<'a>(
+        &'a self,
+        input: PublishAdversarialEffectsInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<PublishAdversarialEffectsOutput, ActivityError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(PublishAdversarialEffectsOutput {
+                run_id: input.run_id,
+                check_run_id: Some(8001),
+                ledger_recorded: true,
+                event_recorded: true,
+                pinned_comment_id: Some(8802),
+            })
+        })
+    }
+}
+
+impl AdversarialStage2ContextFetcher for P3hDeliveryExecutor {
+    fn fetch_adversarial_stage2_context<'a>(
+        &'a self,
+        input: FetchAdversarialStage2ContextInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<FetchAdversarialStage2ContextOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let issue_num = input.pr_number.saturating_sub(10_000);
+            let contract = sample_contract(&format!("cargo test child_{issue_num}"));
+            let contract_sha = compute_contract_sha256(&contract);
+            Ok(FetchAdversarialStage2ContextOutput {
+                pr_number: input.pr_number,
+                pr_title: format!("feat: child slice #{issue_num}"),
+                pr_state: "open".into(),
+                pr_is_draft: true,
+                head_branch: format!("tsf/issue-{issue_num}"),
+                head_sha: input
+                    .head_sha_hint
+                    .unwrap_or_else(|| format!("head-sha-{issue_num}")),
+                base_branch: "main".into(),
+                base_sha: "base000000000000".into(),
+                changed_paths: vec!["src/lib.rs".into()],
+                ui_grant: Stage2UiRuntimeToolGrant::None,
+                matched_ui_paths: vec![],
+                system_prompt: "Cold Stage-2 adversarial system prompt".into(),
+                prompt_packet_md: "# Cold Stage-2 Packet\n".into(),
+                broker_context: BrokerContextSnapshot::default(),
+                contract_sha256: Some(contract_sha),
+                verification_contract: Some(contract),
+            })
+        })
+    }
+}
+
+impl ReviewContextFetcher for P3hDeliveryExecutor {
+    fn fetch_review_context<'a>(
+        &'a self,
+        input: FetchReviewContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchReviewContextOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let issue_num = input.pr_number.saturating_sub(10_000);
+            let contract = sample_contract(&format!("cargo test child_{issue_num}"));
+            let contract_sha = compute_contract_sha256(&contract);
+            Ok(FetchReviewContextOutput {
+                pr_number: input.pr_number,
+                pr_node_id: format!("PR_{}", input.pr_number),
+                pr_title: format!("feat: child slice #{issue_num}"),
+                pr_state: "open".into(),
+                pr_is_draft: true,
+                has_tsf_review_label: false,
+                head_branch: format!("tsf/issue-{issue_num}"),
+                head_sha: input
+                    .head_sha_hint
+                    .unwrap_or_else(|| format!("head-sha-{issue_num}")),
+                base_branch: "main".into(),
+                base_sha: "base000000000000".into(),
+                changed_paths: vec!["src/lib.rs".into()],
+                has_tsf_toml_diff: false,
+                prompt_packet_md: "# Cold Review Packet\n".into(),
+                broker_context: BrokerContextSnapshot::default(),
+                contract_sha256: Some(contract_sha),
+                verification_contract: Some(contract),
+            })
+        })
+    }
+}
+
+impl ReviewEffectsPublisher for P3hDeliveryExecutor {
+    fn publish_review_effects<'a>(
+        &'a self,
+        input: PublishReviewEffectsInput,
+    ) -> Pin<Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(PublishReviewEffectsOutput {
+                run_id: input.run_id,
+                check_run_id: Some(9001),
+                conclusion: Some(CheckRunConclusion::Success),
+                review_id: None,
+                undrafted: false,
+                review_requested: false,
+                pinned_comment_id: Some(8803),
+            })
+        })
+    }
+}
+
+impl ReworkContextFetcher for P3hDeliveryExecutor {
+    fn fetch_rework_context<'a>(
+        &'a self,
+        input: FetchReworkContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchReworkContextOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let issue_num = input.issue_number.unwrap_or(0);
+            let contract = sample_contract(&format!("cargo test child_{issue_num}"));
+            let contract_sha = compute_contract_sha256(&contract);
+            Ok(FetchReworkContextOutput {
+                pr_number: input.pr_number,
+                issue_number: input.issue_number,
+                pr_title: format!("feat: child slice #{issue_num}"),
+                pr_is_draft: true,
+                head_branch: format!("tsf/issue-{issue_num}"),
+                head_sha: input
+                    .head_sha_hint
+                    .unwrap_or_else(|| format!("head-sha-{issue_num}")),
+                base_branch: "main".into(),
+                base_sha: "base000000000000".into(),
+                issue_body_sha256: Some(compute_issue_body_sha256("Child delivery slice")),
+                prompt_packet_md: "# Rework Packet\n".into(),
+                included_prior_attempts: 1,
+                included_discoveries: 0,
+                broker_context: BrokerContextSnapshot::default(),
+                contract_sha256: Some(contract_sha),
+                verification_contract: Some(contract),
+            })
+        })
+    }
+}
+
+impl AutonomousMergeExecutor for P3hDeliveryExecutor {
+    fn execute_autonomous_merge<'a>(
+        &'a self,
+        input: ExecuteAutonomousMergeInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ExecuteAutonomousMergeOutput, ActivityError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let pr_num = input.pr_number;
+            self.state
+                .lock()
+                .unwrap()
+                .delivery_automerge_calls
+                .entry(input.workitem_id.clone())
+                .or_default()
+                .push(input.clone());
+            Ok(ExecuteAutonomousMergeOutput {
+                run_id: input.run_id,
+                disposition: AutonomousMergeDisposition::Merged {
+                    merge_commit_sha: format!("merged-sha-pr-{pr_num}"),
+                    undrafted: true,
+                    companion_merged_prs: vec![],
+                    retro_watermark_dispatched: None,
+                },
+                pinned_comment_id: Some(9900 + pr_num),
+            })
+        })
+    }
+}
+
+/// Drive a real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) through Implement +
+/// VerificationContract + Check + Adversarial (Stage 1 & 2) + AutomatedReview + Merge Eligibility,
+/// proving end-to-end merge governance for the cell's `AutonomyMode`!
+async fn verify_real_child_delivery_workflow(
+    client: &Client,
+    act_state: &Arc<Mutex<P3hActivityState>>,
+    project_id: &str,
+    repo: &str,
+    issue_number: u64,
+    autonomy_mode: AutonomyMode,
+    inject_failing_check_brake: bool,
+) {
+    let wf_id = workitem_issue_workflow_id("mikeacjones", repo, issue_number);
+    if inject_failing_check_brake {
+        act_state
+            .lock()
+            .unwrap()
+            .delivery_fail_check_workitems
+            .insert(wf_id.clone());
+    }
+
+    let wf_input = WorkItemWorkflowInput {
+        workitem_id: wf_id.clone(),
+        project_id: project_id.to_string(),
+        owner: "mikeacjones".into(),
+        repo: repo.to_string(),
+        kind: WorkItemKind::Delivery,
+        timing: WorkflowTimingConfig::fast_test(),
+        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+        enable_check_execution: true,
+        enable_implement_execution: true,
+        enable_rework_execution: !inject_failing_check_brake,
+        autonomy_mode,
+        default_pool: RunnerPool::LinuxStandard,
+        max_project_workitems: 4,
+        operator_login: "mikeacjones".into(),
+        base_branch: "main".into(),
+        branch_prefix: "tsf/".into(),
+        continue_as_new_event_threshold: None,
+        carried_state: None,
+        inception: None,
+        enable_explore_execution: false,
+        explore_auto_ready: false,
+    };
+    let ready_sig = WorkItemSignal {
+        delivery_id: format!("del-p3h-{repo}-{issue_number}"),
+        event_type: "issues".into(),
+        action: Some("labeled".into()),
+        issue_number: Some(issue_number),
+        label: Some("tsf:ready".into()),
+        has_tsf_ready_label: Some(true),
+        by_human: Some(true),
+        ..Default::default()
+    };
+
+    let handle = client
+        .signal_with_start_workflow(
+            WorkItemWorkflow::run,
+            wf_input,
+            WorkItemWorkflow::on_trigger,
+            ready_sig,
+            WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+        )
+        .await
+        .expect("start real child delivery WorkItemWorkflow");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut final_snap = None;
+    while Instant::now() < deadline {
+        if let Ok(snap) = handle
+            .query(
+                WorkItemWorkflow::snapshot,
+                (),
+                WorkflowQueryOptions::default(),
+            )
+            .await
+        {
+            let done = if inject_failing_check_brake {
+                snap.completed_check_runs >= 1
+                    && snap.last_check_conclusion == Some(CheckRunConclusion::Failure)
+            } else if autonomy_mode == AutonomyMode::HumanMerge {
+                snap.phase_label == "awaiting_human_review"
+            } else {
+                snap.phase_label == "merged"
+            };
+            if done {
+                final_snap = Some(snap);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let snap = final_snap.unwrap_or_else(|| {
+        panic!(
+            "child delivery workflow '{wf_id}' (autonomy={autonomy_mode:?}, fail_brake={inject_failing_check_brake}) timed out"
+        )
+    });
+
+    {
+        let st = act_state.lock().unwrap();
+        let check_runs = st.delivery_check_runs.get(&wf_id).copied().unwrap_or(0);
+        let adv1_runs = st
+            .delivery_adversarial_stage1_runs
+            .get(&wf_id)
+            .copied()
+            .unwrap_or(0);
+        let adv2_runs = st
+            .delivery_adversarial_stage2_runs
+            .get(&wf_id)
+            .copied()
+            .unwrap_or(0);
+        let review_runs = st.delivery_review_runs.get(&wf_id).copied().unwrap_or(0);
+        let merge_calls = st
+            .delivery_automerge_calls
+            .get(&wf_id)
+            .map(Vec::len)
+            .unwrap_or(0);
+
+        assert!(
+            check_runs >= 1,
+            "child '{wf_id}' MUST execute Check Brake (got {check_runs})"
+        );
+        if inject_failing_check_brake {
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Failure));
+            assert!(snap.merged_commit_sha.is_none());
+            assert_eq!(
+                merge_calls, 0,
+                "failing Brake MUST prevent ExecuteAutonomousMerge on '{wf_id}' even under {autonomy_mode:?}"
+            );
+        } else {
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Success));
+            assert_eq!(
+                snap.last_adversarial_conclusion,
+                Some(CheckRunConclusion::Success)
+            );
+            assert_eq!(
+                snap.last_review_conclusion,
+                Some(CheckRunConclusion::Success)
+            );
+            assert!(adv1_runs >= 1, "child '{wf_id}' MUST run Stage-1 Adversarial Brake");
+            assert!(adv2_runs >= 1, "child '{wf_id}' MUST run Stage-2 Adversarial Brake");
+            assert!(review_runs >= 1, "child '{wf_id}' MUST run AutomatedReview Brake");
+
+            match autonomy_mode {
+                AutonomyMode::HumanMerge => {
+                    assert_eq!(snap.phase_label, "awaiting_human_review");
+                    assert!(
+                        snap.merged_commit_sha.is_none(),
+                        "human_merge child '{wf_id}' must never have a merged_commit_sha"
+                    );
+                    assert_eq!(
+                        merge_calls, 0,
+                        "human_merge child '{wf_id}' MUST NEVER invoke ExecuteAutonomousMerge even when ALL Brakes pass!"
+                    );
+                }
+                AutonomyMode::AutonomousSquash => {
+                    assert_eq!(snap.phase_label, "merged");
+                    assert!(
+                        snap.merged_commit_sha.is_some(),
+                        "autonomous_squash child '{wf_id}' must land merged_commit_sha once all Brakes pass"
+                    );
+                    assert_eq!(
+                        merge_calls, 1,
+                        "autonomous_squash child '{wf_id}' MUST invoke ExecuteAutonomousMerge exactly once when ALL Brakes pass"
+                    );
+                }
+            }
+        }
+    }
+
+    handle
+        .signal(
+            WorkItemWorkflow::close,
+            (),
+            WorkflowSignalOptions::default(),
+        )
+        .await
+        .expect("close child delivery workflow");
+    let _ = handle
+        .get_result(WorkflowGetResultOptions::default())
+        .await
+        .expect("join closed child delivery workflow");
 }
 
 struct P3hDecomposeExecutor {
@@ -1212,6 +1963,10 @@ max_replans = 2
 
     let client = env.client().clone();
 
+    let delivery_exec = Arc::new(P3hDeliveryExecutor {
+        state: Arc::clone(&act_state),
+    });
+
     let orch_activities = OrchestratorActivitiesImpl::default()
         .with_ledger(Arc::clone(&ledger))
         .with_decompose_executor(Arc::new(P3hDecomposeExecutor {
@@ -1222,13 +1977,23 @@ max_replans = 2
         }))
         .with_human_blocker_verifier(Arc::new(P3hBlockerVerifier {
             secret_store: Arc::clone(&secret_store),
-        }));
+        }))
+        .with_context_fetcher(delivery_exec.clone())
+        .with_implement_publisher(delivery_exec.clone())
+        .with_check_publisher(delivery_exec.clone())
+        .with_adversarial_publisher(delivery_exec.clone())
+        .with_adversarial_stage2_context_fetcher(delivery_exec.clone())
+        .with_review_context_fetcher(delivery_exec.clone())
+        .with_review_publisher(delivery_exec.clone())
+        .with_rework_context_fetcher(delivery_exec.clone())
+        .with_autonomous_merge_executor(delivery_exec.clone());
 
-    let runner_activities = RunnerActivitiesImpl::default().with_agent_executor(Arc::new(
-        P3hAgentExecutor {
+    let runner_activities = RunnerActivitiesImpl::default()
+        .with_agent_executor(Arc::new(P3hAgentExecutor {
             state: Arc::clone(&act_state),
-        },
-    ));
+        }))
+        .with_check_executor(delivery_exec.clone())
+        .with_adversarial_executor(delivery_exec);
 
     let cidrs = vec![
         "127.0.0.0/8".to_string(),
@@ -1443,8 +2208,19 @@ max_replans = 2
             ));
             assert_eq!(st1_active.dispatched_child_issues, vec![101, 103]);
             assert_eq!(st1_active.blocked_child_issues, vec![102]);
-            // Cell 1 invariant: human_merge strictly forbids auto-merge while keeping all Brakes.
+            // Cell 1 invariant: real child delivery WorkItemWorkflow under `human_merge` runs ALL
+            // Brakes (Check + Stage 1/2 Adversarial + AutomatedReview) and NEVER calls auto_squash_merge!
             assert_merge_eligibility_matrix(st1_active.project_autonomy_mode, false);
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                1101,
+                st1_active.project_autonomy_mode,
+                false,
+            )
+            .await;
 
             // =========================================================================
             // CELL 2: hands_on × autonomous_squash
@@ -1560,8 +2336,29 @@ max_replans = 2
                 PlanAuthorization::OperatorApproved { .. }
             ));
             assert_eq!(st2_active.project_autonomy_mode, AutonomyMode::AutonomousSquash);
-            // Cell 2 invariant: autonomous_squash eligible ONLY when ALL Brakes pass.
+            // Cell 2 invariant: real child delivery WorkItemWorkflow under `autonomous_squash`:
+            // failing Brake does NOT merge (0 calls); ALL Brakes green invokes auto_squash_merge (1 call)!
             assert_merge_eligibility_matrix(st2_active.project_autonomy_mode, true);
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                2101,
+                st2_active.project_autonomy_mode,
+                true,
+            )
+            .await;
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                2102,
+                st2_active.project_autonomy_mode,
+                false,
+            )
+            .await;
 
             // =========================================================================
             // CELL 3: checkpoint × human_merge + LIVE checkpoint/request-changes replan
@@ -1781,6 +2578,16 @@ max_replans = 2
             .await;
             assert_eq!(st3_active.planning_revision, 2);
             assert_merge_eligibility_matrix(st3_active.project_autonomy_mode, false);
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                3101,
+                st3_active.project_autonomy_mode,
+                false,
+            )
+            .await;
 
             // =========================================================================
             // CELL 4: checkpoint × autonomous_squash
@@ -1846,6 +2653,26 @@ max_replans = 2
                 PlanAuthorization::OperatorApproved { .. }
             ));
             assert_merge_eligibility_matrix(st4_active.project_autonomy_mode, true);
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                4101,
+                st4_active.project_autonomy_mode,
+                true,
+            )
+            .await;
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                4102,
+                st4_active.project_autonomy_mode,
+                false,
+            )
+            .await;
 
             // =========================================================================
             // CELL 5: autonomous × human_merge (Spec §8.7 NON-NEGOTIABLE INVARIANT)
@@ -1886,8 +2713,19 @@ max_replans = 2
             assert_eq!(st5_active.dispatched_child_issues, vec![101, 103]);
             assert_eq!(st5_active.blocked_child_issues, vec![102]);
             // NON-NEGOTIABLE: autonomous planning on human_merge grants STRICTLY ZERO merge authority!
+            // Prove with a REAL child delivery WorkItemWorkflow where EVERY Brake passes!
             assert_eq!(st5_active.project_autonomy_mode, AutonomyMode::HumanMerge);
             assert_merge_eligibility_matrix(st5_active.project_autonomy_mode, false);
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                5101,
+                st5_active.project_autonomy_mode,
+                false,
+            )
+            .await;
 
             // Park branch #102 on a typed HumanOnlyBlocker (MissingCredential) while keeping
             // independent parallel branch #103 running at 0 idle capacity leases!
@@ -2090,6 +2928,26 @@ max_replans = 2
             assert_eq!(st6_active.dispatched_child_issues, vec![101, 103]);
             assert_eq!(st6_active.blocked_child_issues, vec![102]);
             assert_merge_eligibility_matrix(st6_active.project_autonomy_mode, true);
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                6101,
+                st6_active.project_autonomy_mode,
+                true,
+            )
+            .await;
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                6102,
+                st6_active.project_autonomy_mode,
+                false,
+            )
+            .await;
 
             // Verify native DAG ordering: verified merge of #101 promotes #102!
             let wf6_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf6_id);
@@ -2135,6 +2993,16 @@ max_replans = 2
                 .unwrap();
             assert_eq!(demoted_proj.autonomy_mode, AutonomyMode::HumanMerge);
             assert_merge_eligibility_matrix(demoted_proj.autonomy_mode, false);
+            verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                6103,
+                demoted_proj.autonomy_mode,
+                false,
+            )
+            .await;
 
             // =========================================================================
             // max_involvement CLAMPING: autonomous clamped to host-owned checkpoint ceiling
@@ -3064,4 +3932,1035 @@ role = "primary"
     let _ = helper_bound.server_task.await;
     let _ = primary_bound.server_task.await;
     let _ = secondary_bound.server_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 4 (P1 #1): Approval 503 Recovery (Claim -> Release -> Clean Retry -> 409 Dup)
+// ---------------------------------------------------------------------------
+
+struct FlakyApproveOrchestrator {
+    fail_next: AtomicBool,
+    approve_calls: Arc<Mutex<Vec<(String, ApproveFeaturePlanSignal)>>>,
+}
+
+impl UiOrchestratorClient for FlakyApproveOrchestrator {
+    fn start_inception_workflow<'a>(
+        &'a self,
+        _input: WorkItemWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async { Ok("wf".into()) })
+    }
+
+    fn pick_inception_slug<'a>(
+        &'a self,
+        _workflow_id: String,
+        _choice: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn signal_approve_feature_plan<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeaturePlanSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err("synthetic transient Temporal approve dispatch error".into());
+            }
+            self.approve_calls
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn p3h_checkpoint_approve_retry_safe_on_transient_temporal_503() {
+    let cidrs = vec!["127.0.0.0/8".to_string(), "192.168.1.0/24".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let projects = Arc::new(StaticProjectsProvider::new(
+        ProjectsConfig::from_toml_str(
+            r#"version = 1
+[[projects]]
+project_id = "temporal-sdk-zig"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "temporal-sdk-zig"
+role = "primary"
+"#,
+        )
+        .unwrap(),
+    ));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Approve 503 Retry Device",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_700_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    let approve_calls = Arc::new(Mutex::new(Vec::new()));
+    let flaky_orch = Arc::new(FlakyApproveOrchestrator {
+        fail_next: AtomicBool::new(true),
+        approve_calls: Arc::clone(&approve_calls),
+    });
+    let console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects,
+            secret_store: secrets,
+            ui_allowed_cidrs: allowlist.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_orchestrator(flaky_orch),
+    );
+    let router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: allowlist,
+        }),
+        Some(console),
+    );
+
+    let (st_create, created) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        "/api/v1/features",
+        Some(json!({
+            "project_id": "temporal-sdk-zig",
+            "request": "Verify approval 503 rollback and retry",
+            "involvement": "checkpoint",
+            "parent_issue_number": 711
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED);
+    let feature_id = created["feature_id"].as_str().unwrap().to_string();
+    let plan_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: plan_sha.into(),
+                    spec_summary_md: "## Spec rev 1".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                1_797_700_000_100,
+            )
+            .unwrap();
+    }
+
+    // 1. Transient Temporal 503 -> checkpoint reverts to `pending` AND plan_authorization_state stays `AwaitingOperator`!
+    let (st_503, body_503) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": plan_sha,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_503, StatusCode::SERVICE_UNAVAILABLE, "{body_503}");
+    assert_eq!(body_503["code"], "orchestrator_dispatch_failed");
+    assert_eq!(approve_calls.lock().unwrap().len(), 0);
+    {
+        let guard = ledger.lock().unwrap();
+        assert!(
+            guard
+                .get_pending_feature_checkpoint(&feature_id)
+                .unwrap()
+                .is_some(),
+            "503 approval dispatch failure MUST revert checkpoint back to pending"
+        );
+        let feat = guard.get_feature_request(&feature_id).unwrap().unwrap();
+        assert_eq!(
+            feat.plan_authorization_state,
+            ConsolePlanAuthorizationState::AwaitingOperator,
+            "503 approval dispatch failure MUST leave plan_authorization_state = AwaitingOperator"
+        );
+        assert!(feat.authorized_plan_sha256.is_none());
+    }
+
+    // 2. Retry approve -> succeeds 200 OK with OperatorApproved!
+    let (st_ok, body_ok) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": plan_sha,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{body_ok}");
+    assert_eq!(body_ok["plan_authorization_state"], "operator_approved");
+    assert_eq!(body_ok["authorized_plan_sha256"], plan_sha);
+    assert_eq!(approve_calls.lock().unwrap().len(), 1);
+    {
+        let guard = ledger.lock().unwrap();
+        let feat = guard.get_feature_request(&feature_id).unwrap().unwrap();
+        assert_eq!(
+            feat.plan_authorization_state,
+            ConsolePlanAuthorizationState::OperatorApproved
+        );
+    }
+
+    // 3. Subsequent duplicate approve returns 409 Conflict and sends NO extra Temporal signal!
+    let (st_dup, body_dup) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": plan_sha,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT, "{body_dup}");
+    assert_eq!(approve_calls.lock().unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Test 5 (P1 #3): Concurrent `approve` + `request-changes` Mutual Exclusion
+// ---------------------------------------------------------------------------
+
+struct BarrierCheckpointOrchestrator {
+    pause_approve: AtomicBool,
+    pause_changes: AtomicBool,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    approve_calls: Arc<Mutex<Vec<(String, ApproveFeaturePlanSignal)>>>,
+    change_calls: Arc<Mutex<Vec<(String, RequestFeaturePlanChangesSignal)>>>,
+}
+
+impl UiOrchestratorClient for BarrierCheckpointOrchestrator {
+    fn start_inception_workflow<'a>(
+        &'a self,
+        _input: WorkItemWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async { Ok("wf".into()) })
+    }
+
+    fn pick_inception_slug<'a>(
+        &'a self,
+        _workflow_id: String,
+        _choice: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn signal_approve_feature_plan<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeaturePlanSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.pause_approve.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.approve_calls
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(())
+        })
+    }
+
+    fn signal_request_feature_plan_changes<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: RequestFeaturePlanChangesSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.pause_changes.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.change_calls.lock().unwrap().push((workflow_id, signal));
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn p3h_concurrent_checkpoint_approve_and_request_changes_mutually_exclusive() {
+    let cidrs = vec!["127.0.0.0/8".to_string(), "192.168.1.0/24".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let projects = Arc::new(StaticProjectsProvider::new(
+        ProjectsConfig::from_toml_str(
+            r#"version = 1
+[[projects]]
+project_id = "temporal-sdk-zig"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "temporal-sdk-zig"
+role = "primary"
+"#,
+        )
+        .unwrap(),
+    ));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Concurrency Race Test Device",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_700_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let approve_calls = Arc::new(Mutex::new(Vec::new()));
+    let change_calls = Arc::new(Mutex::new(Vec::new()));
+    let barrier_orch = Arc::new(BarrierCheckpointOrchestrator {
+        pause_approve: AtomicBool::new(true),
+        pause_changes: AtomicBool::new(false),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        approve_calls: Arc::clone(&approve_calls),
+        change_calls: Arc::clone(&change_calls),
+    });
+    let console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects,
+            secret_store: secrets,
+            ui_allowed_cidrs: allowlist.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_orchestrator(barrier_orch.clone()),
+    );
+    let router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: allowlist,
+        }),
+        Some(console),
+    );
+
+    // Sub-case A: `approve` wins claim & pauses mid-Temporal-dispatch while competing
+    // `request-changes` and duplicate `approve` fire concurrently.
+    let (st_a, feat_a) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        "/api/v1/features",
+        Some(json!({
+            "project_id": "temporal-sdk-zig",
+            "request": "Concurrent race sub-case A (approve first)",
+            "involvement": "checkpoint",
+            "parent_issue_number": 721
+        })),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::CREATED);
+    let feat_a_id = feat_a["feature_id"].as_str().unwrap().to_string();
+    let sha_a = "2222222222222222222222222222222222222222222222222222222222222222";
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat_a_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha_a.into(),
+                    spec_summary_md: "## Spec A".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                1_797_700_000_100,
+            )
+            .unwrap();
+    }
+
+    let router_a = router.clone();
+    let token_a = token.clone();
+    let feat_a_cl = feat_a_id.clone();
+    let approve_task = tokio::spawn(async move {
+        api_json_request(
+            &router_a,
+            &token_a,
+            Method::POST,
+            &format!("/api/v1/features/{feat_a_cl}/checkpoint/approve"),
+            Some(json!({
+                "expected_planning_revision": 1,
+                "expected_plan_sha256": sha_a,
+                "approved_child_issue_numbers": [101, 102]
+            })),
+        )
+        .await
+    });
+
+    // Wait until `approve` is actively inside Temporal signal dispatch!
+    entered.notified().await;
+
+    // Fire competing `request-changes` -> MUST fail immediately with 409 `checkpoint_decision_in_flight`
+    // and NEVER dispatch to Temporal!
+    let (st_lose_chg, body_lose_chg) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_a_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_a,
+            "feedback": "Competing revision while approve is in flight"
+        })),
+    )
+    .await;
+    assert_eq!(st_lose_chg, StatusCode::CONFLICT, "{body_lose_chg}");
+    assert_eq!(body_lose_chg["code"], "checkpoint_decision_in_flight");
+    assert_eq!(change_calls.lock().unwrap().len(), 0);
+
+    // Fire duplicate concurrent `approve` -> also 409 `checkpoint_decision_in_flight`!
+    let (st_lose_app, body_lose_app) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_a_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_a,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_lose_app, StatusCode::CONFLICT, "{body_lose_app}");
+    assert_eq!(body_lose_app["code"], "checkpoint_decision_in_flight");
+
+    // Release the winning `approve` -> finishes 200 OK with OperatorApproved and 1 total signal!
+    release.notify_one();
+    let (st_win_app, body_win_app) = approve_task.await.unwrap();
+    assert_eq!(st_win_app, StatusCode::OK, "{body_win_app}");
+    assert_eq!(body_win_app["plan_authorization_state"], "operator_approved");
+    assert_eq!(approve_calls.lock().unwrap().len(), 1);
+    assert_eq!(change_calls.lock().unwrap().len(), 0);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_feature_request(&feat_a_id)
+            .unwrap()
+            .unwrap()
+            .plan_authorization_state,
+        ConsolePlanAuthorizationState::OperatorApproved
+    );
+
+    // Sub-case B: `request-changes` wins claim & pauses mid-Temporal-dispatch while competing
+    // `approve` fires concurrently -> `approve` gets 409 `checkpoint_decision_in_flight` and NEVER
+    // dispatches to Temporal!
+    barrier_orch.pause_changes.store(true, Ordering::Release);
+    let (st_b, feat_b) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        "/api/v1/features",
+        Some(json!({
+            "project_id": "temporal-sdk-zig",
+            "request": "Concurrent race sub-case B (request-changes first)",
+            "involvement": "checkpoint",
+            "parent_issue_number": 722
+        })),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::CREATED);
+    let feat_b_id = feat_b["feature_id"].as_str().unwrap().to_string();
+    let sha_b = "3333333333333333333333333333333333333333333333333333333333333333";
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat_b_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha_b.into(),
+                    spec_summary_md: "## Spec B".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                1_797_700_000_200,
+            )
+            .unwrap();
+    }
+
+    let router_b = router.clone();
+    let token_b = token.clone();
+    let feat_b_cl = feat_b_id.clone();
+    let changes_task = tokio::spawn(async move {
+        api_json_request(
+            &router_b,
+            &token_b,
+            Method::POST,
+            &format!("/api/v1/features/{feat_b_cl}/checkpoint/request-changes"),
+            Some(json!({
+                "expected_planning_revision": 1,
+                "expected_plan_sha256": sha_b,
+                "feedback": "Revise before approval"
+            })),
+        )
+        .await
+    });
+
+    entered.notified().await;
+
+    let (st_lose_app_b, body_lose_app_b) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_b_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_b,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_lose_app_b, StatusCode::CONFLICT, "{body_lose_app_b}");
+    assert_eq!(body_lose_app_b["code"], "checkpoint_decision_in_flight");
+    assert_eq!(
+        approve_calls.lock().unwrap().len(),
+        1,
+        "losing concurrent approve must NEVER dispatch a Temporal signal"
+    );
+
+    release.notify_one();
+    let (st_win_chg, body_win_chg) = changes_task.await.unwrap();
+    assert_eq!(st_win_chg, StatusCode::OK, "{body_win_chg}");
+    assert_eq!(body_win_chg["status"], "revision_requested");
+    assert_eq!(change_calls.lock().unwrap().len(), 1);
+    assert_eq!(approve_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_feature_request(&feat_b_id)
+            .unwrap()
+            .unwrap()
+            .plan_authorization_state,
+        ConsolePlanAuthorizationState::AwaitingOperator
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 (P1 #2): Replan Cap Exhaustion + Verified Cap-Override Recovery via HTTP API
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p3h_replan_cap_exhaustion_and_verified_override_recovers_checkpoint_via_http() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let projects_toml_path = state_dir.join("projects.toml");
+    // Configure `max_replans = 0` so the very first `request-changes` parks on `ReplanCapExceeded`!
+    fs::write(
+        &projects_toml_path,
+        r#"version = 1
+
+[[projects]]
+project_id = "demo-replan-cap"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 4
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-replan-cap"
+role = "primary"
+
+[projects.feature_planning]
+default_involvement = "checkpoint"
+max_involvement = "checkpoint"
+max_decision_rounds = 3
+max_planning_turns = 30
+max_delivery_tickets = 25
+max_replans = 0
+"#,
+    )
+    .unwrap();
+
+    let db_path = state_dir.join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&db_path).unwrap()));
+    let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let projects_provider = Arc::new(FileProjectsProvider::new(projects_toml_path));
+
+    let remote_token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Cap Override Test iPhone",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_700_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    let act_state = Arc::new(Mutex::new(P3hActivityState::default()));
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("p3h-replan-cap").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal workflow environment");
+    let client = env.client().clone();
+
+    let orch_activities = OrchestratorActivitiesImpl::default()
+        .with_ledger(Arc::clone(&ledger))
+        .with_decompose_executor(Arc::new(P3hDecomposeExecutor {
+            state: Arc::clone(&act_state),
+            ledger: Arc::clone(&ledger),
+            secret_store: Arc::clone(&secret_store),
+            state_dir: state_dir.clone(),
+        }))
+        .with_human_blocker_verifier(Arc::new(P3hBlockerVerifier {
+            secret_store: Arc::clone(&secret_store),
+        }));
+    let runner_activities = RunnerActivitiesImpl::default().with_agent_executor(Arc::new(
+        P3hAgentExecutor {
+            state: Arc::clone(&act_state),
+        },
+    ));
+
+    let cidrs = vec!["127.0.0.0/8".to_string(), "192.168.1.0/24".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let orch_client = Arc::new(
+        TemporalUiOrchestratorClient::new(client.clone())
+            .with_timing(WorkflowTimingConfig::default())
+            .with_coordinator(COORDINATOR_WORKFLOW_ID),
+    );
+    let console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: projects_provider,
+            secret_store: Arc::clone(&secret_store),
+            ui_allowed_cidrs: allowlist.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_orchestrator(orch_client),
+    );
+    let router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: allowlist,
+        }),
+        Some(console),
+    );
+
+    let local = LocalSet::new();
+    let test_result = local
+        .run_until(async {
+            let runtime = Runtime::from_current_tokio(Default::default()).expect("temporal runtime");
+            let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+                .detect_nondeterministic_futures(true)
+                .register_workflow::<CapacityCoordinatorWorkflow>()
+                .unwrap()
+                .register_workflow::<WorkItemWorkflow>()
+                .unwrap()
+                .register_workflow::<RunWorkflow>()
+                .unwrap()
+                .register_activities(orch_activities)
+                .build();
+            let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+                .register_activities(runner_activities)
+                .build();
+
+            let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+            let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+            let orch_shutdown = orch_worker.shutdown_handle();
+            let runner_shutdown = runner_worker.shutdown_handle();
+            let w_orch = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w_runner = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::default(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start CapacityCoordinatorWorkflow");
+
+            // 1. Create checkpoint feature against `max_replans = 0` project and wait for rev 1 checkpoint.
+            let (st_create, created) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                "/api/v1/features",
+                Some(json!({
+                    "project_id": "demo-replan-cap",
+                    "request": "Verify ReplanCapExceeded override restores rev 1 checkpoint",
+                    "involvement": "checkpoint",
+                    "parent_issue_number": 731
+                })),
+            )
+            .await;
+            assert_eq!(st_create, StatusCode::CREATED, "{created}");
+            let feature_id = created["feature_id"].as_str().unwrap().to_string();
+            let wf_id = created["workitem_id"].as_str().unwrap().to_string();
+
+            let st_cp1 = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && s.planning_revision == 1
+                    && s.checkpoint_package.is_some()
+            })
+            .await;
+            let sha_rev1 = st_cp1
+                .checkpoint_package
+                .as_ref()
+                .unwrap()
+                .plan_sha256
+                .clone();
+            poll_ledger_condition(Duration::from_secs(5), || {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feature_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha_rev1)
+            })
+            .await;
+
+            // 2. Submit `request-changes` at rev 1 -> hits `max_replans = 0` and parks on `ReplanCapExceeded`!
+            let (st_chg1, body_chg1) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+                Some(json!({
+                    "expected_planning_revision": 1,
+                    "expected_plan_sha256": sha_rev1,
+                    "feedback": "Tighten DAG boundaries"
+                })),
+            )
+            .await;
+            assert_eq!(st_chg1, StatusCode::OK, "{body_chg1}");
+            assert_eq!(body_chg1["status"], "revision_requested");
+
+            let st_parked = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                    && s.active_blockers
+                        .iter()
+                        .any(|b| b.kind == HumanOnlyBlockerKind::ReplanCapExceeded)
+            })
+            .await;
+            assert_eq!(st_parked.planning_revision, 1);
+            let blocker_id = st_parked.active_blockers[0].blocker_id.clone();
+
+            // Fetch blocker via HTTP API to obtain the server-issued `confirmation_key`.
+            let (st_get, body_get) = api_json_request(
+                &router,
+                &remote_token,
+                Method::GET,
+                &format!("/api/v1/features/{feature_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(st_get, StatusCode::OK, "{body_get}");
+            let blocker_json = body_get["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["blocker_id"] == blocker_id)
+                .expect("ReplanCapExceeded blocker must be visible in GET /api/v1/features/{id}");
+            let confirmation_key = blocker_json["verification"]["confirmation_key"]
+                .as_str()
+                .expect("ReplanCapExceeded blocker must carry OperatorConfirmation key")
+                .to_string();
+
+            // 3. Resolve `ReplanCapExceeded` blocker via HTTP API with verified confirmation key!
+            let (st_res, body_res) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feature_id}/blockers/{blocker_id}/resolve"),
+                Some(json!({ "verification_note": confirmation_key })),
+            )
+            .await;
+            assert_eq!(st_res, StatusCode::OK, "{body_res}");
+
+            // Assert checkpoint rev 1 is restored to `pending` AND workflow resumes `AwaitingPlanApproval` at rev 1!
+            assert!(
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feature_id)
+                    .unwrap()
+                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha_rev1),
+                "verified ReplanCapExceeded override MUST restore rev 1 checkpoint back to pending"
+            );
+            let st_resumed = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && s.planning_revision == 1
+                    && s.active_blockers.is_empty()
+            })
+            .await;
+            assert_eq!(st_resumed.planning_revision, 1);
+
+            // 4. Retry `POST /api/v1/features/{id}/checkpoint/request-changes` at rev 1 ->
+            //    MUST succeed cleanly and advance to rev 2!
+            let (st_chg2, body_chg2) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+                Some(json!({
+                    "expected_planning_revision": 1,
+                    "expected_plan_sha256": sha_rev1,
+                    "feedback": "Tighten DAG boundaries after cap override"
+                })),
+            )
+            .await;
+            assert_eq!(st_chg2, StatusCode::OK, "{body_chg2}");
+            assert_eq!(body_chg2["status"], "revision_requested");
+
+            let st_cp2 = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && s.planning_revision == 2
+                    && s.checkpoint_package.is_some()
+            })
+            .await;
+            assert_eq!(st_cp2.replan_count, 1);
+            let sha_rev2 = st_cp2
+                .checkpoint_package
+                .as_ref()
+                .unwrap()
+                .plan_sha256
+                .clone();
+            assert_ne!(sha_rev2, sha_rev1);
+            poll_ledger_condition(Duration::from_secs(5), || {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feature_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cp| cp.planning_revision == 2 && cp.plan_sha256 == sha_rev2)
+            })
+            .await;
+
+            // Approve rev 2 -> FrontierActive!
+            let (st_app2, body_app2) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+                Some(json!({
+                    "expected_planning_revision": 2,
+                    "expected_plan_sha256": sha_rev2,
+                    "approved_child_issue_numbers": [101, 102, 103]
+                })),
+            )
+            .await;
+            assert_eq!(st_app2, StatusCode::OK, "{body_app2}");
+            poll_feature_status(&client, &wf_id, Duration::from_secs(15), |s| {
+                s.stage == FeaturePlanningStage::FrontierActive
+            })
+            .await;
+
+            // 5. Second feature: after verified `ReplanCapExceeded` override, operator chooses
+            //    `POST /api/v1/features/{id}/checkpoint/approve` at rev 1 directly -> ALSO succeeds!
+            let (st_c2, created2) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                "/api/v1/features",
+                Some(json!({
+                    "project_id": "demo-replan-cap",
+                    "request": "Verify approve at rev 1 succeeds after ReplanCapExceeded override",
+                    "involvement": "checkpoint",
+                    "parent_issue_number": 732
+                })),
+            )
+            .await;
+            assert_eq!(st_c2, StatusCode::CREATED, "{created2}");
+            let feat2_id = created2["feature_id"].as_str().unwrap().to_string();
+            let wf2_id = created2["workitem_id"].as_str().unwrap().to_string();
+
+            let st2_cp1 = poll_feature_status(&client, &wf2_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && s.planning_revision == 1
+                    && s.checkpoint_package.is_some()
+            })
+            .await;
+            let sha2_rev1 = st2_cp1
+                .checkpoint_package
+                .as_ref()
+                .unwrap()
+                .plan_sha256
+                .clone();
+            poll_ledger_condition(Duration::from_secs(5), || {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feat2_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha2_rev1)
+            })
+            .await;
+
+            let (st_chg_f2, _) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feat2_id}/checkpoint/request-changes"),
+                Some(json!({
+                    "expected_planning_revision": 1,
+                    "expected_plan_sha256": sha2_rev1,
+                    "feedback": "Trigger cap"
+                })),
+            )
+            .await;
+            assert_eq!(st_chg_f2, StatusCode::OK);
+
+            let st2_parked = poll_feature_status(&client, &wf2_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                    && s.active_blockers
+                        .iter()
+                        .any(|b| b.kind == HumanOnlyBlockerKind::ReplanCapExceeded)
+            })
+            .await;
+            let blk2_id = st2_parked.active_blockers[0].blocker_id.clone();
+            let (_, body_get2) = api_json_request(
+                &router,
+                &remote_token,
+                Method::GET,
+                &format!("/api/v1/features/{feat2_id}"),
+                None,
+            )
+            .await;
+            let conf2 = body_get2["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["blocker_id"] == blk2_id)
+                .unwrap()["verification"]["confirmation_key"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let (st_res2, body_res2) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feat2_id}/blockers/{blk2_id}/resolve"),
+                Some(json!({ "verification_note": conf2 })),
+            )
+            .await;
+            assert_eq!(st_res2, StatusCode::OK, "{body_res2}");
+            poll_feature_status(&client, &wf2_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && s.planning_revision == 1
+                    && s.active_blockers.is_empty()
+            })
+            .await;
+
+            // Approve rev 1 directly via HTTP API -> MUST succeed cleanly!
+            let (st_app_f2, body_app_f2) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feat2_id}/checkpoint/approve"),
+                Some(json!({
+                    "expected_planning_revision": 1,
+                    "expected_plan_sha256": sha2_rev1,
+                    "approved_child_issue_numbers": [101, 102, 103]
+                })),
+            )
+            .await;
+            assert_eq!(st_app_f2, StatusCode::OK, "{body_app_f2}");
+            assert_eq!(body_app_f2["plan_authorization_state"], "operator_approved");
+            poll_feature_status(&client, &wf2_id, Duration::from_secs(15), |s| {
+                s.stage == FeaturePlanningStage::FrontierActive
+            })
+            .await;
+
+            orch_shutdown();
+            runner_shutdown();
+            let _ = w_orch.await;
+            let _ = w_runner.await;
+            Ok::<(), String>(())
+        })
+        .await;
+
+    let _ = env.shutdown().await;
+    test_result.unwrap();
 }

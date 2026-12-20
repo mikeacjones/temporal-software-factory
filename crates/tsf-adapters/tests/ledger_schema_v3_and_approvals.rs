@@ -1826,3 +1826,264 @@ fn codex_p2_8_and_9_startup_reconcile_atomic_tx_and_exact_last_segment_dedupe() 
         "P2 #8: no partial session event may be committed on rollback"
     );
 }
+
+#[test]
+fn feature_checkpoint_decision_claim_state_machine_and_cap_override_restoration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("runs-ledger.db");
+    let ledger = RunsLedger::open(&db_path).unwrap();
+    let t0 = 1_797_750_000_000_i64;
+
+    // Seed a legacy `feature_checkpoints` table WITHOUT `status`, `revision_feedback`,
+    // `claim_id`, `claimed_at_ms` to verify backwards-compatible ALTER TABLE migration!
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE IF NOT EXISTS feature_checkpoints (
+                feature_id        TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                planning_revision INTEGER NOT NULL,
+                plan_sha256       TEXT NOT NULL,
+                checkpoint_json   TEXT NOT NULL,
+                created_at_ms     INTEGER NOT NULL,
+                updated_at_ms     INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+
+    let feat = ledger
+        .create_feature_request(&CreateFeatureRequestParams {
+            project_id: "demo-claim".into(),
+            repo: "mikeacjones/demo-claim".into(),
+            parent_issue_number: 801,
+            workitem_id: "workitem/mikeacjones/demo-claim/issue-801".into(),
+            involvement: ConsoleFeatureInvolvement::Checkpoint,
+            request_body: "Test durable checkpoint decision claim state machine".into(),
+            policy_revision: "pol_claim_1".into(),
+            limits: ConsoleFeaturePlanningLimits::default(),
+            created_by_principal: "device:dev_local".into(),
+            now_ms: t0,
+        })
+        .unwrap();
+
+    let plan_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    ledger
+        .record_pending_feature_checkpoint(
+            &CheckpointPackageDto {
+                feature_id: feat.feature_id.clone(),
+                planning_revision: 1,
+                plan_sha256: plan_sha.into(),
+                spec_summary_md: "## Spec rev 1".into(),
+                accepted_decisions: vec![],
+                child_issue_numbers: vec![101, 102],
+                prerequisites: vec![],
+                assumptions_and_risks: vec![],
+                limits: ConsoleFeaturePlanningLimits::default(),
+            },
+            t0 + 10,
+        )
+        .unwrap();
+
+    // 1. Phase-1 claim for approval transitions `pending -> dispatching_approve` WITHOUT
+    //    prematurely setting `plan_authorization_state = OperatorApproved`!
+    let app_claim = ledger
+        .claim_feature_checkpoint_approval(&feat.feature_id, 1, plan_sha, &[101, 102], "clm_app_1", t0 + 20)
+        .unwrap();
+    assert_eq!(app_claim.canonical_plan_sha256, plan_sha);
+    assert_eq!(
+        ledger
+            .get_feature_request(&feat.feature_id)
+            .unwrap()
+            .unwrap()
+            .plan_authorization_state,
+        ConsolePlanAuthorizationState::AwaitingOperator,
+        "claim must NOT prematurely set OperatorApproved before Temporal confirms delivery"
+    );
+
+    // 2. While `dispatching_approve` is active (<60s), competing `request-changes` AND duplicate
+    //    `approve` MUST both fail with `CheckpointDecisionInFlight`!
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_revision(
+            &feat.feature_id,
+            1,
+            plan_sha,
+            "competing feedback",
+            "clm_rev_race",
+            t0 + 25,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionInFlight(_))
+    ));
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_approval(
+            &feat.feature_id,
+            1,
+            plan_sha,
+            &[101, 102],
+            "clm_app_race",
+            t0 + 25,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionInFlight(_))
+    ));
+
+    // 3. Releasing on Temporal 503 reverts `dispatching_approve -> pending`, fenced by `claim_id`.
+    assert!(
+        !ledger
+            .release_feature_checkpoint_claim(&feat.feature_id, 1, "wrong_claim_id", t0 + 30)
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .release_feature_checkpoint_claim(&feat.feature_id, 1, "clm_app_1", t0 + 30)
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint(&feat.feature_id)
+            .unwrap()
+            .is_some()
+    );
+
+    // 4. Stale (>60s) crashed `dispatching_revision` claim is cleanly recovered both via
+    //    `recover_stale_checkpoint_decision_claims` and on next claim attempt.
+    let _crashed = ledger
+        .claim_feature_checkpoint_revision(
+            &feat.feature_id,
+            1,
+            plan_sha,
+            "crashed mid-dispatch",
+            "clm_rev_crash",
+            t0 + 40,
+        )
+        .unwrap();
+    assert_eq!(
+        ledger
+            .recover_stale_checkpoint_decision_claims(t0 + 40 + 5_000)
+            .unwrap(),
+        0,
+        "fresh <60s claim must not be recovered prematurely"
+    );
+    assert_eq!(
+        ledger
+            .recover_stale_checkpoint_decision_claims(
+                t0 + 40 + tsf_adapters::ledger_sessions::CHECKPOINT_DECISION_CLAIM_STALE_MS
+            )
+            .unwrap(),
+        1,
+        "stale >=60s crashed claim must be recovered back to pending"
+    );
+
+    // 5. Claim + finalize revision -> `revision_requested`, then restore via `ReplanCapExceeded`
+    //    resolution AND via `record_feature_planning_stage("awaiting_plan_approval")`!
+    let rev_claim = ledger
+        .claim_feature_checkpoint_revision(
+            &feat.feature_id,
+            1,
+            plan_sha,
+            "request replan hitting cap",
+            "clm_rev_2",
+            t0 + 100_000,
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .finalize_feature_checkpoint_revision(
+                &feat.feature_id,
+                1,
+                plan_sha,
+                &rev_claim.scrubbed_feedback,
+                &rev_claim.claim_id,
+                t0 + 100_010,
+            )
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint(&feat.feature_id)
+            .unwrap()
+            .is_none()
+    );
+
+    // 5a. Resolving a `ReplanCapExceeded` blocker atomically restores `revision_requested -> pending`.
+    let cap_blk = ledger
+        .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+            feature_id: feat.feature_id.clone(),
+            workitem_id: feat.workitem_id.clone(),
+            kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+            summary: "max_replans reached".into(),
+            required_action: "Confirm cap override".into(),
+            verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:replan_cap_exceeded:rev1".into(),
+            })
+            .unwrap(),
+            planning_revision: 1,
+            now_ms: t0 + 100_020,
+        })
+        .unwrap();
+    ledger
+        .resolve_human_only_blocker(
+            &feat.feature_id,
+            &cap_blk.blocker_id,
+            "device:dev_local",
+            "cap_override:replan_cap_exceeded:rev1",
+            t0 + 100_030,
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint(&feat.feature_id)
+            .unwrap()
+            .is_some(),
+        "resolving ReplanCapExceeded must restore rev 1 checkpoint to pending"
+    );
+
+    // 5b. Also verify `record_feature_planning_stage("awaiting_plan_approval")` restores
+    //     `revision_requested -> pending` at matching `(feature_id, planning_revision)`.
+    assert!(
+        ledger
+            .mark_feature_checkpoint_revision_requested(
+                &feat.feature_id,
+                1,
+                plan_sha,
+                "second attempt",
+                t0 + 100_040,
+            )
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint(&feat.feature_id)
+            .unwrap()
+            .is_none()
+    );
+    ledger
+        .record_feature_planning_stage(&feat.feature_id, 1, "awaiting_plan_approval", t0 + 100_050)
+        .unwrap();
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint(&feat.feature_id)
+            .unwrap()
+            .is_some(),
+        "recording awaiting_plan_approval at rev 1 must restore revision_requested checkpoint to pending"
+    );
+
+    // 6. Final approval succeeds cleanly and commits `operator_approved`.
+    let app_claim2 = ledger
+        .claim_feature_checkpoint_approval(&feat.feature_id, 1, plan_sha, &[101, 102], "clm_app_2", t0 + 100_060)
+        .unwrap();
+    let (approved, children) = ledger
+        .finalize_feature_checkpoint_approval(
+            &feat.feature_id,
+            1,
+            &app_claim2.canonical_plan_sha256,
+            &app_claim2.approved_child_issue_numbers,
+            &app_claim2.claim_id,
+            t0 + 100_070,
+        )
+        .unwrap();
+    assert_eq!(
+        approved.plan_authorization_state,
+        ConsolePlanAuthorizationState::OperatorApproved
+    );
+    assert_eq!(approved.authorized_plan_sha256.as_deref(), Some(plan_sha));
+    assert_eq!(children, vec![101, 102]);
+}

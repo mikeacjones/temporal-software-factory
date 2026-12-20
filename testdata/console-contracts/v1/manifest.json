@@ -1,6 +1,6 @@
 {
   "contract_version": 1,
-  "schema_sha256": "2a82766be0258e544a19604c6731ac7e4b6ec3e3a5483bc85606756f1643c6e0",
+  "schema_sha256": "3339b69e4e0f8c53a2faf9ee10c589740daccddfd1ef72e2d26be4f580db1301",
   "tsf_build_id": "0.1.0+console-contract-v1",
   "routing_policy_version": "neon_astra_high_v2",
   "fixtures": {
@@ -16,7 +16,7 @@
     "feature_detail.json": "1db5951ecea8d4bfb1903ad99622888a8c253d617a385142d6f4ced8ff48a160",
     "features.json": "604306901af1f8fb23de1b9ef80d9d555f6e15063c2799ce623d35e50aeec71c",
     "human_only_blocker.json": "1de778dc0d4ce4399bdb7859b72425737d8911bd97f9618ac684d734d1568148",
-    "meta.json": "f42703443f2023eb7d0bb9b9c3b6d2a58165d365312271803a7b2c1e478e86f6",
+    "meta.json": "a0bdd860e78ef1ab0ef755b5405ae0a6a70a44e78c6a02c8a1ce3e0bb9ec5a8b",
     "onboarding_validate.json": "4e4818a21e71e75878c90d1b5aa1df2c1a11507b10247ef0f2a5fb2b6616d349",
     "ops_status.json": "8a5f8d4c5d657eb5d74a12d3a82dee8e969cae16091f8c8db74f8eca5db78f27",
     "pr_detail.json": "48049d64ba51ab4da68bce42ed2875b9d39ebed3ed3f8ab5331d004165b77ec6",

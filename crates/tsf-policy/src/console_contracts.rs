@@ -1782,6 +1782,8 @@ pub struct ConsoleApiSchemaBundle {
     pub feature_detail: FeatureDetailResponse,
     pub approve_feature_plan: ApproveFeaturePlanRequest,
     pub approve_feature_plan_response: ApproveFeaturePlanResponse,
+    pub request_feature_plan_changes_request: RequestFeaturePlanChangesRequest,
+    pub request_feature_plan_changes_response: RequestFeaturePlanChangesResponse,
     pub resolve_blocker: ResolveBlockerRequest,
     pub resolve_blocker_response: ResolveBlockerResponse,
     pub skills: SkillsResponse,
@@ -2051,5 +2053,7 @@ mod tests {
         assert!(a.contains("SessionEvent"));
         assert!(a.contains("ApprovalManifest"));
         assert!(a.contains("ResyncRequiredResponse"));
+        assert!(a.contains("RequestFeaturePlanChangesRequest"));
+        assert!(a.contains("RequestFeaturePlanChangesResponse"));
     }
 }

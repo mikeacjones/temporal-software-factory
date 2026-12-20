@@ -297,6 +297,16 @@ impl UiConsoleState {
     /// any interrupted `approved_executing` / `uncertain_reconciling` `projects.toml` approvals.
     pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
         self.state_dir = Some(state_dir);
+        if let Ok(guard) = self.ledger.lock()
+            && let Ok(recovered) =
+                guard.recover_stale_checkpoint_decision_claims(auth::current_unix_ms())
+            && recovered > 0
+        {
+            tracing::info!(
+                recovered,
+                "recovered stale in-flight feature checkpoint decision claims on startup"
+            );
+        }
         let report = self.reconcile_interrupted_approvals_blocking();
         if report.reconciled_executed > 0
             || report.reconciled_failed > 0

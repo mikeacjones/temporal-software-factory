@@ -10,6 +10,6 @@
   ],
   "contract_version": 1,
   "routing_policy_version": "neon_astra_high_v2",
-  "schema_sha256": "2a82766be0258e544a19604c6731ac7e4b6ec3e3a5483bc85606756f1643c6e0",
+  "schema_sha256": "3339b69e4e0f8c53a2faf9ee10c589740daccddfd1ef72e2d26be4f580db1301",
   "tls_spki_pin": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
 }

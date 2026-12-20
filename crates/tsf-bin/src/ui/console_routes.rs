@@ -67,7 +67,8 @@ use tsf_policy::console_contracts::{
     AttachSessionRequest, AttachSessionResponse, AttachmentMode, CONSOLE_CONTRACT_VERSION,
     CallerAuthority, CliInventoryResponse, CliToolStatusDto, CloseSessionRequest,
     CloseSessionResponse, ConflictErrorResponse, ConsoleFeatureInvolvement,
-    ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerStatus, ConsoleMetaResponse,
+    ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus,
+    ConsoleMetaResponse,
     ConsoleOperation, CreateFeatureRequestBody, CreatePairChallengeRequest, CreateSessionRequest,
     CreateSessionResponse, DetachSessionRequest, DetachSessionResponse, DevicesListResponse,
     DoctorCheckItemDto, DoctorReportResponse, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
@@ -230,6 +231,9 @@ pub(crate) fn map_session_ledger_err(err: SessionLedgerError) -> Response {
         }
         SessionLedgerError::PlanConflict(msg) => {
             conflict_response(msg, "plan_revision_conflict", None, None, None)
+        }
+        SessionLedgerError::CheckpointDecisionInFlight(msg) => {
+            conflict_response(msg, "checkpoint_decision_in_flight", None, None, None)
         }
         SessionLedgerError::BlockerVerificationFailed(msg) => {
             conflict_response(msg, "blocker_verification_failed", None, None, None)
@@ -1495,6 +1499,32 @@ pub async fn handle_approve_feature_stage(
     )
 }
 
+fn mint_checkpoint_claim_id(prefix: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    match tsf_adapters::keychain::random_hex(8) {
+        Ok(hex) => format!("{prefix}_{seq}_{}", hex.as_str()),
+        Err(_) => format!("{prefix}_{seq}_{}", current_unix_ms()),
+    }
+}
+
+fn map_checkpoint_claim_err(err: SessionLedgerError) -> Response {
+    match err {
+        SessionLedgerError::CheckpointDecisionInFlight(msg) => {
+            conflict_response(msg, "checkpoint_decision_in_flight", None, None, None)
+        }
+        SessionLedgerError::PlanConflict(msg) => {
+            let code = if msg.contains("no pending server-generated checkpoint") {
+                "checkpoint_missing"
+            } else {
+                "plan_conflict"
+            };
+            conflict_response(msg, code, None, None, None)
+        }
+        other => map_session_ledger_err(other),
+    }
+}
+
 pub async fn handle_approve_feature_plan(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1504,49 +1534,79 @@ pub async fn handle_approve_feature_plan(
     if let Err(resp) = require_authority(&caller, ConsoleOperation::FeatureRequestManage) {
         return resp;
     }
-    let now_ms = current_unix_ms();
-    let res = {
+
+    // Phase 1: Atomically validate and claim the pending checkpoint (`pending -> dispatching_approve`)
+    // WITHOUT prematurely committing `plan_authorization_state = 'operator_approved'`.
+    // Mutual exclusion guarantees a concurrent `request-changes` immediately gets 409 Conflict.
+    let claim_id = mint_checkpoint_claim_id("cpapp");
+    let claimed = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.approve_feature_plan(
+        match guard.claim_feature_checkpoint_approval(
             &feature_id,
             req.expected_planning_revision,
             &req.expected_plan_sha256,
             &req.approved_child_issue_numbers,
-            now_ms,
-        )
+            &claim_id,
+            current_unix_ms(),
+        ) {
+            Ok(c) => c,
+            Err(err) => return map_checkpoint_claim_err(err),
+        }
     };
-    let (updated, approved_children) = match res {
-        Ok(pair) => pair,
-        Err(err) => return map_session_ledger_err(err),
-    };
-    let authorized_plan_sha256 = updated
-        .authorized_plan_sha256
-        .clone()
-        .unwrap_or(req.expected_plan_sha256);
 
+    // Phase 2: Dispatch Temporal signal while holding the exclusive `dispatching_approve` claim.
+    // On transient Temporal outage, atomically release the claim back to `pending` so retries work!
     if let Some(orch) = &state.orchestrator {
         let sig = ApproveFeaturePlanSignal {
-            planning_revision: updated.planning_revision,
-            plan_sha256: authorized_plan_sha256.clone(),
-            approved_child_issue_numbers: approved_children.clone(),
+            planning_revision: claimed.feature.planning_revision,
+            plan_sha256: claimed.canonical_plan_sha256.clone(),
+            approved_child_issue_numbers: claimed.approved_child_issue_numbers.clone(),
             operator_login: Some(caller.principal()),
         };
         if let Err(err) = orch
-            .signal_approve_feature_plan(updated.workitem_id.clone(), sig)
+            .signal_approve_feature_plan(claimed.feature.workitem_id.clone(), sig)
             .await
         {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            let _ = guard.release_feature_checkpoint_claim(
+                &feature_id,
+                req.expected_planning_revision,
+                &claimed.claim_id,
+                current_unix_ms(),
+            );
             return json_no_store(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({
                     "error": format!(
                         "failed to signal approve_feature_plan on '{}': {err}",
-                        updated.workitem_id
+                        claimed.feature.workitem_id
                     ),
                     "code": "orchestrator_dispatch_failed",
                 }),
             );
         }
     }
+
+    // Phase 3: Finalize durable approval (`dispatching_approve -> approved` + `operator_approved`)
+    // ONLY AFTER Temporal confirms signal delivery (or in ledger-only mode).
+    let (updated, approved_children) = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        match guard.finalize_feature_checkpoint_approval(
+            &feature_id,
+            req.expected_planning_revision,
+            &claimed.canonical_plan_sha256,
+            &claimed.approved_child_issue_numbers,
+            &claimed.claim_id,
+            current_unix_ms(),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => return map_checkpoint_claim_err(err),
+        }
+    };
+    let authorized_plan_sha256 = updated
+        .authorized_plan_sha256
+        .clone()
+        .unwrap_or(claimed.canonical_plan_sha256);
 
     json_no_store(
         StatusCode::OK,
@@ -1594,106 +1654,49 @@ pub async fn handle_request_feature_plan_changes(
         );
     }
 
-    // Atomically validate feature + pending checkpoint binding under the ledger mutex.
-    let validated_feature = {
+    // Phase 1: Atomically validate and claim the pending checkpoint (`pending -> dispatching_revision`)
+    // via the shared `RunsLedger` claim state machine. Any concurrent `approve` or duplicate
+    // `request-changes` immediately gets 409 Conflict (`checkpoint_decision_in_flight`).
+    let claim_id = mint_checkpoint_claim_id("cprev");
+    let claimed = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        let feature = match guard.get_feature_request(&feature_id) {
-            Ok(Some(f)) => f,
-            Ok(None) => {
-                return json_no_store(
-                    StatusCode::NOT_FOUND,
-                    &json!({ "error": format!("feature '{feature_id}' not found") }),
-                );
-            }
-            Err(err) => return map_session_ledger_err(err),
-        };
-        if feature.plan_authorization_state
-            != tsf_policy::console_contracts::ConsolePlanAuthorizationState::AwaitingOperator
-        {
-            return conflict_response(
-                format!(
-                    "change request rejected: feature '{}' plan is already authorized ({:?})",
-                    feature.feature_id, feature.plan_authorization_state
-                ),
-                "plan_conflict",
-                None,
-                None,
-                None,
-            );
+        match guard.claim_feature_checkpoint_revision(
+            &feature_id,
+            req.expected_planning_revision,
+            trimmed_sha,
+            trimmed_feedback,
+            &claim_id,
+            current_unix_ms(),
+        ) {
+            Ok(c) => c,
+            Err(err) => return map_checkpoint_claim_err(err),
         }
-        if feature.planning_revision != req.expected_planning_revision {
-            return conflict_response(
-                format!(
-                    "planning_revision mismatch: expected {}, current {}",
-                    req.expected_planning_revision, feature.planning_revision
-                ),
-                "plan_conflict",
-                None,
-                None,
-                None,
-            );
-        }
-        let pending = match guard.get_pending_feature_checkpoint(&feature_id) {
-            Ok(Some(cp)) => cp,
-            Ok(None) => {
-                return conflict_response(
-                    format!(
-                        "no pending server-generated checkpoint exists for feature '{}'",
-                        feature.feature_id
-                    ),
-                    "checkpoint_missing",
-                    None,
-                    None,
-                    None,
-                );
-            }
-            Err(err) => return map_session_ledger_err(err),
-        };
-        if pending.planning_revision != req.expected_planning_revision {
-            return conflict_response(
-                format!(
-                    "pending checkpoint revision {} does not match expected revision {}",
-                    pending.planning_revision, req.expected_planning_revision
-                ),
-                "plan_conflict",
-                None,
-                None,
-                None,
-            );
-        }
-        if !pending
-            .plan_sha256
-            .trim()
-            .eq_ignore_ascii_case(trimmed_sha)
-        {
-            return conflict_response(
-                "expected_plan_sha256 does not match server-generated pending checkpoint",
-                "plan_conflict",
-                None,
-                None,
-                None,
-            );
-        }
-        feature
     };
 
-    // Crash-safe / retry-safe ordering: signal Temporal FIRST so a transient Temporal outage
-    // returns `503 orchestrator_dispatch_failed` without invalidating the pending checkpoint.
+    // Phase 2: Dispatch Temporal signal while holding the exclusive `dispatching_revision` claim.
+    // On transient Temporal outage, atomically release the claim back to `pending` so retries work!
     if let Some(orch) = &state.orchestrator {
         let sig = RequestFeaturePlanChangesSignal {
             planning_revision: req.expected_planning_revision,
             feedback: trimmed_feedback.to_string(),
         };
         if let Err(err) = orch
-            .signal_request_feature_plan_changes(validated_feature.workitem_id.clone(), sig)
+            .signal_request_feature_plan_changes(claimed.feature.workitem_id.clone(), sig)
             .await
         {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            let _ = guard.release_feature_checkpoint_claim(
+                &feature_id,
+                req.expected_planning_revision,
+                &claimed.claim_id,
+                current_unix_ms(),
+            );
             return json_no_store(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({
                     "error": format!(
                         "failed to signal request_feature_plan_changes on '{}': {err}",
-                        validated_feature.workitem_id
+                        claimed.feature.workitem_id
                     ),
                     "code": "orchestrator_dispatch_failed",
                 }),
@@ -1701,26 +1704,27 @@ pub async fn handle_request_feature_plan_changes(
         }
     }
 
-    let now_ms = current_unix_ms();
-    let mark_res = {
+    // Phase 3: Finalize `dispatching_revision -> revision_requested` without clobbering rev N+1.
+    let finalize_res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.mark_feature_checkpoint_revision_requested(
-            &validated_feature.feature_id,
+        guard.finalize_feature_checkpoint_revision(
+            &claimed.feature.feature_id,
             req.expected_planning_revision,
-            trimmed_sha,
-            trimmed_feedback,
-            now_ms,
+            &claimed.canonical_plan_sha256,
+            &claimed.scrubbed_feedback,
+            &claimed.claim_id,
+            current_unix_ms(),
         )
     };
-    if let Err(err) = mark_res {
-        return map_session_ledger_err(err);
+    if let Err(err) = finalize_res {
+        return map_checkpoint_claim_err(err);
     }
 
     json_no_store(
         StatusCode::OK,
         &RequestFeaturePlanChangesResponse {
-            feature_id: validated_feature.feature_id,
-            workitem_id: validated_feature.workitem_id,
+            feature_id: claimed.feature.feature_id,
+            workitem_id: claimed.feature.workitem_id,
             planning_revision: req.expected_planning_revision,
             status: "revision_requested".to_string(),
         },
@@ -1948,6 +1952,15 @@ pub async fn handle_resolve_feature_blocker(
                     }),
                 );
             }
+        }
+
+        if blocker.kind == ConsoleHumanOnlyBlockerKind::ReplanCapExceeded {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            let _ = guard.restore_feature_checkpoint_pending_after_cap_override(
+                &feature_id,
+                blocker.planning_revision,
+                current_unix_ms(),
+            );
         }
 
         return json_no_store(

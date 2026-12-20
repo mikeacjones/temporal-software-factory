@@ -71,6 +71,9 @@ pub enum SessionLedgerError {
     #[error("feature plan authorization conflict: {0}")]
     PlanConflict(String),
 
+    #[error("feature checkpoint decision already in flight: {0}")]
+    CheckpointDecisionInFlight(String),
+
     #[error("human-only blocker verification failed: {0}")]
     BlockerVerificationFailed(String),
 
@@ -468,6 +471,31 @@ pub enum FeatureDispatchClaimState {
     Claimed { claim_generation: i64 },
     ActiveProvisioning,
     AlreadyDispatched,
+}
+
+/// Duration after which an in-flight `dispatching_approve` or `dispatching_revision`
+/// checkpoint decision claim is considered abandoned (e.g., hard process crash) and eligible
+/// for automatic reclamation (`60s`).
+pub const CHECKPOINT_DECISION_CLAIM_STALE_MS: i64 = 60_000;
+
+/// Result of atomically claiming a pending feature checkpoint for an in-flight
+/// `approve_feature_plan` Temporal dispatch (`pending -> dispatching_approve`).
+#[derive(Debug, Clone)]
+pub struct ClaimedCheckpointApproval {
+    pub feature: FeatureSummaryDto,
+    pub canonical_plan_sha256: String,
+    pub approved_child_issue_numbers: Vec<u64>,
+    pub claim_id: String,
+}
+
+/// Result of atomically claiming a pending feature checkpoint for an in-flight
+/// `request_feature_plan_changes` Temporal dispatch (`pending -> dispatching_revision`).
+#[derive(Debug, Clone)]
+pub struct ClaimedCheckpointRevision {
+    pub feature: FeatureSummaryDto,
+    pub canonical_plan_sha256: String,
+    pub scrubbed_feedback: String,
+    pub claim_id: String,
 }
 
 impl RunsLedger {
@@ -3205,6 +3233,18 @@ impl RunsLedger {
              WHERE feature_id = ?1",
             params![feature_id, planning_revision as i64, now_ms],
         )?;
+        // Whenever the workflow resumes `awaiting_plan_approval` at `(feature_id, planning_revision)`
+        // (for example, after a verified `ReplanCapExceeded` cap override), restore any
+        // `revision_requested` checkpoint on that same revision back to `pending` so the operator
+        // can cleanly retry `request-changes` or `approve`.
+        if stage_trimmed == "awaiting_plan_approval" {
+            restore_revision_requested_checkpoint_in_tx(
+                &self.conn,
+                feature_id,
+                planning_revision,
+                now_ms,
+            )?;
+        }
         tx.commit()?;
         self.bump_ui_change();
         Ok(true)
@@ -3281,14 +3321,16 @@ impl RunsLedger {
         self.conn.execute(
             "INSERT INTO feature_checkpoints (
                 feature_id, planning_revision, plan_sha256, checkpoint_json,
-                status, revision_feedback, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, 'pending', NULL, ?5, ?5)
+                status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, ?5)
              ON CONFLICT(feature_id) DO UPDATE SET
                 planning_revision = excluded.planning_revision,
                 plan_sha256 = excluded.plan_sha256,
                 checkpoint_json = excluded.checkpoint_json,
                 status = 'pending',
                 revision_feedback = NULL,
+                claim_id = NULL,
+                claimed_at_ms = NULL,
                 updated_at_ms = excluded.updated_at_ms",
             params![
                 checkpoint.feature_id,
@@ -3358,59 +3400,40 @@ impl RunsLedger {
         Ok(Some(val))
     }
 
-    /// Authorize a Feature Request plan bound strictly to a server-generated pending checkpoint's
-    /// `(planning_revision, plan_sha256, approved_child_issue_numbers)`.
-    pub fn approve_feature_plan(
+    /// Shared Phase-1 atomic claim for `approve_feature_plan`: validates feature state,
+    /// revision, cryptographic `plan_sha256`, and non-empty `approved_child_issue_numbers`,
+    /// then transitions `feature_checkpoints.status` from `pending` (or stale `dispatching_*`)
+    /// to `dispatching_approve` WITHOUT prematurely setting `plan_authorization_state = 'operator_approved'`.
+    pub fn claim_feature_checkpoint_approval(
         &self,
         feature_id: &str,
         expected_planning_revision: u64,
         expected_plan_sha256: &str,
         approved_child_issue_numbers: &[u64],
+        claim_id: &str,
         now_ms: i64,
-    ) -> Result<(FeatureSummaryDto, Vec<u64>), SessionLedgerError> {
+    ) -> Result<ClaimedCheckpointApproval, SessionLedgerError> {
+        let trimmed_claim = claim_id.trim();
+        if trimmed_claim.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "claim_id must be non-empty".into(),
+            ));
+        }
+        if approved_child_issue_numbers.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "approved_child_issue_numbers must not be empty".into(),
+            ));
+        }
         let tx = ImmediateTx::begin(&self.conn)?;
         ensure_feature_checkpoints_table_conn(&self.conn)?;
-        let existing = self
-            .get_feature_request(feature_id)?
-            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
-        if existing.plan_authorization_state != ConsolePlanAuthorizationState::AwaitingOperator {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "feature '{feature_id}' plan is already authorized ({:?})",
-                existing.plan_authorization_state
-            )));
-        }
-        if existing.planning_revision != expected_planning_revision {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "planning_revision mismatch: expected {}, current {}",
-                expected_planning_revision, existing.planning_revision
-            )));
-        }
-        if expected_plan_sha256.trim().is_empty() {
-            return Err(SessionLedgerError::InvalidInput(
-                "expected_plan_sha256 must be non-empty".into(),
-            ));
-        }
+        let (feature, pending, claimable_status) = load_and_validate_claimable_checkpoint_in_tx(
+            self,
+            feature_id,
+            expected_planning_revision,
+            expected_plan_sha256,
+            now_ms,
+        )?;
 
-        let Some(pending) = load_pending_feature_checkpoint_conn(&self.conn, feature_id)? else {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "no pending server-generated checkpoint exists for feature '{feature_id}'"
-            )));
-        };
-        if pending.planning_revision != expected_planning_revision {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "pending checkpoint revision {} does not match expected revision {}",
-                pending.planning_revision, expected_planning_revision
-            )));
-        }
-        if !pending
-            .plan_sha256
-            .trim()
-            .eq_ignore_ascii_case(expected_plan_sha256.trim())
-        {
-            return Err(SessionLedgerError::PlanConflict(
-                "expected_plan_sha256 does not match server-generated pending checkpoint".into(),
-            ));
-        }
         let mut expected_children = pending.child_issue_numbers.clone();
         expected_children.sort_unstable();
         expected_children.dedup();
@@ -3425,44 +3448,405 @@ impl RunsLedger {
         }
 
         let changed = self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'dispatching_approve',
+                 revision_feedback = NULL,
+                 claim_id = ?2,
+                 claimed_at_ms = ?3,
+                 updated_at_ms = ?3
+             WHERE feature_id = ?1
+               AND planning_revision = ?4
+               AND status = ?5",
+            params![
+                feature_id,
+                trimmed_claim,
+                now_ms,
+                expected_planning_revision as i64,
+                claimable_status,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::CheckpointDecisionInFlight(format!(
+                "checkpoint for feature '{feature_id}' rev {expected_planning_revision} was concurrently claimed"
+            )));
+        }
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(ClaimedCheckpointApproval {
+            feature,
+            canonical_plan_sha256: pending.plan_sha256,
+            approved_child_issue_numbers: pending.child_issue_numbers,
+            claim_id: trimmed_claim.to_string(),
+        })
+    }
+
+    /// Shared Phase-1 atomic claim for `request_feature_plan_changes`: validates feature state,
+    /// revision, cryptographic `plan_sha256`, and non-empty feedback, then transitions
+    /// `feature_checkpoints.status` from `pending` (or stale `dispatching_*`) to
+    /// `dispatching_revision` BEFORE signaling Temporal so concurrent `approve` and
+    /// `request-changes` calls are strictly mutually exclusive.
+    pub fn claim_feature_checkpoint_revision(
+        &self,
+        feature_id: &str,
+        expected_planning_revision: u64,
+        expected_plan_sha256: &str,
+        feedback: &str,
+        claim_id: &str,
+        now_ms: i64,
+    ) -> Result<ClaimedCheckpointRevision, SessionLedgerError> {
+        let trimmed_claim = claim_id.trim();
+        if trimmed_claim.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "claim_id must be non-empty".into(),
+            ));
+        }
+        let trimmed_feedback = feedback.trim();
+        if trimmed_feedback.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "feedback must be non-empty".into(),
+            ));
+        }
+        let tx = ImmediateTx::begin(&self.conn)?;
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
+        let (feature, pending, claimable_status) = load_and_validate_claimable_checkpoint_in_tx(
+            self,
+            feature_id,
+            expected_planning_revision,
+            expected_plan_sha256,
+            now_ms,
+        )?;
+        let scrubbed_feedback = scrub_secrets(trimmed_feedback);
+        let changed = self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'dispatching_revision',
+                 revision_feedback = ?2,
+                 claim_id = ?3,
+                 claimed_at_ms = ?4,
+                 updated_at_ms = ?4
+             WHERE feature_id = ?1
+               AND planning_revision = ?5
+               AND status = ?6",
+            params![
+                feature_id,
+                scrubbed_feedback,
+                trimmed_claim,
+                now_ms,
+                expected_planning_revision as i64,
+                claimable_status,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::CheckpointDecisionInFlight(format!(
+                "checkpoint for feature '{feature_id}' rev {expected_planning_revision} was concurrently claimed"
+            )));
+        }
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(ClaimedCheckpointRevision {
+            feature,
+            canonical_plan_sha256: pending.plan_sha256,
+            scrubbed_feedback,
+            claim_id: trimmed_claim.to_string(),
+        })
+    }
+
+    /// Release an in-flight `dispatching_approve` or `dispatching_revision` checkpoint claim
+    /// back to `pending` when Temporal signal dispatch fails (e.g. HTTP `503`), fenced strictly
+    /// by `(feature_id, expected_planning_revision, claim_id)`.
+    pub fn release_feature_checkpoint_claim(
+        &self,
+        feature_id: &str,
+        expected_planning_revision: u64,
+        claim_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
+        let changed = self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'pending',
+                 revision_feedback = NULL,
+                 claim_id = NULL,
+                 claimed_at_ms = NULL,
+                 updated_at_ms = ?4
+             WHERE feature_id = ?1
+               AND planning_revision = ?2
+               AND claim_id = ?3
+               AND status IN ('dispatching_approve', 'dispatching_revision')",
+            params![feature_id, expected_planning_revision as i64, claim_id, now_ms],
+        )?;
+        tx.commit()?;
+        if changed > 0 {
+            self.bump_ui_change();
+        }
+        Ok(changed > 0)
+    }
+
+    /// Phase-2 finalization for `approve_feature_plan`: ONLY called AFTER Temporal confirms
+    /// signal delivery (or in ledger-only mode). Atomically transitions `dispatching_approve -> approved`
+    /// and sets `feature_requests.plan_authorization_state = 'operator_approved'`.
+    pub fn finalize_feature_checkpoint_approval(
+        &self,
+        feature_id: &str,
+        expected_planning_revision: u64,
+        expected_plan_sha256: &str,
+        approved_child_issue_numbers: &[u64],
+        claim_id: &str,
+        now_ms: i64,
+    ) -> Result<(FeatureSummaryDto, Vec<u64>), SessionLedgerError> {
+        let trimmed_sha = expected_plan_sha256.trim();
+        if trimmed_sha.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "expected_plan_sha256 must be non-empty".into(),
+            ));
+        }
+        let tx = ImmediateTx::begin(&self.conn)?;
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
+        let existing = self
+            .get_feature_request(feature_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
+
+        let cp_changed = self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'approved',
+                 claim_id = NULL,
+                 claimed_at_ms = NULL,
+                 updated_at_ms = ?2
+             WHERE feature_id = ?1
+               AND planning_revision = ?3
+               AND claim_id = ?4
+               AND status = 'dispatching_approve'",
+            params![
+                feature_id,
+                now_ms,
+                expected_planning_revision as i64,
+                claim_id,
+            ],
+        )?;
+
+        if cp_changed == 0 {
+            // Fast-worker race safety: if WorkItemWorkflow already processed `approve_feature_plan`
+            // and synced `operator_approved` for this exact `(planning_revision, plan_sha256)`,
+            // return the committed state cleanly instead of a spurious 409!
+            if existing.plan_authorization_state == ConsolePlanAuthorizationState::OperatorApproved
+                && existing.planning_revision == expected_planning_revision
+                && existing
+                    .authorized_plan_sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.trim().eq_ignore_ascii_case(trimmed_sha))
+            {
+                tx.commit()?;
+                return Ok((existing, approved_child_issue_numbers.to_vec()));
+            }
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "checkpoint approval claim '{claim_id}' for feature '{feature_id}' rev {expected_planning_revision} is no longer active"
+            )));
+        }
+
+        let feat_changed = self.conn.execute(
             "UPDATE feature_requests
              SET plan_authorization_state = 'operator_approved',
                  authorized_plan_sha256 = ?2,
                  updated_at_ms = ?3
              WHERE feature_id = ?1
                AND planning_revision = ?4
-               AND plan_authorization_state = 'awaiting_operator'",
+               AND (
+                   plan_authorization_state = 'awaiting_operator'
+                   OR (
+                       plan_authorization_state = 'operator_approved'
+                       AND lower(COALESCE(authorized_plan_sha256, '')) = lower(?2)
+                   )
+               )",
             params![
                 feature_id,
-                pending.plan_sha256,
+                trimmed_sha,
                 now_ms,
                 expected_planning_revision as i64,
             ],
         )?;
-        if changed == 0 {
+        if feat_changed == 0 {
             return Err(SessionLedgerError::PlanConflict(
                 "feature planning_revision or authorization state changed concurrently".into(),
             ));
         }
-        self.conn.execute(
-            "UPDATE feature_checkpoints
-             SET status = 'approved',
-                 updated_at_ms = ?2
-             WHERE feature_id = ?1
-               AND planning_revision = ?3
-               AND status = 'pending'",
-            params![feature_id, now_ms, expected_planning_revision as i64],
-        )?;
         tx.commit()?;
         self.bump_ui_change();
         let updated = self
             .get_feature_request(feature_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
-        Ok((updated, pending.child_issue_numbers))
+        Ok((updated, approved_child_issue_numbers.to_vec()))
     }
 
-    /// Atomically mark a pending server-generated checkpoint as `revision_requested` after
-    /// dispatching `WorkItemWorkflow::request_feature_plan_changes` (or in ledger-only tests).
+    /// Phase-2 finalization for `request_feature_plan_changes`: ONLY called AFTER Temporal
+    /// confirms signal delivery (or in ledger-only mode). Atomically transitions
+    /// `dispatching_revision -> revision_requested` without clobbering rev N+1 if the workflow
+    /// already synced a newer revision.
+    pub fn finalize_feature_checkpoint_revision(
+        &self,
+        feature_id: &str,
+        expected_planning_revision: u64,
+        expected_plan_sha256: &str,
+        feedback: &str,
+        claim_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        let trimmed_feedback = feedback.trim();
+        if trimmed_feedback.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "feedback must be non-empty".into(),
+            ));
+        }
+        if expected_plan_sha256.trim().is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "expected_plan_sha256 must be non-empty".into(),
+            ));
+        }
+        let tx = ImmediateTx::begin(&self.conn)?;
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
+        let existing = self
+            .get_feature_request(feature_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
+
+        // If WorkItemWorkflow already processed the change-request signal and synced rev N+1
+        // before this post-signal ledger update ran, do NOT clobber the newer checkpoint!
+        if existing.planning_revision > expected_planning_revision {
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        let scrubbed_feedback = scrub_secrets(trimmed_feedback);
+        let changed = self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'revision_requested',
+                 revision_feedback = ?2,
+                 claim_id = NULL,
+                 claimed_at_ms = NULL,
+                 updated_at_ms = ?3
+             WHERE feature_id = ?1
+               AND planning_revision = ?4
+               AND claim_id = ?5
+               AND status = 'dispatching_revision'",
+            params![
+                feature_id,
+                scrubbed_feedback,
+                now_ms,
+                expected_planning_revision as i64,
+                claim_id,
+            ],
+        )?;
+        if changed == 0 {
+            let current_rev: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT planning_revision FROM feature_checkpoints WHERE feature_id = ?1",
+                    params![feature_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if current_rev.is_some_and(|rev| rev > expected_planning_revision as i64) {
+                tx.commit()?;
+                return Ok(false);
+            }
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "checkpoint revision claim '{claim_id}' for feature '{feature_id}' rev {expected_planning_revision} is no longer active"
+            )));
+        }
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(true)
+    }
+
+    /// Restore a `revision_requested` checkpoint on `(feature_id, planning_revision)` back to
+    /// `pending` after a verified `ReplanCapExceeded` cap override so the operator can cleanly
+    /// retry `request-changes` or `approve` on the same revision.
+    pub fn restore_feature_checkpoint_pending_after_cap_override(
+        &self,
+        feature_id: &str,
+        planning_revision: u64,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let restored = restore_revision_requested_checkpoint_in_tx(
+            &self.conn,
+            feature_id,
+            planning_revision,
+            now_ms,
+        )?;
+        tx.commit()?;
+        if restored {
+            self.bump_ui_change();
+        }
+        Ok(restored)
+    }
+
+    /// Startup / periodic crash-recovery: revert any `dispatching_approve` or
+    /// `dispatching_revision` checkpoint claims older than [`CHECKPOINT_DECISION_CLAIM_STALE_MS`]
+    /// back to `pending` so a hard crash mid-Temporal-dispatch never strands a checkpoint.
+    pub fn recover_stale_checkpoint_decision_claims(
+        &self,
+        now_ms: i64,
+    ) -> Result<usize, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let table_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feature_checkpoints')",
+            [],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if !table_exists {
+            tx.commit()?;
+            return Ok(0);
+        }
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
+        let recovered = self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'pending',
+                 revision_feedback = NULL,
+                 claim_id = NULL,
+                 claimed_at_ms = NULL,
+                 updated_at_ms = ?1
+             WHERE status IN ('dispatching_approve', 'dispatching_revision')
+               AND (claimed_at_ms IS NULL OR (?1 - claimed_at_ms) >= ?2)",
+            params![now_ms, CHECKPOINT_DECISION_CLAIM_STALE_MS],
+        )?;
+        tx.commit()?;
+        if recovered > 0 {
+            self.bump_ui_change();
+        }
+        Ok(recovered)
+    }
+
+    /// Authorize a Feature Request plan bound strictly to a server-generated pending checkpoint's
+    /// `(planning_revision, plan_sha256, approved_child_issue_numbers)` (single-step ledger helper
+    /// built on the shared claim + finalize state machine).
+    pub fn approve_feature_plan(
+        &self,
+        feature_id: &str,
+        expected_planning_revision: u64,
+        expected_plan_sha256: &str,
+        approved_child_issue_numbers: &[u64],
+        now_ms: i64,
+    ) -> Result<(FeatureSummaryDto, Vec<u64>), SessionLedgerError> {
+        let claim_id = mint_prefixed_id("cpapp")?;
+        let claimed = self.claim_feature_checkpoint_approval(
+            feature_id,
+            expected_planning_revision,
+            expected_plan_sha256,
+            approved_child_issue_numbers,
+            &claim_id,
+            now_ms,
+        )?;
+        self.finalize_feature_checkpoint_approval(
+            feature_id,
+            expected_planning_revision,
+            &claimed.canonical_plan_sha256,
+            &claimed.approved_child_issue_numbers,
+            &claimed.claim_id,
+            now_ms,
+        )
+    }
+
+    /// Atomically mark a pending server-generated checkpoint as `revision_requested`
+    /// (single-step ledger helper built on the shared claim + finalize state machine).
     ///
     /// - Rejects stale approvals of `(expected_planning_revision, expected_plan_sha256)` immediately
     ///   without prematurely incrementing `feature_requests.planning_revision` (owned by `WorkItemWorkflow`).
@@ -3477,90 +3861,28 @@ impl RunsLedger {
         feedback: &str,
         now_ms: i64,
     ) -> Result<bool, SessionLedgerError> {
-        let trimmed_feedback = feedback.trim();
-        if trimmed_feedback.is_empty() {
-            return Err(SessionLedgerError::InvalidInput(
-                "feedback must be non-empty".into(),
-            ));
-        }
-        let trimmed_sha = expected_plan_sha256.trim();
-        if trimmed_sha.is_empty() {
-            return Err(SessionLedgerError::InvalidInput(
-                "expected_plan_sha256 must be non-empty".into(),
-            ));
-        }
-
-        let tx = ImmediateTx::begin(&self.conn)?;
-        ensure_feature_checkpoints_table_conn(&self.conn)?;
-        let existing = self
-            .get_feature_request(feature_id)?
-            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
-
-        // If WorkItemWorkflow already processed the change-request signal and synced rev N+1
-        // before this post-signal ledger update ran, do NOT clobber the newer checkpoint!
-        if existing.planning_revision > expected_planning_revision {
-            tx.commit()?;
+        if let Some(existing) = self.get_feature_request(feature_id)?
+            && existing.planning_revision > expected_planning_revision
+        {
             return Ok(false);
         }
-
-        if existing.plan_authorization_state != ConsolePlanAuthorizationState::AwaitingOperator {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "feature '{feature_id}' plan is already authorized ({:?})",
-                existing.plan_authorization_state
-            )));
-        }
-        if existing.planning_revision != expected_planning_revision {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "planning_revision mismatch: expected {}, current {}",
-                expected_planning_revision, existing.planning_revision
-            )));
-        }
-
-        let Some(pending) = load_pending_feature_checkpoint_conn(&self.conn, feature_id)? else {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "no pending server-generated checkpoint exists for feature '{feature_id}'"
-            )));
-        };
-        if pending.planning_revision != expected_planning_revision {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "pending checkpoint revision {} does not match expected revision {}",
-                pending.planning_revision, expected_planning_revision
-            )));
-        }
-        if !pending
-            .plan_sha256
-            .trim()
-            .eq_ignore_ascii_case(trimmed_sha)
-        {
-            return Err(SessionLedgerError::PlanConflict(
-                "expected_plan_sha256 does not match server-generated pending checkpoint".into(),
-            ));
-        }
-
-        let scrubbed_feedback = scrub_secrets(trimmed_feedback);
-        let changed = self.conn.execute(
-            "UPDATE feature_checkpoints
-             SET status = 'revision_requested',
-                 revision_feedback = ?2,
-                 updated_at_ms = ?3
-             WHERE feature_id = ?1
-               AND planning_revision = ?4
-               AND status = 'pending'",
-            params![
-                feature_id,
-                scrubbed_feedback,
-                now_ms,
-                expected_planning_revision as i64,
-            ],
+        let claim_id = mint_prefixed_id("cprev")?;
+        let claimed = self.claim_feature_checkpoint_revision(
+            feature_id,
+            expected_planning_revision,
+            expected_plan_sha256,
+            feedback,
+            &claim_id,
+            now_ms,
         )?;
-        if changed == 0 {
-            return Err(SessionLedgerError::PlanConflict(format!(
-                "pending checkpoint for feature '{feature_id}' rev {expected_planning_revision} was concurrently consumed"
-            )));
-        }
-        tx.commit()?;
-        self.bump_ui_change();
-        Ok(true)
+        self.finalize_feature_checkpoint_revision(
+            feature_id,
+            expected_planning_revision,
+            &claimed.canonical_plan_sha256,
+            &claimed.scrubbed_feedback,
+            &claimed.claim_id,
+            now_ms,
+        )
     }
 
     pub fn create_human_only_blocker(
@@ -3698,6 +4020,17 @@ impl RunsLedger {
             return Err(SessionLedgerError::BlockerVerificationFailed(format!(
                 "blocker '{blocker_id}' changed state concurrently"
             )));
+        }
+        // When a `ReplanCapExceeded` blocker is deterministically verified and resolved,
+        // restore any `revision_requested` checkpoint at `(feature_id, planning_revision)` back to
+        // `pending` so the operator can cleanly retry `request-changes` or `approve`.
+        if existing.kind == ConsoleHumanOnlyBlockerKind::ReplanCapExceeded {
+            restore_revision_requested_checkpoint_in_tx(
+                &self.conn,
+                feature_id,
+                existing.planning_revision,
+                now_ms,
+            )?;
         }
         tx.commit()?;
         self.bump_ui_change();
@@ -4131,15 +4464,20 @@ fn verify_active_writer_lease(
     Ok(())
 }
 
-fn feature_checkpoints_has_status_col(conn: &Connection) -> Result<bool, SessionLedgerError> {
+fn feature_checkpoints_columns(conn: &Connection) -> Result<Vec<String>, SessionLedgerError> {
     let mut stmt = conn.prepare("PRAGMA table_info(feature_checkpoints)")?;
     let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut out = Vec::new();
     for col in cols {
-        if col? == "status" {
-            return Ok(true);
-        }
+        out.push(col?);
     }
-    Ok(false)
+    Ok(out)
+}
+
+fn feature_checkpoints_has_status_col(conn: &Connection) -> Result<bool, SessionLedgerError> {
+    Ok(feature_checkpoints_columns(conn)?
+        .iter()
+        .any(|c| c == "status"))
 }
 
 fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
@@ -4151,17 +4489,155 @@ fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), Sessio
             checkpoint_json   TEXT NOT NULL,
             status            TEXT NOT NULL DEFAULT 'pending',
             revision_feedback TEXT,
+            claim_id          TEXT,
+            claimed_at_ms     INTEGER,
             created_at_ms     INTEGER NOT NULL,
             updated_at_ms     INTEGER NOT NULL
          );",
     )?;
-    if !feature_checkpoints_has_status_col(conn)? {
-        conn.execute_batch(
-            "ALTER TABLE feature_checkpoints ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';
-             ALTER TABLE feature_checkpoints ADD COLUMN revision_feedback TEXT;",
+    let cols = feature_checkpoints_columns(conn)?;
+    if !cols.iter().any(|c| c == "status") {
+        conn.execute(
+            "ALTER TABLE feature_checkpoints ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "revision_feedback") {
+        conn.execute(
+            "ALTER TABLE feature_checkpoints ADD COLUMN revision_feedback TEXT",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "claim_id") {
+        conn.execute(
+            "ALTER TABLE feature_checkpoints ADD COLUMN claim_id TEXT",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "claimed_at_ms") {
+        conn.execute(
+            "ALTER TABLE feature_checkpoints ADD COLUMN claimed_at_ms INTEGER",
+            [],
         )?;
     }
     Ok(())
+}
+
+fn restore_revision_requested_checkpoint_in_tx(
+    conn: &Connection,
+    feature_id: &str,
+    planning_revision: u64,
+    now_ms: i64,
+) -> Result<bool, SessionLedgerError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feature_checkpoints')",
+        [],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    ensure_feature_checkpoints_table_conn(conn)?;
+    let changed = conn.execute(
+        "UPDATE feature_checkpoints
+         SET status = 'pending',
+             revision_feedback = NULL,
+             claim_id = NULL,
+             claimed_at_ms = NULL,
+             updated_at_ms = ?3
+         WHERE feature_id = ?1
+           AND planning_revision = ?2
+           AND status = 'revision_requested'",
+        params![feature_id, planning_revision as i64, now_ms],
+    )?;
+    Ok(changed > 0)
+}
+
+fn load_and_validate_claimable_checkpoint_in_tx(
+    ledger: &RunsLedger,
+    feature_id: &str,
+    expected_planning_revision: u64,
+    expected_plan_sha256: &str,
+    now_ms: i64,
+) -> Result<(FeatureSummaryDto, CheckpointPackageDto, String), SessionLedgerError> {
+    let trimmed_sha = expected_plan_sha256.trim();
+    if trimmed_sha.is_empty() {
+        return Err(SessionLedgerError::InvalidInput(
+            "expected_plan_sha256 must be non-empty".into(),
+        ));
+    }
+    let existing = ledger
+        .get_feature_request(feature_id)?
+        .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
+    if existing.plan_authorization_state != ConsolePlanAuthorizationState::AwaitingOperator {
+        return Err(SessionLedgerError::PlanConflict(format!(
+            "feature '{feature_id}' plan is already authorized ({:?})",
+            existing.plan_authorization_state
+        )));
+    }
+    if existing.planning_revision != expected_planning_revision {
+        return Err(SessionLedgerError::PlanConflict(format!(
+            "planning_revision mismatch: expected {}, current {}",
+            expected_planning_revision, existing.planning_revision
+        )));
+    }
+
+    let row: Option<(i64, String, String, Option<i64>)> = ledger
+        .conn
+        .query_row(
+            "SELECT planning_revision, checkpoint_json, status, claimed_at_ms
+             FROM feature_checkpoints
+             WHERE feature_id = ?1",
+            params![feature_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((row_rev, json_str, status, claimed_at_ms)) = row else {
+        return Err(SessionLedgerError::PlanConflict(format!(
+            "no pending server-generated checkpoint exists for feature '{feature_id}'"
+        )));
+    };
+
+    match status.as_str() {
+        "pending" => {}
+        "dispatching_approve" | "dispatching_revision" => {
+            if claimed_at_ms
+                .is_some_and(|ts| now_ms.saturating_sub(ts) < CHECKPOINT_DECISION_CLAIM_STALE_MS)
+            {
+                return Err(SessionLedgerError::CheckpointDecisionInFlight(format!(
+                    "checkpoint decision '{status}' is already in flight for feature '{feature_id}'"
+                )));
+            }
+            // Claim is stale (>= CHECKPOINT_DECISION_CLAIM_STALE_MS): allow crash-recovery reclaim.
+        }
+        other => {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "no pending server-generated checkpoint exists for feature '{feature_id}' (current status: {other})"
+            )));
+        }
+    }
+
+    let pending: CheckpointPackageDto = serde_json::from_str(&json_str)
+        .map_err(|e| SessionLedgerError::InvalidInput(format!("corrupt checkpoint JSON: {e}")))?;
+    if row_rev != expected_planning_revision as i64
+        || pending.planning_revision != expected_planning_revision
+    {
+        return Err(SessionLedgerError::PlanConflict(format!(
+            "pending checkpoint revision {} does not match expected revision {}",
+            pending.planning_revision, expected_planning_revision
+        )));
+    }
+    if !pending
+        .plan_sha256
+        .trim()
+        .eq_ignore_ascii_case(trimmed_sha)
+    {
+        return Err(SessionLedgerError::PlanConflict(
+            "expected_plan_sha256 does not match server-generated pending checkpoint".into(),
+        ));
+    }
+
+    Ok((existing, pending, status))
 }
 
 fn load_pending_feature_checkpoint_conn(
