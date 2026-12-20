@@ -7,23 +7,30 @@
 //! false`, zero bot bypass, `allowed_merge_methods: ["squash"]`, and all three required check
 //! contexts `tsf/check`, `tsf/adversarial-verify`, `tsf/automated-review`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use clap::Args;
 use serde::Serialize;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
+use tsf_adapters::git_mirror::{
+    BareMirrorStore, GitAuth, MirrorSyncRequest, read_blob_from_git_dir,
+    resolve_remote_default_head,
+};
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
-use tsf_policy::config::{AutonomyMode, ConfigError, RepoRole};
+use tsf_policy::config::{
+    AutonomyMode, ConfigError, ProjectEntry, ProjectRepoEntry, RepoConfig, RepoRole,
+};
 use tsf_policy::readiness::{ProjectReadinessReport, RungReadinessVerdict};
 
 use crate::project::{
-    ProjectCliError, load_optional_host_app_ids, read_projects_config_with_revision,
+    ProjectCliError, load_optional_host_app_ids, local_git_dir_from_url,
+    read_projects_config_with_revision, resolve_onboard_git_auth,
 };
-use crate::project_readiness::{
-    evaluate_enrolled_project_readiness, evaluate_enrolled_project_readiness_read_only,
-};
+use crate::project_readiness::evaluate_enrolled_project_readiness_at_revs;
 
 #[derive(Debug, Clone, Args)]
 pub struct ProjectSetAutonomyArgs {
@@ -91,6 +98,91 @@ fn collect_failed_rung_criteria(verdicts: &[&RungReadinessVerdict]) -> Vec<Strin
     failed
 }
 
+fn resolve_mirror_remote_url(mirror_dir: &Path, owner: &str, name: &str) -> String {
+    if mirror_dir.exists()
+        && let Ok(out) = Command::new("git")
+            .arg("--git-dir")
+            .arg(mirror_dir)
+            .args(["config", "--get", "remote.origin.url"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+        && out.status.success()
+    {
+        let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !url.is_empty() {
+            return url;
+        }
+    }
+    format!("https://github.com/{owner}/{name}.git")
+}
+
+fn validate_tsf_toml_at_pinned_sha(
+    mirror_store: &BareMirrorStore,
+    project: &ProjectEntry,
+    repo: &ProjectRepoEntry,
+    remote_url: &str,
+    pinned_sha: &str,
+) -> Result<(), ProjectCliError> {
+    let slug = repo.full_name();
+    let bytes = if let Some(local_git_dir) = local_git_dir_from_url(remote_url) {
+        read_blob_from_git_dir(&local_git_dir, pinned_sha, ".tsf.toml").map_err(|source| {
+            ProjectCliError::Mirror {
+                repo: slug.clone(),
+                source,
+            }
+        })?
+    } else {
+        mirror_store
+            .read_blob(&repo.owner, &repo.name, pinned_sha, ".tsf.toml")
+            .map_err(|source| ProjectCliError::Mirror {
+                repo: slug.clone(),
+                source,
+            })?
+    }
+    .ok_or_else(|| ProjectCliError::MissingRepoConfig { repo: slug.clone() })?;
+    let raw = String::from_utf8(bytes).map_err(|err| ProjectCliError::InvalidRepoConfig {
+        repo: slug.clone(),
+        message: format!(".tsf.toml is not valid UTF-8: {err}"),
+    })?;
+    let repo_cfg =
+        RepoConfig::from_toml_str(&raw).map_err(|err| ProjectCliError::InvalidRepoConfig {
+            repo: slug.clone(),
+            message: err.to_string(),
+        })?;
+    repo_cfg
+        .validate_against_project(project)
+        .map_err(|err| ProjectCliError::InvalidRepoConfig {
+            repo: slug,
+            message: err.to_string(),
+        })?;
+    Ok(())
+}
+
+fn reverify_pinned_working_repos(
+    mirror_store: &BareMirrorStore,
+    project: &ProjectEntry,
+    pinned_working_repos: &[(ProjectRepoEntry, String, GitAuth, String)],
+) -> Result<(), ProjectCliError> {
+    for (repo, remote_url, auth, expected_sha) in pinned_working_repos {
+        let slug = repo.full_name();
+        let live_sha = resolve_remote_default_head(remote_url, auth).map_err(|source| {
+            ProjectCliError::Mirror {
+                repo: slug.clone(),
+                source,
+            }
+        })?;
+        if !live_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(ProjectCliError::RemoteHeadChanged {
+                repo: slug,
+                expected: expected_sha.clone(),
+                actual: live_sha,
+            });
+        }
+        validate_tsf_toml_at_pinned_sha(mirror_store, project, repo, remote_url, expected_sha)?;
+    }
+    Ok(())
+}
+
 /// Evaluate Rung-3 readiness (when graduating to `autonomous_squash`), reconcile GitHub Rulesets
 /// across all Project repositories, and atomically update `autonomy_mode` in `<state_dir>/projects.toml`.
 pub fn set_project_autonomy(
@@ -118,14 +210,102 @@ pub fn set_project_autonomy(
             ))
         })?;
 
+    let mirror_store = BareMirrorStore::in_state_dir(state_dir);
+    let mut pinned_working_repos: Vec<(ProjectRepoEntry, String, GitAuth, String)> = Vec::new();
+    let mut pinned_revs: BTreeMap<String, String> = BTreeMap::new();
+
     let readiness = if target_mode == AutonomyMode::AutonomousSquash {
+        let project = &cfg.projects[proj_idx];
+        // P1 #4: Resolve every working repo's remote default branch `HEAD` SHA (`pinned_sha`) and
+        // validate `.tsf.toml` at `pinned_sha` during `autonomous_squash` readiness evaluation so
+        // removing `.tsf.toml` or advancing remote `HEAD` fails closed before graduation!
+        for repo in project
+            .repos
+            .iter()
+            .filter(|r| matches!(r.role, RepoRole::Primary | RepoRole::CompanionWorking))
+        {
+            let slug = repo.full_name();
+            let mirror_path = mirror_store
+                .repo_mirror_path(&repo.owner, &repo.name)
+                .map_err(|source| ProjectCliError::Mirror {
+                    repo: slug.clone(),
+                    source,
+                })?;
+            if args.dry_run {
+                if mirror_path.exists() {
+                    let remote_url = resolve_mirror_remote_url(&mirror_path, &repo.owner, &repo.name);
+                    let auth = resolve_onboard_git_auth(
+                        state_dir,
+                        &remote_url,
+                        &repo.owner,
+                        &repo.name,
+                        args.gh_bin.as_deref(),
+                    );
+                    let pinned_sha =
+                        resolve_remote_default_head(&remote_url, &auth).map_err(|source| {
+                            ProjectCliError::Mirror {
+                                repo: slug.clone(),
+                                source,
+                            }
+                        })?;
+                    validate_tsf_toml_at_pinned_sha(
+                        &mirror_store,
+                        project,
+                        repo,
+                        &remote_url,
+                        &pinned_sha,
+                    )?;
+                    pinned_revs.insert(slug.to_ascii_lowercase(), pinned_sha);
+                }
+            } else {
+                let remote_url = resolve_mirror_remote_url(&mirror_path, &repo.owner, &repo.name);
+                let auth = resolve_onboard_git_auth(
+                    state_dir,
+                    &remote_url,
+                    &repo.owner,
+                    &repo.name,
+                    args.gh_bin.as_deref(),
+                );
+                let pinned_sha =
+                    resolve_remote_default_head(&remote_url, &auth).map_err(|source| {
+                        ProjectCliError::Mirror {
+                            repo: slug.clone(),
+                            source,
+                        }
+                    })?;
+                mirror_store
+                    .sync_repo(&MirrorSyncRequest {
+                        owner: repo.owner.clone(),
+                        repo: repo.name.clone(),
+                        remote_url: remote_url.clone(),
+                        auth: auth.clone(),
+                        extra_refspecs: Vec::new(),
+                        target_rev: Some(pinned_sha.clone()),
+                    })
+                    .map_err(|source| ProjectCliError::Mirror {
+                        repo: slug.clone(),
+                        source,
+                    })?;
+                validate_tsf_toml_at_pinned_sha(
+                    &mirror_store,
+                    project,
+                    repo,
+                    &remote_url,
+                    &pinned_sha,
+                )?;
+                pinned_revs.insert(slug.to_ascii_lowercase(), pinned_sha.clone());
+                pinned_working_repos.push((repo.clone(), remote_url, auth, pinned_sha));
+            }
+        }
+
         // P2 #6: In `--dry-run`, evaluate readiness strictly read-only without ever creating
-        // `runs-ledger.db` or running schema migration writes.
-        let report = if args.dry_run {
-            evaluate_enrolled_project_readiness_read_only(state_dir, &args.project_id)?
-        } else {
-            evaluate_enrolled_project_readiness(state_dir, &args.project_id)?
-        };
+        // `runs-ledger.db` or `-wal`/`-shm` sidecars, and pin `.tsf.toml` evaluation to `pinned_revs`.
+        let report = evaluate_enrolled_project_readiness_at_revs(
+            state_dir,
+            &args.project_id,
+            args.dry_run,
+            &pinned_revs,
+        )?;
         if !report.rung3.passed {
             let failed =
                 collect_failed_rung_criteria(&[&report.rung1, &report.rung2, &report.rung3]);
@@ -148,10 +328,11 @@ pub fn set_project_autonomy(
     let previous_autonomy_mode = cfg.projects[proj_idx].autonomy_mode;
     let repos_snapshot = cfg.projects[proj_idx].repos.clone();
 
-    // P1 #1 & #2: Acquire `RegistryFlockGuard` BEFORE mutating live GitHub protections, verify
-    // `live_rev == initial_rev` inside the lock, and keep that SAME `RegistryFlockGuard` held
-    // continuously across GitHub protection mutations AND the final `projects.toml` atomic commit
-    // so concurrent enrollments/demotions can NEVER interleave!
+    // P1 #1, #2 & #4: Acquire `RegistryFlockGuard` BEFORE mutating live GitHub protections, verify
+    // `live_rev == initial_rev` AND re-verify every pinned working repo's remote `HEAD == pinned_sha`
+    // and `.tsf.toml` validity INSIDE the lock BEFORE mutating GitHub protections, and keep that
+    // SAME `RegistryFlockGuard` held continuously across GitHub mutations AND final `projects.toml`
+    // commit!
     let registry_lock = if !args.dry_run {
         let lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
@@ -161,6 +342,9 @@ pub fn set_project_autonomy(
                 expected: initial_rev,
                 actual: live_rev,
             });
+        }
+        if target_mode == AutonomyMode::AutonomousSquash {
+            reverify_pinned_working_repos(&mirror_store, &cfg.projects[proj_idx], &pinned_working_repos)?;
         }
         Some(lock)
     } else {
@@ -194,9 +378,13 @@ pub fn set_project_autonomy(
         });
     }
 
-    // Still holding the SAME `RegistryFlockGuard` from before GitHub protection mutations, confirm
-    // `live_rev == initial_rev` CAS check, apply `autonomy_mode`, and atomically persist `projects.toml`.
+    // Still holding the SAME `RegistryFlockGuard` from before GitHub protection mutations,
+    // re-verify pinned remote HEAD & `.tsf.toml`, confirm `live_rev == initial_rev` CAS check,
+    // apply `autonomy_mode`, and atomically persist `projects.toml`.
     if let Some(lock) = registry_lock.as_ref() {
+        if target_mode == AutonomyMode::AutonomousSquash {
+            reverify_pinned_working_repos(&mirror_store, &cfg.projects[proj_idx], &pinned_working_repos)?;
+        }
         let (mut live_cfg, live_rev) = read_projects_config_with_revision(state_dir)?;
         if live_rev != initial_rev {
             return Err(ProjectCliError::RegistryConflict {

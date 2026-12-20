@@ -1347,3 +1347,163 @@ exec '{inner}' "$@"
         "P1 #1: RegistryFlockGuard MUST stay held until AFTER projects.toml is atomically committed!"
     );
 }
+
+#[test]
+fn codex_r2_p1_5_onboard_rechecks_remote_head_after_flock_before_github_mutations() {
+    use std::time::{Duration, Instant};
+    use tsf_adapters::github_inception::RegistryFlockGuard;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let remotes_dir = tmp.path().join("remotes");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&remotes_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    let repo_dir = create_bare_repo_with_files(
+        &remotes_dir,
+        &work_dir,
+        "head-race-app",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    // Locate real `git` binary before overriding PATH with a gating wrapper.
+    let real_git = String::from_utf8(
+        Command::new("which")
+            .arg("git")
+            .output()
+            .expect("which git")
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let phase1_pause_entered = tmp.path().join("phase1-catfile-entered.marker");
+    let phase1_pause_release = tmp.path().join("phase1-catfile-release.marker");
+    let bin_dir = tmp.path().join("wrapped-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let git_wrapper = bin_dir.join("git");
+    // Pause right when Phase 1 reads `.tsf.toml` (`git show <sha>:.tsf.toml`) — AFTER the initial
+    // revision snapshot flock was released and BEFORE `onboard_project` acquires `RegistryFlockGuard`
+    // for Phase 2!
+    fs::write(
+        &git_wrapper,
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        *:.tsf.toml)
+            if [ ! -f '{entered}' ]; then
+                touch '{entered}'
+                while [ ! -f '{release}' ]; do
+                    sleep 0.02
+                done
+            fi
+            ;;
+    esac
+done
+exec '{real_git}' "$@"
+"#,
+            entered = phase1_pause_entered.display(),
+            release = phase1_pause_release.display(),
+            real_git = real_git,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let wrapped_path = format!("{}:{orig_path}", bin_dir.display());
+
+    let child = Command::new(TSF_BIN)
+        .env("PATH", wrapped_path)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/head-race-app",
+            "--repo-url",
+            &format!("mikeacjones/head-race-app={}", repo_dir.display()),
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn onboard");
+
+    let start = Instant::now();
+    while !phase1_pause_entered.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for onboard Phase 1 to read .tsf.toml"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Hold `RegistryFlockGuard` so `onboard_project` contends on the lock right before Phase 2!
+    let held_lock = RegistryFlockGuard::acquire(&state_dir).unwrap();
+    fs::write(&phase1_pause_release, "go").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Advance remote default branch HEAD while `RegistryFlockGuard` is contended!
+    let work_repo = work_dir.join("head-race-app");
+    fs::write(work_repo.join("ADVANCE.txt"), "new commit during flock contention\n").unwrap();
+    assert!(
+        Command::new(&real_git)
+            .args(["add", "ADVANCE.txt"])
+            .current_dir(&work_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(&real_git)
+            .args(["commit", "-m", "advance HEAD during flock contention"])
+            .current_dir(&work_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(&real_git)
+            .args(["push", "origin", "main"])
+            .current_dir(&work_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Release `RegistryFlockGuard` — `onboard_project` MUST immediately re-verify remote HEAD
+    // BEFORE Phase 2 GitHub mutations and abort with ZERO `gh` calls!
+    drop(held_lock);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "P1 #5: advancing remote HEAD during RegistryFlockGuard contention MUST fail closed! stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remote default branch HEAD") && stderr.contains("changed"),
+        "expected RemoteHeadChanged error, got: {stderr}"
+    );
+    let gh_calls = read_calls(&gh_log);
+    assert!(
+        gh_calls.is_empty(),
+        "P1 #5: GitHub protections MUST NOT be mutated when remote HEAD advanced during flock contention! gh_calls={gh_calls:?}"
+    );
+    assert!(
+        !state_dir.join("projects.toml").exists(),
+        "projects.toml must not be written when onboarding aborts before Phase 2"
+    );
+}

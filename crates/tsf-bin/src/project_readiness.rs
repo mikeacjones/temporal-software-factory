@@ -1,5 +1,6 @@
 //! `tsf ctl project readiness <project> [--json]` SQL graduation gate (`#50` AC 1, Spec §3.4).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -34,7 +35,7 @@ pub fn evaluate_enrolled_project_readiness(
     state_dir: &Path,
     project_id: &str,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
-    evaluate_enrolled_project_readiness_inner(state_dir, project_id, false)
+    evaluate_enrolled_project_readiness_at_revs(state_dir, project_id, false, &BTreeMap::new())
 }
 
 /// Strictly read-only variant of [`evaluate_enrolled_project_readiness`] for `--dry-run` paths
@@ -44,13 +45,16 @@ pub fn evaluate_enrolled_project_readiness_read_only(
     state_dir: &Path,
     project_id: &str,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
-    evaluate_enrolled_project_readiness_inner(state_dir, project_id, true)
+    evaluate_enrolled_project_readiness_at_revs(state_dir, project_id, true, &BTreeMap::new())
 }
 
-fn evaluate_enrolled_project_readiness_inner(
+/// Evaluate Rung 1–3 readiness while reading each working repo's `.tsf.toml` at an explicitly
+/// pinned commit SHA (`pinned_revs`, keyed by lowercased `owner/repo`) when supplied (P1 #4).
+pub(crate) fn evaluate_enrolled_project_readiness_at_revs(
     state_dir: &Path,
     project_id: &str,
     read_only: bool,
+    pinned_revs: &BTreeMap<String, String>,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
     let projects_path = state_dir.join("projects.toml");
     if !projects_path.exists() {
@@ -77,7 +81,11 @@ fn evaluate_enrolled_project_readiness_inner(
     if read_only {
         if !ledger_path.exists() {
             let (has_non_empty_checks, adversarial_stage1_enabled, adversarial_stage2_enabled) =
-                inspect_project_repo_readiness_flags(Some(&mirror_store), project)?;
+                inspect_project_repo_readiness_flags_at_revs(
+                    Some(&mirror_store),
+                    project,
+                    pinned_revs,
+                )?;
             let metrics = ProjectReadinessMetrics {
                 project_id: project.project_id.clone(),
                 has_non_empty_checks,
@@ -104,18 +112,38 @@ fn evaluate_enrolled_project_readiness_inner(
         let ledger = RunsLedger::open_read_only(&ledger_path).map_err(|e| {
             ProjectCliError::Serialize(format!("failed to open runs-ledger.db read-only: {e}"))
         })?;
-        return evaluate_project_readiness_with_ledger(&ledger, Some(&mirror_store), project);
+        return evaluate_project_readiness_with_ledger_at_revs(
+            &ledger,
+            Some(&mirror_store),
+            project,
+            pinned_revs,
+        );
     }
 
     let ledger = RunsLedger::open(&ledger_path)
         .map_err(|e| ProjectCliError::Serialize(format!("failed to open runs-ledger.db: {e}")))?;
-    evaluate_project_readiness_with_ledger(&ledger, Some(&mirror_store), project)
+    evaluate_project_readiness_with_ledger_at_revs(
+        &ledger,
+        Some(&mirror_store),
+        project,
+        pinned_revs,
+    )
 }
 
 /// Inspect working-repo `.tsf.toml` readiness flags (`[[checks]]`, `[adversarial]`) from bare mirrors.
 pub(crate) fn inspect_project_repo_readiness_flags(
     mirror_store: Option<&BareMirrorStore>,
     project: &ProjectEntry,
+) -> Result<(bool, bool, bool), ProjectCliError> {
+    inspect_project_repo_readiness_flags_at_revs(mirror_store, project, &BTreeMap::new())
+}
+
+/// Inspect working-repo `.tsf.toml` readiness flags at pinned commit SHAs (`pinned_revs`, keyed by
+/// lowercased `owner/repo`), defaulting to `"HEAD"` when not explicitly pinned (P1 #4).
+pub(crate) fn inspect_project_repo_readiness_flags_at_revs(
+    mirror_store: Option<&BareMirrorStore>,
+    project: &ProjectEntry,
+    pinned_revs: &BTreeMap<String, String>,
 ) -> Result<(bool, bool, bool), ProjectCliError> {
     let working_repos: Vec<_> = project
         .repos
@@ -132,7 +160,11 @@ pub(crate) fn inspect_project_repo_readiness_flags(
     };
 
     for repo in working_repos {
-        match mirror_store.read_blob(&repo.owner, &repo.name, "HEAD", ".tsf.toml") {
+        let rev = pinned_revs
+            .get(&repo.full_name().to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or("HEAD");
+        match mirror_store.read_blob(&repo.owner, &repo.name, rev, ".tsf.toml") {
             Ok(Some(bytes)) => {
                 let raw =
                     String::from_utf8(bytes).map_err(|err| ProjectCliError::InvalidRepoConfig {
@@ -140,6 +172,12 @@ pub(crate) fn inspect_project_repo_readiness_flags(
                         message: format!(".tsf.toml is not valid UTF-8: {err}"),
                     })?;
                 let repo_cfg = RepoConfig::from_toml_str(&raw).map_err(|err| {
+                    ProjectCliError::InvalidRepoConfig {
+                        repo: repo.full_name(),
+                        message: err.to_string(),
+                    }
+                })?;
+                repo_cfg.validate_against_project(project).map_err(|err| {
                     ProjectCliError::InvalidRepoConfig {
                         repo: repo.full_name(),
                         message: err.to_string(),
@@ -182,8 +220,17 @@ pub fn evaluate_project_readiness_with_ledger(
     mirror_store: Option<&BareMirrorStore>,
     project: &ProjectEntry,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
+    evaluate_project_readiness_with_ledger_at_revs(ledger, mirror_store, project, &BTreeMap::new())
+}
+
+fn evaluate_project_readiness_with_ledger_at_revs(
+    ledger: &RunsLedger,
+    mirror_store: Option<&BareMirrorStore>,
+    project: &ProjectEntry,
+    pinned_revs: &BTreeMap<String, String>,
+) -> Result<ProjectReadinessReport, ProjectCliError> {
     let (has_non_empty_checks, adversarial_stage1_enabled, adversarial_stage2_enabled) =
-        inspect_project_repo_readiness_flags(mirror_store, project)?;
+        inspect_project_repo_readiness_flags_at_revs(mirror_store, project, pinned_revs)?;
     evaluate_project_readiness_with_flags(
         ledger,
         &project.project_id,

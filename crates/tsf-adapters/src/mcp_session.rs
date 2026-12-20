@@ -556,6 +556,80 @@ pub fn percent_encode_git_ref_path(branch: &str) -> String {
     encoded
 }
 
+/// Build the exact percent-encoded GitHub REST API endpoint for a branch ref
+/// (`repos/{owner}/{repo}/git/ref/heads/{encoded_branch}`).
+pub fn github_git_ref_head_endpoint(owner: &str, repo: &str, branch: &str) -> String {
+    let encoded_branch = percent_encode_git_ref_path(branch);
+    format!("repos/{owner}/{repo}/git/ref/heads/{encoded_branch}")
+}
+
+/// Extract GitHub's `default_branch` from a `repos/{owner}/{repo}` JSON object WITHOUT calling
+/// `.trim()`, rejecting empty, whitespace-padded (including U+00A0), or unsafe Git branch names
+/// fail-closed (P2 #7).
+pub fn extract_exact_github_default_branch(
+    owner: &str,
+    repo: &str,
+    repo_json: &Value,
+) -> Result<String, String> {
+    let raw = repo_json
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("GitHub repo '{owner}/{repo}' response missing default_branch"))?;
+    if !is_safe_git_branch_name(raw) {
+        return Err(format!(
+            "GitHub repo '{owner}/{repo}' returned invalid default_branch '{raw}'"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+/// Verify a GitHub `repos/{owner}/{repo}/git/ref/heads/{encoded_branch}` JSON response against
+/// exact `refs/heads/{expected_branch}`, require `object.type == "commit"` (when present), and
+/// return the lowercased 40-hex commit SHA (P1 #4, P2 #7, P2 #8).
+pub fn parse_and_verify_github_git_ref_head(
+    owner: &str,
+    repo: &str,
+    expected_branch: &str,
+    ref_json: &Value,
+) -> Result<String, String> {
+    let expected_full_ref = format!("refs/heads/{expected_branch}");
+    let actual_ref = ref_json
+        .as_object()
+        .and_then(|obj| obj.get("ref"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            format!(
+                "GitHub ref response for '{owner}/{repo}@{expected_branch}' is not a single ref object matching '{expected_full_ref}'"
+            )
+        })?;
+    if actual_ref != expected_full_ref {
+        return Err(format!(
+            "GitHub ref mismatch for '{owner}/{repo}': expected '{expected_full_ref}', got '{actual_ref}'"
+        ));
+    }
+    if let Some(obj_type) = ref_json
+        .get("object")
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        && obj_type != "commit"
+    {
+        return Err(format!(
+            "GitHub default branch ref '{expected_full_ref}' for '{owner}/{repo}' has unexpected object.type '{obj_type}'"
+        ));
+    }
+    let sha = ref_json
+        .get("object")
+        .and_then(|o| o.get("sha"))
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_40_hex_sha_mcp(s))
+        .ok_or_else(|| {
+            format!(
+                "GitHub default branch '{owner}/{repo}@{expected_branch}' missing valid 40-hex HEAD sha"
+            )
+        })?;
+    Ok(sha.to_ascii_lowercase())
+}
+
 impl OnboardingCompanionRepoVerifier for DefaultOnboardingCompanionRepoVerifier {
     fn verify_companion_repo(
         &self,
@@ -566,57 +640,15 @@ impl OnboardingCompanionRepoVerifier for DefaultOnboardingCompanionRepoVerifier 
         let repo_json_raw = self.run_gh_api(&["api", &repo_endpoint])?;
         let repo_json: Value = serde_json::from_str(&repo_json_raw)
             .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
-        let default_branch = repo_json
-            .get("default_branch")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("GitHub repo '{owner}/{repo}' response missing default_branch"))?
-            .to_string();
+        let default_branch = extract_exact_github_default_branch(owner, repo, &repo_json)?;
 
-        let encoded_branch = percent_encode_git_ref_path(&default_branch);
-        let ref_endpoint = format!("repos/{owner}/{repo}/git/ref/heads/{encoded_branch}");
+        let ref_endpoint = github_git_ref_head_endpoint(owner, repo, &default_branch);
         let ref_json_raw = self.run_gh_api(&["api", &ref_endpoint])?;
         let ref_json: Value = serde_json::from_str(&ref_json_raw).map_err(|e| {
             format!("invalid GitHub ref JSON for '{owner}/{repo}@{default_branch}': {e}")
         })?;
-        let expected_full_ref = format!("refs/heads/{default_branch}");
-        let actual_ref = ref_json
-            .as_object()
-            .and_then(|obj| obj.get("ref"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                format!(
-                    "GitHub ref response for '{owner}/{repo}@{default_branch}' is not a single ref object matching '{expected_full_ref}'"
-                )
-            })?;
-        if actual_ref != expected_full_ref {
-            return Err(format!(
-                "GitHub ref mismatch for '{owner}/{repo}': expected '{expected_full_ref}', got '{actual_ref}'"
-            ));
-        }
-        if let Some(obj_type) = ref_json
-            .get("object")
-            .and_then(|o| o.get("type"))
-            .and_then(Value::as_str)
-            && obj_type != "commit"
-        {
-            return Err(format!(
-                "GitHub default branch ref '{expected_full_ref}' for '{owner}/{repo}' has unexpected object.type '{obj_type}'"
-            ));
-        }
-        let live_head_sha = ref_json
-            .get("object")
-            .and_then(|o| o.get("sha"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| is_valid_40_hex_sha_mcp(s))
-            .ok_or_else(|| {
-                format!(
-                    "GitHub default branch '{owner}/{repo}@{default_branch}' missing valid 40-hex HEAD sha"
-                )
-            })?
-            .to_ascii_lowercase();
+        let live_head_sha =
+            parse_and_verify_github_git_ref_head(owner, repo, &default_branch, &ref_json)?;
 
         let tsf_toml_endpoint =
             format!("repos/{owner}/{repo}/contents/.tsf.toml?ref={live_head_sha}");
@@ -2978,7 +3010,7 @@ fn find_registered_primary_project_in_projects_toml(
 /// `onboarding_routes` (P2 #6, enforcing `git check-ref-format --branch` per-component rules):
 /// - non-empty, no leading/trailing whitespace, max 128 bytes
 /// - rejects reserved ref name `HEAD` (matching `git check-ref-format --branch HEAD`)
-/// - allowed ASCII charset `[A-Za-z0-9._/-]` only (no control chars, whitespace, `~`, `^`, `:`, `\`, etc.)
+/// - allowed ASCII charset `[A-Za-z0-9._/#-]` only (no control chars, whitespace, `~`, `^`, `:`, `\`, etc.)
 /// - no leading `-` and no trailing `.`
 /// - no `..`, `//`, or `@{`
 /// - EVERY `/`-separated path segment MUST be non-empty, MUST NOT start with `.`, MUST NOT end
@@ -3001,7 +3033,7 @@ pub fn is_safe_git_branch_name(branch: &str) -> bool {
     }
     if !b
         .bytes()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'/'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'/' | b'#'))
     {
         return false;
     }
@@ -5201,6 +5233,26 @@ exit 1
             err.contains("GitHub ref mismatch") && err.contains("refs/heads/release#2"),
             "unexpected error: {err}"
         );
+
+        // 3. P2 #7: GitHub default_branch padded with ASCII space or U+00A0 MUST be rejected
+        //    instead of silently trimmed!
+        for padded in ["main ", " main", "main\u{00a0}", "\u{00a0}release#2"] {
+            let gh_padded = tmp.path().join("gh-padded.sh");
+            let json_body = serde_json::json!({ "default_branch": padded }).to_string();
+            fs::write(
+                &gh_padded,
+                format!("#!/bin/sh\necho '{}'\nexit 0\n", json_body.replace('\'', "'\\''")),
+            )
+            .unwrap();
+            fs::set_permissions(&gh_padded, fs::Permissions::from_mode(0o755)).unwrap();
+            let padded_err = DefaultOnboardingCompanionRepoVerifier::with_gh_bin(&gh_padded)
+                .verify_companion_repo("mikeacjones", "companion")
+                .expect_err("P2 #7: padded/NBSP default_branch MUST be rejected without .trim()");
+            assert!(
+                padded_err.contains("invalid default_branch"),
+                "unexpected error for {padded:?}: {padded_err}"
+            );
+        }
     }
 
     #[test]

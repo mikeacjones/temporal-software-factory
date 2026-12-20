@@ -3537,7 +3537,9 @@ cmd = \"cargo test\"
                 state: &state,
             })
             .await,
-        ApprovalExecutionOutcome::Uncertain { reason } if reason.contains("advanced to '4444444444444444444444444444444444444444'")
+        ApprovalExecutionOutcome::UncertainConflict { code, reason }
+            if code == "head_moved"
+                && reason.contains("advanced to '4444444444444444444444444444444444444444'")
     ));
     assert_eq!(
         fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
@@ -7811,4 +7813,734 @@ async fn codex_p2_10_startup_recovery_records_failed_transition_errors_in_report
         "P2 #10: blocking recovery report must surface transition error diagnostic, got: {:?}",
         blocking_report.transition_errors
     );
+}
+
+#[tokio::test]
+async fn codex_r2_p1_2_p1_3_p2_11_console_enrollment_flock_ordering_digest_recheck_and_409_head_drift() {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tsf_activities::automerge::RulesetProtectionReconciler;
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::gh_rulesets::{
+        ImmutableReleasesOutcome, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+        RulesetReconcileOutcome,
+    };
+    use tsf_adapters::host_checks::HostConfigFlockGuard;
+    use tsf_adapters::ledger_sessions::{CreateProposalAndApprovalParams, CreateSessionParams};
+    use tsf_adapters::time::current_unix_ms;
+    use tsf_bin::ui::auth::AuthenticatedCaller;
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+        DefaultApprovalOperationExecutor, OnboardingDryRunCheckReceipt, OnboardingRepoHeadVerifier,
+        VerifiedRepoHead, compute_enrollment_policy_revision,
+        compute_enrollment_validation_evidence, dry_run_onboarding_registry_merge,
+        preview_onboarding_rulesets, render_projects_toml_canonical_diff,
+        write_onboarding_dry_run_check_receipt,
+    };
+    use tsf_policy::config::{
+        AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole,
+        ScheduledTicketPolicy,
+    };
+    use tsf_policy::console_contracts::{
+        ApprovalDecision, ApprovalDecisionRequest, ApprovalManifest, ApprovalStatus, ProposalKind,
+        ProposalOrigin, RequiredAuthority, SessionExecutionMode, SessionProfile,
+    };
+    use zeroize::Zeroizing;
+
+    const VALID_TSF: &str = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+"#;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let host_toml_v1 = r#"
+version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+
+[signing]
+committer_name = "Test Operator"
+committer_email = "test@example.com"
+ssh_signing_keychain_account = "github-ssh-signing-ed25519"
+codesign_cert_sha1 = "a0842f8d64a90604d6eb5ecf412c265bffca4d79"
+
+[github.apps.mikeacjones]
+app_slug = "tsf-test-app"
+app_id = 111111
+installation_id = 222222
+private_key_keychain_account = "github-app-pem-mikeacjones"
+webhook_secret_keychain_account = "github-webhook-secret-mikeacjones"
+
+[observability]
+ops_repo = "mikeacjones/temporal-software-factory"
+desktop_notifications = false
+"#;
+    let host_toml_v2 = host_toml_v1.replace("app_id = 111111", "app_id = 999999");
+    fs::write(state_dir.join("host.toml"), host_toml_v1).unwrap();
+
+    let initial_projects = r#"version = 1
+
+[[projects]]
+project_id = "existing-app"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "existing-app"
+role = "primary"
+"#;
+    fs::write(state_dir.join("projects.toml"), initial_projects).unwrap();
+    let rev0 = format!("sha256:{}", sha256_hex(initial_projects.as_bytes()));
+
+    let entry = ProjectEntry {
+        project_id: "enroll-r2-app".into(),
+        enabled: true,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        max_timeout_minutes: 30,
+        max_concurrent_workitems: 2,
+        explore_auto_ready: false,
+        schedules_enabled: false,
+        max_scheduled_runs_per_day: 4,
+        scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+        repos: vec![ProjectRepoEntry {
+            owner: "mikeacjones".into(),
+            name: "enroll-r2-repo".into(),
+            role: RepoRole::Primary,
+        }],
+        public_sanitization: None,
+        testflight: None,
+        feature_planning: None,
+    };
+
+    let head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let moved_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tsf_sha = sha256_hex(VALID_TSF.as_bytes());
+    let dry_run_checks_sha = write_onboarding_dry_run_check_receipt(
+        &state_dir,
+        &OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/enroll-r2-repo".into(),
+            base_sha: head_sha.into(),
+            repo_toml_sha256: tsf_sha.clone(),
+            pool: "linux-standard".into(),
+            runner_isolation: "disposable_runner".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["unit".into()],
+            completed_at_ms: current_unix_ms(),
+            attempt_generation: 0,
+        },
+    )
+    .unwrap();
+
+    struct HookedHeadVerifier {
+        head: Mutex<String>,
+    }
+    impl OnboardingRepoHeadVerifier for HookedHeadVerifier {
+        fn verify_live_head_and_tsf_toml<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _expected_base_sha: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+            let head = self.head.lock().unwrap().clone();
+            let sha = sha256_hex(VALID_TSF.as_bytes());
+            Box::pin(async move {
+                Ok(VerifiedRepoHead {
+                    default_branch: "main".into(),
+                    head_sha: head,
+                    tsf_toml_raw: VALID_TSF.into(),
+                    tsf_toml_sha256: sha,
+                })
+            })
+        }
+    }
+
+    enum LiveReconcileHook {
+        None,
+        MutateProjectsToml(PathBuf, String),
+        AdvanceHead(Arc<HookedHeadVerifier>, String),
+        WaitForGate {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        },
+    }
+
+    struct HookedReconciler {
+        live_calls: AtomicUsize,
+        hook: Mutex<LiveReconcileHook>,
+    }
+    impl RulesetProtectionReconciler for HookedReconciler {
+        fn reconcile_protections(
+            &self,
+            req: &ReconcileRepoProtectionsRequest,
+        ) -> Result<RepoProtectionReport, String> {
+            if !req.dry_run {
+                self.live_calls.fetch_add(1, Ordering::SeqCst);
+                let mut guard = self.hook.lock().unwrap();
+                match &*guard {
+                    LiveReconcileHook::None => {}
+                    LiveReconcileHook::MutateProjectsToml(path, new_contents) => {
+                        fs::write(path, new_contents).unwrap();
+                    }
+                    LiveReconcileHook::AdvanceHead(verifier, new_head) => {
+                        *verifier.head.lock().unwrap() = new_head.clone();
+                    }
+                    LiveReconcileHook::WaitForGate { entered, release } => {
+                        entered.store(true, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+                *guard = LiveReconcileHook::None;
+            }
+            Ok(RepoProtectionReport {
+                repo: format!("{}/{}", req.owner, req.repo),
+                role: req.role,
+                dry_run: req.dry_run,
+                default_branch: RulesetReconcileOutcome {
+                    name: "tsf-default-branch".into(),
+                    ruleset_id: Some(11),
+                    action: "create".into(),
+                    applied: !req.dry_run,
+                },
+                immutable_tags: RulesetReconcileOutcome {
+                    name: "tsf-immutable-tags".into(),
+                    ruleset_id: Some(12),
+                    action: "create".into(),
+                    applied: !req.dry_run,
+                },
+                immutable_releases: ImmutableReleasesOutcome {
+                    action: "enabled".into(),
+                    applied: !req.dry_run,
+                },
+            })
+        }
+    }
+
+    let verifier = Arc::new(HookedHeadVerifier {
+        head: Mutex::new(head_sha.into()),
+    });
+    let reconciler = Arc::new(HookedReconciler {
+        live_calls: AtomicUsize::new(0),
+        hook: Mutex::new(LiveReconcileHook::None),
+    });
+
+    let app_ids_v1 = BTreeMap::from([("mikeacjones".to_string(), 111111_u64)]);
+    let preview = preview_onboarding_rulesets(&entry, reconciler.as_ref(), &app_ids_v1).unwrap();
+    let dry_run_reg_sha = dry_run_onboarding_registry_merge(&state_dir, &entry).unwrap();
+    let validation_sha = compute_enrollment_validation_evidence(
+        VALID_TSF,
+        &entry,
+        &preview,
+        &dry_run_reg_sha,
+        &dry_run_checks_sha,
+    )
+    .unwrap();
+    let policy_rev_v1 = compute_enrollment_policy_revision(&entry, &app_ids_v1);
+    let enroll_payload = serde_json::to_string(&entry).unwrap();
+    let mut after_cfg = ProjectsConfig::from_toml_str(initial_projects).unwrap();
+    after_cfg.projects.push(entry.clone());
+    let enroll_diff = render_projects_toml_canonical_diff(
+        initial_projects,
+        &after_cfg.to_toml_string().unwrap(),
+    );
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_app_ids_by_owner(app_ids_v1.clone())
+        .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+        .with_repo_head_verifier(Arc::clone(&verifier) as Arc<dyn OnboardingRepoHeadVerifier>),
+    );
+    let local_caller = AuthenticatedCaller::local_uds();
+    let now_ms = current_unix_ms();
+
+    let make_manifest = |approval_id: &str| ApprovalManifest {
+        approval_id: approval_id.into(),
+        nonce: format!("nce_{approval_id}"),
+        authorized_principal: local_caller.principal(),
+        session_id: "ses_r2_enroll".into(),
+        proposal_id: format!("prp_{approval_id}"),
+        operation: "onboarding.enroll".into(),
+        target: "enroll-r2-app:mikeacjones/enroll-r2-repo".into(),
+        base_sha: Some(head_sha.into()),
+        diff_sha256: sha256_hex(enroll_diff.as_bytes()),
+        payload_sha256: sha256_hex(enroll_payload.as_bytes()),
+        validation_evidence_sha256: Some(validation_sha.clone()),
+        registry_revision: Some(rev0.clone()),
+        policy_revision: Some(policy_rev_v1.clone()),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: now_ms + 600_000,
+        status: ApprovalStatus::ApprovedExecuting,
+    };
+
+    // ── P1 #3: Hold HostConfigFlockGuard, rotate host.toml App ID, release -> enrollment MUST
+    //    block on HostConfigFlockGuard, detect policy_revision mismatch, and fail closed with
+    //    ZERO live GitHub mutations!
+    let held_host_lock = HostConfigFlockGuard::acquire(&state_dir).unwrap();
+    let state_p1_3 = Arc::clone(&state);
+    let manifest_p1_3 = make_manifest("apr_p1_3_app_rotate");
+    let payload_p1_3 = enroll_payload.clone();
+    let caller_p1_3 = local_caller.clone();
+    let p1_3_task = tokio::spawn(async move {
+        DefaultApprovalOperationExecutor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_p1_3_app_rotate",
+                manifest: &manifest_p1_3,
+                canonical_payload: &payload_p1_3,
+                caller: &caller_p1_3,
+                state: &state_p1_3,
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        reconciler.live_calls.load(Ordering::SeqCst),
+        0,
+        "P1 #3: enrollment MUST block on HostConfigFlockGuard before touching GitHub!"
+    );
+    fs::write(state_dir.join("host.toml"), &host_toml_v2).unwrap();
+    drop(held_host_lock);
+    let p1_3_outcome = p1_3_task.await.unwrap();
+    assert!(
+        matches!(
+            p1_3_outcome,
+            ApprovalExecutionOutcome::Failed { ref reason } if reason.contains("policy_revision mismatch")
+        ),
+        "P1 #3: rotated host.toml App ID MUST be rejected fail-closed, got: {p1_3_outcome:?}"
+    );
+    assert_eq!(reconciler.live_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_projects
+    );
+    // Restore host.toml v1.
+    fs::write(state_dir.join("host.toml"), host_toml_v1).unwrap();
+
+    // ── P1 #2: Modify projects.toml between initial check inside RegistryFlockGuard and commit
+    //    (simulated during live GitHub reconciliation) -> enrollment MUST re-read projects.toml
+    //    immediately before write, detect digest drift, return UncertainConflict(registry_conflict),
+    //    and NEVER overwrite the concurrent edit!
+    let concurrent_projects = initial_projects.replace("max_timeout_minutes = 30", "max_timeout_minutes = 40");
+    *reconciler.hook.lock().unwrap() = LiveReconcileHook::MutateProjectsToml(
+        state_dir.join("projects.toml"),
+        concurrent_projects.clone(),
+    );
+    let p1_2_outcome = DefaultApprovalOperationExecutor
+        .execute(ApprovalExecutionContext {
+            operation_id: "op_p1_2_concurrent_edit",
+            manifest: &make_manifest("apr_p1_2_concurrent_edit"),
+            canonical_payload: &enroll_payload,
+            caller: &local_caller,
+            state: &state,
+        })
+        .await;
+    assert!(
+        matches!(
+            p1_2_outcome,
+            ApprovalExecutionOutcome::UncertainConflict { ref code, ref reason }
+                if code == "registry_conflict" && reason.contains("projects.toml registry_revision changed before enrollment commit")
+        ),
+        "P1 #2: concurrent projects.toml edit before commit MUST return UncertainConflict(registry_conflict), got: {p1_2_outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        concurrent_projects,
+        "P1 #2: concurrent projects.toml edit MUST NEVER be overwritten by stale enrollment render!"
+    );
+    // Restore original projects.toml for P2 #11 HTTP end-to-end test.
+    fs::write(state_dir.join("projects.toml"), initial_projects).unwrap();
+
+    // ── P2 #11: HTTP `POST /local/v1/sessions/{id}/approvals/{approval_id}` when post-reconciliation
+    //    HEAD drift occurs MUST return HTTP `409 Conflict` with `code = "head_moved"` AND preserve
+    //    `status = "uncertain_reconciling"` in the ledger!
+    let (sid, apr_id, apr_nonce, writer_rev) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: Some("enroll-r2-app".into()),
+                repo: Some("mikeacjones/enroll-r2-repo".into()),
+                workitem_id: None,
+                pinned_sha: Some(head_sha.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "P2 #11 HTTP 409 head_moved test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("p2-11-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.enroll".into(),
+                target: "enroll-r2-app:mikeacjones/enroll-r2-repo".into(),
+                summary: "Enroll enroll-r2-app".into(),
+                diff_text: Some(enroll_diff.clone()),
+                canonical_payload: enroll_payload.clone(),
+                base_sha: Some(head_sha.into()),
+                validation_evidence_sha256: Some(validation_sha.clone()),
+                registry_revision: Some(rev0.clone()),
+                policy_revision: Some(policy_rev_v1.clone()),
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: local_caller.principal(),
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (sess.session_id, apr.approval_id, apr.nonce, att.writer_revision)
+    };
+
+    *reconciler.hook.lock().unwrap() =
+        LiveReconcileHook::AdvanceHead(Arc::clone(&verifier), moved_sha.into());
+
+    let cap = Zeroizing::new("cap-r2-p2-11-secret".to_string());
+    let router = tsf_bin::ui::helper_uds::build_local_helper_router(Arc::clone(&state), cap.clone());
+    let decision_req = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: apr_nonce,
+        expected_diff_sha256: sha256_hex(enroll_diff.as_bytes()),
+        expected_base_sha: Some(head_sha.into()),
+        expected_validation_evidence_sha256: Some(validation_sha.clone()),
+        expected_registry_revision: Some(rev0.clone()),
+        expected_policy_revision: Some(policy_rev_v1.clone()),
+        writer_revision: writer_rev,
+    };
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/local/v1/sessions/{sid}/approvals/{apr_id}"))
+        .header("x-tsf-local-capability", cap.as_str())
+        .header("idempotency-key", "idemp-p2-11-head-moved")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&decision_req).unwrap()))
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "P2 #11: post-reconciliation HEAD drift MUST return HTTP 409 Conflict!"
+    );
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(
+        body_json["code"], "head_moved",
+        "P2 #11: response body MUST carry code=\"head_moved\", got: {body_json}"
+    );
+    assert_eq!(
+        body_json["status"], "uncertain_reconciling",
+        "P2 #11: response body MUST preserve status=\"uncertain_reconciling\", got: {body_json}"
+    );
+    let stored = ledger.lock().unwrap().get_approval(&apr_id).unwrap().unwrap();
+    assert_eq!(
+        stored.manifest.status,
+        ApprovalStatus::UncertainReconciling,
+        "P2 #11: ledger approval record MUST remain in uncertain_reconciling!"
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_projects
+    );
+
+    // Also verify P1 #3 lock hold: while enrollment is inside live GitHub reconciliation, a
+    // concurrent `HostConfigFlockGuard::acquire` MUST block until AFTER `projects.toml` commits!
+    *verifier.head.lock().unwrap() = head_sha.into();
+    let gate_entered = Arc::new(AtomicBool::new(false));
+    let gate_release = Arc::new(AtomicBool::new(false));
+    *reconciler.hook.lock().unwrap() = LiveReconcileHook::WaitForGate {
+        entered: Arc::clone(&gate_entered),
+        release: Arc::clone(&gate_release),
+    };
+    let state_hold = Arc::clone(&state);
+    let manifest_hold = make_manifest("apr_p1_3_hold");
+    let payload_hold = enroll_payload.clone();
+    let caller_hold = local_caller.clone();
+    let enroll_hold_task = tokio::spawn(async move {
+        DefaultApprovalOperationExecutor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_p1_3_hold",
+                manifest: &manifest_hold,
+                canonical_payload: &payload_hold,
+                caller: &caller_hold,
+                state: &state_hold,
+            })
+            .await
+    });
+    while !gate_entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let host_lock_acquired = Arc::new(AtomicBool::new(false));
+    let host_lock_flag = Arc::clone(&host_lock_acquired);
+    let state_dir_bg = state_dir.clone();
+    let bg_host_waiter = std::thread::spawn(move || {
+        let _g = HostConfigFlockGuard::acquire(&state_dir_bg).unwrap();
+        host_lock_flag.store(true, Ordering::SeqCst);
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !host_lock_acquired.load(Ordering::SeqCst),
+        "P1 #3: HostConfigFlockGuard MUST stay held across live GitHub reconciliation through projects.toml commit!"
+    );
+    gate_release.store(true, Ordering::SeqCst);
+    let hold_res = enroll_hold_task.await.unwrap();
+    assert!(matches!(hold_res, ApprovalExecutionOutcome::Executed { .. }), "got: {hold_res:?}");
+    bg_host_waiter.join().unwrap();
+    assert!(host_lock_acquired.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn codex_r2_p2_9_startup_reconciliation_records_failed_complete_approval_transitions() {
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::ledger_sessions::{
+        ClaimApprovalParams, CreateProposalAndApprovalParams, CreateSessionParams,
+    };
+    use tsf_adapters::time::current_unix_ms;
+    use tsf_policy::console_contracts::{
+        ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus, ProposalKind, ProposalOrigin,
+        RequiredAuthority, SessionExecutionMode, SessionProfile,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ledger_path = tmp.path().join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&ledger_path).unwrap()));
+    let now_ms = current_unix_ms();
+
+    // Seed an `uncertain_reconciling` approval whose durable evidence already exists on disk so
+    // `reconcile_uncertain` returns `ApprovalReconciliationOutcome::Executed`.
+    let initial_projects = r#"version = 1
+
+[[projects]]
+project_id = "demo-p2-9"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-p2-9"
+role = "primary"
+"#;
+    fs::write(tmp.path().join("projects.toml"), initial_projects).unwrap();
+    let rev0 = format!("sha256:{}", sha256_hex(initial_projects.as_bytes()));
+    let payload = json!({
+        "project_id": "demo-p2-9",
+        "max_timeout_minutes": 35,
+        "expected_registry_revision": rev0,
+    })
+    .to_string();
+    let diff = "--- a/projects.toml\n+++ b/projects.toml\n-max_timeout_minutes = 30\n+max_timeout_minutes = 35\n";
+
+    let (approval_id, op_id) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, _att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::HostOnboarding,
+                project_id: Some("demo-p2-9".into()),
+                repo: None,
+                workitem_id: None,
+                pinned_sha: None,
+                harness: None,
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                title: "P2 #9 transition failure test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("p2-9-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "demo-p2-9".into(),
+                summary: "Update timeout".into(),
+                diff_text: Some(diff.into()),
+                canonical_payload: payload.clone(),
+                base_sha: None,
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev0.clone()),
+                policy_revision: None,
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: "device:local-uds".into(),
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        let claimed = guard
+            .claim_approval_for_execution(&ClaimApprovalParams {
+                session_id: sess.session_id,
+                approval_id: apr.approval_id.clone(),
+                decision_idemp_key: "p2-9-claim".into(),
+                caller_device_id: "dev_local_uds".into(),
+                caller_principal: "device:local-uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                request: ApprovalDecisionRequest {
+                    decision: ApprovalDecision::Approve,
+                    expected_nonce: apr.nonce,
+                    expected_diff_sha256: apr.diff_sha256.clone(),
+                    expected_base_sha: None,
+                    expected_validation_evidence_sha256: None,
+                    expected_registry_revision: Some(rev0.clone()),
+                    expected_policy_revision: None,
+                    writer_revision: 1,
+                },
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        let op_id = match claimed {
+            tsf_adapters::ledger_sessions::ClaimedApproval::Executing { operation_id, .. } => {
+                operation_id
+            }
+            other => panic!("expected Executing claim, got: {other:?}"),
+        };
+        guard
+            .mark_approval_uncertain(&apr.approval_id, &op_id, "simulated crash", now_ms + 30)
+            .unwrap();
+        (apr.approval_id, op_id)
+    };
+
+    // Write matching durable execution evidence so reconciliation decides `Executed`!
+    let ev_dir = tmp.path().join("approval-evidence");
+    fs::create_dir_all(&ev_dir).unwrap();
+    let updated_projects = initial_projects.replace("max_timeout_minutes = 30", "max_timeout_minutes = 35");
+    fs::write(tmp.path().join("projects.toml"), &updated_projects).unwrap();
+    let rev1 = format!("sha256:{}", sha256_hex(updated_projects.as_bytes()));
+    let ev_json = json!({
+        "operation_id": op_id,
+        "approval_id": approval_id,
+        "operation": "projects.settings.patch",
+        "target": "demo-p2-9",
+        "payload_sha256": sha256_hex(payload.as_bytes()),
+        "diff_sha256": sha256_hex(diff.as_bytes()),
+        "project_id": "demo-p2-9",
+        "previous_registry_revision": rev0,
+        "resulting_registry_revision": rev1,
+        "reconciled_repos": [],
+        "recorded_at_ms": now_ms + 25
+    });
+    fs::write(
+        ev_dir.join(format!("{op_id}.json")),
+        serde_json::to_vec_pretty(&ev_json).unwrap(),
+    )
+    .unwrap();
+
+    // Inject a SQLite trigger blocking transition to `executed` / `failed` so
+    // `complete_approval_execution` returns Err(...)!
+    {
+        let raw_conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_complete_approval_transition
+                 BEFORE UPDATE ON interactive_approvals
+                 WHEN NEW.status IN ('executed', 'failed')
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected complete_approval_execution failure');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    let state = UiConsoleState::new(UiConsoleConfig {
+        ledger: Arc::clone(&ledger),
+        projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+        secret_store: Arc::new(InMemorySecretStore::default()),
+        ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 50,
+        default_long_poll_timeout_ms: 500,
+    })
+    .with_state_dir(tmp.path().to_path_buf());
+
+    let report = state.reconcile_interrupted_approvals_blocking();
+    assert_eq!(report.reconciled_executed, 0);
+    assert_eq!(report.reconciled_failed, 0);
+    assert_eq!(
+        report.failed_transitions, 1,
+        "P2 #9: failed complete_approval_execution MUST increment failed_transitions, got: {report:?}"
+    );
+    assert_eq!(
+        report.still_uncertain, 1,
+        "P2 #9: failed complete_approval_execution MUST increment still_uncertain, got: {report:?}"
+    );
+    assert_eq!(report.transition_errors.len(), 1);
+    assert!(
+        report.transition_errors[0].contains(&approval_id)
+            && report.transition_errors[0].contains("injected complete_approval_execution failure"),
+        "P2 #9: transition_errors must contain diagnostic, got: {:?}",
+        report.transition_errors
+    );
+    let rec = ledger.lock().unwrap().get_approval(&approval_id).unwrap().unwrap();
+    assert_eq!(rec.manifest.status, ApprovalStatus::UncertainReconciling);
 }

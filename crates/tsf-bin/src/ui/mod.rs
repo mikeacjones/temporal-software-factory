@@ -539,24 +539,88 @@ impl UiConsoleState {
     ) {
         let now_ms = auth::current_unix_ms();
         match outcome {
-            ApprovalReconciliationOutcome::Executed { summary } => {
-                if let Ok(guard) = self.ledger.lock()
-                    && guard
-                        .complete_approval_execution(approval_id, op_id, true, &summary, now_ms)
-                        .is_ok()
-                {
-                    report.reconciled_executed += 1;
+            ApprovalReconciliationOutcome::Executed { summary } => match self.ledger.lock() {
+                Ok(guard) => {
+                    match guard.complete_approval_execution(
+                        approval_id,
+                        op_id,
+                        true,
+                        &summary,
+                        now_ms,
+                    ) {
+                        Ok(_) => report.reconciled_executed += 1,
+                        Err(err) => {
+                            let diag = format!(
+                                "approval '{approval_id}' (op '{op_id}'): failed to complete startup reconciliation as executed: {err}"
+                            );
+                            tracing::error!(
+                                approval_id = %approval_id,
+                                operation_id = %op_id,
+                                error = %err,
+                                "failed to transition reconciled approval to executed"
+                            );
+                            report.failed_transitions += 1;
+                            report.still_uncertain += 1;
+                            report.transition_errors.push(diag);
+                        }
+                    }
                 }
-            }
-            ApprovalReconciliationOutcome::Failed { reason } => {
-                if let Ok(guard) = self.ledger.lock()
-                    && guard
-                        .complete_approval_execution(approval_id, op_id, false, &reason, now_ms)
-                        .is_ok()
-                {
-                    report.reconciled_failed += 1;
+                Err(err) => {
+                    let diag = format!(
+                        "approval '{approval_id}' (op '{op_id}'): runs-ledger mutex poisoned during startup reconciliation (executed): {err}"
+                    );
+                    tracing::error!(
+                        approval_id = %approval_id,
+                        operation_id = %op_id,
+                        error = %err,
+                        "runs-ledger mutex poisoned during startup reconciliation transition"
+                    );
+                    report.failed_transitions += 1;
+                    report.still_uncertain += 1;
+                    report.transition_errors.push(diag);
                 }
-            }
+            },
+            ApprovalReconciliationOutcome::Failed { reason } => match self.ledger.lock() {
+                Ok(guard) => {
+                    match guard.complete_approval_execution(
+                        approval_id,
+                        op_id,
+                        false,
+                        &reason,
+                        now_ms,
+                    ) {
+                        Ok(_) => report.reconciled_failed += 1,
+                        Err(err) => {
+                            let diag = format!(
+                                "approval '{approval_id}' (op '{op_id}'): failed to complete startup reconciliation as failed: {err}"
+                            );
+                            tracing::error!(
+                                approval_id = %approval_id,
+                                operation_id = %op_id,
+                                error = %err,
+                                "failed to transition reconciled approval to failed"
+                            );
+                            report.failed_transitions += 1;
+                            report.still_uncertain += 1;
+                            report.transition_errors.push(diag);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let diag = format!(
+                        "approval '{approval_id}' (op '{op_id}'): runs-ledger mutex poisoned during startup reconciliation (failed): {err}"
+                    );
+                    tracing::error!(
+                        approval_id = %approval_id,
+                        operation_id = %op_id,
+                        error = %err,
+                        "runs-ledger mutex poisoned during startup reconciliation transition"
+                    );
+                    report.failed_transitions += 1;
+                    report.still_uncertain += 1;
+                    report.transition_errors.push(diag);
+                }
+            },
             ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
                 if !diagnostic.trim().is_empty()
                     && let Ok(guard) = self.ledger.lock()

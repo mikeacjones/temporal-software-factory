@@ -43,6 +43,10 @@ use tsf_adapters::ledger_sessions::{
     AttachSessionParams, CreateProposalAndApprovalParams, CreateSessionParams, SessionLedgerError,
     scrub_secrets,
 };
+use tsf_adapters::mcp_session::{
+    extract_exact_github_default_branch, github_git_ref_head_endpoint,
+    parse_and_verify_github_git_ref_head,
+};
 use tsf_adapters::runner::DEFAULT_LINUX_RUNNER_IMAGE;
 use tsf_policy::config::{
     AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole,
@@ -1719,16 +1723,19 @@ impl OnboardingInspector for LiveOnboardingInspector {
                     .output()
                     .map_err(|e| format!("failed to read default branch: {e}"))?;
                 let default_branch = if branch_out.status.success() {
-                    let b = String::from_utf8_lossy(&branch_out.stdout)
-                        .trim()
-                        .to_string();
-                    if is_safe_git_branch_name(&b) {
-                        b
+                    let raw = String::from_utf8_lossy(&branch_out.stdout);
+                    let b = raw.trim_end_matches(['\r', '\n']);
+                    if is_safe_git_branch_name(b) {
+                        b.to_string()
                     } else {
-                        "main".to_string()
+                        return Err(format!(
+                            "repository '{owner_owned}/{repo_owned}' default branch '{b}' is not a valid safe Git branch name"
+                        ));
                     }
                 } else {
-                    "main".to_string()
+                    return Err(format!(
+                        "failed to resolve default branch HEAD for '{owner_owned}/{repo_owned}'"
+                    ));
                 };
 
                 let sha_out = build_safe_git_command(&GitAuth::None)
@@ -4469,10 +4476,7 @@ pub fn probe_config_pr_for_reconciliation(
     // P2 #11: Crash between `git push` and `gh pr create` leaves `refs/heads/<expected_branch>`
     // on the remote without any PR. Probe GitHub's git ref API and surface an explicit actionable
     // diagnostic instead of silently returning `Ok(None)`!
-    let ref_endpoint = format!(
-        "repos/{full_repo}/git/ref/heads/{}",
-        probe.expected_branch
-    );
+    let ref_endpoint = github_git_ref_head_endpoint(probe.owner, probe.repo, probe.expected_branch);
     if let Ok(ref_out) = Command::new(&bin)
         .args(["api", &ref_endpoint])
         .env("GH_PROMPT_DISABLED", "1")
@@ -5885,21 +5889,12 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
         let repo_cl = repo.to_string();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<OnboardingPrStatusResult, String> {
-                // P2 #16: ALWAYS query the actual live remote default branch from GitHub rather
-                // than trusting any client-supplied branch override!
+                // P2 #16 & P2 #7/#8: ALWAYS query the actual live remote default branch from GitHub
+                // without calling `.trim()` and verify exact `git/ref/heads/<encoded>`!
                 let repo_json =
                     checker.run_gh_json(&format!("repos/{owner_cl}/{repo_cl}"))?;
-                let actual_default_branch = repo_json
-                    .get("default_branch")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| is_safe_git_branch_name(s))
-                    .ok_or_else(|| {
-                        format!(
-                            "GitHub repository '{owner_cl}/{repo_cl}' response missing valid default_branch"
-                        )
-                    })?
-                    .to_string();
+                let actual_default_branch =
+                    extract_exact_github_default_branch(&owner_cl, &repo_cl, &repo_json)?;
 
                 let pr_json = checker
                     .run_gh_json(&format!("repos/{owner_cl}/{repo_cl}/pulls/{pr_number}"))?;
@@ -5929,14 +5924,12 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
                     .get("base")
                     .and_then(|b| b.get("ref"))
                     .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
                     .filter(|s| is_safe_git_branch_name(s))
                     .map(str::to_string);
                 let head_branch = pr_json
                     .get("head")
                     .and_then(|h| h.get("ref"))
                     .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
                     .filter(|s| is_safe_git_branch_name(s))
                     .map(str::to_string);
                 let head_sha = pr_json
@@ -5954,20 +5947,18 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
                             base_branch
                         ));
                     }
-                    let head_json = checker.run_gh_json(&format!(
-                        "repos/{owner_cl}/{repo_cl}/commits/{actual_default_branch}"
-                    ))?;
-                    let sha = head_json
-                        .get("sha")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .map(str::to_ascii_lowercase)
-                        .filter(|s| is_valid_40_hex_sha(s))
-                        .ok_or_else(|| {
-                            format!(
-                                "post-merge default branch '{actual_default_branch}' HEAD missing valid 40-hex sha"
-                            )
-                        })?;
+                    let ref_endpoint = github_git_ref_head_endpoint(
+                        &owner_cl,
+                        &repo_cl,
+                        &actual_default_branch,
+                    );
+                    let ref_json = checker.run_gh_json(&ref_endpoint)?;
+                    let sha = parse_and_verify_github_git_ref_head(
+                        &owner_cl,
+                        &repo_cl,
+                        &actual_default_branch,
+                        &ref_json,
+                    )?;
                     Some(sha)
                 } else {
                     None

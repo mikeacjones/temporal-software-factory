@@ -392,6 +392,24 @@ pub struct RunsLedger {
     pub(crate) session_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
+/// Construct a SQLite read-only immutable URI (`file:<encoded>?mode=ro&immutable=1`) for opening
+/// a closed WAL database without creating `-wal` or `-shm` sidecar files on disk (P2 #6).
+fn sqlite_read_only_immutable_uri(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
 impl RunsLedger {
     /// Return the default host ledger path `~/Library/Application Support/tsf/runs-ledger.db`.
     pub fn default_host_path() -> Result<PathBuf, LedgerError> {
@@ -419,11 +437,29 @@ impl RunsLedger {
     /// Open an existing file-backed `runs-ledger.db` strictly read-only
     /// (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`) with zero file creation and zero
     /// schema migration writes (P2 #6).
+    ///
+    /// When neither `-wal` nor `-shm` sidecar exists on disk (closed WAL or rollback-journal DB),
+    /// opens via SQLite URI `file:<encoded>?mode=ro&immutable=1` (`SQLITE_OPEN_READ_ONLY |
+    /// SQLITE_OPEN_URI`) so SQLite creates ZERO `-wal`/`-shm` sidecar files on `--dry-run`.
+    /// Falls back to standard `SQLITE_OPEN_READ_ONLY` when an active `-wal` or `-shm` already exists.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        let conn = Connection::open_with_flags(
-            path.as_ref(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let path = path.as_ref();
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let mut shm_os = path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let has_wal_sidecar = Path::new(&wal_os).exists() || Path::new(&shm_os).exists();
+
+        let conn = if !has_wal_sidecar
+            && let Some(uri) = sqlite_read_only_immutable_uri(path)
+        {
+            Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )?
+        } else {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        };
         conn.execute_batch(
             "PRAGMA query_only = ON;
              PRAGMA busy_timeout = 5000;",

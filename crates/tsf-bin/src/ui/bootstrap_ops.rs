@@ -46,7 +46,7 @@ use tsf_adapters::host_checks::{
     check_release_staging_signing_with_expectation, check_softnet_suid, check_temporal_endpoint,
     compute_bootstrap_policy_revision, evaluate_host_readiness_summary,
     load_and_verify_signing_keychain_receipt_with_expectation, load_or_parameterized_host_config,
-    render_ingress_host_config_diff, resolve_temporal_config_file_path,
+    render_ingress_host_config_diff, resolve_pinned_temporal_config_path_str,
     signing_keychain_receipt_path, validate_allowlisted_softnet_path,
     validate_isolated_signing_account_and_keychain,
     validate_isolated_signing_keychain_path_with_test_dir, validate_isolated_signing_user,
@@ -1800,13 +1800,21 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .unwrap_or("factory")
                 .trim();
 
-            // 1. Write Temporal factory profile using the single shared precedence helper
-            //    (`temporal_config_path` > `TEMPORAL_CONFIG_FILE` > `~/.config/temporalio/temporal.toml`)
-            //    matching `doctor_host.rs` and MCP `host_checks.rs` (Round-8 P2 #7).
-            let temporal_cfg_path = match &req.temporal_config_path {
+            // 1. Write Temporal factory profile strictly to the pinned absolute
+            //    `temporal_config_path` bound at proposal creation time (P2 #10) so restarting
+            //    the helper with a different `TEMPORAL_CONFIG_FILE` env can never redirect writes.
+            let temporal_cfg_path = match req
+                .temporal_config_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(p) => PathBuf::from(p),
-                None => resolve_temporal_config_file_path(None)
-                    .ok_or_else(|| "HOME unavailable".to_string())?,
+                None => {
+                    return Err(
+                        "host.install_and_start_services requires a pinned absolute temporal_config_path bound at proposal creation time".to_string(),
+                    );
+                }
             };
             write_temporal_profile(&temporal_cfg_path, profile, temporal_addr, temporal_ns)?;
 
@@ -2722,8 +2730,15 @@ fn validate_and_prepare_bootstrap_proposal_with_policy(
             })
         }
         BootstrapHostOpKind::InstallAndStartServices => {
-            let parsed: InstallAndStartServicesPayload = serde_json::from_value(payload_or_obj)
+            let mut parsed: InstallAndStartServicesPayload = serde_json::from_value(payload_or_obj)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid host.install_and_start_services payload: {e}")))?;
+            // P2 #10: Resolve and bind exact absolute `temporal_config_path` AT PROPOSAL CREATION
+            // TIME so restarting the helper with a different `TEMPORAL_CONFIG_FILE` env can NEVER
+            // redirect an approved write.
+            let pinned_temporal_cfg =
+                resolve_pinned_temporal_config_path_str(parsed.temporal_config_path.as_deref())
+                    .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+            parsed.temporal_config_path = Some(pinned_temporal_cfg.clone());
             validate_install_and_start_services_payload(&parsed)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let canonical_payload = canonical_json_string(&parsed)?;
@@ -2733,7 +2748,9 @@ fn validate_and_prepare_bootstrap_proposal_with_policy(
                 step_id: "B5".into(),
                 default_target: "host:services".into(),
                 canonical_payload,
-                diff_text: "+ write Temporal factory profile, init runs-ledger.db, install/start LaunchAgents (temporal, ingress, worker), reconcile Temporal, verify infrastructure_ready\n".into(),
+                diff_text: format!(
+                    "+ write Temporal factory profile ({pinned_temporal_cfg}), init runs-ledger.db, install/start LaunchAgents (temporal, ingress, worker), reconcile Temporal, verify infrastructure_ready\n"
+                ),
                 validation_evidence_sha256: evidence,
                 registry_revision: None,
                 manual_instructions: None,
@@ -4092,6 +4109,23 @@ pub async fn execute_bootstrap_host_operation(
             };
             if let Err(msg) = validate_install_and_start_services_payload(&req) {
                 return fail_and_checkpoint(&ctx, "B5", "B5", op_kind, mode, msg, now_ms);
+            }
+            if req
+                .temporal_config_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    "B5",
+                    "B5",
+                    op_kind,
+                    mode,
+                    "host.install_and_start_services requires a pinned absolute temporal_config_path bound at proposal creation time".into(),
+                    now_ms,
+                );
             }
             // P1 #4: Serialize service install/start against concurrent `host.toml` mutations
             // and revalidate `policy_revision` inside `.host.toml.lock`.

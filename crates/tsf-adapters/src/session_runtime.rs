@@ -63,6 +63,7 @@ use crate::host_checks::{
     ConfigureIngressNetworkPayload, DEFAULT_SOFTNET_PATH, HostCheckResult,
     build_candidate_ingress_host_config, collect_sync_host_readiness_checks,
     compute_bootstrap_policy_revision, evaluate_host_readiness_summary,
+    resolve_pinned_temporal_config_path_str,
     is_agent_provider_check_name, preview_ingress_host_config_diff,
     sanitize_host_check_summary_code, shell_single_quote, validate_allowlisted_softnet_path,
     validate_isolated_signing_account_and_keychain, validate_isolated_signing_user,
@@ -1106,6 +1107,47 @@ pub fn persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
                     continue;
                 }
             }
+        } else if matches!(
+            operation,
+            "host.install_and_start_services" | "bootstrap.install_and_start_services"
+        ) {
+            // P2 #10: Resolve and bind exact absolute `temporal_config_path` into the immutable
+            // canonical payload at proposal creation time so restarting the helper with a
+            // different `TEMPORAL_CONFIG_FILE` env can NEVER redirect an approved write.
+            let mut bound = env.canonical_payload.clone();
+            let Some(obj) = bound.as_object_mut() else {
+                continue;
+            };
+            let explicit = obj
+                .get("temporal_config_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let pinned_path = match resolve_pinned_temporal_config_path_str(explicit) {
+                Ok(p) => p,
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id,
+                        turn_id,
+                        operation,
+                        reason,
+                        "rejecting B5 proposal: unable to resolve absolute temporal_config_path"
+                    );
+                    continue;
+                }
+            };
+            if !is_safe_bootstrap_abs_path(&pinned_path) {
+                tracing::warn!(
+                    session_id,
+                    turn_id,
+                    operation,
+                    pinned_path,
+                    "rejecting B5 proposal: resolved temporal_config_path is unsafe"
+                );
+                continue;
+            }
+            obj.insert("temporal_config_path".to_string(), Value::String(pinned_path));
+            serde_json::to_string(&scrub_json_value(&bound)).unwrap_or_else(|_| "{}".to_string())
         } else {
             serde_json::to_string(&scrub_json_value(&env.canonical_payload))
                 .unwrap_or_else(|_| "{}".to_string())
@@ -3605,6 +3647,22 @@ pub fn render_canonical_bootstrap_proposal_preview_with_state_dir(
                 diff.push_str(&format!("AGY_SCOPE_SRC: {}\n", scope.display()));
             }
             Ok(diff)
+        }
+        "host.install_and_start_services" | "bootstrap.install_and_start_services" => {
+            let explicit = payload
+                .get("temporal_config_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let pinned_path = resolve_pinned_temporal_config_path_str(explicit)?;
+            if !is_safe_bootstrap_abs_path(&pinned_path) {
+                return Err(format!(
+                    "resolved temporal_config_path '{pinned_path}' contains unsafe path characters or traversal"
+                ));
+            }
+            Ok(format!(
+                "+ write Temporal factory profile ({pinned_path}), init runs-ledger.db, install/start LaunchAgents (temporal, ingress, worker), reconcile Temporal, verify infrastructure_ready\n"
+            ))
         }
         "host.verify_softnet_and_temporal_pin"
         | "bootstrap.verify_softnet_and_temporal_pin"

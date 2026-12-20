@@ -830,10 +830,11 @@ pub fn onboard_project(
         ));
     }
 
-    // P1 #1 & #2: Acquire `RegistryFlockGuard` BEFORE any live GitHub Rulesets/Release write,
-    // verify `live_rev == initial_registry_revision` inside the lock, and keep that SAME
-    // `RegistryFlockGuard` held continuously across Phase 2 GitHub mutations, Phase 3 pinned HEAD
-    // re-verification, and atomic `projects.toml` commit so no concurrent writer can interleave!
+    // P1 #1, #2 & #5: Acquire `RegistryFlockGuard` BEFORE any live GitHub Rulesets/Release write,
+    // verify `live_rev == initial_registry_revision` AND re-verify EVERY pinned repo's remote
+    // `HEAD == pinned_sha` IMMEDIATELY inside the lock BEFORE executing Phase 2 GitHub mutations,
+    // and keep that SAME `RegistryFlockGuard` held continuously across Phase 2 GitHub mutations,
+    // Phase 3 pinned HEAD re-verification, and atomic `projects.toml` commit!
     let registry_lock = if !args.dry_run {
         let lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
@@ -843,6 +844,25 @@ pub fn onboard_project(
                 expected: initial_registry_revision,
                 actual: live_rev,
             });
+        }
+        for (repo, remote_url, auth_for_recheck, pinned_head, _, _) in &prepared_repos {
+            if let Some(expected_sha) = pinned_head {
+                let slug = repo.full_name();
+                let live_sha =
+                    resolve_remote_default_head(remote_url, auth_for_recheck).map_err(|source| {
+                        ProjectCliError::Mirror {
+                            repo: slug.clone(),
+                            source,
+                        }
+                    })?;
+                if !live_sha.eq_ignore_ascii_case(expected_sha) {
+                    return Err(ProjectCliError::RemoteHeadChanged {
+                        repo: slug,
+                        expected: expected_sha.clone(),
+                        actual: live_sha,
+                    });
+                }
+            }
         }
         Some(lock)
     } else {
@@ -1007,7 +1027,7 @@ fn read_working_repo_tsf_toml(
     Ok(raw)
 }
 
-fn local_git_dir_from_url(url: &str) -> Option<PathBuf> {
+pub(crate) fn local_git_dir_from_url(url: &str) -> Option<PathBuf> {
     let trimmed = url.trim();
     let candidate = trimmed.strip_prefix("file://").unwrap_or(trimmed);
     let path = PathBuf::from(candidate);

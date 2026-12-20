@@ -1716,3 +1716,69 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
         ]
     );
 }
+
+#[tokio::test]
+async fn codex_r2_p1_1_console_demote_autonomy_blocks_on_registry_flock_before_github_reconciliation() {
+    use std::time::Duration;
+    use tsf_adapters::github_inception::RegistryFlockGuard;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = sample_projects_toml("autonomous_squash", true);
+    write_projects_toml_atomic(tmp.path(), &cfg).unwrap();
+
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let reconciler = Arc::new(RecordingRulesetReconciler::default());
+    let (state, auth) = make_console_state(tmp.path(), ledger);
+    let console = Arc::new(
+        state
+            .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+            .with_app_ids_by_owner(BTreeMap::from([("mikeacjones".to_string(), 987654)])),
+    );
+    let router = build_test_router(console);
+
+    // Hold `RegistryFlockGuard` BEFORE dispatching console emergency demotion.
+    let held_lock = RegistryFlockGuard::acquire(tmp.path()).unwrap();
+    let router_task = router.clone();
+    let auth_task = auth.clone();
+    let demote_task = tokio::spawn(async move {
+        router_task
+            .oneshot(req_with_peer(
+                Method::POST,
+                "/api/v1/projects/temporal-sdk-zig/demote-autonomy",
+                "127.0.0.1",
+                &[
+                    ("host", "127.0.0.1:7334"),
+                    ("authorization", &auth_task),
+                    ("content-type", "application/json"),
+                ],
+                br#"{"reason":"p1-1-flock-order-test"}"#.to_vec(),
+            ))
+            .await
+            .unwrap()
+    });
+
+    // While `RegistryFlockGuard` is held, console demotion MUST block BEFORE touching GitHub!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        reconciler.calls.lock().unwrap().is_empty(),
+        "P1 #1: console emergency demotion MUST acquire RegistryFlockGuard BEFORE calling GitHub rulesets reconciler!"
+    );
+
+    // Release the flock and verify demotion completes cleanly (GitHub reconciled + projects.toml updated).
+    drop(held_lock);
+    let resp = demote_task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_body_json(resp).await;
+    assert_eq!(body["autonomy_mode"], "human_merge");
+    assert_eq!(body["repos_reconciled"], 1);
+    assert_eq!(reconciler.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        reconciler.calls.lock().unwrap()[0].autonomy_mode,
+        AutonomyMode::HumanMerge
+    );
+    let updated = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+}

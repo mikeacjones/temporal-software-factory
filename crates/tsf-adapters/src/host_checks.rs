@@ -292,6 +292,28 @@ pub fn resolve_temporal_config_file_path(
     })
 }
 
+/// Resolve and return an exact absolute `temporal_config_path` string to pin inside a B5
+/// `host.install_and_start_services` proposal at creation time (P2 #10), so restarting the helper
+/// with a different `TEMPORAL_CONFIG_FILE` environment variable can never redirect an approved write.
+pub fn resolve_pinned_temporal_config_path_str(explicit: Option<&str>) -> Result<String, String> {
+    let resolved = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => resolve_temporal_config_file_path(None).ok_or_else(|| {
+            "HOME / TEMPORAL_CONFIG_FILE unavailable to resolve temporal_config_path".to_string()
+        })?,
+    };
+    let abs = if resolved.is_absolute() {
+        resolved
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory for temporal_config_path: {e}"))?
+            .join(resolved)
+    };
+    abs.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| "resolved temporal_config_path is not valid UTF-8".to_string())
+}
+
 /// Resolve the Temporal gRPC endpoint for a specific profile using the canonical single-source-of-truth
 /// precedence shared identically across `doctor_host.rs`, `bootstrap_ops.rs`, and `host_checks.rs`
 /// (Round-8 P2 #7).

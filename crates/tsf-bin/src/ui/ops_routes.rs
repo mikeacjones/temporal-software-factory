@@ -1061,96 +1061,71 @@ pub async fn handle_demote_project_autonomy(
         );
     }
 
-    let repos_snapshot = {
-        let cfg = match load_projects_toml_from_state_dir(&state_dir) {
-            Ok(cfg) => cfg,
-            Err(resp) => return resp,
-        };
-        let Some(project) = cfg.projects.iter().find(|p| p.project_id == project_id) else {
-            return json_no_store(
-                StatusCode::NOT_FOUND,
-                &json!({ "error": format!("project '{project_id}' is not enrolled in projects.toml") }),
-            );
-        };
-        project.repos.clone()
-    };
-
     let app_ids_by_owner = state.app_ids_by_owner.clone();
-    let reconcile_res = tokio::task::spawn_blocking(move || -> Result<usize, Response> {
-        let mut reconciled = 0usize;
-        for repo_entry in &repos_snapshot {
-            let app_integration_id = app_ids_by_owner
-                .get(&repo_entry.owner.to_ascii_lowercase())
-                .copied();
-            reconciler
-                .reconcile_protections(&ReconcileRepoProtectionsRequest {
-                    owner: repo_entry.owner.clone(),
-                    repo: repo_entry.name.clone(),
-                    role: repo_entry.role,
-                    autonomy_mode: AutonomyMode::HumanMerge,
-                    app_integration_id,
-                    dry_run: false,
-                })
-                .map_err(|err| {
-                    json_no_store(
-                        StatusCode::BAD_GATEWAY,
-                        &json!({
-                            "error": format!(
-                                "failed to reconcile GitHub protections for '{}': {err}",
-                                repo_entry.full_name()
-                            )
-                        }),
-                    )
-                })?;
-            reconciled += 1;
-        }
-        Ok(reconciled)
-    })
-    .await;
-
-    let repos_reconciled = match reconcile_res {
-        Ok(Ok(count)) => count,
-        Ok(Err(resp)) => return resp,
-        Err(err) => {
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({ "error": format!("ruleset reconciliation task failed: {err}") }),
-            );
-        }
-    };
-
     let project_id_cl = project_id.clone();
     let reason = trim_non_empty(req.reason);
-    let persist_res =
-        tokio::task::spawn_blocking(move || -> Result<(AutonomyMode, bool), Response> {
+    // P1 #1: Acquire `RegistryFlockGuard` BEFORE reading `projects.toml` and BEFORE running live
+    // GitHub Rulesets reconciliation, and hold that SAME lock continuously across reading live
+    // `projects.toml`, reconciling GitHub to `human_merge`, and atomically writing `projects.toml`.
+    let demote_res =
+        tokio::task::spawn_blocking(move || -> Result<(usize, AutonomyMode, bool), Response> {
             let lock = RegistryFlockGuard::acquire(&state_dir).map_err(|e| {
                 json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
             })?;
             let mut cfg = load_projects_toml_from_state_dir(&state_dir)?;
-            let Some(project) = cfg.projects.iter_mut().find(|p| p.project_id == project_id_cl)
+            let Some(proj_idx) = cfg.projects.iter().position(|p| p.project_id == project_id_cl)
             else {
                 return Err(json_no_store(
                     StatusCode::NOT_FOUND,
                     &json!({ "error": format!("project '{project_id_cl}' is not enrolled in projects.toml") }),
                 ));
             };
+            let repos_snapshot = cfg.projects[proj_idx].repos.clone();
+            let mut reconciled = 0usize;
+            for repo_entry in &repos_snapshot {
+                let app_integration_id = app_ids_by_owner
+                    .get(&repo_entry.owner.to_ascii_lowercase())
+                    .copied();
+                reconciler
+                    .reconcile_protections(&ReconcileRepoProtectionsRequest {
+                        owner: repo_entry.owner.clone(),
+                        repo: repo_entry.name.clone(),
+                        role: repo_entry.role,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        app_integration_id,
+                        dry_run: false,
+                    })
+                    .map_err(|err| {
+                        json_no_store(
+                            StatusCode::BAD_GATEWAY,
+                            &json!({
+                                "error": format!(
+                                    "failed to reconcile GitHub protections for '{}': {err}",
+                                    repo_entry.full_name()
+                                )
+                            }),
+                        )
+                    })?;
+                reconciled += 1;
+            }
+            let project = &mut cfg.projects[proj_idx];
             let previous = project.autonomy_mode;
             let _diff = apply_autonomy_demotion_to_project(project);
             let project_enabled = project.enabled;
             write_projects_toml_unlocked(&state_dir, &cfg, &lock).map_err(|e| {
                 json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
             })?;
-            Ok((previous, project_enabled))
+            Ok((reconciled, previous, project_enabled))
         })
         .await;
 
-    let (previous_autonomy_mode, project_enabled) = match persist_res {
+    let (repos_reconciled, previous_autonomy_mode, project_enabled) = match demote_res {
         Ok(Ok(res)) => res,
         Ok(Err(resp)) => return resp,
         Err(err) => {
             return json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({ "error": format!("autonomy demotion persistence task failed: {err}") }),
+                &json!({ "error": format!("autonomy demotion task failed: {err}") }),
             );
         }
     };

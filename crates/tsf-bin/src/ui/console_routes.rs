@@ -33,11 +33,15 @@ use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult,
+    CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult, HostConfigFlockGuard,
     compute_enrollment_validation_evidence as compute_shared_enrollment_validation_evidence,
     compute_enrollment_validation_evidence_with_companions as compute_shared_enrollment_validation_evidence_with_companions,
     evaluate_host_readiness_summary, is_agent_provider_check_name,
     validate_onboarding_configs_evidence, validate_project_entry_testflight,
+};
+use tsf_adapters::mcp_session::{
+    extract_exact_github_default_branch, github_git_ref_head_endpoint,
+    parse_and_verify_github_git_ref_head,
 };
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
@@ -3956,57 +3960,15 @@ impl LiveGhOnboardingRepoHeadVerifier {
         let repo_json_raw = self.run_gh_api(&["api", &repo_endpoint])?;
         let repo_json: serde_json::Value = serde_json::from_str(&repo_json_raw)
             .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
-        let default_branch = repo_json
-            .get("default_branch")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("GitHub repo '{owner}/{repo}' response missing default_branch"))?
-            .to_string();
+        let default_branch = extract_exact_github_default_branch(owner, repo, &repo_json)?;
 
-        let encoded_branch = tsf_adapters::mcp_session::percent_encode_git_ref_path(&default_branch);
-        let ref_endpoint = format!("repos/{owner}/{repo}/git/ref/heads/{encoded_branch}");
+        let ref_endpoint = github_git_ref_head_endpoint(owner, repo, &default_branch);
         let ref_json_raw = self.run_gh_api(&["api", &ref_endpoint])?;
         let ref_json: serde_json::Value = serde_json::from_str(&ref_json_raw).map_err(|e| {
             format!("invalid GitHub ref JSON for '{owner}/{repo}@{default_branch}': {e}")
         })?;
-        let expected_full_ref = format!("refs/heads/{default_branch}");
-        let actual_ref = ref_json
-            .as_object()
-            .and_then(|obj| obj.get("ref"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                format!(
-                    "GitHub ref response for '{owner}/{repo}@{default_branch}' is not a single ref object matching '{expected_full_ref}'"
-                )
-            })?;
-        if actual_ref != expected_full_ref {
-            return Err(format!(
-                "GitHub ref mismatch for '{owner}/{repo}': expected '{expected_full_ref}', got '{actual_ref}'"
-            ));
-        }
-        if let Some(obj_type) = ref_json
-            .get("object")
-            .and_then(|o| o.get("type"))
-            .and_then(|v| v.as_str())
-            && obj_type != "commit"
-        {
-            return Err(format!(
-                "GitHub default branch ref '{expected_full_ref}' for '{owner}/{repo}' has unexpected object.type '{obj_type}'"
-            ));
-        }
-        let live_head_sha = ref_json
-            .get("object")
-            .and_then(|o| o.get("sha"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| is_valid_40_hex_sha(s))
-            .ok_or_else(|| {
-                format!(
-                    "GitHub default branch '{owner}/{repo}@{default_branch}' missing valid 40-hex HEAD sha"
-                )
-            })?
-            .to_string();
+        let live_head_sha =
+            parse_and_verify_github_git_ref_head(owner, repo, &default_branch, &ref_json)?;
 
         if let Some(expected_sha) = expected_base_sha
             && !live_head_sha.eq_ignore_ascii_case(expected_sha)
@@ -4315,8 +4277,14 @@ struct ProjectsApprovalBinding<'a> {
 enum ProjectsMutationError {
     /// Failed cleanly BEFORE mutating `projects.toml` (safe to record terminal `Failed`).
     PreCommit { status: StatusCode, message: String },
-    /// `projects.toml` ALREADY committed atomically; a post-commit step errored (MUST record `Uncertain`).
+    /// External/registry mutation may have committed; MUST record `uncertain_reconciling` (`202`).
     PostCommitUncertain { message: String },
+    /// Post-reconciliation conflict (e.g. `head_moved`, `registry_conflict`, `policy_changed`):
+    /// MUST keep ledger in `uncertain_reconciling` AND return HTTP `409 Conflict` with `code` (P2 #11).
+    PostCommitUncertainConflict {
+        code: &'static str,
+        message: String,
+    },
 }
 
 fn apply_project_settings_patch(
@@ -4528,6 +4496,12 @@ pub async fn handle_patch_project_settings(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": message }),
         ),
+        Ok(Err(ProjectsMutationError::PostCommitUncertainConflict { code, message })) => {
+            json_no_store(
+                StatusCode::CONFLICT,
+                &json!({ "code": code, "error": message }),
+            )
+        }
         Err(err) => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": format!("project settings task failed: {err}") }),
@@ -4625,6 +4599,10 @@ pub enum ApprovalExecutionOutcome {
     /// Mutation may have committed (or committed before a post-commit step failed); MUST NOT be
     /// recorded as terminal `Failed` — transitions to `uncertain_reconciling` (`202 Accepted`).
     Uncertain { reason: String },
+    /// Post-reconciliation conflict (e.g. `head_moved` or `registry_conflict`) after external
+    /// GitHub mutations were attempted: preserves `uncertain_reconciling` in the ledger AND
+    /// returns HTTP `409 Conflict` with machine-readable `code` (Spec §6.2, P2 #11).
+    UncertainConflict { code: String, reason: String },
     Unsupported { operation: String },
 }
 
@@ -5271,6 +5249,13 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 reason: format!("op={}: {message}", ctx.operation_id),
                             }
                         }
+                        Ok(Err(ProjectsMutationError::PostCommitUncertainConflict {
+                            code,
+                            message,
+                        })) => ApprovalExecutionOutcome::UncertainConflict {
+                            code: code.to_string(),
+                            reason: format!("op={}: {message}", ctx.operation_id),
+                        },
                         Err(err) => ApprovalExecutionOutcome::Uncertain {
                             reason: format!(
                                 "op={}: executor task join failed (commit state uncertain): {err}",
@@ -5429,6 +5414,18 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     let diff_sha256 = ctx.manifest.diff_sha256.clone();
                     let run = tokio::task::spawn_blocking(
                         move || -> Result<String, ProjectsMutationError> {
+                            // P1 #3 & global lock order: ALWAYS acquire in strict deadlock-free
+                            // order: `HostConfigFlockGuard` -> `RegistryFlockGuard` ->
+                            // `DryRunReceiptFlockGuard`, and hold `HostConfigFlockGuard` across
+                            // live `host.toml` App ID / `policy_revision` verification, GitHub
+                            // Rulesets reconciliation, and `projects.toml` commit so rotating
+                            // `host.toml` App ID mid-enrollment cannot slip through!
+                            let _host_lock = HostConfigFlockGuard::acquire(&state_dir).map_err(|e| {
+                                ProjectsMutationError::PreCommit {
+                                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                                    message: e,
+                                }
+                            })?;
                             // Acquire `RegistryFlockGuard` BEFORE live HEAD/.tsf.toml verification,
                             // cross-config validation, GitHub ruleset reconciliation, and write so a
                             // default-branch advance during lock contention cannot slip past commit.
@@ -5788,21 +5785,39 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             }
 
                             // Recheck live default-branch HEAD & pinned `.tsf.toml` IMMEDIATELY
-                            // before committing `projects.toml` under `RegistryFlockGuard` so a
-                            // default-branch advance during GitHub Rulesets reconciliation cannot
-                            // enroll a stale commit. Because live GitHub protections were already
-                            // reconciled, classify drift/probe failure as `PostCommitUncertain`.
+                            // before committing `projects.toml` under `HostConfigFlockGuard` +
+                            // `RegistryFlockGuard` so a default-branch advance during GitHub
+                            // Rulesets reconciliation cannot enroll a stale commit. Because live
+                            // GitHub protections were already reconciled, keep ledger in
+                            // `uncertain_reconciling` AND return HTTP `409 Conflict` (`head_moved`)
+                            // per Spec §6.2 (P2 #11).
                             let rechecked_head = runtime_handle
                                 .block_on(repo_head_verifier.verify_live_head_and_tsf_toml(
                                     &primary_owner,
                                     &primary_name,
                                     &expected_base_sha,
                                 ))
-                                .map_err(|reason| ProjectsMutationError::PostCommitUncertain {
-                                    message: format!(
-                                        "post-reconciliation live repo HEAD recheck failed after reconciling {:?}: {reason}",
-                                        reconciled_repos
-                                    ),
+                                .map_err(|reason| {
+                                    if reason.contains("HEAD")
+                                        && (reason.contains("moved")
+                                            || reason.contains("advanced")
+                                            || reason.contains("does not match"))
+                                    {
+                                        ProjectsMutationError::PostCommitUncertainConflict {
+                                            code: "head_moved",
+                                            message: format!(
+                                                "post-reconciliation live repo HEAD moved after reconciling {:?}: {reason}",
+                                                reconciled_repos
+                                            ),
+                                        }
+                                    } else {
+                                        ProjectsMutationError::PostCommitUncertain {
+                                            message: format!(
+                                                "post-reconciliation live repo HEAD recheck failed after reconciling {:?}: {reason}",
+                                                reconciled_repos
+                                            ),
+                                        }
+                                    }
                                 })?;
                             if !rechecked_head
                                 .head_sha
@@ -5810,7 +5825,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 || sha256_hex(rechecked_head.tsf_toml_raw.as_bytes())
                                     != verified_head.tsf_toml_sha256
                             {
-                                return Err(ProjectsMutationError::PostCommitUncertain {
+                                return Err(ProjectsMutationError::PostCommitUncertainConflict {
+                                    code: "head_moved",
                                     message: format!(
                                         "default-branch '{}' HEAD advanced to '{}' during GitHub rulesets reconciliation (expected '{expected_base_sha}'; reconciled {:?}, projects.toml not modified)",
                                         rechecked_head.default_branch,
@@ -5848,7 +5864,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                         .tsf_toml_sha256
                                         .eq_ignore_ascii_case(expected_comp_toml_sha)
                                 {
-                                    return Err(ProjectsMutationError::PostCommitUncertain {
+                                    return Err(ProjectsMutationError::PostCommitUncertainConflict {
+                                        code: "head_moved",
                                         message: format!(
                                             "companion_working '{comp_slug}' drifted during GitHub rulesets reconciliation (expected head '{expected_comp_sha}' toml '{expected_comp_toml_sha}', observed head '{}' toml '{rechecked_comp_toml_sha}'; reconciled {:?}, projects.toml not modified)",
                                             rechecked_comp.head_sha,
@@ -5859,8 +5876,9 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             }
 
                             // P1 #3: Re-verify the disposable Runner dry-run receipt immediately
-                            // before committing `projects.toml` while STILL holding both
-                            // `RegistryFlockGuard` and shared `DryRunReceiptFlockGuard`.
+                            // before committing `projects.toml` while STILL holding
+                            // `HostConfigFlockGuard`, `RegistryFlockGuard`, and shared
+                            // `DryRunReceiptFlockGuard`.
                             let rechecked_dry_run_checks_sha = dry_run_check_verifier
                                 .verify_dry_run_checks(
                                     &state_dir,
@@ -5885,14 +5903,110 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 });
                             }
 
-                            let new_rev = format!("sha256:{dry_run_registry_sha}");
-                            write_projects_toml_rendered_unlocked(&state_dir, &after_toml, &lock)
-                                .map_err(|e| ProjectsMutationError::PostCommitUncertain {
+                            // P1 #3: Re-verify live `host.toml` App ID / `policy_revision` while
+                            // still holding `HostConfigFlockGuard` right before committing
+                            // `projects.toml`.
+                            let rechecked_app_ids = resolve_live_app_ids_by_owner(
+                                Some(&state_dir),
+                                &cached_app_ids_by_owner,
+                            )
+                            .map_err(|reason| ProjectsMutationError::PostCommitUncertain {
+                                message: format!(
+                                    "post-reconciliation host.toml policy reload failed after reconciling {:?}: {reason}",
+                                    reconciled_repos
+                                ),
+                            })?;
+                            let rechecked_policy_revision =
+                                compute_enrollment_policy_revision(&entry, &rechecked_app_ids);
+                            if rechecked_policy_revision != expected_policy_revision {
+                                return Err(ProjectsMutationError::PostCommitUncertainConflict {
+                                    code: "policy_changed",
                                     message: format!(
-                                        "failed to write projects.toml after reconciling GitHub protections for {:?}: {e}",
+                                        "effective protection policy_revision changed during reconciliation: computed '{rechecked_policy_revision}', manifest expects '{expected_policy_revision}' (reconciled {:?}, projects.toml not modified)",
                                         reconciled_repos
                                     ),
-                                })?;
+                                });
+                            }
+
+                            // P1 #2: IMMEDIATELY BEFORE atomic replacement of `projects.toml`
+                            // (still inside `RegistryFlockGuard`), re-read `projects.toml` from
+                            // disk, verify `sha256_hex(live_bytes) == manifest.registry_revision`,
+                            // and upsert onto THAT freshly read live `ProjectsConfig` (failing
+                            // closed with 409 Conflict if an intervening edit changed
+                            // `projects.toml` — NEVER silently discarding a concurrent edit!).
+                            let (mut fresh_cfg, _fresh_raw, fresh_rev) = if projects_path.exists() {
+                                read_projects_toml_raw_and_rev(&state_dir).map_err(
+                                    |(_status, message)| ProjectsMutationError::PostCommitUncertain {
+                                        message: format!(
+                                            "failed to re-read live projects.toml before enrollment commit after reconciling {:?}: {message}",
+                                            reconciled_repos
+                                        ),
+                                    },
+                                )?
+                            } else {
+                                (
+                                    ProjectsConfig {
+                                        version: 1,
+                                        projects: Vec::new(),
+                                    },
+                                    String::new(),
+                                    format!("sha256:{}", sha256_hex(b"")),
+                                )
+                            };
+                            if fresh_rev != manifest_rev {
+                                return Err(ProjectsMutationError::PostCommitUncertainConflict {
+                                    code: "registry_conflict",
+                                    message: format!(
+                                        "projects.toml registry_revision changed before enrollment commit: expected '{manifest_rev}', current '{fresh_rev}' (reconciled {:?}, projects.toml not overwritten)",
+                                        reconciled_repos
+                                    ),
+                                });
+                            }
+                            if fresh_cfg
+                                .projects
+                                .iter()
+                                .any(|p| p.project_id == entry.project_id)
+                            {
+                                return Err(ProjectsMutationError::PostCommitUncertainConflict {
+                                    code: "registry_conflict",
+                                    message: format!(
+                                        "project '{}' is already enrolled in live projects.toml (reconciled {:?}, projects.toml not overwritten)",
+                                        entry.project_id, reconciled_repos
+                                    ),
+                                });
+                            }
+                            fresh_cfg.projects.push(entry.clone());
+                            let fresh_after_toml = fresh_cfg.to_toml_string().map_err(|e| {
+                                ProjectsMutationError::PostCommitUncertain {
+                                    message: format!(
+                                        "failed to serialize freshly read projects.toml before commit after reconciling {:?}: {e}",
+                                        reconciled_repos
+                                    ),
+                                }
+                            })?;
+                            let fresh_registry_sha = sha256_hex(fresh_after_toml.as_bytes());
+                            if fresh_registry_sha != dry_run_registry_sha {
+                                return Err(ProjectsMutationError::PostCommitUncertainConflict {
+                                    code: "registry_conflict",
+                                    message: format!(
+                                        "freshly rendered projects.toml digest '{fresh_registry_sha}' drifted from validated dry-run digest '{dry_run_registry_sha}' (reconciled {:?}, projects.toml not overwritten)",
+                                        reconciled_repos
+                                    ),
+                                });
+                            }
+
+                            let new_rev = format!("sha256:{fresh_registry_sha}");
+                            write_projects_toml_rendered_unlocked(
+                                &state_dir,
+                                &fresh_after_toml,
+                                &lock,
+                            )
+                            .map_err(|e| ProjectsMutationError::PostCommitUncertain {
+                                message: format!(
+                                    "failed to write projects.toml after reconciling GitHub protections for {:?}: {e}",
+                                    reconciled_repos
+                                ),
+                            })?;
                             drop(_dry_run_receipt_lock);
 
                             // POST-COMMIT BOUNDARY: `projects.toml` is committed; any subsequent
@@ -5919,6 +6033,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     ),
                                 });
                             }
+                            drop(lock);
+                            drop(_host_lock);
                             Ok(format!(
                                 "op={op_id} enrolled '{enrolled_id}' into projects.toml ({new_rev})"
                             ))
@@ -5937,6 +6053,13 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 reason: format!("op={}: {message}", ctx.operation_id),
                             }
                         }
+                        Ok(Err(ProjectsMutationError::PostCommitUncertainConflict {
+                            code,
+                            message,
+                        })) => ApprovalExecutionOutcome::UncertainConflict {
+                            code: code.to_string(),
+                            reason: format!("op={}: {message}", ctx.operation_id),
+                        },
                         Err(err) => ApprovalExecutionOutcome::Uncertain {
                             reason: format!(
                                 "op={}: executor task join failed (commit state uncertain): {err}",
@@ -8253,6 +8376,8 @@ struct ApprovalDecisionHttpResponse {
     decision: ApprovalDecisionResponse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config_pr: Option<crate::ui::onboarding_routes::ApprovedConfigPrEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 fn approval_decision_json_response(
@@ -8271,7 +8396,14 @@ fn approval_decision_json_response(
     } else {
         None
     };
-    json_no_store(status, &ApprovalDecisionHttpResponse { decision, config_pr })
+    json_no_store(
+        status,
+        &ApprovalDecisionHttpResponse {
+            decision,
+            config_pr,
+            code: None,
+        },
+    )
 }
 
 pub async fn handle_resolve_approval(
@@ -8455,6 +8587,36 @@ pub(crate) async fn resolve_approval_core(
                         Err(err) => map_session_ledger_err(err),
                     };
                 }
+                if let ApprovalExecutionOutcome::UncertainConflict { code, reason } = outcome {
+                    // P2 #11: Preserve `uncertain_reconciling` in the ledger for audit/reconciliation
+                    // AND return HTTP `409 Conflict` with machine-readable `code` (e.g. `head_moved`).
+                    let marked = {
+                        let guard = state_task.ledger.lock().expect("runs-ledger mutex");
+                        guard.mark_approval_uncertain(
+                            &approval_id_task,
+                            &operation_id,
+                            &reason,
+                            current_unix_ms(),
+                        )
+                    };
+                    return match marked {
+                        Ok(uncertain_rec) => json_no_store(
+                            StatusCode::CONFLICT,
+                            &ApprovalDecisionHttpResponse {
+                                decision: ApprovalDecisionResponse {
+                                    approval_id: uncertain_rec.manifest.approval_id,
+                                    operation_id: uncertain_rec.operation_id,
+                                    status: uncertain_rec.manifest.status,
+                                    execution_result: uncertain_rec.execution_result,
+                                    resolved_at_ms: uncertain_rec.resolved_at_ms,
+                                },
+                                config_pr: None,
+                                code: Some(code),
+                            },
+                        ),
+                        Err(err) => map_session_ledger_err(err),
+                    };
+                }
 
                 let (succeeded, result_text, http_status) = match outcome {
                     ApprovalExecutionOutcome::Executed { summary } => {
@@ -8470,7 +8632,10 @@ pub(crate) async fn resolve_approval_core(
                         ),
                         StatusCode::NOT_IMPLEMENTED,
                     ),
-                    ApprovalExecutionOutcome::Uncertain { .. } => unreachable!("handled above"),
+                    ApprovalExecutionOutcome::Uncertain { .. }
+                    | ApprovalExecutionOutcome::UncertainConflict { .. } => {
+                        unreachable!("handled above")
+                    }
                 };
                 let done = {
                     let guard = state_task.ledger.lock().expect("runs-ledger mutex");
@@ -9209,6 +9374,26 @@ exit 1
             err.contains("GitHub ref mismatch") && err.contains("refs/heads/release#2"),
             "unexpected error: {err}"
         );
+
+        // 3. P2 #7: GitHub default_branch padded with ASCII space or U+00A0 MUST be rejected
+        //    without calling `.trim()`!
+        for padded in ["main ", " main", "main\u{00a0}", "\u{00a0}release#2"] {
+            let gh_padded = tmp.path().join("gh-padded.sh");
+            let json_body = serde_json::json!({ "default_branch": padded }).to_string();
+            fs::write(
+                &gh_padded,
+                format!("#!/bin/sh\necho '{}'\nexit 0\n", json_body.replace('\'', "'\\''")),
+            )
+            .unwrap();
+            fs::set_permissions(&gh_padded, fs::Permissions::from_mode(0o755)).unwrap();
+            let padded_err = LiveGhOnboardingRepoHeadVerifier::new(&gh_padded)
+                .verify_repo_head_blocking("mikeacjones", "demo", Some(sha))
+                .expect_err("P2 #7: padded/NBSP default_branch MUST be rejected without .trim()");
+            assert!(
+                padded_err.contains("invalid default_branch"),
+                "unexpected error for {padded:?}: {padded_err}"
+            );
+        }
     }
 
     #[test]

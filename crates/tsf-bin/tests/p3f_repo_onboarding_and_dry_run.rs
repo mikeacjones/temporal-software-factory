@@ -10465,13 +10465,14 @@ async fn codex_p1_5_companion_working_repo_digest_binding_fails_closed_on_sha_or
         })
         .await;
     match outcome_post_drift {
-        ApprovalExecutionOutcome::Uncertain { reason } => {
+        ApprovalExecutionOutcome::UncertainConflict { code, reason } => {
+            assert_eq!(code, "head_moved");
             assert!(
                 reason.contains("companion_working") && reason.contains("drifted during GitHub rulesets reconciliation"),
-                "P1 #5: post-reconciliation companion drift must classify as Uncertain, got: {reason}"
+                "P1 #5 / P2 #11: post-reconciliation companion drift must classify as UncertainConflict(head_moved), got: {reason}"
             );
         }
-        other => panic!("expected Uncertain on post-reconciliation companion drift, got: {other:?}"),
+        other => panic!("expected UncertainConflict(head_moved) on post-reconciliation companion drift, got: {other:?}"),
     }
     assert!(
         !tmp.path().join("projects.toml").exists(),
@@ -11314,5 +11315,168 @@ fn codex_p2_9_open_pr_reconciliation_rejects_prefix_and_inline_operation_id_matc
     assert!(
         matches!(&res_bad_commit, ApprovalReconciliationOutcome::StillUncertain { diagnostic } if diagnostic.contains("exact trailing Git trailer")),
         "P2 #9: commit message with `Operation-Id: op_12345_extra` MUST NOT match `op_12345`, got: {res_bad_commit:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_r2_p2_8_onboarding_preserves_hash_branch_and_uses_percent_encoded_git_ref_heads() {
+    use tsf_bin::ui::onboarding_routes::{
+        LiveGhOnboardingPrStatusChecker, LiveOnboardingInspector, OnboardingInspector as _,
+        OnboardingPrStatusChecker as _,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("origin-hash-branch.git");
+    let work = tmp.path().join("work-hash-branch");
+    fs::create_dir_all(&work).unwrap();
+
+    // Seed a local git repo whose default branch is `release#2` (a valid Git branch with `#`).
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=release#2"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "--initial-branch=release#2"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (k, v) in [
+        ("user.name", "Hash Branch Seeder"),
+        ("user.email", "seeder@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname = \"hash-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "initial commit on release#2"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let remote_url = format!("file://{}", bare.display());
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "-u", "origin", "release#2"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 1. LiveOnboardingInspector MUST preserve `release#2` without substituting `"main"`!
+    let inspector = LiveOnboardingInspector::default().with_remote_url_override(&remote_url);
+    let inspected = inspector
+        .inspect_repo(Some(tmp.path()), "mikeacjones", "hash-demo")
+        .await
+        .expect("inspect_repo on release#2 default branch must succeed");
+    assert_eq!(
+        inspected.default_branch, "release#2",
+        "P2 #8: inspection MUST preserve valid Git branch containing `#` instead of substituting 'main'!"
+    );
+
+    // 2. LiveGhOnboardingPrStatusChecker MUST query percent-encoded
+    //    `repos/mikeacjones/hash-demo/git/ref/heads/release%232` (NEVER `commits/release#2`),
+    //    enforce exact `refs/heads/release#2`, and return post-merge SHA!
+    let post_merge_sha = "cccccccccccccccccccccccccccccccccccccccc";
+    let pr_head_sha = "dddddddddddddddddddddddddddddddddddddddd";
+    let gh_ok = tmp.path().join("fake-gh-hash-pr-ok");
+    write_executable_script(
+        &gh_ok,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/hash-demo" ]; then
+    echo '{{"default_branch":"release#2"}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/hash-demo/pulls/77" ]; then
+    echo '{{"html_url":"https://github.com/mikeacjones/hash-demo/pull/77","state":"closed","merged":true,"merge_commit_sha":"{post}","base":{{"ref":"release#2"}},"head":{{"ref":"tsf/onboarding-cfg","sha":"{head}"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/hash-demo/git/ref/heads/release%232" ]; then
+    echo '{{"ref":"refs/heads/release#2","object":{{"sha":"{post}","type":"commit"}}}}'
+    exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+            post = post_merge_sha,
+            head = pr_head_sha
+        ),
+    );
+    let pr_ok = LiveGhOnboardingPrStatusChecker::new(&gh_ok)
+        .check_pr_status("mikeacjones", "hash-demo", 77, None)
+        .await
+        .expect("P2 #8: PR status on release#2 via percent-encoded git/ref/heads/release%232 must succeed");
+    assert_eq!(pr_ok.default_branch, "release#2");
+    assert_eq!(pr_ok.enrolled_base_sha.as_deref(), Some(post_merge_sha));
+
+    // 3. Mismatched ref (`refs/heads/release`) MUST be rejected!
+    let gh_mismatch = tmp.path().join("fake-gh-hash-pr-mismatch");
+    write_executable_script(
+        &gh_mismatch,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/hash-demo" ]; then
+    echo '{{"default_branch":"release#2"}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/hash-demo/pulls/77" ]; then
+    echo '{{"html_url":"https://github.com/mikeacjones/hash-demo/pull/77","state":"closed","merged":true,"merge_commit_sha":"{post}","base":{{"ref":"release#2"}},"head":{{"ref":"tsf/onboarding-cfg","sha":"{head}"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/hash-demo/git/ref/heads/release%232" ]; then
+    echo '{{"ref":"refs/heads/release","object":{{"sha":"{post}","type":"commit"}}}}'
+    exit 0
+fi
+exit 1
+"#,
+            post = post_merge_sha,
+            head = pr_head_sha
+        ),
+    );
+    let mismatch_err = LiveGhOnboardingPrStatusChecker::new(&gh_mismatch)
+        .check_pr_status("mikeacjones", "hash-demo", 77, None)
+        .await
+        .expect_err("P2 #8: mismatched refs/heads/release MUST be rejected!");
+    assert!(
+        mismatch_err.contains("GitHub ref mismatch"),
+        "unexpected error: {mismatch_err}"
     );
 }

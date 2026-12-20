@@ -7369,3 +7369,216 @@ fn codex_p1_1_cli_host_toml_respects_flock_and_approved_readback_verifies_exact_
         "unexpected readback digest error: {mismatch_err}"
     );
 }
+
+#[tokio::test]
+async fn codex_r2_p2_10_b5_proposal_pins_absolute_temporal_config_path_at_creation_time() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_first = tmp.path().join("first-env").join("temporal.toml");
+    let cfg_second = tmp.path().join("second-env").join("temporal.toml");
+
+    struct RecordingB5Backend {
+        seen_temporal_paths: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl BootstrapHostOpBackend for RecordingB5Backend {
+        fn probe_status<'a>(
+            &'a self,
+            state_dir: Option<&'a Path>,
+            opts: &'a BootstrapProbeRequest,
+        ) -> BoxBootstrapFuture<'a, Result<BootstrapProbeSnapshot, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.probe_status(state_dir, opts)
+        }
+        fn verify_bootstrap_substrate<'a>(
+            &'a self,
+            req: &'a VerifyBootstrapSubstratePayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, BootstrapSubstrateError>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.verify_bootstrap_substrate(req)
+        }
+        fn verify_softnet_and_temporal_pin<'a>(
+            &'a self,
+            req: &'a VerifySoftnetAndTemporalPinPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.verify_softnet_and_temporal_pin(req)
+        }
+        fn init_keychain_and_signing<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a InitKeychainAndSigningPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.init_keychain_and_signing(state_dir, req)
+        }
+        fn verify_github_ssh_signing_key<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a VerifyGitHubSshSigningKeyPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend
+                .verify_github_ssh_signing_key(state_dir, req)
+        }
+        fn import_github_app_secrets<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            owner: &'a str,
+            pem_bytes: &'a [u8],
+            webhook_secret: &'a [u8],
+        ) -> BoxBootstrapFuture<'a, Result<GitHubAppKeychainImportResult, KeychainImportError>>
+        {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.import_github_app_secrets(
+                state_dir,
+                owner,
+                pem_bytes,
+                webhook_secret,
+            )
+        }
+        fn configure_cli_auth<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a ConfigureCliAuthPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.configure_cli_auth(state_dir, req)
+        }
+        fn install_and_start_services<'a>(
+            &'a self,
+            _state_dir: &'a Path,
+            req: &'a InstallAndStartServicesPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            self.seen_temporal_paths
+                .lock()
+                .unwrap()
+                .push(req.temporal_config_path.clone());
+            Box::pin(async {
+                Ok(HostOpVerifyResult {
+                    verified: true,
+                    waiting_human: false,
+                    summary: "services installed".into(),
+                    manual_instructions: None,
+                    details: json!({ "infrastructure_ready": true }),
+                })
+            })
+        }
+        fn verify_release_signing_keychain<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            req: &'a SetupSigningKeychainPayload,
+        ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend
+                .verify_release_signing_keychain(state_dir, req)
+        }
+        fn import_asc_key_secret<'a>(
+            &'a self,
+            state_dir: &'a Path,
+            project_id: &'a str,
+            keychain_account: &'a str,
+            payload_bytes: &'a [u8],
+            asc_app_id: &'a str,
+            stored_key: &'a tsf_adapters::app_store_connect::StoredAscKey,
+        ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, KeychainImportError>> {
+            tsf_bin::ui::bootstrap_ops::LiveHostOpBackend.import_asc_key_secret(
+                state_dir,
+                project_id,
+                keychain_account,
+                payload_bytes,
+                asc_app_id,
+                stored_key,
+            )
+        }
+    }
+
+    let seen_paths = Arc::new(Mutex::new(Vec::new()));
+    let (state, ledger) = build_test_state(
+        tmp.path(),
+        RecordingB5Backend {
+            seen_temporal_paths: Arc::clone(&seen_paths),
+        },
+    );
+    let caller = AuthenticatedCaller::local_uds();
+
+    // Save/restore TEMPORAL_CONFIG_FILE safely inside this test.
+    let prev_env = std::env::var_os("TEMPORAL_CONFIG_FILE");
+    // SAFETY: test sets TEMPORAL_CONFIG_FILE before proposal creation and restores it before return.
+    unsafe {
+        std::env::set_var("TEMPORAL_CONFIG_FILE", &cfg_first);
+    }
+
+    let resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.install_and_start_services".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({}),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body: CreateBootstrapProposalResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Canonical payload stored in ledger AND preview diff MUST bind the exact resolved absolute path at proposal creation time!
+    let expected_first_str = cfg_first.to_str().unwrap().to_string();
+    let stored_payload_raw = ledger
+        .lock()
+        .unwrap()
+        .get_proposal_canonical_payload(&body.proposal.proposal_id)
+        .unwrap()
+        .expect("canonical_payload must be stored in ledger");
+    let stored_payload: Value = serde_json::from_str(&stored_payload_raw).unwrap();
+    assert_eq!(
+        stored_payload["temporal_config_path"].as_str(),
+        Some(expected_first_str.as_str()),
+        "P2 #10: B5 canonical_payload MUST pin resolved absolute temporal_config_path at creation time!"
+    );
+    assert!(
+        body.proposal
+            .diff_text
+            .as_deref()
+            .unwrap_or("")
+            .contains(&expected_first_str),
+        "P2 #10: B5 preview diff_text MUST display pinned temporal_config_path ({expected_first_str}), got: {:?}",
+        body.proposal.diff_text
+    );
+
+    // 2. Simulate restarting the helper with a DIFFERENT `TEMPORAL_CONFIG_FILE` env var BEFORE execution!
+    unsafe {
+        std::env::set_var("TEMPORAL_CONFIG_FILE", &cfg_second);
+    }
+
+    let dec = decision_from_manifest(
+        &body.approval_manifest,
+        body.writer_revision,
+        ApprovalDecision::Approve,
+    );
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("idempotency-key", "idemp-p2-10-b5".parse().unwrap());
+            h
+        },
+        axum::extract::Path(body.approval_manifest.approval_id.clone()),
+        axum::Json(dec),
+    )
+    .await;
+
+    // Restore original env before asserting so panics never leak env state.
+    unsafe {
+        match prev_env {
+            Some(v) => std::env::set_var("TEMPORAL_CONFIG_FILE", v),
+            None => std::env::remove_var("TEMPORAL_CONFIG_FILE"),
+        }
+    }
+
+    assert_eq!(exec_resp.status(), StatusCode::OK);
+    let seen = seen_paths.lock().unwrap();
+    assert_eq!(
+        seen.as_slice(),
+        &[Some(expected_first_str)],
+        "P2 #10: approved B5 execution MUST write to the creation-time pinned path, NEVER redirected by a changed TEMPORAL_CONFIG_FILE env!"
+    );
+}

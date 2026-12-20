@@ -822,3 +822,471 @@ role = "primary"
     // Restore write bit for TempDir cleanup.
     let _ = fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600));
 }
+
+fn seed_full_rung3_ledger(state_dir: &Path, project_id: &str, repo_slug: &str) {
+    let ledger = RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap();
+    let now_ms = 1_780_000_000_000_i64;
+    for pr in 1..=30_u64 {
+        ledger
+            .record_merged_delivery_pr(
+                project_id,
+                &format!("workitem/{repo_slug}/issue/{pr}"),
+                200 + pr,
+                true,
+                now_ms - 60_000 + (pr as i64),
+            )
+            .unwrap();
+    }
+    for idx in 1..=30_u64 {
+        let run_ulid = format!("01JPR00000000000000000{:04}", idx);
+        ledger
+            .upsert_run(
+                &RunRecord {
+                    run_ulid: run_ulid.clone(),
+                    workitem_id: format!("workitem/{repo_slug}/issue/{idx}"),
+                    project_id: project_id.into(),
+                    repo: repo_slug.into(),
+                    task: "check".into(),
+                    tier: "deterministic".into(),
+                    runner_pool: "linux-standard".into(),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    epoch_id: 1,
+                    base_sha: Some("aaaa1111".into()),
+                    head_sha: Some(format!("bbbb{:04}", idx)),
+                    failure_bucket: None,
+                    fault_code: None,
+                    failure_sig_hash: None,
+                    duration_ms: Some(400),
+                    turns: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    thinking_tokens: None,
+                    landed_at_ms: None,
+                    archive_pruned_stage: 0,
+                    started_at_ms: now_ms - 50_000 + (idx as i64) * 10,
+                    finished_at_ms: Some(now_ms - 49_500 + (idx as i64) * 10),
+                },
+                None,
+            )
+            .unwrap();
+        ledger
+            .record_ci_health(&CiHealthRow {
+                sighting_id: 0,
+                project_id: project_id.into(),
+                repo: repo_slug.into(),
+                step_name: "unit".into(),
+                event_kind: "pass".into(),
+                duration_ms: 400,
+                failure_sig_hash: None,
+                fault_code: None,
+                run_ulid,
+                recorded_at_ms: now_ms - 49_500 + (idx as i64) * 10,
+            })
+            .unwrap();
+    }
+    for adv in 21..=30_u64 {
+        ledger
+            .upsert_run(
+                &RunRecord {
+                    run_ulid: format!("01JPRADVS1000000000000{:04}", adv),
+                    workitem_id: format!("workitem/{repo_slug}/issue/{adv}"),
+                    project_id: project_id.into(),
+                    repo: repo_slug.into(),
+                    task: "adversarial_stage1".into(),
+                    tier: "deterministic".into(),
+                    runner_pool: "linux-standard".into(),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    epoch_id: 1,
+                    base_sha: Some("aaaa1111".into()),
+                    head_sha: Some(format!("bbbb{:04}", adv)),
+                    failure_bucket: None,
+                    fault_code: None,
+                    failure_sig_hash: None,
+                    duration_ms: Some(250),
+                    turns: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    thinking_tokens: None,
+                    landed_at_ms: None,
+                    archive_pruned_stage: 0,
+                    started_at_ms: now_ms - 10_500 + (adv as i64) * 10,
+                    finished_at_ms: Some(now_ms - 10_100 + (adv as i64) * 10),
+                },
+                None,
+            )
+            .unwrap();
+        ledger
+            .upsert_run(
+                &RunRecord {
+                    run_ulid: format!("01JPRADV00000000000000{:04}", adv),
+                    workitem_id: format!("workitem/{repo_slug}/issue/{adv}"),
+                    project_id: project_id.into(),
+                    repo: repo_slug.into(),
+                    task: "adversarial_verify".into(),
+                    tier: "cross-family-brake".into(),
+                    runner_pool: "linux-standard".into(),
+                    harness: Some("agy".into()),
+                    model: Some("gemini-2.5-pro".into()),
+                    effort: Some("high".into()),
+                    epoch_id: 1,
+                    base_sha: Some("aaaa1111".into()),
+                    head_sha: Some(format!("bbbb{:04}", adv)),
+                    failure_bucket: None,
+                    fault_code: None,
+                    failure_sig_hash: None,
+                    duration_ms: Some(500),
+                    turns: Some(3),
+                    input_tokens: Some(80),
+                    output_tokens: Some(40),
+                    cache_read_tokens: None,
+                    thinking_tokens: None,
+                    landed_at_ms: None,
+                    archive_pruned_stage: 0,
+                    started_at_ms: now_ms - 10_000 + (adv as i64) * 10,
+                    finished_at_ms: Some(now_ms - 9_500 + (adv as i64) * 10),
+                },
+                None,
+            )
+            .unwrap();
+    }
+    for t in 1..=10_i64 {
+        ledger
+            .upsert_ticket_dedupe(&TicketDedupeRow {
+                project_id: project_id.into(),
+                source_kind: SCOUT_DEDUPE_SOURCE_KIND.into(),
+                dedupe_key: format!("drift-v1.{t}.0"),
+                issue_number: 500 + t,
+                issue_state: "completed".into(),
+                evidence_sha256: format!("sha-{t}"),
+                created_at_ms: now_ms - 30_000 + t,
+                last_supplemented_at_ms: None,
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn codex_r2_p1_4_set_autonomy_pins_remote_head_and_fails_closed_when_tsf_toml_removed() {
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo-pin"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-pin"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "demo-pin", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "demo-pin", "mikeacjones/demo-pin");
+
+    let work = state_dir.join("work-mikeacjones-demo-pin");
+
+    // Part A: Remove `.tsf.toml` on remote default branch (without refreshing stale local mirror!)
+    // -> `set-autonomy` MUST resolve remote HEAD, see `.tsf.toml` missing, and fail closed with
+    // ZERO `gh` calls and `projects.toml` remaining `human_merge`!
+    assert!(
+        Command::new("git")
+            .args(["rm", ".tsf.toml"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "remove .tsf.toml"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let failed_removed = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "demo-pin",
+            "autonomous_squash",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !failed_removed.status.success(),
+        "P1 #4: removing .tsf.toml on remote MUST fail closed before graduating!"
+    );
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P1 #4: must make ZERO gh calls when .tsf.toml was removed on remote!"
+    );
+    let after_a = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_a.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+
+    // Part B: Restore `.tsf.toml` on remote, then remove `.tsf.toml` on remote DURING live GitHub
+    // reconciliation (while `set-autonomy` is inside `gating_gh`) -> post-reconciliation recheck
+    // inside `RegistryFlockGuard` MUST detect remote HEAD drift and refuse to graduate `projects.toml`!
+    fs::write(work.join(".tsf.toml"), valid_tsf).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", ".tsf.toml"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "restore .tsf.toml"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let gh_entered = tmp.path().join("p1-4-gh-entered.marker");
+    let gh_release = tmp.path().join("p1-4-gh-release.marker");
+    let gating_gh = tmp.path().join("p1-4-gating-gh.sh");
+    fs::write(
+        &gating_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{entered}' ]; then
+    touch '{entered}'
+    while [ ! -f '{release}' ]; do
+        sleep 0.02
+    done
+fi
+exec '{inner}' "$@"
+"#,
+            entered = gh_entered.display(),
+            release = gh_release.display(),
+            inner = fake_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gating_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let child = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "demo-pin",
+            "autonomous_squash",
+            "--gh-bin",
+            gating_gh.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let start = Instant::now();
+    while !gh_entered.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Remove `.tsf.toml` and push to remote while graduation is mid-reconciliation!
+    assert!(
+        Command::new("git")
+            .args(["rm", ".tsf.toml"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "remove .tsf.toml mid-graduation"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "origin", "main"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    fs::write(&gh_release, "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "P1 #4: removing .tsf.toml on remote during graduation MUST fail closed! stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remote default branch HEAD") && stderr.contains("changed"),
+        "expected remote HEAD drift error, got: {stderr}"
+    );
+    let after_b = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_b.projects[0].autonomy_mode,
+        AutonomyMode::HumanMerge,
+        "P1 #4: projects.toml MUST NOT graduate when remote .tsf.toml was removed!"
+    );
+}
+
+#[test]
+fn codex_r2_p2_6_set_autonomy_dry_run_on_closed_wal_db_leaves_zero_wal_shm_sidecars() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("closed-wal-state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"version = 1
+
+[[projects]]
+project_id = "wal-demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "wal-demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let ledger_path = state_dir.join("runs-ledger.db");
+    let wal_path = state_dir.join("runs-ledger.db-wal");
+    let shm_path = state_dir.join("runs-ledger.db-shm");
+    // Open and cleanly drop a WAL-mode `runs-ledger.db` so it exists in WAL mode with ZERO `-wal`/`-shm` sidecars.
+    {
+        let _ledger = RunsLedger::open(&ledger_path).unwrap();
+    }
+    assert!(ledger_path.exists());
+    assert!(
+        !wal_path.exists() && !shm_path.exists(),
+        "precondition: closed WAL runs-ledger.db must have neither -wal nor -shm sidecars"
+    );
+
+    let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "wal-demo",
+            "autonomous_squash",
+            "--dry-run",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("spawn set-autonomy --dry-run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Rung 3 SQL readiness failed"),
+        "expected Rung 3 readiness evaluation to succeed read-only, got: {stderr}"
+    );
+    assert!(
+        !wal_path.exists(),
+        "P2 #6: set-autonomy --dry-run against closed WAL DB MUST NOT create runs-ledger.db-wal!"
+    );
+    assert!(
+        !shm_path.exists(),
+        "P2 #6: set-autonomy --dry-run against closed WAL DB MUST NOT create runs-ledger.db-shm!"
+    );
+
+    // Also verify `RunsLedger::open_read_only` still works cleanly when an active WAL writer holds the DB open!
+    let _active_writer = RunsLedger::open(&ledger_path).unwrap();
+    let ro = RunsLedger::open_read_only(&ledger_path)
+        .expect("P2 #6: open_read_only must fall back cleanly when active WAL sidecar exists");
+    assert!(ro.get_project_rollup("wal-demo").unwrap().is_none());
+}
