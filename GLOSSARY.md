@@ -7,7 +7,7 @@ A local-first software factory for a solo operator that turns greenfield ideas, 
 ### Tasks and runs
 
 **Project**:
-A software effort managed by the factory, spanning one or more repositories on the **Git host** (for example, a private working repository paired with a clean public release repository), or beginning at greenfield inception before any repository exists.
+A software effort managed by the factory, spanning one or more repositories on independently configured **Git hosts** paired with an independently selected **Ticket tracker** (for example, a private working repository paired with a clean public release repository), or beginning at greenfield inception before any repository exists.
 _Avoid_: workspace, product
 
 **Task**:
@@ -15,7 +15,7 @@ A kind of work the factory performs, defined once and executed many times across
 _Avoid_: job, workflow, action (as names for a factory **Task**)
 
 **Work item**:
-A single tracked unit of work within a **Project**—such as a ticket together with its resulting pull request, a standalone pull request, a planning ticket, or a greenfield **Project** inception—whose active lifecycle is serialized by the **Orchestrator**.
+A single tracked unit of work within a **Project**—such as a ticket together with its resulting pull request (each carrying its own provider-qualified identity), a standalone pull request, a planning ticket, or a greenfield **Project** inception—whose active lifecycle is serialized by the **Orchestrator**.
 _Avoid_: issue, story, case
 
 **Verification contract**:
@@ -23,7 +23,8 @@ The immutable, **Work item**-scoped criteria—expected change kind, verifiable 
 _Avoid_: acceptance checklist, definition of done, self-check
 
 **Trigger**:
-The event that starts a **Run**: a change in the **Ticket tracker** or **Git host**, a clock in the **Orchestrator**, or the completion of another **Run**.
+A normalized domain event that starts or advances a **Run**—originating from a **Ticket tracker**, a **Git host**, a clock in the **Orchestrator**, or the completion of another **Run**—independent of provider-specific delivery mechanisms.
+_Avoid_: webhook, payload
 
 **Run**:
 One execution of a **Task** on one **Runner**, from its **Trigger** to its finish, treated as a black box. A **Run** never waits for a human; it ends, and a human's later change to the **Ticket tracker** or **Git host** starts a new **Run**.
@@ -38,7 +39,7 @@ One operator-initiated step inside an **Interactive Agent Session** executed as 
 _Avoid_: message, chat turn, prompt step
 
 **Approval card**:
-The native `TSFConsole` / CLI review unit backed by an immutable, single-use `ApprovalManifest` (`approval_id`, `nonce`, `authorized_principal`, `session_id`, `proposal_id`, `operation`, `target`, `base_sha`, `diff_sha256`, `validation_evidence_sha256`, `registry_revision`, `policy_revision`, strict 15-minute TTL), created identically by **Agent turns** or deterministic agent-free wizards, consumed via crash-safe two-phase execution (`approved_executing` committed with a durable `operation_id` before external side effects), and retained in a 365-day independent audit trail (see [ADR 0017](./docs/adr/0017-interactive-agent-sessions-typed-host-ops-and-local-bootstrap.md)).
+The native `TSFConsole` / CLI review unit backed by an immutable, single-use authorization manifest created identically by **Agent turns** or deterministic wizards for privileged host operations, configuration changes, **CI migration plans**, or consolidated feature checkpoints, consumed atomically before external side effects execute (see [ADR 0017](./docs/adr/0017-interactive-agent-sessions-typed-host-ops-and-local-bootstrap.md), [ADR 0022](./docs/adr/0022-platform-aware-repository-onboarding-and-ci-migration.md)).
 _Avoid_: confirmation dialog, popup, prompt
 
 **Feature Request**:
@@ -61,12 +62,36 @@ _Avoid_: generic error, stall, chat question
 The compile-time embedded, checksum-verified collection of 22 portable engineering and protected TSF operational `SKILL.md` skills (including protected TSF-native `pr` and 4 `tsf-*` skills) resolved with embedded-only isolation in cold **Brakes** (zero host/repo overrides, `base_sha`-pinned repo instructions, inert candidate diffs) and deterministic three-tier precedence (`embedded < host overrides < base_sha-pinned repo`) in non-cold **Runs** and **Interactive Agent Sessions**, projected uniformly across CLIs without scraping personal host dotfiles (see [ADR 0018](./docs/adr/0018-embedded-engineering-skills-pack-and-cold-review-isolation.md)).
 _Avoid_: plugin cache, dotfiles, prompt bundle
 
+**Execution platform**:
+A host-configured means of providing disposable **Runners** with verified **Runner capabilities**, resource limits, and isolation guarantees (see [ADR 0021](./docs/adr/0021-host-owned-runner-platforms-and-execution-admission.md)).
+_Avoid_: runner pool, backend driver, cloud provider
+
+**Runner capability**:
+A host-verified property of a **Runner** (such as operating system, toolchain, simulator access, or isolated container execution) that qualifies it to execute a **Task** or **Brake** (see [ADR 0021](./docs/adr/0021-host-owned-runner-platforms-and-execution-admission.md)).
+_Avoid_: label, tag, runner feature
+
 **Runner**:
-The disposable execution environment on which a **Run** executes, leaving no durable state behind once the **Run** finishes. A **Run**'s only durable memory of earlier **Runs** lives in the **Ticket tracker**, the **Git host**, and the **Orchestrator**.
+The disposable execution environment provided by an **Execution platform** on which a **Run** executes, leaving no durable state behind once the **Run** finishes. A **Run**'s only durable memory of earlier **Runs** lives in the **Ticket tracker**, the **Git host**, and the **Orchestrator**.
 _Avoid_: server, host, box, compute, sandbox
 
+**Check group**:
+An ordered collection of automated checks declared by a **Project** and executed together on one **Runner** as a single **Run** (see [ADR 0021](./docs/adr/0021-host-owned-runner-platforms-and-execution-admission.md)).
+_Avoid_: workflow job, stage, matrix leg
+
 **Brake**:
-A quality gate—an automated deterministic check **Run**, a **Performance guard**, an adversarial verification **Run**, a monotonic hill-climbing objective gate, a cold automated review **Run**, or human PR review—that enforces **Project**-wide checks and the **Work item**'s **Verification contract** to bound the throughput and quality of automated **Triggers**.
+A quality gate—an automated deterministic check comprising one or more **Check groups** (each executed as a separate **Run**), a **Performance guard**, an adversarial verification **Run**, a monotonic hill-climbing objective gate, a cold automated review **Run**, or human PR review—that enforces **Project**-wide checks and the **Work item**'s **Verification contract** to bound the throughput and quality of automated **Triggers**.
+
+**Brake publication**:
+A durable, independently retryable report of a **Brake** outcome made visible against a specific revision on the **Git host** (see [ADR 0020](./docs/adr/0020-independent-git-host-and-ticket-tracker-adapters.md)).
+_Avoid_: check upload, status post
+
+**CI migration plan**:
+A reviewable proposal produced during repository onboarding describing which existing repository CI responsibilities will become factory **Brakes**, which will remain externally executed, and which require additional **Runner capabilities** (see [ADR 0022](./docs/adr/0022-platform-aware-repository-onboarding-and-ci-migration.md)).
+_Avoid_: workflow rewrite, actions converter
+
+**CI coverage**:
+The explicitly verified extent to which a repository's required verification responsibilities are satisfied across its target revisions, execution architectures, and **Execution platforms** (see [ADR 0022](./docs/adr/0022-platform-aware-repository-onboarding-and-ci-migration.md)).
+_Avoid_: test coverage, parity guess
 
 **Performance guard**:
 A **Project**-configured, base-anchored regression **Brake** that verifies a pull request does not regress key metrics against the target branch without requiring a speedup.
@@ -103,7 +128,7 @@ The durable execution component that receives **Triggers**, starts **Runs** on *
 _Avoid_: dispatcher, scheduler, control plane
 
 **Operator console**:
-A stateless client over the **Orchestrator**, **Ticket tracker**, and **Git host** where the operator triages **Work items** awaiting human input, inspects **Runs** and the **Evidence blackboard**, and executes human decisions without owning authoritative state of its own.
+A stateless client over the **Orchestrator**, **Ticket tracker**, and **Git host** where the operator triages **Work items** awaiting human input, inspects **Runs**, **Execution platforms**, **CI coverage**, **Brake publication** outcomes, and the **Evidence blackboard**, and executes human decisions without owning authoritative state of its own.
 _Avoid_: dashboard, web UI, portal, control panel
 
 **Local Bootstrap Helper**:
