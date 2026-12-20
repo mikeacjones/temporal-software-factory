@@ -40,7 +40,7 @@ pub struct ProjectEntry {
 }
 
 /// Autonomy graduation level for a Project (ADR-0011, ADR-0012).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyMode {
     HumanMerge,
@@ -58,7 +58,7 @@ pub enum ScheduledTicketPolicy {
 }
 
 /// Role of a repository within a multi-repository Project (ADR-0011).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RepoRole {
     Primary,
@@ -180,7 +180,7 @@ fn default_export_method() -> String {
 }
 
 /// Outcome of upserting a Project into `projects.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectUpsertOutcome {
     Registered,

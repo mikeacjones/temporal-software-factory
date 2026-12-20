@@ -2949,3 +2949,102 @@ async fn feature_planning_d3fef61_histories_replay_deterministically_under_curre
         "Finding #2: pre-patch resolved cap-blocker history MUST replay cleanly without advancing limits!",
     );
 }
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn load_p4a_golden_history(filename: &str) -> WorkflowHistory {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/histories")
+        .join(filename);
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "committed pre-Phase-4 golden history '{}' must exist: {err}",
+            path.display()
+        )
+    });
+    WorkflowHistory::from_json(&bytes)
+        .unwrap_or_else(|err| panic!("valid snake_case WorkflowHistory '{filename}': {err}"))
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_run_workflow_pre_phase4_history_replays_cleanly() {
+    let history = load_p4a_golden_history("p4a-run-workflow-pre-phase4.json");
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<tsf_workflows::RunWorkflow>()
+        .expect("register RunWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+
+    replayer
+        .replay_workflow(history)
+        .await
+        .expect("pre-Phase-4 RunWorkflow history must replay without [TMPRL1100]");
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_capacity_coordinator_pre_phase4_history_replays_cleanly() {
+    let history = load_p4a_golden_history("p4a-capacity-coordinator-pre-phase4.json");
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<tsf_workflows::CapacityCoordinatorWorkflow>()
+        .expect("register CapacityCoordinatorWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+
+    replayer
+        .replay_workflow(history)
+        .await
+        .expect("pre-Phase-4 CapacityCoordinatorWorkflow history must replay without [TMPRL1100]");
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_scheduled_trigger_pre_phase4_history_replays_cleanly() {
+    let history = load_p4a_golden_history("p4a-scheduled-trigger-pre-phase4.json");
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<tsf_workflows::ScheduledTriggerWorkflow>()
+        .expect("register ScheduledTriggerWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+
+    replayer
+        .replay_workflow(history)
+        .await
+        .expect("pre-Phase-4 ScheduledTriggerWorkflow history must replay without [TMPRL1100]");
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_interactive_turn_pre_phase4_history_replays_cleanly() {
+    let history = load_p4a_golden_history("p4a-interactive-turn-pre-phase4.json");
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<tsf_workflows::InteractiveTurnWorkflow>()
+        .expect("register InteractiveTurnWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+
+    replayer
+        .replay_workflow(history)
+        .await
+        .expect("pre-Phase-4 InteractiveTurnWorkflow history must replay without [TMPRL1100]");
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_workitem_pr_check_cancel_pre_phase4_history_replays_cleanly() {
+    let history = load_p4a_golden_history("p4a-workitem-pr-check-cancel-pre-phase4.json");
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<tsf_workflows::WorkItemWorkflow>()
+        .expect("register WorkItemWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+
+    replayer.replay_workflow(history).await.expect(
+        "pre-Phase-4 WorkItemWorkflow PR-check + superseded-SHA cancel history must replay without [TMPRL1100]",
+    );
+}
