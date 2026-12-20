@@ -833,11 +833,18 @@ pub fn verify_release_signing_keychain_with_security_bin(
                     &tf,
                     &expectation,
                 ) {
-                    Ok(Some(receipt)) if !receipt.identity_fingerprint.trim().is_empty() => {
+                    Ok(Some(receipt))
+                        if receipt.identity_fingerprint.trim().len() == 40
+                            && receipt
+                                .identity_fingerprint
+                                .trim()
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit()) =>
+                    {
                         Ok(Some(receipt.identity_fingerprint))
                     }
                     Ok(Some(_)) => Err(
-                        "replacement .p12 verification receipt is missing identity_fingerprint"
+                        "replacement .p12 verification receipt is missing a valid 40-hex SHA-1 identity_fingerprint"
                             .to_string(),
                     ),
                     Ok(None) => Err(
@@ -931,10 +938,15 @@ pub fn evaluate_infrastructure_ready(
     ssd_ok: bool,
 ) -> bool {
     let summary = evaluate_host_readiness_summary(doctor_checks);
+    let ingress_check_passed = doctor_checks
+        .iter()
+        .filter(|c| c.name == "ingress_health")
+        .all(|c| c.status == CheckStatus::Pass);
     host_toml_present
         && summary.keychain_ok
         && summary.temporal_ok
         && summary.infrastructure_ready
+        && ingress_check_passed
         && ingress_health_ok
         && orbstack_ready
         && softnet_ready
@@ -1082,25 +1094,24 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .position(|c| c.name == "ingress_health")
             {
                 Some(idx) if doctor_checks[idx].status == CheckStatus::Pass => true,
-                Some(idx) if doctor_checks[idx].status == CheckStatus::Fail => false,
+                Some(idx) if host_toml_present => {
+                    // When `host.toml` exists, preserve `doctor_host`'s exact verdict (`Fail` or `Skip` -> false).
+                    doctor_checks[idx].status == CheckStatus::Pass
+                }
                 Some(idx) => {
-                    // `doctor_host` returns `Skip` when `host.toml` is not written yet (B0);
-                    // still probe `:7334` so existing-host adoption detects a live ingress listener
-                    // and aligns `doctor_checks` in-place without duplicating `ingress_health` (#12).
+                    // Unbootstrapped host without `host.toml`: `doctor_host` emitted `Fail`
+                    // ("host.toml not configured; local ingress health unready"). Still probe
+                    // `:7334` so existing-host adoption can detect an already-running ingress
+                    // listener while `host_toml == Fail` keeps `infrastructure_ready == false`
+                    // across both `doctor_host` and `bootstrap_ops` (Round-5 #13).
                     let reachable = probe_local_ingress_health_port(7334).await;
-                    doctor_checks[idx] = HostCheckResult {
-                        name: "ingress_health".into(),
-                        status: if reachable {
-                            CheckStatus::Pass
-                        } else {
-                            CheckStatus::Fail
-                        },
-                        detail: if reachable {
-                            "https://127.0.0.1:7334/ui/health reachable".into()
-                        } else {
-                            "https://127.0.0.1:7334/ui/health unreachable".into()
-                        },
-                    };
+                    if reachable {
+                        doctor_checks[idx] = HostCheckResult {
+                            name: "ingress_health".into(),
+                            status: CheckStatus::Pass,
+                            detail: "https://127.0.0.1:7334/ui/health reachable".into(),
+                        };
+                    }
                     reachable
                 }
                 None => {
@@ -2132,11 +2143,10 @@ pub async fn handle_bootstrap_step_skip(
         updated_at_ms: now_ms,
     };
 
-    let res = (|| {
+    let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.upsert_bootstrap_step(&row)?;
-        // Spec #14: Skipping B2 identity MUST ALSO persist B3 agent assist as `skipped`
-        // (0-CLI deterministic mode invariant).
+        // Round-5 #14: Atomically persist B2 skip + B3 skip inside one SQLite IMMEDIATE transaction
+        // so B2 can NEVER be marked skipped without B3 also being durably skipped!
         if stage == "B2" {
             let b3_verify_json = serde_json::to_string(&json!({
                 "skipped": true,
@@ -2158,11 +2168,14 @@ pub async fn handle_bootstrap_step_skip(
                 error_message: None,
                 updated_at_ms: now_ms,
             };
-            guard.upsert_bootstrap_step(&b3_row)
+            tsf_adapters::session_runtime::upsert_bootstrap_steps_atomic(
+                &guard,
+                &[row.clone(), b3_row],
+            )
         } else {
-            Ok(())
+            guard.upsert_bootstrap_step(&row)
         }
-    })();
+    };
     if let Err(err) = res {
         return map_session_ledger_err(err);
     }
@@ -3674,7 +3687,8 @@ pub async fn execute_bootstrap_host_operation(
                         ),
                     };
                 }
-                // Spec #14: Enforce B2 skip -> B3 skip invariant on approved `host.configure_cli_auth { skip: true }`.
+                // Round-5 #14: Enforce B2 skip -> B3 skip invariant on approved
+                // `host.configure_cli_auth { skip: true }`, NEVER discarding persistence errors!
                 if stage == "B2" {
                     let b3_verify = json!({
                         "skipped": true,
@@ -3682,7 +3696,7 @@ pub async fn execute_bootstrap_host_operation(
                         "origin": mode,
                         "auto_skipped_by": "B2",
                     });
-                    let _ = record_bootstrap_checkpoint(
+                    if let Err(err) = record_bootstrap_checkpoint(
                         &ctx,
                         "B3",
                         "B3",
@@ -3693,7 +3707,14 @@ pub async fn execute_bootstrap_host_operation(
                         Some(b3_verify),
                         None,
                         now_ms,
-                    );
+                    ) {
+                        return ApprovalExecutionOutcome::Uncertain {
+                            reason: format!(
+                                "op={}: persisted B2 CLI auth skip, but failed to persist B3 skip checkpoint: {err}",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
                 }
                 return ApprovalExecutionOutcome::Executed { summary };
             }
@@ -5251,33 +5272,44 @@ pub fn format_signer_sudo_instructions(
         "sudo -u {q_user} /usr/bin/security unlock-keychain {q_kc}"
     ));
     if let Some(p12) = temp_p12 {
+        let expected_p12_sha = p12_sha256
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                "temp_p12_path requires a valid 64-hex pinned p12_sha256 before generating signing import instructions".to_string()
+            })?
+            .to_ascii_lowercase();
+        let q_expected_p12_sha = shell_single_quote(&expected_p12_sha)?;
         let q_p12 = shell_single_quote(p12)?;
-        // Spec #9: Compute `P12_SHA` directly from the `.p12` file on disk via `shasum -a 256`
-        // (NEVER hardcoding the expected digest into the receipt), import the `.p12`, compute the
-        // imported certificate's actual SHA-256 fingerprint (`CERT_FP`) via `openssl pkcs12 | openssl x509`,
-        // verify `CERT_FP` is present in `{q_kc}` AND a matching codesigning identity exists, and
-        // write the live-computed `p12_sha256` + `identity_fingerprint` into the receipt JSON!
+        // Spec #6 & #8 (Round-5):
+        // 1. Verify the `.p12` on disk matches the exact pinned 64-hex SHA-256 BEFORE invoking
+        //    `security import` so a tampered/unexpected file is NEVER imported or shredded.
+        // 2. Prompt silently using POSIX/zsh-compatible `stty -echo; IFS= read -r P12_PASS; stty echo`
+        //    (never Bash-only `read -s -p`, which fails under macOS default `/bin/zsh`).
+        // 3. Extract the leaf certificate's exact 40-hex uppercase SHA-1 fingerprint (`CERT_SHA1`)
+        //    from the `.p12` and verify THAT EXACT `$CERT_SHA1` appears directly in
+        //    `security find-identity -v -p codesigning` (proving a usable private key + cert pair
+        //    in `{q_kc}` matching `{q_ident}` + `{q_team}`, not merely `find-certificate`).
+        // 4. Write the verified live-computed `p12_sha256` + 40-hex SHA-1 `identity_fingerprint`
+        //    into the receipt JSON.
         steps.push(format!(
-            "P12_SHA=$(/usr/bin/shasum -a 256 {q_p12} | awk '{{print $1}}') && test -n \"$P12_SHA\""
+            "P12_SHA=$(/usr/bin/shasum -a 256 {q_p12} | awk '{{print $1}}' | tr '[:upper:]' '[:lower:]') && {{ [ \"$P12_SHA\" = {q_expected_p12_sha} ] || {{ echo \"ERROR: .p12 SHA-256 mismatch\"; exit 1; }}; }}"
         ));
         steps.push(format!(
             "sudo -u {q_user} /usr/bin/security import {q_p12} -k {q_kc} -T /usr/bin/codesign"
         ));
         steps.push(format!(
-            "read -r -s -p 'Enter .p12 passphrase to verify imported certificate fingerprint (blank if none): ' P12_PASS && echo && CERT_FP=$(P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12 -in {q_p12} -clcerts -nokeys -passin env:P12_PASS | /usr/bin/openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test -n \"$CERT_FP\""
+            "{{ printf 'P12 password: '; stty -echo; IFS= read -r P12_PASS; stty echo; printf '\\n'; }} && CERT_SHA1=$(P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12 -in {q_p12} -clcerts -nokeys -passin env:P12_PASS | /usr/bin/openssl x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test \"${{#CERT_SHA1}}\" -eq 40"
         ));
         steps.push(format!(
-            "sudo -u {q_user} /usr/bin/security find-certificate -a -Z {q_kc} | grep -qi \"$CERT_FP\""
+            "sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v fp=\"$CERT_SHA1\" -v id={q_ident} -v team={q_team} 'index(toupper($0), fp) && index($0, id) && index($0, team) {{found=1; exit}} END {{exit !found}}'"
         ));
         steps.push(format!(
-            "sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{found=1; exit}} END {{exit !found}}'"
-        ));
-        steps.push(format!(
-            "mkdir -p {q_receipt_dir} && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":%s,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$CERT_FP\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$P12_SHA\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
+            "mkdir -p {q_receipt_dir} && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":%s,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$CERT_SHA1\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$P12_SHA\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
         ));
     } else {
         steps.push(format!(
-            "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print $2; exit}}') && test -n \"$FP\" && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":null,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$FP\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
+            "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print toupper($2); exit}}') && test \"${{#FP}}\" -eq 40 && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":null,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$FP\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
         ));
     }
     Ok(steps.join(" && "))

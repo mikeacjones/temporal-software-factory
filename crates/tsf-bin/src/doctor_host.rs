@@ -538,24 +538,24 @@ fn parse_ui_bind_port(ui_bind: &str) -> Option<u16> {
 }
 
 /// Shared local TLS ingress `/ui/health` check aligned across CLI `tsf doctor`, Console
-/// `/api/v1/doctor`, and Clean-Host Bootstrap (`bootstrap_ops.rs`) (#12).
+/// `/api/v1/doctor`, and Clean-Host Bootstrap (`bootstrap_ops.rs`) (#12, Round-5 #13).
 ///
-/// In isolated test contexts where `state_dir` has no `host.toml` (or `ui_bind` has no fixed port),
-/// returns `CheckStatus::Skip` (non-fatal) so hermetic doctor tests remain clean.
+/// Fails closed (`CheckStatus::Fail`) when `host.toml` is missing or `ingress.ui_bind` has no
+/// fixed port so an unbootstrapped host NEVER reports `infrastructure_ready = true` via `Skip`.
 pub async fn check_local_ingress_health(host_cfg: Option<&HostConfig>) -> HostCheckResult {
     let Some(cfg) = host_cfg else {
         return HostCheckResult {
             name: "ingress_health".into(),
-            status: CheckStatus::Skip,
-            detail: "host.toml not configured; skipping local ingress health check".into(),
+            status: CheckStatus::Fail,
+            detail: "host.toml not configured; local ingress health unready".into(),
         };
     };
     let Some(port) = parse_ui_bind_port(&cfg.ingress.ui_bind) else {
         return HostCheckResult {
             name: "ingress_health".into(),
-            status: CheckStatus::Skip,
+            status: CheckStatus::Fail,
             detail: format!(
-                "ingress ui_bind '{}' has no fixed port; skipping local ingress health check",
+                "ingress ui_bind '{}' has no fixed port; local ingress health unverified",
                 cfg.ingress.ui_bind
             ),
         };

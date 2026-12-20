@@ -646,8 +646,7 @@ fn round4_finding_9_readable_keychain_with_old_identity_still_requires_fresh_p12
         signer_user: "tsf-signer".into(),
         signing_identity: Some("Apple Distribution".into()),
         team_id: Some("TEAM123456".into()),
-        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
-            .into(),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
         operation_id: "op-r4-9".into(),
         payload_sha256: payload_sha.clone(),
         p12_sha256: Some(p12_sha.clone()),
@@ -702,8 +701,8 @@ fn round4_finding_12_orbstack_runtime_and_readiness_summary_evaluate_orbstack_an
         CheckStatus::Fail
     );
 
-    // `evaluate_host_readiness_summary` MUST treat failing `orbstack` or `ingress_health` as
-    // `infrastructure_ready = false`, and treat `Skip` `ingress_health` (isolated test) as non-fatal!
+    // `evaluate_host_readiness_summary` MUST treat failing `orbstack` or non-Pass `ingress_health`
+    // (including `Skip` on an unbootstrapped host without `host.toml`) as `infrastructure_ready = false`!
     let base = |orb: CheckStatus, ingress: CheckStatus| {
         vec![
             HostCheckResult {
@@ -729,7 +728,150 @@ fn round4_finding_12_orbstack_runtime_and_readiness_summary_evaluate_orbstack_an
         ]
     };
     assert!(evaluate_host_readiness_summary(&base(CheckStatus::Pass, CheckStatus::Pass)).infrastructure_ready);
-    assert!(evaluate_host_readiness_summary(&base(CheckStatus::Pass, CheckStatus::Skip)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&base(CheckStatus::Pass, CheckStatus::Skip)).infrastructure_ready);
     assert!(!evaluate_host_readiness_summary(&base(CheckStatus::Fail, CheckStatus::Pass)).infrastructure_ready);
     assert!(!evaluate_host_readiness_summary(&base(CheckStatus::Pass, CheckStatus::Fail)).infrastructure_ready);
+}
+
+#[test]
+fn round5_finding_6_signing_receipt_requires_exact_40_hex_sha1_identity_fingerprint() {
+    use std::collections::BTreeMap;
+    use tsf_adapters::host_checks::{
+        SigningKeychainVerificationReceipt, SigningReceiptExpectation,
+        load_and_verify_signing_keychain_receipt_with_expectation, signing_keychain_receipt_path,
+    };
+    use tsf_policy::config::{AppleSigningMode, ProjectTestFlightConfig, ReleaseStagingTrigger};
+
+    let dir = TempDir::new().unwrap();
+    let kc_path = "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db";
+    let tf = ProjectTestFlightConfig {
+        enabled: true,
+        trigger: ReleaseStagingTrigger::Explicit,
+        signing_user: "tsf-signer".into(),
+        signing_keychain_path: Some(kc_path.into()),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        asc_app_id: "6500000001".into(),
+        asc_key_id: None,
+        asc_issuer_id: None,
+        asc_key_keychain_account: None,
+        bundle_id: "com.acme.App".into(),
+        scheme: "App".into(),
+        signing_mode: AppleSigningMode::Manual,
+        profiles: BTreeMap::from([("com.acme.App".into(), "Acme AppStore".into())]),
+        internal_only: false,
+        internal_group_ids: vec![],
+        processing_timeout_minutes: 45,
+        build_number_floor: 1,
+        export_method: "app-store-connect".into(),
+    };
+    let receipt_path = signing_keychain_receipt_path(dir.path(), "acme-app", kc_path);
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    let now_ms = 1_765_500_000_000_i64;
+    let payload_sha = "a".repeat(64);
+    let p12_sha = "b".repeat(64);
+    let allowed_ops = vec!["op-r5-6".to_string()];
+    let expect = SigningReceiptExpectation {
+        allowed_operation_ids: Some(&allowed_ops),
+        expected_payload_sha256: Some(&payload_sha),
+        expected_p12_sha256: Some(&p12_sha),
+        require_p12_sha256: true,
+        min_verified_at_ms: Some(now_ms - 1_000),
+        now_ms: Some(now_ms),
+        max_age_ms: None,
+    };
+
+    let bad_sha256_len = "0".repeat(64);
+    let bad_non_hex = "Z".repeat(40);
+    for bad_fp in ["", "   ", "0123456789abcdef", bad_sha256_len.as_str(), bad_non_hex.as_str()] {
+        let receipt = SigningKeychainVerificationReceipt {
+            project_id: "acme-app".into(),
+            keychain_path: kc_path.into(),
+            signer_user: "tsf-signer".into(),
+            signing_identity: Some("Apple Distribution".into()),
+            team_id: Some("TEAM123456".into()),
+            identity_fingerprint: bad_fp.into(),
+            operation_id: "op-r5-6".into(),
+            payload_sha256: payload_sha.clone(),
+            p12_sha256: Some(p12_sha.clone()),
+            verified_at_ms: now_ms,
+        };
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        let err = load_and_verify_signing_keychain_receipt_with_expectation(
+            dir.path(),
+            "acme-app",
+            &tf,
+            &expect,
+        )
+        .expect_err(&format!(
+            "non-40-hex identity_fingerprint '{bad_fp}' MUST be rejected"
+        ));
+        assert!(
+            err.contains("40-hex SHA-1"),
+            "unexpected error for '{bad_fp}': {err}"
+        );
+    }
+
+    // Exact 40-hex SHA-1 passes!
+    let valid = SigningKeychainVerificationReceipt {
+        project_id: "acme-app".into(),
+        keychain_path: kc_path.into(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "ABCDEF0123456789ABCDEF0123456789ABCDEF01".into(),
+        operation_id: "op-r5-6".into(),
+        payload_sha256: payload_sha.clone(),
+        p12_sha256: Some(p12_sha.clone()),
+        verified_at_ms: now_ms,
+    };
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&valid).unwrap()).unwrap();
+    let verified = load_and_verify_signing_keychain_receipt_with_expectation(
+        dir.path(),
+        "acme-app",
+        &tf,
+        &expect,
+    )
+    .expect("valid 40-hex SHA-1 receipt must verify")
+    .expect("receipt present");
+    assert_eq!(
+        verified.identity_fingerprint,
+        "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+    );
+}
+
+#[test]
+fn round5_finding_13_evaluate_host_readiness_summary_rejects_ingress_skip_and_missing_host_toml() {
+    use tsf_adapters::host_checks::{HostCheckResult, evaluate_host_readiness_summary};
+
+    let make = |ingress: CheckStatus, host_toml: CheckStatus| {
+        vec![
+            HostCheckResult {
+                name: "temporal_grpc_endpoint".into(),
+                status: CheckStatus::Pass,
+                detail: "ok".into(),
+            },
+            HostCheckResult {
+                name: "keychain_read".into(),
+                status: CheckStatus::Pass,
+                detail: "ok".into(),
+            },
+            HostCheckResult {
+                name: "ingress_health".into(),
+                status: ingress,
+                detail: "ingress".into(),
+            },
+            HostCheckResult {
+                name: "host_toml".into(),
+                status: host_toml,
+                detail: "host.toml".into(),
+            },
+        ]
+    };
+    assert!(evaluate_host_readiness_summary(&make(CheckStatus::Pass, CheckStatus::Pass)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&make(CheckStatus::Skip, CheckStatus::Pass)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&make(CheckStatus::Warn, CheckStatus::Pass)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&make(CheckStatus::Fail, CheckStatus::Pass)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&make(CheckStatus::Pass, CheckStatus::Fail)).infrastructure_ready);
+    assert!(!evaluate_host_readiness_summary(&make(CheckStatus::Pass, CheckStatus::Skip)).infrastructure_ready);
 }

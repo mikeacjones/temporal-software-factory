@@ -110,11 +110,23 @@ pub fn evaluate_host_readiness_summary(checks: &[HostCheckResult]) -> HostReadin
     }
     let agent_providers_ready = !active_providers.is_empty();
 
+    // Round-5 #13: Whenever `ingress_health` or `host_toml` is present in `checks`, require
+    // explicit `CheckStatus::Pass` (NEVER allowing `Skip` or `Warn` on an unbootstrapped host
+    // without `host.toml` to falsely report `infrastructure_ready = true`!).
+    let ingress_ok = checks
+        .iter()
+        .filter(|c| c.name == "ingress_health")
+        .all(|c| c.status == CheckStatus::Pass);
+    let host_toml_ok = checks
+        .iter()
+        .filter(|c| c.name == "host_toml")
+        .all(|c| c.status == CheckStatus::Pass);
     let no_infra_failures = checks
         .iter()
         .filter(|c| !is_agent_provider_check_name(&c.name))
         .all(|c| c.status != CheckStatus::Fail);
-    let infrastructure_ready = temporal_ok && keychain_ok && no_infra_failures;
+    let infrastructure_ready =
+        temporal_ok && keychain_ok && ingress_ok && host_toml_ok && no_infra_failures;
 
     HostReadinessSummary {
         temporal_ok,
@@ -1271,8 +1283,11 @@ pub fn load_and_verify_signing_keychain_receipt_with_expectation(
         ));
     }
     let fp = receipt.identity_fingerprint.trim();
-    if fp.len() < 16 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("signing receipt identity_fingerprint must be a non-empty hex digest".into());
+    if fp.len() != 40 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(
+            "signing receipt identity_fingerprint must be a 40-hex SHA-1 codesigning identity fingerprint"
+                .into(),
+        );
     }
     let op_id = receipt.operation_id.trim();
     if op_id.is_empty() {

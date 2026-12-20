@@ -3595,26 +3595,33 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
         "refresh_token MUST NEVER appear in BootstrapContainer --env-file (#5/#6)"
     );
 
-    // Prompt sent to Codex includes sanitized HostFacts JSON (without secrets)!
+    // Prompt sent to Codex includes sanitized HostFacts JSON (without secrets) AND directs Codex
+    // to use `[mcp_servers.tsf_host]` tools (NEVER textual `TSF_BOOTSTRAP_PROPOSAL:` stdout scraping!),
+    // while `turn/start` enforces `model: "gpt-6.3-astra"` and `effort: "high"` (Round-5 #7)!
     let turn_frame = fs::read_to_string(capture_dir.join("turn_frame.json")).unwrap();
+    let turn_val: Value = serde_json::from_str(turn_frame.trim()).unwrap();
+    assert_eq!(turn_val.pointer("/params/model").and_then(Value::as_str), Some("gpt-6.3-astra"));
+    assert_eq!(turn_val.pointer("/params/effort").and_then(Value::as_str), Some("high"));
     assert!(turn_frame.contains("Sanitized HostFacts"));
     assert!(turn_frame.contains("codex_auth_present"));
-    assert!(turn_frame.contains("TSF_BOOTSTRAP_PROPOSAL"));
+    assert!(turn_frame.contains("propose_host_operation"));
+    assert!(!turn_frame.contains("TSF_BOOTSTRAP_PROPOSAL:"));
     assert!(!turn_frame.contains("rt_BOOTSTRAP_SECRET_MUST_NOT_LEAK"));
     assert!(!turn_frame.contains("acc_boot_short_lived"));
 
-    // Valid structured BootstrapProposal persisted to RunsLedger with LocalUds authority;
-    // disallowed `workitem.create_issue` proposal was rejected!
+    // `--env-file` ALSO carries authenticated `TSF_BOOTSTRAP_MCP_CONFIG_JSON` (ZERO host mounts!),
+    // while raw textual `TSF_BOOTSTRAP_PROPOSAL:` on stdout is NOT scraped into `RunsLedger`!
+    assert!(
+        env_file_raw.contains("TSF_BOOTSTRAP_MCP_CONFIG_JSON="),
+        "BootstrapContainer --env-file MUST carry authenticated MCP bridge config: {env_file_raw}"
+    );
     let guard = ledger.lock().unwrap();
     let proposals = guard.list_session_proposals(&sid).unwrap();
-    assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0].operation, "bootstrap.probe_prerequisites");
-    assert_eq!(proposals[0].origin, ProposalOrigin::AgentTurn);
-    let approvals = guard.list_session_approvals(&sid, true).unwrap();
-    assert_eq!(approvals.len(), 1);
-    assert_eq!(approvals[0].required_authority, RequiredAuthority::LocalUds);
-    let session = guard.get_interactive_session(&sid).unwrap().unwrap();
-    assert_eq!(session.state, SessionState::WaitingApproval);
+    assert!(
+        proposals.is_empty(),
+        "textual stdout TSF_BOOTSTRAP_PROPOSAL scraping MUST be removed in favor of authenticated MCP tool calls"
+    );
+    drop(guard);
 
     // Direct parser unit check
     let parsed = extract_bootstrap_proposals_from_text(
@@ -4177,6 +4184,10 @@ fn bootstrap_container_argv_materializes_auth_in_tmpfs_and_unsets_env_var() {
     assert!(script.contains("/run/tsf-codex/auth.json"));
     assert!(script.contains("chmod 600 /run/tsf-codex/auth.json"));
     assert!(script.contains("unset TSF_BOOTSTRAP_CODEX_AUTH_JSON"));
+    assert!(script.contains("/run/tsf-codex/config.toml"));
+    assert!(script.contains("[mcp_servers.tsf_host]"));
+    assert!(script.contains("/run/tsf-codex/tsf-host-mcp-shim.py"));
+    assert!(script.contains("unset TSF_BOOTSTRAP_MCP_CONFIG_JSON"));
     assert!(script.contains("CODEX_HOME=/run/tsf-codex"));
     assert!(script.contains("exec \"$@\""));
     assert_eq!(
@@ -4184,8 +4195,18 @@ fn bootstrap_container_argv_materializes_auth_in_tmpfs_and_unsets_env_var() {
         Some("tsf-bootstrap-launcher")
     );
     assert_eq!(args.get(img_idx + 5).map(String::as_str), Some("codex"));
+    assert_eq!(args.get(img_idx + 6).map(String::as_str), Some("-m"));
     assert_eq!(
-        args.get(img_idx + 6).map(String::as_str),
+        args.get(img_idx + 7).map(String::as_str),
+        Some("gpt-6.3-astra")
+    );
+    assert_eq!(args.get(img_idx + 8).map(String::as_str), Some("-c"));
+    assert_eq!(
+        args.get(img_idx + 9).map(String::as_str),
+        Some("model_reasoning_effort=\"high\"")
+    );
+    assert_eq!(
+        args.get(img_idx + 10).map(String::as_str),
         Some("app-server")
     );
 
@@ -5791,6 +5812,10 @@ if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
   printf '%s\n' "$*" > "$LOG/connect.log"
   exit 0
 fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{"cid-sidecar":{{"Name":"tsf-boot-r3-7-egress-proxy"}}}}}}]\n' "$3"
+  exit 0
+fi
 if [ "${{1:-}}" = "inspect" ]; then
   printf '172.30.0.9\n'
   exit 0
@@ -6442,4 +6467,640 @@ async fn round4_finding_14_b2_skipped_blocks_b3_bootstrap_container_and_credenti
         !marker.exists(),
         "Docker MUST NOT be invoked when B2 was skipped!"
     );
+}
+
+#[tokio::test]
+async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e2e() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_CODEX_MODEL, BOOTSTRAP_CODEX_REASONING_EFFORT, BOOTSTRAP_HOST_MCP_SHIM_PYTHON,
+        BootstrapHostMcpBridge, TurnYieldSignal, enforce_bootstrap_codex_cli_args,
+        enforce_bootstrap_codex_model, render_bootstrap_codex_config_toml,
+    };
+
+    // 1. Model & reasoning effort enforcement: rejects non-gpt-6.3-astra and strips conflicting flags!
+    assert_eq!(enforce_bootstrap_codex_model(None).unwrap(), BOOTSTRAP_CODEX_MODEL);
+    assert_eq!(
+        enforce_bootstrap_codex_model(Some("gpt-6.3-astra")).unwrap(),
+        BOOTSTRAP_CODEX_MODEL
+    );
+    for bad_model in ["gpt-5", "o3", "claude-opus-4-6", "gemini-4-neon-high"] {
+        let err = enforce_bootstrap_codex_model(Some(bad_model))
+            .expect_err(&format!("model '{bad_model}' MUST be rejected for BootstrapContainer"));
+        assert!(err.to_string().contains(BOOTSTRAP_CODEX_MODEL));
+    }
+
+    let cleaned = enforce_bootstrap_codex_cli_args(&[
+        "-m".into(),
+        "gpt-4o-mini".into(),
+        "-c".into(),
+        "model_reasoning_effort=\"low\"".into(),
+        "app-server".into(),
+        "--stdio".into(),
+    ]);
+    assert_eq!(
+        cleaned,
+        vec![
+            "-m",
+            BOOTSTRAP_CODEX_MODEL,
+            "-c",
+            &format!("model_reasoning_effort=\"{BOOTSTRAP_CODEX_REASONING_EFFORT}\""),
+            "app-server",
+            "--stdio",
+        ]
+    );
+
+    // 2. CODEX_HOME/config.toml enforces Astra High and registers `[mcp_servers.tsf_host]`!
+    let cfg_toml = render_bootstrap_codex_config_toml();
+    assert!(cfg_toml.contains("model = \"gpt-6.3-astra\""));
+    assert!(cfg_toml.contains("model_reasoning_effort = \"high\""));
+    assert!(cfg_toml.contains("[mcp_servers.tsf_host]"));
+    assert!(cfg_toml.contains("/run/tsf-codex/tsf-host-mcp-shim.py"));
+
+    // 3. End-to-end live `BootstrapHostMcpBridge` + real `python3` stdio-to-HTTP shim!
+    let (tmp, ledger) = open_temp_ledger();
+    let state_dir = tmp.path();
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Inspect host and propose probe",
+        "r5-7-mcp-bridge",
+    );
+    let yield_sig = TurnYieldSignal::new();
+    let bridge = BootstrapHostMcpBridge::bind_for_turn(
+        Some(state_dir.to_path_buf()),
+        Arc::clone(&ledger),
+        &sid,
+        &tid,
+        "device:dev_local_uds",
+        Some(yield_sig.clone()),
+    )
+    .await
+    .expect("bind BootstrapHostMcpBridge");
+
+    // 3a. Unauthorized HTTP POST /mcp (wrong Bearer token) MUST return 401 Unauthorized!
+    {
+        let mut tcp = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
+        let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        tcp.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 401 Unauthorized"),
+            "missing/wrong Bearer token MUST fail with 401: {resp}"
+        );
+    }
+
+    // 3b. Run the REAL `BOOTSTRAP_HOST_MCP_SHIM_PYTHON` over stdio JSON-RPC 2.0!
+    let shim_path = state_dir.join("tsf-host-mcp-shim.py");
+    let creds_path = state_dir.join("mcp.json");
+    fs::write(&shim_path, BOOTSTRAP_HOST_MCP_SHIM_PYTHON).unwrap();
+    fs::write(
+        &creds_path,
+        serde_json::to_vec(&json!({
+            "url": bridge.endpoint_url(),
+            "token": bridge.auth_token(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let rpc_requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex","version":"1.0"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_read_file","arguments":{"path":"Cargo.toml"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_host_facts","arguments":{}}}),
+        json!({
+            "jsonrpc":"2.0",
+            "id":5,
+            "method":"tools/call",
+            "params":{
+                "name":"propose_host_operation",
+                "arguments":{
+                    "proposal_kind":"host_operation",
+                    "operation":"host.probe_prerequisites",
+                    "target":"host",
+                    "summary":"Probe Mac host prerequisites",
+                    "diff_text":"SPOOFED_AGENT_DIFF_MUST_BE_IGNORED",
+                    "canonical_payload":{"step":"B0"}
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0",
+            "id":6,
+            "method":"tools/call",
+            "params":{
+                "name":"request_operator_question",
+                "arguments":{
+                    "title":"Confirm LAN IP",
+                    "instructions_md":"Please confirm your Mac LAN IP address.",
+                    "input_kind":"text"
+                }
+            }
+        }),
+    ];
+    let stdin_payload = rpc_requests
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    let shim_out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new("python3")
+            .args(["-u", shim_path.to_str().unwrap()])
+            .env("TSF_BOOTSTRAP_MCP_CREDS_FILE", creds_path.to_str().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python3 MCP shim");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        shim_out.status.success(),
+        "MCP shim failed: stderr={}",
+        String::from_utf8_lossy(&shim_out.stderr)
+    );
+    let responses: Vec<Value> = String::from_utf8_lossy(&shim_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
+        .collect();
+    assert_eq!(responses.len(), 6, "expected 6 JSON-RPC responses: {responses:?}");
+
+    // id=2: `tools/list` exposes ONLY the 3 host_onboarding tools!
+    let tool_names: Vec<&str> = responses[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "get_host_facts",
+            "propose_host_operation",
+            "request_operator_question"
+        ]
+    );
+
+    // id=3: `session_read_file` denied fail-closed (`-32003`)!
+    assert_eq!(responses[2]["error"]["code"].as_i64(), Some(-32003));
+
+    // id=4: `get_host_facts` returns sanitized host facts JSON!
+    let facts_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let facts_json: Value = serde_json::from_str(facts_text).unwrap();
+    assert_eq!(facts_json["host_facts"]["state_dir_present"], json!(true));
+
+    // id=5: `propose_host_operation` persists server-canonicalized proposal + LocalUds approval
+    //       (ignoring spoofed `diff_text`) and fires `TurnYieldReason::ApprovalRequested`!
+    assert_eq!(responses[4]["result"]["isError"], json!(false));
+    assert_eq!(yield_sig.reason(), Some(TurnYieldReason::ApprovalRequested));
+
+    // id=6: `request_operator_question` persists `question.requested` event!
+    assert_eq!(responses[5]["result"]["isError"], json!(false));
+
+    {
+        let guard = ledger.lock().unwrap();
+        let proposals = guard.list_session_proposals(&sid).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].operation, "host.probe_prerequisites");
+        assert_eq!(proposals[0].origin, ProposalOrigin::AgentTurn);
+        assert!(
+            !proposals[0]
+                .diff_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("SPOOFED_AGENT_DIFF_MUST_BE_IGNORED"),
+            "server-side canonical preview MUST override agent-supplied diff_text"
+        );
+        let approvals = guard.list_session_approvals(&sid, true).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].required_authority, RequiredAuthority::LocalUds);
+        let events = guard.list_session_events_after(&sid, 0, 50).unwrap();
+        assert!(
+            events
+                .events
+                .iter()
+                .any(|e| e.kind == SessionEventKind::QuestionRequested),
+            "request_operator_question MUST commit question.requested event"
+        );
+    }
+
+    bridge.shutdown().await;
+}
+
+#[test]
+fn round5_finding_9_subprocess_pipe_reads_bounded_under_deadline_with_lingering_descendant() {
+    use tsf_adapters::session_runtime::run_command_with_timeout;
+
+    let started = std::time::Instant::now();
+    let err = run_command_with_timeout(
+        Path::new("/bin/sh"),
+        &["-c", "sleep 1.5 & echo fast-parent-exit; exit 0"],
+        Duration::from_millis(150),
+    )
+    .expect_err("lingering descendant holding stdout/stderr MUST time out under the same deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("timed out") && err.contains("pipe read"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "pipe read MUST NOT block for descendant's 1.5s lifetime (took {elapsed:?})"
+    );
+}
+
+#[test]
+fn round5_finding_10_ambiguous_docker_run_timeout_cleans_up_sidecar_and_network() {
+    use tsf_adapters::session_runtime::BootstrapEgressProxySidecar;
+
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("docker-ops.log");
+    let fake_docker = tmp.path().join("fake-docker-ambiguous-timeout.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+LOG="{log}"
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  echo "network_create:$*" >> "$LOG"
+  echo "net-ambig"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{}}}}]\n' "$3"
+  exit 0
+fi
+if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
+  echo "run_started" >> "$LOG"
+  # Simulate ambiguous timeout after Docker started creating the sidecar!
+  sleep 2
+  exit 0
+fi
+if [ "${{1:-}}" = "rm" ] && [ "${{2:-}}" = "-f" ]; then
+  echo "rm_f:$3" >> "$LOG"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "rm" ]; then
+  echo "network_rm:$3" >> "$LOG"
+  exit 0
+fi
+exit 1
+"#,
+            log = log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let err = BootstrapEgressProxySidecar::start_for_turn_with_timeout(
+        &fake_docker,
+        Some(tmp.path()),
+        pinned_img,
+        "tsf-boot-r5-10",
+        "session-turn/sess-r5-10/turn-r5-10",
+        "sess-r5-10",
+        "turn-r5-10",
+        Duration::from_millis(200),
+    )
+    .err()
+    .expect("ambiguous docker run timeout MUST return error");
+    assert!(err.to_string().contains("timed out"), "got: {err}");
+
+    let ops = fs::read_to_string(&log_file).unwrap();
+    let created_net = ops
+        .lines()
+        .find_map(|l| l.strip_prefix("network_create:"))
+        .and_then(|l| l.split_whitespace().last())
+        .expect("network_create log line with created turn network name");
+    assert!(created_net.starts_with("tsf-bootstrap-turn-"));
+    let expected_proxy = "rm_f:tsf-boot-r5-10-egress-proxy";
+    let expected_net = format!("network_rm:{created_net}");
+    let rm_pos = ops
+        .find(expected_proxy)
+        .unwrap_or_else(|| panic!("expected `{expected_proxy}` in cleanup log:\n{ops}"));
+    let net_rm_pos = ops
+        .find(&expected_net)
+        .unwrap_or_else(|| panic!("expected `{expected_net}` in cleanup log:\n{ops}"));
+    assert!(
+        rm_pos < net_rm_pos,
+        "docker rm -f <proxy_name> MUST run BEFORE docker network rm <turn_net>:\n{ops}"
+    );
+}
+
+#[test]
+fn round5_finding_11_exclusive_nofollow_env_file_rejects_symlink_and_shreds_on_partial_write() {
+    use std::io::Write as _;
+    use std::os::unix::fs::symlink;
+    use tsf_adapters::session_runtime::{
+        create_exclusive_ephemeral_secret_file_with_writer, zero_shred_temp_file,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"SENSITIVE_VICTIM_CONTENT").unwrap();
+
+    // 1. Pre-existing symlink at target env-file path MUST be rejected fail-closed without
+    //    touching the symlink target!
+    let symlink_env = tmp.path().join("proxy.env");
+    symlink(&victim, &symlink_env).unwrap();
+    let err = create_exclusive_ephemeral_secret_file_with_writer(
+        tmp.path(),
+        "proxy.env",
+        |f| f.write_all(b"SECRET=1\n"),
+    )
+    .err()
+    .expect("pre-existing symlink MUST be rejected by O_CREAT|O_EXCL|O_NOFOLLOW");
+    assert!(
+        err.to_string().contains("O_NOFOLLOW") || err.to_string().contains("symlink"),
+        "got: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "SENSITIVE_VICTIM_CONTENT",
+        "symlink target MUST remain untouched!"
+    );
+
+    // 2. Hardened `zero_shred_temp_file` MUST refuse to follow or overwrite a symlink target!
+    zero_shred_temp_file(&symlink_env);
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "SENSITIVE_VICTIM_CONTENT",
+        "zero_shred_temp_file MUST NEVER overwrite a symlink target!"
+    );
+
+    // 3. Partial write failure MUST trigger the pre-installed RAII guard to zero-shred and unlink!
+    let partial_path = tmp.path().join("partial.env");
+    let write_err = create_exclusive_ephemeral_secret_file_with_writer(
+        tmp.path(),
+        "partial.env",
+        |f| {
+            f.write_all(b"PARTIAL_SECRET_BYTES=super_secret_token")?;
+            Err(std::io::Error::other("simulated ENOSPC partial write failure"))
+        },
+    )
+    .err()
+    .expect("simulated write failure must propagate error");
+    assert!(write_err.to_string().contains("simulated ENOSPC"));
+    assert!(
+        !partial_path.exists(),
+        "pre-write RAII guard MUST zero-shred and unlink partial secret file on write error!"
+    );
+}
+
+#[test]
+fn round5_finding_12_fail_closed_containers_field_and_post_sidecar_membership_check() {
+    use tsf_adapters::session_runtime::{
+        BootstrapEgressProxySidecar, evaluate_bootstrap_egress_network_inspect_json,
+    };
+
+    // 1. Missing or non-object `Containers` MUST fail closed!
+    let missing_containers = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}}]"#;
+    let null_containers = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":null}]"#;
+    let array_containers = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":[]}]"#;
+    let string_containers = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Internal":true,"Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"},"Options":{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"},"Containers":"bad"}]"#;
+
+    for (label, raw) in [
+        ("missing", missing_containers),
+        ("null", null_containers),
+        ("array", array_containers),
+        ("string", string_containers),
+    ] {
+        let err = evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", raw)
+            .expect_err(&format!("{label} Containers MUST fail closed"));
+        assert!(
+            err.contains("Containers"),
+            "{label} unexpected error: {err}"
+        );
+    }
+
+    // 2. Unexpected container attached to the per-turn network right after sidecar start MUST be
+    //    rejected fail-closed AND trigger cleanup of BOTH the sidecar and per-turn network!
+    let tmp = TempDir::new().unwrap();
+    let inspect_count = tmp.path().join("inspect.count");
+    let cleanup_log = tmp.path().join("cleanup.log");
+    let fake_docker = tmp.path().join("fake-docker-rogue-post-sidecar.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+CNT="{cnt}"
+LOG="{log}"
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  echo "net-id"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  echo "1" >> "$CNT"
+  N=$(wc -l < "$CNT" | tr -d ' ')
+  if [ "$N" -eq 1 ]; then
+    # Pre-sidecar check passes with empty Containers
+    printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{}}}}]\n' "$3"
+  else
+    # Post-sidecar check sees BOTH the expected sidecar AND an unexpected rogue container!
+    printf '[{{"Name":"%s","Driver":"bridge","Internal":true,"Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only","tsf.egress_allowlist":"chatgpt.com:443"}},"Options":{{"com.docker.network.bridge.gateway_mode_ipv4":"isolated"}},"Containers":{{"c1":{{"Name":"tsf-boot-r5-12-egress-proxy"}},"c2":{{"Name":"rogue-sniffer"}}}}}}]\n' "$3"
+  fi
+  exit 0
+fi
+if [ "${{1:-}}" = "run" ] && [ "${{2:-}}" = "-d" ]; then
+  echo "proxy-cid"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "connect" ]; then
+  exit 0
+fi
+if [ "${{1:-}}" = "inspect" ]; then
+  echo "172.30.0.44"
+  exit 0
+fi
+if [ "${{1:-}}" = "rm" ] && [ "${{2:-}}" = "-f" ]; then
+  echo "rm_f:$3" >> "$LOG"
+  exit 0
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "rm" ]; then
+  echo "network_rm:$3" >> "$LOG"
+  exit 0
+fi
+exit 1
+"#,
+            cnt = inspect_count.display(),
+            log = cleanup_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let err = BootstrapEgressProxySidecar::start_for_turn_with_timeout(
+        &fake_docker,
+        Some(tmp.path()),
+        pinned_img,
+        "tsf-boot-r5-12",
+        "session-turn/sess-r5-12/turn-r5-12",
+        "sess-r5-12",
+        "turn-r5-12",
+        Duration::from_secs(5),
+    )
+    .err()
+    .expect("rogue container attached post-sidecar MUST fail closed");
+    assert!(
+        err.to_string().contains("rogue-sniffer"),
+        "expected rogue container in error: {err}"
+    );
+    let cleaned = fs::read_to_string(&cleanup_log).unwrap();
+    assert!(cleaned.contains("rm_f:tsf-boot-r5-12-egress-proxy"));
+    assert!(cleaned.contains("network_rm:"));
+}
+
+#[tokio::test]
+async fn round5_finding_14_corrupt_checkpoint_and_sqlite_b2_skip_with_explicit_image_override_fail_closed()
+{
+    use tsf_adapters::ledger_sessions::BootstrapStepRow;
+    use tsf_adapters::session_runtime::{
+        EphemeralBootstrapEnvFile, bootstrap_checkpoint_path, is_b2_skipped_in_checkpoint,
+    };
+
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Case A: Corrupt `bootstrap-checkpoint.json` MUST fail closed (NEVER return b2_skipped = false)!
+    {
+        let (tmp, ledger) = open_temp_ledger();
+        let state_dir = tmp.path();
+        fs::write(bootstrap_checkpoint_path(state_dir), b"{corrupt-json").unwrap();
+        assert!(
+            is_b2_skipped_in_checkpoint(state_dir),
+            "corrupt bootstrap-checkpoint.json MUST fail closed as skipped/blocked"
+        );
+        let env_err = EphemeralBootstrapEnvFile::create_for_bootstrap_turn(
+            Some(state_dir),
+            Some(state_dir),
+            "sess-corrupt",
+            "turn-corrupt",
+            None,
+        )
+        .err()
+        .expect("corrupt bootstrap-checkpoint.json MUST block env staging");
+        assert!(
+            env_err.to_string().contains("bootstrap-checkpoint.json"),
+            "got: {env_err}"
+        );
+
+        let (sid, tid) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::HostOnboarding,
+            SessionExecutionMode::BootstrapContainer,
+            "codex",
+            "Try B3 with corrupt checkpoint",
+            "r5-14-corrupt",
+        );
+        let rt = InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            state_dir,
+            Arc::new(DockerSessionContainerExecutor::new(
+                DockerSessionContainerConfig::default()
+                    .with_bootstrap_image(pinned_img)
+                    .with_state_dir(state_dir)
+                    .with_ledger(Arc::clone(&ledger)),
+            )),
+        );
+        let err = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid,
+                turn_id: tid,
+                run_id: None,
+                profile: SessionProfile::HostOnboarding,
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                harness: "codex".into(),
+                adapter_mode: Some("app_server".into()),
+                model: None,
+                prompt: "Try B3 with corrupt checkpoint".into(),
+                timeout_secs: Some(30),
+            })
+            .await
+            .expect_err("corrupt checkpoint MUST fail closed on B3 launch");
+        assert!(
+            err.to_string().contains("bootstrap-checkpoint.json"),
+            "got: {err}"
+        );
+    }
+
+    // Case B: No `bootstrap-checkpoint.json`, SQLite `RunsLedger` has `B2 == skipped`, AND explicit
+    //         `with_bootstrap_image(pinned_img)` override -> B3 MUST STILL fail closed!
+    {
+        let (tmp, ledger) = open_temp_ledger();
+        let state_dir = tmp.path();
+        ledger
+            .lock()
+            .unwrap()
+            .upsert_bootstrap_step(&BootstrapStepRow {
+                step_id: "B2".into(),
+                stage: "B2".into(),
+                op_kind: "host.configure_cli_auth".into(),
+                status: "skipped".into(),
+                mode: "deterministic".into(),
+                session_id: None,
+                last_approval_id: None,
+                plan_json: None,
+                verify_json: Some(r#"{"skipped":true}"#.into()),
+                error_message: None,
+                updated_at_ms: 1_765_500_000_000,
+            })
+            .unwrap();
+
+        let (sid, tid) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::HostOnboarding,
+            SessionExecutionMode::BootstrapContainer,
+            "codex",
+            "Try B3 when SQLite has B2 skipped + explicit image override",
+            "r5-14-sqlite-b2",
+        );
+        let rt = InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            state_dir,
+            Arc::new(DockerSessionContainerExecutor::new(
+                DockerSessionContainerConfig::default()
+                    .with_bootstrap_image(pinned_img)
+                    .with_state_dir(state_dir)
+                    .with_ledger(Arc::clone(&ledger)),
+            )),
+        );
+        let err = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid,
+                turn_id: tid,
+                run_id: None,
+                profile: SessionProfile::HostOnboarding,
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                harness: "codex".into(),
+                adapter_mode: Some("app_server".into()),
+                model: None,
+                prompt: "Try B3 when SQLite has B2 skipped".into(),
+                timeout_secs: Some(30),
+            })
+            .await
+            .expect_err("SQLite B2=skipped MUST block B3 even with explicit image override");
+        assert!(
+            err.to_string().contains("B2 identity is durably marked skipped in RunsLedger"),
+            "got: {err}"
+        );
+    }
 }

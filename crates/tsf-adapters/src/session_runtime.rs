@@ -22,8 +22,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
-use std::io::{Read as _, Write as _};
-use std::net::IpAddr;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
@@ -34,14 +34,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
 use tokio::process::Command as TokioCommand;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ProposalKind, ProposalOrigin, SessionEventKind,
@@ -59,10 +62,12 @@ use crate::ledger_sessions::{
     CreateProposalAndApprovalParams, SessionLedgerError, scrub_json_value, scrub_secrets,
 };
 use crate::mcp_session::{
-    CONTAINER_MCP_BROKER_SOCKET_PATH, McpSessionContext, McpSessionHostBroker,
-    allowed_tools_for_profile, is_operation_allowed_for_profile,
-    is_proposal_kind_allowed_for_profile, is_valid_host_onboarding_target,
-    required_authority_for_proposal,
+    CONTAINER_MCP_BROKER_SOCKET_PATH, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
+    JSONRPC_ERR_PARSE_ERROR, JSONRPC_ERR_PROFILE_DENIED, LOCAL_UDS_OPERATOR_PRINCIPAL,
+    McpSessionContext, McpSessionHostBroker, McpSessionServer, TOOL_SESSION_GET_DOCTOR,
+    TOOL_SESSION_GET_OPS_STATUS, TOOL_SESSION_REQUEST_QUESTION, allowed_tools_for_profile,
+    is_operation_allowed_for_profile, is_proposal_kind_allowed_for_profile,
+    is_valid_host_onboarding_target, required_authority_for_proposal,
 };
 pub use crate::mcp_session::{TurnYieldReason, TurnYieldSignal};
 use crate::reaper::{
@@ -88,6 +93,146 @@ pub const BOOTSTRAP_EGRESS_NETWORK_ENV: &str = "TSF_BOOTSTRAP_EGRESS_NETWORK";
 
 /// Default non-root numeric `<uid>:<gid>` used to execute hardened `BootstrapContainer` turns (#8).
 pub const DEFAULT_BOOTSTRAP_CONTAINER_USER: &str = "65534:65534";
+
+/// Enforced Codex model for Stage B3 `BootstrapContainer` turns (Spec §5.2, Round-5 #7).
+pub const BOOTSTRAP_CODEX_MODEL: &str = "gpt-6.3-astra";
+
+/// Enforced Codex reasoning effort for Stage B3 `BootstrapContainer` turns (Spec §5.2, Round-5 #7).
+pub const BOOTSTRAP_CODEX_REASONING_EFFORT: &str = "high";
+
+/// Container-local tmpfs path where `BootstrapContainer` writes `CODEX_HOME/config.toml` (Round-5 #7).
+pub const BOOTSTRAP_CODEX_CONFIG_PATH: &str = "/run/tsf-codex/config.toml";
+
+/// Container-local tmpfs path where `BootstrapContainer` writes the inline stdio-to-HTTP MCP shim (Round-5 #7).
+pub const BOOTSTRAP_HOST_MCP_SHIM_PATH: &str = "/run/tsf-codex/tsf-host-mcp-shim.py";
+
+/// Container-local tmpfs path (`0600`) holding the per-turn MCP bridge endpoint URL + bearer token (Round-5 #7).
+pub const BOOTSTRAP_HOST_MCP_CREDS_PATH: &str = "/run/tsf-codex/mcp.json";
+
+/// Scoped MCP tool names exposed by `BootstrapHostMcpBridge` (`[mcp_servers.tsf_host]`) (Round-5 #7).
+pub const BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS: &str = "get_host_facts";
+pub const BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION: &str = "propose_host_operation";
+pub const BOOTSTRAP_MCP_TOOL_REQUEST_OPERATOR_QUESTION: &str = "request_operator_question";
+
+/// Render `CODEX_HOME/config.toml` materialized inside the `BootstrapContainer` isolated tmpfs
+/// (`ZERO` host mounts!), enforcing `gpt-6.3-astra` High and registering `[mcp_servers.tsf_host]`
+/// backed by the authenticated `tsf-mcp-session` bridge (Round-5 #7).
+pub fn render_bootstrap_codex_config_toml() -> String {
+    format!(
+        "model = \"{BOOTSTRAP_CODEX_MODEL}\"\n\
+         model_reasoning_effort = \"{BOOTSTRAP_CODEX_REASONING_EFFORT}\"\n\
+         \n\
+         [mcp_servers.tsf_host]\n\
+         command = \"python3\"\n\
+         args = [\"-u\", \"{BOOTSTRAP_HOST_MCP_SHIM_PATH}\"]\n"
+    )
+}
+
+/// Self-contained Python 3 stdlib stdio JSON-RPC 2.0 <-> authenticated HTTP `POST /mcp` shim
+/// materialized inside `/run/tsf-codex/tsf-host-mcp-shim.py` (ZERO host mounts, ZERO single
+/// quotes so POSIX `sh -c` materialization requires zero escaping) (Round-5 #7).
+pub const BOOTSTRAP_HOST_MCP_SHIM_PYTHON: &str = r#"import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+CREDS_PATH = os.environ.get("TSF_BOOTSTRAP_MCP_CREDS_FILE", "/run/tsf-codex/mcp.json")
+with open(CREDS_PATH, "r", encoding="utf-8") as fh:
+    CREDS = json.load(fh)
+MCP_URL = CREDS["url"]
+MCP_TOKEN = CREDS["token"]
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    req = urllib.request.Request(
+        MCP_URL,
+        data=line.encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + MCP_TOKEN,
+        },
+        method="POST",
+    )
+    try:
+        with OPENER.open(req, timeout=30) as resp:
+            body = resp.read().decode("utf-8").strip()
+            if body:
+                sys.stdout.write(body + "\n")
+                sys.stdout.flush()
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        if body:
+            sys.stdout.write(body + "\n")
+            sys.stdout.flush()
+        else:
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"mcp bridge HTTP {exc.code}"}}
+            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.flush()
+    except Exception as exc:
+        err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"mcp bridge error: {exc}"}}
+        sys.stdout.write(json.dumps(err) + "\n")
+        sys.stdout.flush()
+"#;
+
+/// Enforce Spec §5.2 `gpt-6.3-astra` model policy for `BootstrapContainer` turns (Round-5 #7).
+pub fn enforce_bootstrap_codex_model(
+    requested_model: Option<&str>,
+) -> Result<&'static str, SessionRuntimeError> {
+    if let Some(m) = requested_model.map(str::trim).filter(|s| !s.is_empty())
+        && m != BOOTSTRAP_CODEX_MODEL
+    {
+        return Err(SessionRuntimeError::Executor(format!(
+            "BootstrapContainer requires model '{BOOTSTRAP_CODEX_MODEL}' (effort='{BOOTSTRAP_CODEX_REASONING_EFFORT}'), rejecting model '{m}'"
+        )));
+    }
+    Ok(BOOTSTRAP_CODEX_MODEL)
+}
+
+/// Strip any caller-injected model/reasoning-effort flags from Codex CLI arguments and enforce
+/// `-m gpt-6.3-astra -c model_reasoning_effort="high"` at the front (Spec §5.2, Round-5 #7).
+pub fn enforce_bootstrap_codex_cli_args(raw_args: &[String]) -> Vec<String> {
+    let mut cleaned = Vec::with_capacity(raw_args.len() + 4);
+    cleaned.push("-m".to_string());
+    cleaned.push(BOOTSTRAP_CODEX_MODEL.to_string());
+    cleaned.push("-c".to_string());
+    cleaned.push(format!(
+        "model_reasoning_effort=\"{BOOTSTRAP_CODEX_REASONING_EFFORT}\""
+    ));
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
+        if matches!(arg, "-m" | "--model") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--model=") {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-c" | "--config")
+            && let Some(val) = raw_args.get(i + 1)
+        {
+            let trimmed = val.trim();
+            if trimmed.starts_with("model=") || trimmed.starts_with("model_reasoning_effort=") {
+                i += 2;
+                continue;
+            }
+        }
+        if arg.starts_with("--config=model=") || arg.starts_with("--config=model_reasoning_effort=")
+        {
+            i += 1;
+            continue;
+        }
+        cleaned.push(raw_args[i].clone());
+        i += 1;
+    }
+    cleaned
+}
 
 /// Docker bridge option enforcing isolated IPv4 gateway mode (blocks host/gateway service reachability) (#7).
 pub const DOCKER_BRIDGE_GATEWAY_MODE_IPV4_OPT: &str =
@@ -231,13 +376,35 @@ pub fn validate_bootstrap_container_run_args(args: &[String]) -> Result<(), Sess
                 "BootstrapContainer launch validation rejected host mount flag '{arg}'"
             )));
         }
-        if arg.starts_with("HTTPS_PROXY=") || arg.starts_with("https_proxy=") {
+        if arg.starts_with("HTTPS_PROXY=")
+            || arg.starts_with("https_proxy=")
+            || arg.starts_with("TSF_BOOTSTRAP_MCP_CONFIG_JSON=")
+        {
             return Err(SessionRuntimeError::Executor(
-                "BootstrapContainer launch validation rejected HTTPS_PROXY/https_proxy in docker argv (must use 0600 --env-file)".into(),
+                "BootstrapContainer launch validation rejected secret proxy/MCP transport vars in docker argv (must use 0600 --env-file)".into(),
             ));
         }
-        // Stop inspecting flags once we reach the container launcher shell script (`sh -c ...`).
+        // Stop inspecting docker flags once we reach the container launcher shell script (`sh -c ...`),
+        // then verify the Codex CLI command enforces `-m gpt-6.3-astra` and `-c model_reasoning_effort="high"`.
         if arg == "sh" && args.get(i + 1).map(String::as_str) == Some("-c") {
+            let tail = &args[i + 2..];
+            if let Some(codex_idx) = tail.iter().position(|a| a == "codex") {
+                let codex_args = &tail[codex_idx + 1..];
+                let expected_effort = format!(
+                    "model_reasoning_effort=\"{BOOTSTRAP_CODEX_REASONING_EFFORT}\""
+                );
+                let has_model = codex_args
+                    .windows(2)
+                    .any(|w| w[0] == "-m" && w[1] == BOOTSTRAP_CODEX_MODEL);
+                let has_effort = codex_args
+                    .windows(2)
+                    .any(|w| w[0] == "-c" && w[1] == expected_effort);
+                if !has_model || !has_effort {
+                    return Err(SessionRuntimeError::Executor(format!(
+                        "BootstrapContainer launch validation failed: codex invocation must enforce `-m {BOOTSTRAP_CODEX_MODEL}` and `-c {expected_effort}`"
+                    )));
+                }
+            }
             break;
         }
         i += 1;
@@ -346,16 +513,17 @@ pub struct BootstrapProposalEnvelope {
     pub policy_revision: Option<String>,
 }
 
-/// Format a `BootstrapContainer` turn prompt carrying sanitized [`BootstrapHostFacts`] JSON and
-/// the structured `tsf.bootstrap_proposal` output protocol so Codex can propose host onboarding
-/// actions without any host bind-mount or Unix socket.
+/// Format a `BootstrapContainer` turn prompt guiding Codex Astra High to use the authenticated
+/// `[mcp_servers.tsf_host]` MCP tools (`get_host_facts`, `propose_host_operation`,
+/// `request_operator_question`) with ZERO host mounts (Round-5 #7).
 pub fn format_bootstrap_turn_prompt(user_prompt: &str, facts: &BootstrapHostFacts) -> String {
     let facts_json = serde_json::to_string_pretty(facts).unwrap_or_else(|_| "{}".to_string());
     format!(
-        "## Sanitized HostFacts (read-only)\n```json\n{facts_json}\n```\n\n\
-         ## Structured Proposal Protocol (zero-mount BootstrapContainer)\n\
-         To propose a host onboarding action for operator approval, emit a single-line JSON envelope:\n\
-         `TSF_BOOTSTRAP_PROPOSAL: {{\"type\":\"tsf.bootstrap_proposal\",\"proposal_kind\":\"host_operation\",\"operation\":\"<allowed bootstrap.*/host.* op>\",\"target\":\"host\",\"summary\":\"<short summary>\",\"canonical_payload\":{{...}}}}`\n\
+        "## Sanitized HostFacts Snapshot (read-only)\n```json\n{facts_json}\n```\n\n\
+         ## Host Onboarding MCP Tools (`tsf_host`)\n\
+         Use the authenticated `tsf_host` MCP server tools (`get_host_facts`, \
+         `propose_host_operation`, `request_operator_question`) to inspect sanitized host state, \
+         create typed operator-approved host operation proposals, or ask the operator a question.\n\
          Never emit raw secrets or credentials.\n\n\
          ## Operator Prompt\n{user_prompt}"
     )
@@ -583,6 +751,746 @@ pub fn persist_bootstrap_proposals_to_ledger(
     Ok(persisted)
 }
 
+/// Core JSON-RPC 2.0 MCP handler for [`BootstrapHostMcpBridge`], strictly scoped to
+/// `SessionProfile::HostOnboarding` (`get_host_facts`, `propose_host_operation`,
+/// `request_operator_question`) and backed by [`McpSessionServer`] + server-side canonical
+/// proposal validation/preview generation (Round-5 #7).
+pub struct BootstrapHostMcpBridgeCore {
+    mcp_server: McpSessionServer,
+    state_dir: Option<PathBuf>,
+    ledger: Arc<Mutex<RunsLedger>>,
+    session_id: String,
+    turn_id: String,
+    yield_signal: Option<TurnYieldSignal>,
+}
+
+impl BootstrapHostMcpBridgeCore {
+    pub fn new(
+        state_dir: Option<PathBuf>,
+        ledger: Arc<Mutex<RunsLedger>>,
+        session_id: impl Into<String>,
+        turn_id: impl Into<String>,
+        authorized_principal: impl Into<String>,
+        yield_signal: Option<TurnYieldSignal>,
+    ) -> Self {
+        let session_id = session_id.into();
+        let turn_id = turn_id.into();
+        let principal = authorized_principal.into();
+        let mut ctx =
+            McpSessionContext::new(&session_id, SessionProfile::HostOnboarding, principal)
+                .with_turn_id(&turn_id);
+        if let Some(ref sd) = state_dir {
+            ctx = ctx.with_state_dir(sd);
+        }
+        let mut server = McpSessionServer::new(ctx, Arc::clone(&ledger));
+        if let Some(ref sig) = yield_signal {
+            server = server.with_yield_signal(sig.clone());
+        }
+        Self {
+            mcp_server: server,
+            state_dir,
+            ledger,
+            session_id,
+            turn_id,
+            yield_signal,
+        }
+    }
+
+    fn jsonrpc_result(id: Value, result: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        })
+    }
+
+    fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Value {
+        let mut err = json!({
+            "code": code,
+            "message": scrub_secrets(&message.into()),
+        });
+        if let Some(d) = data {
+            err["data"] = scrub_json_value(&d);
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": err,
+        })
+    }
+
+    /// Process a single JSON-RPC 2.0 MCP request strictly scoped to `host_onboarding`.
+    pub fn handle_jsonrpc_request(&self, req: &Value) -> Option<Value> {
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "initialize" | "notifications/initialized" | "ping" => {
+                self.mcp_server.handle_jsonrpc_request(req)
+            }
+            "tools/list" => {
+                let id_val = id.unwrap_or(Value::Null);
+                Some(Self::jsonrpc_result(
+                    id_val,
+                    json!({
+                        "tools": [
+                            {
+                                "name": BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS,
+                                "description": "Return sanitized, secret-free host onboarding facts, doctor status, and ops status.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {},
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
+                                "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+                                "description": "Propose a typed host_onboarding operation for Local Mac UDS operator approval (never executes directly).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "required": ["operation", "summary", "canonical_payload"],
+                                    "properties": {
+                                        "proposal_kind": { "type": "string", "enum": ["host_operation", "config_change"] },
+                                        "operation": { "type": "string" },
+                                        "target": { "type": "string" },
+                                        "summary": { "type": "string" },
+                                        "canonical_payload": { "type": "object" },
+                                        "base_sha": { "type": "string" },
+                                        "registry_revision": { "type": "string" },
+                                        "policy_revision": { "type": "string" }
+                                    }
+                                }
+                            },
+                            {
+                                "name": BOOTSTRAP_MCP_TOOL_REQUEST_OPERATOR_QUESTION,
+                                "description": "Ask the operator a structured onboarding question and yield the turn until answered.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "required": ["title", "instructions_md"],
+                                    "properties": {
+                                        "title": { "type": "string" },
+                                        "instructions_md": { "type": "string" },
+                                        "input_kind": { "type": "string", "enum": ["choice", "text", "human_terminal_step", "human_browser_step", "file_path"] },
+                                        "options": { "type": "array", "items": { "type": "string" } },
+                                        "command_copy_text": { "type": "string" },
+                                        "verify_op_kind": { "type": "string" }
+                                    }
+                                }
+                            }
+                        ]
+                    }),
+                ))
+            }
+            "tools/call" => {
+                let id_val = id.unwrap_or(Value::Null);
+                let params = req.get("params").unwrap_or(&Value::Null);
+                let Some(tool_name) = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(Self::jsonrpc_error(
+                        id_val,
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "tools/call requires non-empty string 'name'",
+                        Some(json!({ "code": "invalid_params" })),
+                    ));
+                };
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match tool_name {
+                    BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS => Some(self.tool_get_host_facts(id_val)),
+                    BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION => {
+                        Some(self.tool_propose_host_operation(id_val, &args))
+                    }
+                    BOOTSTRAP_MCP_TOOL_REQUEST_OPERATOR_QUESTION => {
+                        let delegated = json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "method": "tools/call",
+                            "params": {
+                                "name": TOOL_SESSION_REQUEST_QUESTION,
+                                "arguments": args,
+                            }
+                        });
+                        self.mcp_server.handle_jsonrpc_request(&delegated)
+                    }
+                    other => Some(Self::jsonrpc_error(
+                        id_val,
+                        JSONRPC_ERR_PROFILE_DENIED,
+                        format!(
+                            "tool '{other}' is not allowed in BootstrapContainer host_onboarding MCP bridge"
+                        ),
+                        Some(json!({
+                            "code": "profile_tool_denied",
+                            "tool": other,
+                            "profile": SessionProfile::HostOnboarding.as_db_str(),
+                        })),
+                    )),
+                }
+            }
+            other => {
+                if id.is_none() {
+                    None
+                } else {
+                    Some(Self::jsonrpc_error(
+                        id.unwrap_or(Value::Null),
+                        JSONRPC_ERR_METHOD_NOT_FOUND,
+                        format!("unsupported JSON-RPC method '{other}'"),
+                        Some(json!({ "code": "method_not_found", "method": other })),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn extract_mcp_tool_json(resp: Option<Value>) -> Value {
+        resp.and_then(|v| {
+            v.pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        })
+        .unwrap_or(Value::Null)
+    }
+
+    fn tool_get_host_facts(&self, id: Value) -> Value {
+        let facts = collect_sanitized_bootstrap_host_facts(
+            self.state_dir.as_deref(),
+            Some(&self.ledger),
+        );
+        let doctor_resp = self.mcp_server.handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": TOOL_SESSION_GET_DOCTOR, "arguments": {} }
+        }));
+        let ops_resp = self.mcp_server.handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": TOOL_SESSION_GET_OPS_STATUS, "arguments": {} }
+        }));
+        let payload = scrub_json_value(&json!({
+            "host_facts": facts,
+            "doctor": Self::extract_mcp_tool_json(doctor_resp),
+            "ops_status": Self::extract_mcp_tool_json(ops_resp),
+        }));
+        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        Self::jsonrpc_result(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false,
+            }),
+        )
+    }
+
+    fn tool_propose_host_operation(&self, id: Value, args: &Value) -> Value {
+        let Some(obj) = args.as_object() else {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "propose_host_operation arguments must be a JSON object",
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        let proposal_kind = match obj.get("proposal_kind") {
+            Some(v) => match serde_json::from_value::<ProposalKind>(v.clone()) {
+                Ok(k) => k,
+                Err(e) => {
+                    return Self::jsonrpc_error(
+                        id,
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        format!("invalid proposal_kind: {e}"),
+                        Some(json!({ "code": "invalid_params" })),
+                    );
+                }
+            },
+            None => ProposalKind::HostOperation,
+        };
+        if !is_proposal_kind_allowed_for_profile(SessionProfile::HostOnboarding, proposal_kind) {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_PROFILE_DENIED,
+                format!("proposal_kind '{proposal_kind:?}' is denied for host_onboarding"),
+                Some(json!({ "code": "proposal_kind_denied" })),
+            );
+        }
+        let Some(operation) = obj
+            .get("operation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "propose_host_operation requires non-empty string 'operation'",
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        if !is_operation_allowed_for_profile(SessionProfile::HostOnboarding, operation) {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_PROFILE_DENIED,
+                format!("operation '{operation}' is not allowed in host_onboarding profile"),
+                Some(json!({ "code": "operation_denied_for_profile", "operation": operation })),
+            );
+        }
+        let target = obj
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("host");
+        if !is_valid_host_onboarding_target(target) {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_PROFILE_DENIED,
+                format!("target '{target}' is outside host_onboarding scope (must be 'host' or 'host:<component>')"),
+                Some(json!({ "code": "invalid_target", "target": target })),
+            );
+        }
+        let Some(summary) = obj
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "propose_host_operation requires non-empty string 'summary'",
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        let Some(canonical_payload) = obj.get("canonical_payload").filter(|v| v.is_object()) else {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "propose_host_operation requires object 'canonical_payload'",
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        let registry_revision = obj
+            .get("registry_revision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if matches!(
+            operation,
+            "release.configure_project_testflight" | "bootstrap.configure_project_testflight"
+        ) && registry_revision.is_none()
+        {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "TestFlight configuration proposals require an explicit 'registry_revision' CAS token",
+                Some(json!({ "code": "registry_revision_required" })),
+            );
+        }
+        if let Err(reason) = validate_bootstrap_proposal_paths(operation, canonical_payload) {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                format!("unsafe host path in proposal payload: {reason}"),
+                Some(json!({ "code": "unsafe_host_path" })),
+            );
+        }
+        if let Err(reason) =
+            render_canonical_bootstrap_proposal_preview(operation, canonical_payload)
+        {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                format!("failed to generate canonical server preview: {reason}"),
+                Some(json!({ "code": "invalid_proposal_payload" })),
+            );
+        }
+
+        let envelope = BootstrapProposalEnvelope {
+            proposal_kind,
+            operation: operation.to_string(),
+            target: target.to_string(),
+            summary: summary.to_string(),
+            canonical_payload: canonical_payload.clone(),
+            base_sha: obj
+                .get("base_sha")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            diff_text: None, // NEVER trust agent-supplied diff_text; always server-canonicalized!
+            registry_revision,
+            policy_revision: obj
+                .get("policy_revision")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        let now_ms = current_unix_ms();
+        let persisted_res = {
+            let Ok(guard) = self.ledger.lock() else {
+                return Self::jsonrpc_error(
+                    id,
+                    -32603,
+                    "runs-ledger mutex poisoned",
+                    Some(json!({ "code": "ledger_lock_poisoned" })),
+                );
+            };
+            persist_bootstrap_proposals_to_ledger(
+                &guard,
+                &self.session_id,
+                &self.turn_id,
+                LOCAL_UDS_OPERATOR_PRINCIPAL,
+                &[envelope],
+                now_ms,
+            )
+            .and_then(|count| {
+                let proposals = guard.list_session_proposals(&self.session_id)?;
+                let latest = proposals.last().cloned();
+                Ok((count, latest))
+            })
+        };
+
+        match persisted_res {
+            Ok((1, latest)) => {
+                if let Some(ref sig) = self.yield_signal {
+                    sig.trigger(TurnYieldReason::ApprovalRequested);
+                }
+                let result_payload = scrub_json_value(&json!({
+                    "executed": false,
+                    "status": "pending_approval",
+                    "operation": operation,
+                    "target": target,
+                    "required_authority": "local_uds",
+                    "proposal_id": latest.as_ref().map(|p| p.proposal_id.as_str()),
+                    "diff_text": latest.as_ref().and_then(|p| p.diff_text.as_deref()),
+                }));
+                let text =
+                    serde_json::to_string(&result_payload).unwrap_or_else(|_| "{}".to_string());
+                Self::jsonrpc_result(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false,
+                    }),
+                )
+            }
+            Ok(_) => Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_PROFILE_DENIED,
+                "proposal rejected by host_onboarding policy",
+                Some(json!({ "code": "proposal_rejected" })),
+            ),
+            Err(err) => Self::jsonrpc_error(
+                id,
+                -32603,
+                format!("failed to persist proposal: {err}"),
+                Some(json!({ "code": "proposal_persist_failed" })),
+            ),
+        }
+    }
+}
+
+/// Authenticated in-process loopback HTTP JSON-RPC 2.0 MCP bridge for zero-mount
+/// `BootstrapContainer` turns (`[mcp_servers.tsf_host]`) (Round-5 #7).
+///
+/// Binds strictly on `127.0.0.1:0` with a fresh per-turn 256-bit bearer secret verified in
+/// constant time (`Authorization: Bearer <token>`), and delegates exclusively to
+/// [`BootstrapHostMcpBridgeCore`] (`get_host_facts`, `propose_host_operation`,
+/// `request_operator_question` backed by [`McpSessionServer`]).
+pub struct BootstrapHostMcpBridge {
+    addr: SocketAddr,
+    auth_token: Zeroizing<String>,
+    core: Arc<BootstrapHostMcpBridgeCore>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: Option<JoinHandle<()>>,
+}
+
+impl BootstrapHostMcpBridge {
+    /// Start an authenticated per-turn `BootstrapHostMcpBridge` bound on `127.0.0.1:0`.
+    pub async fn bind_for_turn(
+        state_dir: Option<PathBuf>,
+        ledger: Arc<Mutex<RunsLedger>>,
+        session_id: impl Into<String>,
+        turn_id: impl Into<String>,
+        authorized_principal: impl Into<String>,
+        yield_signal: Option<TurnYieldSignal>,
+    ) -> Result<Self, SessionRuntimeError> {
+        let auth_token = generate_256bit_hex_secret()?;
+        let core = Arc::new(BootstrapHostMcpBridgeCore::new(
+            state_dir,
+            ledger,
+            session_id,
+            turn_id,
+            authorized_principal,
+            yield_signal,
+        ));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed to bind loopback BootstrapHostMcpBridge: {e}"
+            ))
+        })?;
+        let addr = listener.local_addr().map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed to inspect BootstrapHostMcpBridge local_addr: {e}"
+            ))
+        })?;
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let core_bg = Arc::clone(&core);
+        let token_bg = auth_token.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else {
+                            break;
+                        };
+                        let core_conn = Arc::clone(&core_bg);
+                        let tok_conn = token_bg.clone();
+                        tokio::spawn(async move {
+                            let _ = serve_bootstrap_mcp_http_conn(stream, core_conn, tok_conn).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            auth_token,
+            core,
+            shutdown_tx: Some(shutdown_tx),
+            server_task: Some(server_task),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn auth_token(&self) -> &str {
+        self.auth_token.as_str()
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.addr.port())
+    }
+
+    pub fn handle_jsonrpc_request(&self, req: &Value) -> Option<Value> {
+        self.core.handle_jsonrpc_request(req)
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.server_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+    }
+}
+
+impl Drop for BootstrapHostMcpBridge {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.server_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn write_simple_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+async fn serve_bootstrap_mcp_http_conn(
+    mut stream: tokio::net::TcpStream,
+    core: Arc<BootstrapHostMcpBridgeCore>,
+    expected_token: Zeroizing<String>,
+) -> std::io::Result<()> {
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    const MAX_BODY_BYTES: usize = 256 * 1024;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return write_simple_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                b"headers too large",
+            )
+            .await;
+        }
+        let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(n)) => n,
+            _ => return Ok(()),
+        };
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head = match std::str::from_utf8(&buf[..header_end]) {
+        Ok(s) => s,
+        Err(_) => {
+            return write_simple_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"invalid header encoding",
+            )
+            .await;
+        }
+    };
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if method != "POST" {
+        return write_simple_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            b"POST required",
+        )
+        .await;
+    }
+    if path != "/mcp" {
+        return write_simple_http_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            b"not found",
+        )
+        .await;
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut auth_ok = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k_lower = k.trim().to_ascii_lowercase();
+            let v_trimmed = v.trim();
+            if k_lower == "content-length" {
+                content_length = v_trimmed.parse::<usize>().ok();
+            } else if k_lower == "authorization"
+                && let Some(tok) = v_trimmed.strip_prefix("Bearer ")
+            {
+                auth_ok =
+                    verify_slices_are_equal(tok.trim().as_bytes(), expected_token.as_bytes())
+                        .is_ok();
+            }
+        }
+    }
+    if !auth_ok {
+        return write_simple_http_response(
+            &mut stream,
+            "401 Unauthorized",
+            "application/json",
+            br#"{"error":"unauthorized"}"#,
+        )
+        .await;
+    }
+    let Some(cl) = content_length else {
+        return write_simple_http_response(
+            &mut stream,
+            "411 Length Required",
+            "text/plain",
+            b"content-length required",
+        )
+        .await;
+    };
+    if cl > MAX_BODY_BYTES {
+        return write_simple_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "text/plain",
+            b"body exceeds 256 KiB limit",
+        )
+        .await;
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < cl {
+        let remaining = cl - body.len();
+        let to_read = remaining.min(tmp.len());
+        let n = match tokio::time::timeout(
+            Duration::from_secs(10),
+            stream.read(&mut tmp[..to_read]),
+        )
+        .await
+        {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(n)) => n,
+            _ => return Ok(()),
+        };
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(cl);
+
+    let parsed = serde_json::from_slice::<Value>(&body);
+    let resp_opt = match parsed {
+        Ok(req_val) => {
+            tokio::task::spawn_blocking(move || core.handle_jsonrpc_request(&req_val))
+                .await
+                .unwrap_or_else(|_| {
+                    Some(BootstrapHostMcpBridgeCore::jsonrpc_error(
+                        Value::Null,
+                        -32603,
+                        "bridge worker task failed",
+                        None,
+                    ))
+                })
+        }
+        Err(err) => Some(BootstrapHostMcpBridgeCore::jsonrpc_error(
+            Value::Null,
+            JSONRPC_ERR_PARSE_ERROR,
+            format!("invalid JSON-RPC payload: {err}"),
+            Some(json!({ "code": "parse_error" })),
+        )),
+    };
+
+    match resp_opt {
+        Some(resp_val) => {
+            let encoded = serde_json::to_vec(&resp_val).unwrap_or_else(|_| b"{}".to_vec());
+            write_simple_http_response(&mut stream, "200 OK", "application/json", &encoded).await
+        }
+        None => write_simple_http_response(&mut stream, "204 No Content", "application/json", b"").await,
+    }
+}
+
 /// Container-visible ephemeral home directory for `DisposableRunner` sessions.
 pub const CONTAINER_RUNNER_HOME: &str = "/home/runner";
 
@@ -659,15 +1567,18 @@ pub fn bootstrap_checkpoint_path(state_dir: &Path) -> PathBuf {
 }
 
 /// Read `<state_dir>/bootstrap-checkpoint.json` if present.
+///
+/// Only `ErrorKind::NotFound` returns `Ok(None)`; permission errors, directories, symlinks,
+/// and corrupt/unparseable JSON ALWAYS return `Err(...)` so callers fail closed (Round-5 #14).
 pub fn read_bootstrap_checkpoint_file(
     state_dir: &Path,
 ) -> Result<Option<BootstrapCheckpointFile>, String> {
     let path = bootstrap_checkpoint_path(state_dir);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("read '{}': {e}", path.display()))?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read '{}': {e}", path.display())),
+    };
     let parsed: BootstrapCheckpointFile = serde_json::from_str(&raw)
         .map_err(|e| format!("parse '{}': {e}", path.display()))?;
     Ok(Some(parsed))
@@ -709,12 +1620,73 @@ pub fn write_bootstrap_checkpoint_file_atomic_0600(
     Ok(())
 }
 
-/// Return `true` iff `<state_dir>/bootstrap-checkpoint.json` records `b2_skipped == true` (#14).
+/// Return `true` iff `<state_dir>/bootstrap-checkpoint.json` records `b2_skipped == true`,
+/// or fails closed (`true`) when the checkpoint file exists but is unreadable or corrupt (Round-5 #14).
 pub fn is_b2_skipped_in_checkpoint(state_dir: &Path) -> bool {
-    read_bootstrap_checkpoint_file(state_dir)
-        .ok()
-        .flatten()
-        .is_some_and(|cp| cp.b2_skipped)
+    match read_bootstrap_checkpoint_file(state_dir) {
+        Ok(Some(cp)) => cp.b2_skipped,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Atomically upsert multiple `BootstrapStepRow` records inside a single SQLite `BEGIN IMMEDIATE`
+/// transaction so coupled updates (e.g. skipping B2 + auto-skipping B3) either commit together or
+/// roll back cleanly (Round-5 #14).
+pub fn upsert_bootstrap_steps_atomic(
+    ledger: &RunsLedger,
+    rows: &[crate::ledger_sessions::BootstrapStepRow],
+) -> Result<(), SessionLedgerError> {
+    let tx = ImmediateTx::begin(&ledger.conn)?;
+    for row in rows {
+        ledger.upsert_bootstrap_step(row)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Fail-closed B2 skip gate enforcing the 0-CLI deterministic mode invariant across BOTH
+/// `<state_dir>/bootstrap-checkpoint.json` (failing closed on corrupt/unreadable files — only
+/// `ErrorKind::NotFound` means absent) AND `RunsLedger` `bootstrap_steps` (`B2 == skipped`)
+/// whenever `ledger` is available (Round-5 #14).
+pub fn ensure_b3_not_disabled_by_b2_skip(
+    state_dir: Option<&Path>,
+    ledger: Option<&Arc<Mutex<RunsLedger>>>,
+) -> Result<(), SessionRuntimeError> {
+    if let Some(sd) = state_dir {
+        match read_bootstrap_checkpoint_file(sd) {
+            Ok(Some(cp)) if cp.b2_skipped => {
+                return Err(SessionRuntimeError::Executor(
+                    "B3 agent assist is disabled because B2 identity was skipped (complete host.configure_cli_auth to re-enable B3)".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(SessionRuntimeError::Executor(format!(
+                    "cannot verify B2 skip state from bootstrap-checkpoint.json (failing closed for B3): {err}"
+                )));
+            }
+        }
+    }
+    if let Some(ledger_arc) = ledger {
+        let guard = ledger_arc.lock().map_err(|_| {
+            SessionRuntimeError::Executor(
+                "runs-ledger mutex poisoned while checking B2 skip state (failing closed for B3)"
+                    .into(),
+            )
+        })?;
+        let steps = guard.list_bootstrap_steps()?;
+        let b2_skipped_in_db = steps.iter().any(|step| {
+            (step.stage.eq_ignore_ascii_case("B2") || step.step_id.eq_ignore_ascii_case("B2"))
+                && step.status.eq_ignore_ascii_case("skipped")
+        });
+        if b2_skipped_in_db {
+            return Err(SessionRuntimeError::Executor(
+                "B3 agent assist is disabled because B2 identity is durably marked skipped in RunsLedger (complete host.configure_cli_auth to re-enable B3)".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Return the Stage B1 verified digest-pinned `@sha256:` image recorded in
@@ -1455,29 +2427,38 @@ pub fn run_command_with_timeout(
         .map_err(|e| format!("failed to spawn `{}`: {e}", program.display()))?;
     let pgid = child.id() as libc::pid_t;
 
-    let stdout_handle = child.stdout.take().map(|mut out| {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut out) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = out.by_ref().take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut err| {
+            let _ = stdout_tx.send(buf);
+        });
+    } else {
+        let _ = stdout_tx.send(Vec::new());
+    }
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut err) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = err.by_ref().take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-            buf
-        })
-    });
+            let _ = stderr_tx.send(buf);
+        });
+    } else {
+        let _ = stderr_tx.send(Vec::new());
+    }
 
-    let kill_pgid_and_reap = |child: &mut std::process::Child| {
+    let kill_pgid = || {
         if pgid > 0 {
-            // SAFETY: `pgid` was created as the child's own process group via `process_group(0)`
-            // and has not been reaped yet, so signaling `-pgid` only targets this subprocess tree.
+            // SAFETY: `pgid` was created as the child's own process group via `process_group(0)`,
+            // so `killpg(pgid, SIGKILL)` strictly targets this subprocess tree.
             unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+                libc::killpg(pgid, libc::SIGKILL);
             }
         }
+    };
+    let kill_pgid_and_reap = |child: &mut std::process::Child| {
+        kill_pgid();
         let _ = child.kill();
         let _ = child.wait();
     };
@@ -1490,12 +2471,6 @@ pub fn run_command_with_timeout(
                 let now = Instant::now();
                 if now >= deadline {
                     kill_pgid_and_reap(&mut child);
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
                     return Err(format!(
                         "command `{}` timed out after {}ms (process group killed)",
                         program.display(),
@@ -1509,23 +2484,36 @@ pub fn run_command_with_timeout(
             }
             Err(e) => {
                 kill_pgid_and_reap(&mut child);
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
                 return Err(format!("wait failed for `{}`: {e}", program.display()));
             }
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // Round-5 #9: Bound waiting for stdout/stderr pipe EOF under the exact same `deadline`!
+    // If a descendant kept stdout/stderr open after the direct child exited, kill the process
+    // group (`killpg(pgid, SIGKILL)`) immediately on timeout instead of blocking past `deadline`.
+    let stdout = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => buf,
+        Err(_) => {
+            kill_pgid();
+            return Err(format!(
+                "command `{}` stdout pipe read timed out after {}ms (descendant held pipe open; process group killed)",
+                program.display(),
+                timeout.as_millis()
+            ));
+        }
+    };
+    let stderr = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => buf,
+        Err(_) => {
+            kill_pgid();
+            return Err(format!(
+                "command `{}` stderr pipe read timed out after {}ms (descendant held pipe open; process group killed)",
+                program.display(),
+                timeout.as_millis()
+            ));
+        }
+    };
     Ok(std::process::Output {
         status,
         stdout,
@@ -1655,26 +2643,30 @@ pub fn evaluate_bootstrap_egress_network_inspect_json_with_allowed_containers(
         ));
     }
 
-    if let Some(containers) = entry.get("Containers").and_then(Value::as_object) {
-        let mut unexpected = Vec::new();
-        for (cid, meta) in containers {
-            let cname = meta
-                .get("Name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cid.as_str());
-            if !allowed_container_names.contains(&cname) {
-                unexpected.push(cname.to_string());
-            }
+    // Round-5 #12: Fail closed when `Containers` is missing or not a JSON object!
+    let Some(containers) = entry.get("Containers").and_then(Value::as_object) else {
+        return Err(format!(
+            "bootstrap egress network '{net}' inspect JSON missing valid 'Containers' object (fail-closed)"
+        ));
+    };
+    let mut unexpected = Vec::new();
+    for (cid, meta) in containers {
+        let cname = meta
+            .get("Name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cid.as_str());
+        if !allowed_container_names.contains(&cname) {
+            unexpected.push(cname.to_string());
         }
-        if !unexpected.is_empty() {
-            unexpected.sort();
-            return Err(format!(
-                "bootstrap egress network '{net}' has unexpected attached container(s): {}",
-                unexpected.join(", ")
-            ));
-        }
+    }
+    if !unexpected.is_empty() {
+        unexpected.sort();
+        return Err(format!(
+            "bootstrap egress network '{net}' has unexpected attached container(s): {}",
+            unexpected.join(", ")
+        ));
     }
 
     Ok(())
@@ -1699,6 +2691,22 @@ pub fn verify_docker_bootstrap_egress_network_with_timeout(
     network_name: &str,
     timeout: Duration,
 ) -> Result<(), String> {
+    verify_docker_bootstrap_egress_network_with_allowed_containers_and_timeout(
+        docker_bin,
+        network_name,
+        &[],
+        timeout,
+    )
+}
+
+/// Variant of [`verify_docker_bootstrap_egress_network_with_timeout`] permitting only containers
+/// listed in `allowed_container_names` to be attached to `network_name` (Round-5 #12).
+pub fn verify_docker_bootstrap_egress_network_with_allowed_containers_and_timeout(
+    docker_bin: &Path,
+    network_name: &str,
+    allowed_container_names: &[&str],
+    timeout: Duration,
+) -> Result<(), String> {
     let net = network_name.trim();
     if !is_valid_bootstrap_egress_network(net) {
         return Err(format!(
@@ -1715,7 +2723,11 @@ pub fn verify_docker_bootstrap_egress_network_with_timeout(
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    evaluate_bootstrap_egress_network_inspect_json(net, &stdout)
+    evaluate_bootstrap_egress_network_inspect_json_with_allowed_containers(
+        net,
+        &stdout,
+        allowed_container_names,
+    )
 }
 
 /// Create and immediately verify a per-turn exclusive isolated Docker bridge network
@@ -1996,8 +3008,9 @@ pub fn is_allowed_egress_resolved_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Self-contained strict `CONNECT chatgpt.com:443`-only HTTPS proxy executed inside the per-turn
-/// dual-homed `BootstrapEgressProxySidecar` container via `python3 -u -c` (ZERO host mounts!) (#7).
+/// Self-contained strict `CONNECT chatgpt.com:443`-only HTTPS proxy + optional authenticated
+/// `POST /mcp` host-bridge relay executed inside the per-turn dual-homed
+/// `BootstrapEgressProxySidecar` container via `python3 -u -c` (ZERO host mounts!) (#7).
 pub const BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT: &str = r#"
 import base64
 import hmac
@@ -2011,8 +3024,12 @@ ALLOWED_PORT = int(os.environ.get("TSF_PROXY_ALLOWED_PORT", "443"))
 LISTEN_PORT = int(os.environ.get("TSF_PROXY_PORT", "8888"))
 AUTH_USER = os.environ["TSF_PROXY_AUTH_USER"]
 AUTH_TOKEN = os.environ["TSF_PROXY_AUTH_TOKEN"]
+MCP_UPSTREAM_HOST = os.environ.get("TSF_MCP_UPSTREAM_HOST", "").strip()
+MCP_UPSTREAM_PORT = int(os.environ.get("TSF_MCP_UPSTREAM_PORT", "0") or "0")
+MCP_AUTH_TOKEN = os.environ.get("TSF_MCP_AUTH_TOKEN", "").strip()
 EXPECTED_B64 = base64.b64encode(f"{AUTH_USER}:{AUTH_TOKEN}".encode("utf-8")).decode("ascii")
 FORBIDDEN = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+UNAUTHORIZED = b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
 def ip_allowed(raw_ip):
     ip = ipaddress.ip_address(raw_ip)
@@ -2043,6 +3060,64 @@ def pump(src, dst):
         except OSError:
             pass
 
+def handle_mcp_relay(client, lines, body_prefix):
+    if not MCP_UPSTREAM_HOST or MCP_UPSTREAM_PORT <= 0 or not MCP_AUTH_TOKEN:
+        client.sendall(FORBIDDEN)
+        return
+    auth_ok = False
+    content_length = None
+    for hdr in lines[1:]:
+        if ":" in hdr:
+            k, v = hdr.split(":", 1)
+            kl = k.strip().lower()
+            vt = v.strip()
+            if kl == "authorization" and vt.startswith("Bearer "):
+                auth_ok = hmac.compare_digest(vt[7:].strip(), MCP_AUTH_TOKEN)
+            elif kl == "content-length" and vt.isdigit():
+                content_length = int(vt)
+    if not auth_ok:
+        client.sendall(UNAUTHORIZED)
+        return
+    if content_length is None or content_length > 262144:
+        client.sendall(FORBIDDEN)
+        return
+    body = body_prefix
+    while len(body) < content_length:
+        chunk = client.recv(min(16384, content_length - len(body)))
+        if not chunk:
+            return
+        body += chunk
+    body = body[:content_length]
+    upstream = None
+    try:
+        upstream = socket.create_connection((MCP_UPSTREAM_HOST, MCP_UPSTREAM_PORT), timeout=15.0)
+        upstream.settimeout(30.0)
+        req_head = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{MCP_UPSTREAM_PORT}\r\n"
+            f"Authorization: Bearer {MCP_AUTH_TOKEN}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        upstream.sendall(req_head + body)
+        while True:
+            resp_chunk = upstream.recv(65536)
+            if not resp_chunk:
+                break
+            client.sendall(resp_chunk)
+    except OSError:
+        try:
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        except OSError:
+            pass
+    finally:
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+
 def handle(client):
     upstream = None
     try:
@@ -2056,9 +3131,13 @@ def handle(client):
         if b"\r\n\r\n" not in buf:
             client.sendall(FORBIDDEN)
             return
-        head = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="strict")
+        head_bytes, body_prefix = buf.split(b"\r\n\r\n", 1)
+        head = head_bytes.decode("latin-1", errors="strict")
         lines = head.split("\r\n")
         parts = lines[0].split(" ")
+        if len(parts) == 3 and parts[0] == "POST" and parts[1] == "/mcp" and parts[2] in ("HTTP/1.1", "HTTP/1.0"):
+            handle_mcp_relay(client, lines, body_prefix)
+            return
         if len(parts) != 3 or parts[0] != "CONNECT" or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
             client.sendall(FORBIDDEN)
             return
@@ -2206,6 +3285,34 @@ pub fn build_egress_proxy_sidecar_run_args(
     run_id: &RunId,
     proxy_env_file: &Path,
 ) -> Result<Vec<String>, SessionRuntimeError> {
+    build_egress_proxy_sidecar_run_args_with_mcp(
+        proxy_container_name,
+        pinned_image,
+        internal_network,
+        owner_workflow_id,
+        session_id,
+        turn_id,
+        run_id,
+        proxy_env_file,
+        false,
+    )
+}
+
+/// Variant of [`build_egress_proxy_sidecar_run_args`] that enables `--add-host=host.docker.internal:host-gateway`
+/// so the sidecar can relay authenticated `POST /mcp` requests strictly to the host's per-turn
+/// loopback [`BootstrapHostMcpBridge`] (Round-5 #7).
+#[allow(clippy::too_many_arguments)]
+pub fn build_egress_proxy_sidecar_run_args_with_mcp(
+    proxy_container_name: &str,
+    pinned_image: &str,
+    internal_network: &str,
+    owner_workflow_id: &str,
+    session_id: &str,
+    turn_id: &str,
+    run_id: &RunId,
+    proxy_env_file: &Path,
+    enable_host_mcp_relay: bool,
+) -> Result<Vec<String>, SessionRuntimeError> {
     if !is_digest_pinned_image(pinned_image) {
         return Err(SessionRuntimeError::Executor(format!(
             "BootstrapEgressProxySidecar requires a digest-pinned image reference (@sha256:<64-hex>), got '{pinned_image}'"
@@ -2216,7 +3323,7 @@ pub fn build_egress_proxy_sidecar_run_args(
             "BootstrapEgressProxySidecar requires a dedicated restricted internal egress_network, rejecting '{internal_network}'"
         )));
     }
-    Ok(vec![
+    let mut args = vec![
         "run".to_string(),
         "-d".to_string(),
         "--rm".to_string(),
@@ -2249,6 +3356,11 @@ pub fn build_egress_proxy_sidecar_run_args(
         "--tmpfs".to_string(),
         "/tmp:rw,noexec,nosuid,size=16m".to_string(),
         format!("--network={internal_network}"),
+    ];
+    if enable_host_mcp_relay {
+        args.push("--add-host=host.docker.internal:host-gateway".to_string());
+    }
+    args.extend([
         "--env-file".to_string(),
         proxy_env_file.display().to_string(),
         pinned_image.to_string(),
@@ -2256,24 +3368,24 @@ pub fn build_egress_proxy_sidecar_run_args(
         "-u".to_string(),
         "-c".to_string(),
         BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT.to_string(),
-    ])
+    ]);
+    Ok(args)
 }
 
 /// RAII guard for a per-turn dual-homed strict `CONNECT chatgpt.com:443`-only HTTPS proxy sidecar
 /// bridging an exclusive per-turn `--internal` (`gateway_mode_ipv4=isolated`) Docker network to
-/// `bridge` (#7, #11).
+/// `bridge` (#7, #10, #11, #12).
 ///
-/// Deterministically executes bounded-timeout `docker rm -f <proxy_name>` followed by
-/// `docker network rm <turn_net>` (when owning an ephemeral per-turn network) on turn finish,
-/// timeout, cancellation, error, or drop. Only marks `cleaned_up = true` once BOTH resources have
-/// been confirmed removed so transient failures are automatically retried on subsequent `cleanup()`
-/// or `Drop`.
+/// Constructed BEFORE running `docker network create` / `docker run -d` so EVEN IF startup times
+/// out ambiguously after Docker created the container or network, `Drop` ALWAYS runs
+/// `docker rm -f <proxy_name>` first and then `docker network rm <turn_net>`, retrying on failure!
 pub struct BootstrapEgressProxySidecar {
     docker_bin: PathBuf,
     endpoint: BootstrapEgressProxyEndpoint,
     ephemeral_turn_network: Option<String>,
     cmd_timeout: Duration,
-    container_created: AtomicBool,
+    network_possibly_created: AtomicBool,
+    container_possibly_created: AtomicBool,
     container_removed: AtomicBool,
     network_removed: AtomicBool,
     cleaned_up: AtomicBool,
@@ -2304,6 +3416,7 @@ impl BootstrapEgressProxySidecar {
             session_id,
             turn_id,
             DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT,
+            None,
         )
     }
 
@@ -2332,13 +3445,14 @@ impl BootstrapEgressProxySidecar {
             session_id,
             turn_id,
             cmd_timeout,
+            None,
         )
     }
 
     /// Create an exclusive per-turn isolated Docker network (`tsf-bootstrap-turn-<short_turn_id>`,
     /// `--internal` + `gateway_mode_ipv4=isolated`) AND launch the per-turn egress proxy sidecar
     /// attached exclusively to that network + `bridge`, with bounded per-subprocess timeouts and
-    /// deterministic RAII cleanup of both container and network (#7, #11).
+    /// deterministic RAII cleanup of both container and network (#7, #10, #11, #12).
     #[allow(clippy::too_many_arguments)]
     pub fn start_for_turn_with_timeout(
         docker_bin: &Path,
@@ -2350,14 +3464,34 @@ impl BootstrapEgressProxySidecar {
         turn_id: &str,
         cmd_timeout: Duration,
     ) -> Result<Self, SessionRuntimeError> {
-        let turn_net = format_bootstrap_turn_network_name(turn_id);
-        create_ephemeral_bootstrap_turn_network(
+        Self::start_for_turn_with_timeout_and_mcp(
             docker_bin,
-            &turn_net,
+            scratch_root,
+            pinned_image,
+            container_base_name,
+            owner_workflow_id,
             session_id,
             turn_id,
             cmd_timeout,
-        )?;
+            None,
+        )
+    }
+
+    /// Variant of [`Self::start_for_turn_with_timeout`] that also wires authenticated `POST /mcp`
+    /// relay strictly to the host's per-turn loopback [`BootstrapHostMcpBridge`] (Round-5 #7).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_for_turn_with_timeout_and_mcp(
+        docker_bin: &Path,
+        scratch_root: Option<&Path>,
+        pinned_image: &str,
+        container_base_name: &str,
+        owner_workflow_id: &str,
+        session_id: &str,
+        turn_id: &str,
+        cmd_timeout: Duration,
+        mcp_upstream: Option<(u16, &str)>,
+    ) -> Result<Self, SessionRuntimeError> {
+        let turn_net = format_bootstrap_turn_network_name(turn_id);
         Self::start_inner(
             docker_bin,
             scratch_root,
@@ -2369,6 +3503,7 @@ impl BootstrapEgressProxySidecar {
             session_id,
             turn_id,
             cmd_timeout,
+            mcp_upstream,
         )
     }
 
@@ -2384,6 +3519,7 @@ impl BootstrapEgressProxySidecar {
         session_id: &str,
         turn_id: &str,
         cmd_timeout: Duration,
+        mcp_upstream: Option<(u16, &str)>,
     ) -> Result<Self, SessionRuntimeError> {
         let proxy_token = generate_256bit_hex_secret()?;
         let proxy_name = format!("{container_base_name}-egress-proxy");
@@ -2394,9 +3530,10 @@ impl BootstrapEgressProxySidecar {
             )
         });
 
-        // Construct RAII guard BEFORE launching container so if `ephemeral_turn_network` was
-        // created and any step below fails, `Drop` still cleans up the per-turn network (and the
-        // container once started)!
+        // Round-5 #10: Construct RAII guard with planned `proxy_name` AND `ephemeral_turn_network`
+        // BEFORE invoking `docker network create` or `docker run -d` so EVEN IF either Docker CLI
+        // call times out ambiguously after Docker already created the resource, `Drop` ALWAYS runs
+        // `docker rm -f <proxy_name>` first and then `docker network rm <turn_net>`!
         let mut guard = Self {
             docker_bin: docker_bin.to_path_buf(),
             endpoint: BootstrapEgressProxyEndpoint {
@@ -2406,33 +3543,82 @@ impl BootstrapEgressProxySidecar {
                 proxy_port: BOOTSTRAP_EGRESS_PROXY_PORT,
                 proxy_token: proxy_token.clone(),
             },
-            ephemeral_turn_network,
+            ephemeral_turn_network: ephemeral_turn_network.clone(),
             cmd_timeout,
-            container_created: AtomicBool::new(false),
+            network_possibly_created: AtomicBool::new(false),
+            container_possibly_created: AtomicBool::new(false),
             container_removed: AtomicBool::new(false),
             network_removed: AtomicBool::new(false),
             cleaned_up: AtomicBool::new(false),
         };
 
-        // Write per-turn 256-bit proxy auth secret into an ephemeral 0600 env-file (zero-shredded on drop).
+        if let Some(ref turn_net) = ephemeral_turn_network {
+            guard.network_possibly_created.store(true, Ordering::SeqCst);
+            create_ephemeral_bootstrap_turn_network(
+                docker_bin,
+                turn_net,
+                session_id,
+                turn_id,
+                cmd_timeout,
+            )?;
+        }
+
+        // Round-5 #11: Create exclusive 0700 dir + 0600 `O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR`
+        // env-file with RAII cleanup guards installed BEFORE writing any secret bytes!
         let env_base = match scratch_root {
             Some(r) => r.to_path_buf(),
             None => std::env::temp_dir().join("tsf-session-turns"),
         };
+        fs::create_dir_all(&env_base).map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "create bootstrap proxy env base dir '{}': {e}",
+                env_base.display()
+            ))
+        })?;
+        let _ = fs::set_permissions(&env_base, fs::Permissions::from_mode(0o700));
+        let env_base_meta = fs::symlink_metadata(&env_base).map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "inspect bootstrap proxy env base dir '{}': {e}",
+                env_base.display()
+            ))
+        })?;
+        if env_base_meta.file_type().is_symlink() || !env_base_meta.file_type().is_dir() {
+            return Err(SessionRuntimeError::Executor(format!(
+                "refusing bootstrap proxy env base dir '{}': symlink or non-directory",
+                env_base.display()
+            )));
+        }
+
         let env_dir = env_base.join(format!(
-            "bootstrap-proxy-env-{}-{}",
+            "bootstrap-proxy-env-{}-{}-{}-{}",
             sanitize_path_segment(session_id),
             sanitize_path_segment(turn_id),
+            std::process::id(),
+            rand_u16_nonce(),
         ));
-        fs::create_dir_all(&env_dir).map_err(|e| {
+        let mut dir_builder = fs::DirBuilder::new();
+        dir_builder.mode(0o700);
+        dir_builder.create(&env_dir).map_err(|e| {
             SessionRuntimeError::Executor(format!(
-                "create bootstrap proxy env dir '{}': {e}",
+                "create exclusive bootstrap proxy env dir '{}': {e}",
                 env_dir.display()
             ))
         })?;
         let _ = fs::set_permissions(&env_dir, fs::Permissions::from_mode(0o700));
-        let env_file_path = env_dir.join("proxy.env");
-        let env_contents = Zeroizing::new(format!(
+        // Install dir cleanup guard IMMEDIATELY after dir creation (BEFORE writing secret bytes!).
+        struct ProxyEnvDirOnlyGuard {
+            env_dir: PathBuf,
+        }
+        impl Drop for ProxyEnvDirOnlyGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.env_dir);
+            }
+        }
+        let _proxy_env_dir_guard = ProxyEnvDirOnlyGuard {
+            env_dir: env_dir.clone(),
+        };
+
+        let mut env_contents = Zeroizing::new(format!(
             "TSF_PROXY_AUTH_USER={BOOTSTRAP_EGRESS_PROXY_USER}\n\
              TSF_PROXY_AUTH_TOKEN={}\n\
              TSF_PROXY_PORT={BOOTSTRAP_EGRESS_PROXY_PORT}\n\
@@ -2440,47 +3626,20 @@ impl BootstrapEgressProxySidecar {
              TSF_PROXY_ALLOWED_PORT={BOOTSTRAP_EGRESS_ALLOWED_PORT}\n",
             proxy_token.as_str()
         ));
-        {
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&env_file_path)
-                .map_err(|e| {
-                    SessionRuntimeError::Executor(format!(
-                        "create bootstrap proxy env-file '{}': {e}",
-                        env_file_path.display()
-                    ))
-                })?;
-            f.write_all(env_contents.as_bytes()).map_err(|e| {
-                SessionRuntimeError::Executor(format!(
-                    "write bootstrap proxy env-file '{}': {e}",
-                    env_file_path.display()
-                ))
-            })?;
-            let _ = f.sync_all();
+        if let Some((mcp_port, mcp_token)) = mcp_upstream {
+            env_contents.push_str(&format!(
+                "TSF_MCP_UPSTREAM_HOST=host.docker.internal\n\
+                 TSF_MCP_UPSTREAM_PORT={mcp_port}\n\
+                 TSF_MCP_AUTH_TOKEN={mcp_token}\n"
+            ));
         }
-        let _ = fs::set_permissions(&env_file_path, fs::Permissions::from_mode(0o600));
-        // Ensure ephemeral proxy env-file is ALWAYS zero-shredded and its dir removed on return!
-        struct ProxyEnvDirGuard {
-            env_file: EphemeralBootstrapEnvFile,
-            env_dir: PathBuf,
-        }
-        impl Drop for ProxyEnvDirGuard {
-            fn drop(&mut self) {
-                zero_shred_temp_file(&self.env_file.path);
-                let _ = fs::remove_dir_all(&self.env_dir);
-            }
-        }
-        let _proxy_env_guard = ProxyEnvDirGuard {
-            env_file: EphemeralBootstrapEnvFile {
-                path: env_file_path.clone(),
-            },
-            env_dir,
-        };
+        let proxy_env_guard = create_exclusive_ephemeral_secret_file_with_writer(
+            &env_dir,
+            "proxy.env",
+            |f| f.write_all(env_contents.as_bytes()),
+        )?;
 
-        let run_args = build_egress_proxy_sidecar_run_args(
+        let run_args = build_egress_proxy_sidecar_run_args_with_mcp(
             &proxy_name,
             pinned_image,
             internal_network,
@@ -2488,9 +3647,13 @@ impl BootstrapEgressProxySidecar {
             session_id,
             turn_id,
             &run_id,
-            &env_file_path,
+            proxy_env_guard.path(),
+            mcp_upstream.is_some(),
         )?;
         let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
+        // Round-5 #10: Mark container as possibly created BEFORE calling `docker run -d` so an
+        // ambiguous timeout still triggers `docker rm -f <proxy_name>` before `docker network rm`!
+        guard.container_possibly_created.store(true, Ordering::SeqCst);
         let run_out = run_command_with_timeout(docker_bin, &run_arg_refs, cmd_timeout).map_err(
             |e| {
                 SessionRuntimeError::Executor(format!(
@@ -2505,7 +3668,6 @@ impl BootstrapEgressProxySidecar {
                 stderr.trim()
             )));
         }
-        guard.container_created.store(true, Ordering::SeqCst);
 
         // Attach the sidecar's second NIC to `bridge` ONLY so it can open allowlisted
         // `chatgpt.com:443` outbound tunnels while the BootstrapContainer stays strictly
@@ -2556,6 +3718,21 @@ impl BootstrapEgressProxySidecar {
                 "bootstrap egress proxy '{proxy_name}' reported invalid internal IP '{ip_raw}' on '{internal_network}'"
             )));
         }
+
+        // Round-5 #12: Re-verify per-turn network membership AFTER sidecar startup and BEFORE
+        // staging credentials or launching `BootstrapContainer`, permitting ONLY `proxy_name`!
+        verify_docker_bootstrap_egress_network_with_allowed_containers_and_timeout(
+            docker_bin,
+            internal_network,
+            &[proxy_name.as_str()],
+            cmd_timeout,
+        )
+        .map_err(|reason| {
+            SessionRuntimeError::Executor(format!(
+                "post-sidecar network membership check failed for '{internal_network}': {reason}"
+            ))
+        })?;
+
         guard.endpoint.proxy_ip = ip_raw;
         Ok(guard)
     }
@@ -2581,7 +3758,7 @@ impl BootstrapEgressProxySidecar {
     /// Deterministically force-remove the per-turn egress proxy sidecar (`docker rm -f`) AND its
     /// exclusive per-turn isolated network (`docker network rm`), with bounded subprocess
     /// timeouts. Only marks `cleaned_up = true` when BOTH removals succeed (or report not-found),
-    /// allowing transient failures to be retried on a subsequent call or `Drop` (#7, #11).
+    /// allowing transient failures to be retried on a subsequent call or `Drop` (#7, #10, #11).
     pub fn cleanup(&self) -> bool {
         self.cleanup_with_timeout(self.cmd_timeout)
     }
@@ -2590,7 +3767,7 @@ impl BootstrapEgressProxySidecar {
         if self.cleaned_up.load(Ordering::SeqCst) {
             return true;
         }
-        let container_ok = if !self.container_created.load(Ordering::SeqCst)
+        let container_ok = if !self.container_possibly_created.load(Ordering::SeqCst)
             || self.container_removed.load(Ordering::SeqCst)
         {
             true
@@ -2615,7 +3792,12 @@ impl BootstrapEgressProxySidecar {
 
         let network_ok = match self.ephemeral_turn_network.as_deref() {
             None => true,
-            Some(_) if self.network_removed.load(Ordering::SeqCst) => true,
+            Some(_)
+                if !self.network_possibly_created.load(Ordering::SeqCst)
+                    || self.network_removed.load(Ordering::SeqCst) =>
+            {
+                true
+            }
             Some(turn_net) if container_ok => {
                 match run_command_with_timeout(
                     &self.docker_bin,
@@ -2648,7 +3830,9 @@ impl BootstrapEgressProxySidecar {
 
 impl Drop for BootstrapEgressProxySidecar {
     fn drop(&mut self) {
-        let _ = self.cleanup();
+        if !self.cleanup() {
+            let _ = self.cleanup();
+        }
     }
 }
 
@@ -6703,18 +7887,29 @@ fn build_session_container_run_args_with_egress_proxy(
     args.push(image);
 
     if req.execution_mode == SessionExecutionMode::BootstrapContainer {
-        // Materialize refreshless `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` inside container-local
-        // non-root-owned tmpfs `/run/tsf-codex/auth.json` (`umask 077`, `chmod 600`), unset the
-        // transport env var BEFORE exec'ing the CLI, set `HOME=/run/tsf-home` +
-        // `CODEX_HOME=/run/tsf-codex`, and preserve zero host mounts (#8)!
-        let mut launcher = String::from(
+        // Round-5 #7: Enforce Spec §5.2 `gpt-6.3-astra` High AND materialize `CODEX_HOME/config.toml`
+        // (`[mcp_servers.tsf_host]`) + inline stdio-to-HTTP MCP shim + `0600` per-turn MCP creds +
+        // refreshless `auth.json` strictly inside container-local tmpfs `/run/tsf-codex` (ZERO host
+        // mounts, unsetting transport env vars BEFORE `exec codex`!).
+        enforce_bootstrap_codex_model(req.model.as_deref())?;
+        let codex_config_toml = render_bootstrap_codex_config_toml();
+        let mut launcher = format!(
             "set -eu; umask 077; mkdir -p /run/tsf-home /run/tsf-codex; \
-if [ -n \"${TSF_BOOTSTRAP_CODEX_AUTH_JSON:-}\" ]; then \
+if [ -n \"${{TSF_BOOTSTRAP_CODEX_AUTH_JSON:-}}\" ]; then \
 printf '%s\\n' \"$TSF_BOOTSTRAP_CODEX_AUTH_JSON\" > /run/tsf-codex/auth.json; \
 chmod 600 /run/tsf-codex/auth.json; \
 unset TSF_BOOTSTRAP_CODEX_AUTH_JSON; \
 fi; \
-export HOME=/run/tsf-home CODEX_HOME=/run/tsf-codex; ",
+if [ -n \"${{TSF_BOOTSTRAP_MCP_CONFIG_JSON:-}}\" ]; then \
+printf '%s\\n' \"$TSF_BOOTSTRAP_MCP_CONFIG_JSON\" > {BOOTSTRAP_HOST_MCP_CREDS_PATH}; \
+chmod 600 {BOOTSTRAP_HOST_MCP_CREDS_PATH}; \
+unset TSF_BOOTSTRAP_MCP_CONFIG_JSON; \
+fi; \
+printf '%s' '{codex_config_toml}' > {BOOTSTRAP_CODEX_CONFIG_PATH}; \
+chmod 600 {BOOTSTRAP_CODEX_CONFIG_PATH}; \
+printf '%s' '{BOOTSTRAP_HOST_MCP_SHIM_PYTHON}' > {BOOTSTRAP_HOST_MCP_SHIM_PATH}; \
+chmod 600 {BOOTSTRAP_HOST_MCP_SHIM_PATH}; \
+export HOME=/run/tsf-home CODEX_HOME=/run/tsf-codex; "
         );
         for var in &invocation.env_unset {
             if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -6727,7 +7922,12 @@ export HOME=/run/tsf-home CODEX_HOME=/run/tsf-codex; ",
         args.push(launcher);
         args.push("tsf-bootstrap-launcher".to_string());
         args.push(invocation.program.clone());
-        args.extend(invocation.args.iter().cloned());
+        let enforced_args = if invocation.program == "codex" {
+            enforce_bootstrap_codex_cli_args(&invocation.args)
+        } else {
+            invocation.args.clone()
+        };
+        args.extend(enforced_args);
         validate_bootstrap_container_run_args(&args)?;
     } else {
         if !invocation.env_unset.is_empty() {
@@ -6927,32 +8127,124 @@ pub fn write_confined_file(
     Ok(())
 }
 
-fn zero_shred_temp_file(path: &Path) {
-    if let Ok(meta) = fs::metadata(path)
-        && let Ok(mut f) = fs::OpenOptions::new().write(true).open(path)
+/// Hardened zero-shredder for ephemeral secret files (Round-5 #11):
+/// - Rejects symlinks via `symlink_metadata` + `O_NOFOLLOW | O_RDWR` (NEVER follows symlinks!).
+/// - Verifies the opened descriptor is a regular file via `fstat` (`f.metadata()?.file_type().is_file()`).
+/// - Overwrites all bytes with zeros, `sync_all()`, and unlinks the file.
+pub fn zero_shred_temp_file(path: &Path) {
+    let Ok(lmeta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        && let Ok(fmeta) = f.metadata()
+        && fmeta.file_type().is_file()
     {
-        let zeros = vec![0u8; meta.len().min(1_048_576) as usize];
-        let _ = f.write_all(&zeros);
+        let _ = f.seek(SeekFrom::Start(0));
+        let mut remaining = fmeta.len();
+        let zero_chunk = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let n = remaining.min(zero_chunk.len() as u64) as usize;
+            if f.write_all(&zero_chunk[..n]).is_err() {
+                break;
+            }
+            remaining -= n as u64;
+        }
         let _ = f.sync_all();
     }
     let _ = fs::remove_file(path);
 }
 
+/// Create an exclusive `0600` ephemeral secret file inside `dir` with `O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR`,
+/// installing the RAII zero-shredding [`EphemeralBootstrapEnvFile`] guard IMMEDIATELY after file
+/// creation (BEFORE invoking `writer` to write secret bytes) so any partial-write failure STILL
+/// zero-shreds and unlinks the file (Round-5 #11).
+pub fn create_exclusive_ephemeral_secret_file_with_writer<F>(
+    dir: &Path,
+    file_name: &str,
+    writer: F,
+) -> Result<EphemeralBootstrapEnvFile, SessionRuntimeError>
+where
+    F: FnOnce(&mut fs::File) -> std::io::Result<()>,
+{
+    let dir_meta = fs::symlink_metadata(dir).map_err(|e| {
+        SessionRuntimeError::Executor(format!(
+            "ephemeral secret dir '{}' unavailable: {e}",
+            dir.display()
+        ))
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "refusing ephemeral secret file creation: '{}' is a symlink or non-directory",
+            dir.display()
+        )));
+    }
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name == "."
+        || file_name == ".."
+    {
+        return Err(SessionRuntimeError::Executor(format!(
+            "refusing invalid ephemeral secret filename '{file_name}'"
+        )));
+    }
+
+    let path = dir.join(file_name);
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP)
+                || e.kind() == std::io::ErrorKind::AlreadyExists
+            {
+                SessionRuntimeError::Executor(format!(
+                    "refusing pre-existing path or symlink '{}' for exclusive ephemeral secret env-file (O_CREAT|O_EXCL|O_NOFOLLOW): {e}",
+                    path.display()
+                ))
+            } else {
+                SessionRuntimeError::Io(e)
+            }
+        })?;
+
+    // Install RAII zero-shredding guard IMMEDIATELY after O_CREAT|O_EXCL|O_NOFOLLOW creation,
+    // BEFORE writing any secret bytes! Any error below drops `guard` and shreds + unlinks `path`.
+    let guard = EphemeralBootstrapEnvFile { path: path.clone() };
+
+    let fmeta = f.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "ephemeral secret env-file '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    writer(&mut f)?;
+    f.sync_all()?;
+    drop(f);
+    Ok(guard)
+}
+
 /// RAII cleanup guard for an ephemeral `0600` zero-shredded `--env-file` delivering per-turn
-/// authenticated egress proxy URLs (`HTTPS_PROXY` / `https_proxy`) and optional refreshless
-/// short-lived Codex credentials into a zero-mount `BootstrapContainer` (never contains
-/// `refresh_token`, never bind-mounted into the container, zero-shredded and unlinked on Drop)
-/// (#10, #14).
+/// authenticated egress proxy URLs (`HTTPS_PROXY` / `https_proxy`), authenticated MCP bridge
+/// credentials (`TSF_BOOTSTRAP_MCP_CONFIG_JSON`), and optional refreshless short-lived Codex
+/// credentials into a zero-mount `BootstrapContainer` (never contains `refresh_token`, never
+/// bind-mounted into the container, zero-shredded and unlinked on Drop) (#7, #10, #11, #14).
 pub struct EphemeralBootstrapEnvFile {
     path: PathBuf,
 }
 
 impl EphemeralBootstrapEnvFile {
     /// Create an ephemeral `0600` zero-shredded `--env-file` for a `BootstrapContainer` turn.
-    ///
-    /// - Fails closed if `<state_dir>/bootstrap-checkpoint.json` records `b2_skipped == true` (#14).
-    /// - Writes authenticated `HTTPS_PROXY` / `https_proxy` when `egress_proxy` is present (#10).
-    /// - Writes refreshless `TSF_BOOTSTRAP_CODEX_AUTH_JSON` when Codex runner auth is present.
     pub fn create_for_bootstrap_turn(
         scratch_root: Option<&Path>,
         state_dir: Option<&Path>,
@@ -6960,13 +8252,30 @@ impl EphemeralBootstrapEnvFile {
         turn_id: &str,
         egress_proxy: Option<&BootstrapEgressProxyEndpoint>,
     ) -> Result<Option<Self>, SessionRuntimeError> {
-        if let Some(sd) = state_dir
-            && is_b2_skipped_in_checkpoint(sd)
-        {
-            return Err(SessionRuntimeError::Executor(
-                "B3 agent assist is disabled because B2 identity was skipped (complete host.configure_cli_auth to re-enable B3)".into(),
-            ));
-        }
+        Self::create_for_bootstrap_turn_with_mcp(
+            scratch_root,
+            state_dir,
+            session_id,
+            turn_id,
+            egress_proxy,
+            None,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::create_for_bootstrap_turn`] that also enforces fail-closed B2 skip checks
+    /// against `ledger` and optionally stages authenticated `TSF_BOOTSTRAP_MCP_CONFIG_JSON`
+    /// (Round-5 #7, #11, #14).
+    pub fn create_for_bootstrap_turn_with_mcp(
+        scratch_root: Option<&Path>,
+        state_dir: Option<&Path>,
+        session_id: &str,
+        turn_id: &str,
+        egress_proxy: Option<&BootstrapEgressProxyEndpoint>,
+        mcp_endpoint: Option<(&str, &str)>,
+        ledger: Option<&Arc<Mutex<RunsLedger>>>,
+    ) -> Result<Option<Self>, SessionRuntimeError> {
+        ensure_b3_not_disabled_by_b2_skip(state_dir, ledger)?;
 
         let mut lines = Zeroizing::new(String::new());
         if let Some(sd) = state_dir {
@@ -6996,6 +8305,20 @@ impl EphemeralBootstrapEnvFile {
             lines.push_str(&format!("HTTPS_PROXY={}\n", proxy_url.as_str()));
             lines.push_str(&format!("https_proxy={}\n", proxy_url.as_str()));
         }
+        if let Some((mcp_url, mcp_token)) = mcp_endpoint {
+            let mcp_json = Zeroizing::new(
+                serde_json::to_string(&json!({
+                    "url": mcp_url,
+                    "token": mcp_token,
+                }))
+                .map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "failed to serialize TSF_BOOTSTRAP_MCP_CONFIG_JSON: {e}"
+                    ))
+                })?,
+            );
+            lines.push_str(&format!("TSF_BOOTSTRAP_MCP_CONFIG_JSON={}\n", mcp_json.as_str()));
+        }
         if lines.is_empty() {
             return Ok(None);
         }
@@ -7012,9 +8335,12 @@ impl EphemeralBootstrapEnvFile {
             std::process::id(),
             rand_u16_nonce()
         );
-        let path = base.join(&env_filename);
-        write_confined_file(&base, Path::new(&env_filename), lines.as_bytes(), 0o600)?;
-        Ok(Some(Self { path }))
+        let guard = create_exclusive_ephemeral_secret_file_with_writer(
+            &base,
+            &env_filename,
+            |f| f.write_all(lines.as_bytes()),
+        )?;
+        Ok(Some(guard))
     }
 
     pub fn path(&self) -> &Path {
@@ -7482,20 +8808,23 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             let mut staging: Option<EphemeralTurnStagingDir> = None;
             let mut staged_workspace: Option<PathBuf> = None;
             let mut broker_guard: Option<McpSessionHostBroker> = None;
+            let mut bootstrap_mcp_bridge: Option<BootstrapHostMcpBridge> = None;
             let mut bootstrap_env_file: Option<EphemeralBootstrapEnvFile> = None;
             let mut egress_proxy_guard: Option<BootstrapEgressProxySidecar> = None;
             let yield_signal = TurnYieldSignal::new();
 
             if is_bootstrap {
-                // Spec #14: Enforce B2 skip -> B3 skip invariant BEFORE staging any Codex
-                // credentials or creating per-turn networks/containers!
-                if let Some(sd) = self.config.state_dir.as_deref()
-                    && is_b2_skipped_in_checkpoint(sd)
-                {
-                    return Err(SessionRuntimeError::Executor(
-                        "B3 agent assist is disabled because B2 identity was skipped (complete host.configure_cli_auth to re-enable B3)".into(),
-                    ));
-                }
+                // Round-5 #14: Enforce B2 skip -> B3 skip invariant fail-closed across BOTH
+                // `<state_dir>/bootstrap-checkpoint.json` (failing closed on corrupt/unreadable
+                // checkpoint!) AND `RunsLedger` `bootstrap_steps` (`B2 == skipped`) BEFORE
+                // resolving images, touching Docker, or staging any Codex credentials!
+                ensure_b3_not_disabled_by_b2_skip(
+                    self.config.state_dir.as_deref(),
+                    self.config.ledger.as_ref(),
+                )?;
+
+                // Round-5 #7: Enforce Spec §5.2 `gpt-6.3-astra` High model policy fail-closed.
+                enforce_bootstrap_codex_model(req.model.as_deref())?;
 
                 // Spec #8: Validate non-root numeric `--user` before touching Docker.
                 validate_non_root_numeric_user(&self.config.bootstrap_user)?;
@@ -7551,15 +8880,38 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     }
                 }
 
-                // Spec #7 & #11: Create an exclusive per-turn isolated Docker network
+                // Round-5 #7: Start authenticated in-process loopback `BootstrapHostMcpBridge`
+                // scoped strictly to `SessionProfile::HostOnboarding` (`get_host_facts`,
+                // `propose_host_operation`, `request_operator_question`) backed by
+                // `McpSessionServer` (ZERO host mounts!).
+                if let Some(ledger) = self.config.ledger.as_ref() {
+                    let principal = req
+                        .authorized_principal
+                        .clone()
+                        .unwrap_or_else(|| LOCAL_UDS_OPERATOR_PRINCIPAL.to_string());
+                    let bridge = BootstrapHostMcpBridge::bind_for_turn(
+                        self.config.state_dir.clone(),
+                        Arc::clone(ledger),
+                        &req.session_id,
+                        &req.turn_id,
+                        principal,
+                        Some(yield_signal.clone()),
+                    )
+                    .await?;
+                    bootstrap_mcp_bridge = Some(bridge);
+                }
+
+                // Spec #7, #10, #11, #12: Create an exclusive per-turn isolated Docker network
                 // (`tsf-bootstrap-turn-<short_turn_id>`, `--internal` + `gateway_mode_ipv4=isolated`)
                 // and start the per-turn dual-homed strict `CONNECT chatgpt.com:443`-only egress
-                // proxy sidecar attached EXCLUSIVELY to that turn network + `bridge`, with bounded
-                // per-subprocess deadlines and deterministic retryable RAII cleanup of both the
-                // sidecar container and per-turn network!
+                // proxy sidecar (with authenticated `POST /mcp` host-bridge relay when `ledger` is
+                // configured), verifying post-sidecar network membership BEFORE staging credentials!
                 let remaining_for_proxy =
                     attempt_deadline.saturating_duration_since(Instant::now());
                 if remaining_for_proxy.is_zero() {
+                    if let Some(bridge) = bootstrap_mcp_bridge.take() {
+                        bridge.shutdown().await;
+                    }
                     return Ok(ExecuteTurnAttemptOutput {
                         timed_out: true,
                         ..Default::default()
@@ -7573,8 +8925,11 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 let proxy_owner_wf = req.owner_workflow_id.clone();
                 let proxy_sid = req.session_id.clone();
                 let proxy_tid = req.turn_id.clone();
+                let proxy_mcp_upstream: Option<(u16, String)> = bootstrap_mcp_bridge
+                    .as_ref()
+                    .map(|b| (b.port(), b.auth_token().to_string()));
                 let proxy_task = tokio::task::spawn_blocking(move || {
-                    BootstrapEgressProxySidecar::start_for_turn_with_timeout(
+                    BootstrapEgressProxySidecar::start_for_turn_with_timeout_and_mcp(
                         &proxy_docker_bin,
                         proxy_scratch.as_deref(),
                         &proxy_image,
@@ -7583,6 +8938,9 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         &proxy_sid,
                         &proxy_tid,
                         proxy_cmd_timeout,
+                        proxy_mcp_upstream
+                            .as_ref()
+                            .map(|(p, t)| (*p, t.as_str())),
                     )
                 });
                 match tokio::time::timeout(remaining_for_proxy, proxy_task).await {
@@ -7590,14 +8948,23 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         egress_proxy_guard = Some(sidecar);
                     }
                     Ok(Ok(Err(err))) => {
+                        if let Some(bridge) = bootstrap_mcp_bridge.take() {
+                            bridge.shutdown().await;
+                        }
                         return Err(err);
                     }
                     Ok(Err(join_err)) => {
+                        if let Some(bridge) = bootstrap_mcp_bridge.take() {
+                            bridge.shutdown().await;
+                        }
                         return Err(SessionRuntimeError::Executor(format!(
                             "bootstrap egress proxy startup task failed: {join_err}"
                         )));
                     }
                     Err(_elapsed) => {
+                        if let Some(bridge) = bootstrap_mcp_bridge.take() {
+                            bridge.shutdown().await;
+                        }
                         return Ok(ExecuteTurnAttemptOutput {
                             timed_out: true,
                             ..Default::default()
@@ -7605,9 +8972,25 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     }
                 }
 
-                // Spec #10 & #14: Stage authenticated HTTPS_PROXY / https_proxy (and optional
-                // refreshless Codex auth) strictly inside an ephemeral 0600 zero-shredded `--env-file`!
-                bootstrap_env_file = EphemeralBootstrapEnvFile::create_for_bootstrap_turn(
+                // Spec #7, #10, #11, #14: Stage authenticated HTTPS_PROXY / https_proxy,
+                // authenticated MCP bridge credentials (`TSF_BOOTSTRAP_MCP_CONFIG_JSON`), and
+                // optional refreshless Codex auth strictly inside an exclusive `O_NOFOLLOW` 0600
+                // zero-shredded `--env-file`!
+                let mcp_container_endpoint: Option<(String, &str)> =
+                    match (bootstrap_mcp_bridge.as_ref(), egress_proxy_guard.as_ref()) {
+                        (Some(bridge), Some(sidecar)) => {
+                            let ep = sidecar.endpoint();
+                            Some((
+                                format!("http://{}:{}/mcp", ep.proxy_ip, ep.proxy_port),
+                                bridge.auth_token(),
+                            ))
+                        }
+                        (Some(bridge), None) => {
+                            Some((bridge.endpoint_url(), bridge.auth_token()))
+                        }
+                        (None, _) => None,
+                    };
+                bootstrap_env_file = EphemeralBootstrapEnvFile::create_for_bootstrap_turn_with_mcp(
                     self.config.scratch_root.as_deref(),
                     self.config.state_dir.as_deref(),
                     &req.session_id,
@@ -7615,6 +8998,10 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     egress_proxy_guard
                         .as_ref()
                         .map(BootstrapEgressProxySidecar::endpoint),
+                    mcp_container_endpoint
+                        .as_ref()
+                        .map(|(url, tok)| (url.as_str(), *tok)),
+                    self.config.ledger.as_ref(),
                 )?;
             } else {
                 let st = EphemeralTurnStagingDir::create(
@@ -7780,6 +9167,9 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             if effective_timeout.is_zero() {
                 if let Some(broker) = broker_guard.take() {
                     broker.shutdown().await;
+                }
+                if let Some(bridge) = bootstrap_mcp_bridge.take() {
+                    bridge.shutdown().await;
                 }
                 drop(egress_proxy_guard.take());
                 drop(bootstrap_env_file.take());
@@ -8006,18 +9396,26 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                                                                     .map(str::trim)
                                                                     .filter(|s| !s.is_empty())
                                                                 {
+                                                                    let mut params = json!({ "threadId": tid, "sandbox": "read-only" });
+                                                                    if is_bootstrap {
+                                                                        params["model"] = json!(BOOTSTRAP_CODEX_MODEL);
+                                                                    }
                                                                     json!({
                                                                         "jsonrpc": "2.0",
                                                                         "id": 2,
                                                                         "method": "thread/resume",
-                                                                        "params": { "threadId": tid, "sandbox": "read-only" }
+                                                                        "params": params
                                                                     })
                                                                 } else {
+                                                                    let mut params = json!({ "sandbox": "read-only" });
+                                                                    if is_bootstrap {
+                                                                        params["model"] = json!(BOOTSTRAP_CODEX_MODEL);
+                                                                    }
                                                                     json!({
                                                                         "jsonrpc": "2.0",
                                                                         "id": 2,
                                                                         "method": "thread/start",
-                                                                        "params": { "sandbox": "read-only" }
+                                                                        "params": params
                                                                     })
                                                                 }
                                                                 .to_string()
@@ -8070,15 +9468,20 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                                                                 };
                                                                 // Step 3: Send `turn/start` (id = 3) WITH extracted `threadId` + prompt!
                                                                 if let Some(stdin) = stdin_opt.as_mut() {
+                                                                    let mut turn_params = json!({
+                                                                        "threadId": thread_id,
+                                                                        "input": [{ "type": "text", "text": req.prompt }],
+                                                                        "sandboxPolicy": { "type": "readOnly", "networkAccess": false }
+                                                                    });
+                                                                    if is_bootstrap {
+                                                                        turn_params["model"] = json!(BOOTSTRAP_CODEX_MODEL);
+                                                                        turn_params["effort"] = json!(BOOTSTRAP_CODEX_REASONING_EFFORT);
+                                                                    }
                                                                     let turn_frame = json!({
                                                                         "jsonrpc": "2.0",
                                                                         "id": 3,
                                                                         "method": "turn/start",
-                                                                        "params": {
-                                                                            "threadId": thread_id,
-                                                                            "input": [{ "type": "text", "text": req.prompt }],
-                                                                            "sandboxPolicy": { "type": "readOnly", "networkAccess": false }
-                                                                        }
+                                                                        "params": turn_params
                                                                     })
                                                                     .to_string()
                                                                         + "\n";
@@ -8203,6 +9606,9 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     if let Some(broker) = broker_guard.take() {
                         broker.shutdown().await;
                     }
+                    if let Some(bridge) = bootstrap_mcp_bridge.take() {
+                        bridge.shutdown().await;
+                    }
                     drop(egress_proxy_guard.take());
                     drop(bootstrap_env_file.take());
                     return Err(err);
@@ -8294,6 +9700,9 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
 
             if let Some(broker) = broker_guard.take() {
                 broker.shutdown().await;
+            }
+            if let Some(bridge) = bootstrap_mcp_bridge.take() {
+                bridge.shutdown().await;
             }
             drop(egress_proxy_guard.take());
             drop(bootstrap_env_file.take());
@@ -8764,6 +10173,17 @@ impl InteractiveSessionRuntime {
         cancel: TurnCancellationToken,
         started_ms: i64,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
+        // Round-5 #14 & #7: For `BootstrapContainer` turns, enforce the B2 skip gate fail-closed
+        // across BOTH `bootstrap-checkpoint.json` and SQLite `RunsLedger` AND enforce Spec §5.2
+        // `gpt-6.3-astra` High BEFORE launching any executor!
+        if req.execution_mode == SessionExecutionMode::BootstrapContainer {
+            ensure_b3_not_disabled_by_b2_skip(
+                Some(self.state_dir.as_path()),
+                Some(&self.ledger),
+            )?;
+            enforce_bootstrap_codex_model(req.model.as_deref())?;
+        }
+
         // 0. Compute ONE overall turn deadline BEFORE staging & attempt 1 so continuation-fallback
         //    attempt 2 strictly shares the remaining budget and never exceeds the Temporal activity
         //    deadline (#9).
@@ -8880,9 +10300,10 @@ impl InteractiveSessionRuntime {
             }
         };
 
-        // For zero-mount `BootstrapContainer` turns, enrich the turn prompt with sanitized
-        // `BootstrapHostFacts` JSON + structured `tsf.bootstrap_proposal` output instructions so
-        // Codex can inspect host state and emit typed approval proposals with ZERO host mounts.
+        // For zero-mount `BootstrapContainer` turns, include a sanitized read-only `BootstrapHostFacts`
+        // snapshot and direct Codex Astra High to use the authenticated `[mcp_servers.tsf_host]`
+        // MCP tools (`get_host_facts`, `propose_host_operation`, `request_operator_question`) —
+        // NEVER textual stdout scraping (Round-5 #7).
         if req.execution_mode == SessionExecutionMode::BootstrapContainer {
             let facts = collect_sanitized_bootstrap_host_facts(
                 Some(self.state_dir.as_path()),
@@ -9445,33 +10866,11 @@ impl InteractiveSessionRuntime {
             }
         }
 
-        // 5. For zero-mount `BootstrapContainer` turns, parse any structured `tsf.bootstrap_proposal`
-        //    JSON envelopes emitted by Codex on stdout and persist validated proposals into
-        //    `RunsLedger` BEFORE finalizing the turn (preserving `waiting_approval`).
+        // 5. Finalize completed turn truthfully. (Round-5 #7: BootstrapContainer proposals flow
+        //    strictly through authenticated `[mcp_servers.tsf_host]` MCP tool calls backed by
+        //    `McpSessionServer` + `persist_bootstrap_proposals_to_ledger` — NEVER scraped from
+        //    unstructured stdout text!)
         let final_msg = committer.summary().final_message.clone();
-        let mut persisted_bootstrap_proposals = 0usize;
-        if req.execution_mode == SessionExecutionMode::BootstrapContainer {
-            let envelopes =
-                extract_bootstrap_proposals_from_output(&attempt_out.stdout_lines, &final_msg);
-            if !envelopes.is_empty() {
-                let principal = session_principal
-                    .clone()
-                    .unwrap_or_else(|| format!("session:{}", req.session_id));
-                let guard = self.ledger.lock().map_err(|_| {
-                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
-                })?;
-                persisted_bootstrap_proposals = persist_bootstrap_proposals_to_ledger(
-                    &guard,
-                    &req.session_id,
-                    &req.turn_id,
-                    &principal,
-                    &envelopes,
-                    finished_ms,
-                )?;
-            }
-        }
-
-        // 6. Finalize completed turn truthfully.
         {
             let guard = self
                 .ledger
@@ -9496,9 +10895,7 @@ impl InteractiveSessionRuntime {
             continuation_sha256: saved_sha,
             resumed_from_summary,
             fallback_reason,
-            committed_events: committer.summary().committed_events
-                + 1
-                + persisted_bootstrap_proposals,
+            committed_events: committer.summary().committed_events + 1,
             yielded_awaiting_operator: false,
             yield_reason: None,
         })

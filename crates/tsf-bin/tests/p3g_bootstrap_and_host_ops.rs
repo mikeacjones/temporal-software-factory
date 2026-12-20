@@ -3919,11 +3919,21 @@ async fn p3g_round3_finding_8_stale_or_mismatched_signing_receipt_never_shreds_n
     assert!(rendered_cmd.contains("p12_sha256"));
     assert!(rendered_cmd.contains("shasum -a 256"));
     assert!(rendered_cmd.contains("openssl pkcs12"));
-    assert!(rendered_cmd.contains("CERT_FP"));
-    assert!(rendered_cmd.contains("find-certificate -a -Z"));
+    assert!(rendered_cmd.contains("CERT_SHA1"));
+    assert!(rendered_cmd.contains("find-identity -v -p codesigning"));
     assert!(
-        !rendered_cmd.contains(&p12_v1_sha),
-        "guided script MUST compute P12_SHA live from the .p12 file rather than hardcoding the expected digest (#9): {rendered_cmd}"
+        !rendered_cmd.contains("find-certificate -a -Z"),
+        "guided script MUST verify usable codesigning identity via find-identity (not merely find-certificate): {rendered_cmd}"
+    );
+    let sha_check_pos = rendered_cmd
+        .find(&p12_v1_sha)
+        .expect("guided script MUST verify live P12_SHA against expected pinned digest before import");
+    let import_pos = rendered_cmd
+        .find("security import")
+        .expect("security import present");
+    assert!(
+        sha_check_pos < import_pos,
+        "pre-import P12_SHA comparison MUST happen BEFORE security import: {rendered_cmd}"
     );
 
     // 2. Complete signing setup for v1 (`waiting_human` -> fresh receipt -> `executed`, v1 shredded).
@@ -4900,10 +4910,10 @@ async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receip
     assert!(!plan_raw.contains("pending-approval-operation"));
     assert!(plan_raw.contains("shasum -a 256"));
     assert!(plan_raw.contains("openssl pkcs12"));
-    assert!(plan_raw.contains("CERT_FP"));
+    assert!(plan_raw.contains("CERT_SHA1"));
 
     // 3. Once the operator writes a valid fresh receipt matching `real_op_id`, `payload_sha256`,
-    //    `replacement_p12_sha`, and a non-empty `identity_fingerprint`, re-verification succeeds
+    //    `replacement_p12_sha`, and a 40-hex SHA-1 `identity_fingerprint`, re-verification succeeds
     //    and shreds `replacement_p12`!
     let receipt_path =
         signing_keychain_receipt_path(tmp.path(), "acme-ios-app", &readable_kc.display().to_string());
@@ -4914,8 +4924,7 @@ async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receip
         signer_user: "tsf-signer".into(),
         signing_identity: Some("Apple Distribution".into()),
         team_id: Some("TEAM123456".into()),
-        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
-            .into(),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
         operation_id: real_op_id,
         payload_sha256: prop1.approval_manifest.payload_sha256.clone(),
         p12_sha256: Some(replacement_p12_sha),
@@ -4994,7 +5003,8 @@ async fn p3g_round4_finding_12_doctor_host_includes_orbstack_and_ingress_health(
         json: true,
     };
 
-    // 1. Isolated state_dir with NO `host.toml`: `orbstack` is checked and `ingress_health` is Skip!
+    // 1. Isolated state_dir with NO `host.toml`: `orbstack` is checked and `ingress_health` is Fail
+    //    (never `Skip`, so an unbootstrapped host cannot report `infrastructure_ready = true`!).
     let checks_no_host = collect_host_checks(&opts).await.unwrap();
     assert!(
         checks_no_host.iter().any(|c| c.name == "orbstack"),
@@ -5006,8 +5016,8 @@ async fn p3g_round4_finding_12_doctor_host_includes_orbstack_and_ingress_health(
         .expect("doctor_host MUST emit `ingress_health` check");
     assert_eq!(
         ingress_no_host.status,
-        CheckStatus::Skip,
-        "isolated state_dir without host.toml MUST skip ingress_health cleanly: {ingress_no_host:?}"
+        CheckStatus::Fail,
+        "unbootstrapped state_dir without host.toml MUST fail ingress_health cleanly: {ingress_no_host:?}"
     );
 
     // 2. Once `host.toml` is present pointing at an unbound fixed port (`127.0.0.1:1`),
@@ -5164,5 +5174,248 @@ async fn p3g_round4_finding_14_skipping_b2_skips_b3_and_sets_checkpoint_flag() {
     assert!(
         !is_b2_skipped_in_checkpoint(tmp.path()),
         "completing host.configure_cli_auth MUST clear b2_skipped=false to re-enable B3"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-5 Test 36 (#6 & #8): macOS `/bin/zsh -n` Signing Script Compatibility,
+// Pre-Import `.p12` Digest Verification, and SHA-1 Usable Identity Proof
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p3g_round5_finding_6_and_8_signing_script_zsh_compat_pre_import_digest_and_sha1_identity_proof()
+{
+    let tmp = TempDir::new().unwrap();
+    let expected_p12_sha = "c".repeat(64);
+    let expected_payload_sha = "d".repeat(64);
+
+    let req_with_p12 = SetupSigningKeychainPayload {
+        project_id: "acme-ios-app".into(),
+        signing_user: "tsf-signer".into(),
+        signing_keychain_path: "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db".into(),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        temp_p12_path: Some("/tmp/acme-release-cert.p12".into()),
+        profiles: BTreeMap::from([("org.acme.DemoApp".into(), "Acme DemoApp AppStore".into())]),
+    };
+
+    // 1. Missing/invalid p12_sha256 when temp_p12_path is present MUST fail closed!
+    let err_missing_sha = format_signer_sudo_instructions(
+        &req_with_p12,
+        Some(tmp.path()),
+        Some("op-r5-6"),
+        Some(&expected_payload_sha),
+        None,
+    )
+    .expect_err("temp_p12_path without 64-hex p12_sha256 MUST fail closed");
+    assert!(err_missing_sha.contains("p12_sha256"), "got: {err_missing_sha}");
+
+    // 2. Generated script with temp_p12_path passes `/bin/zsh -n` AND `/bin/sh -n` with ZERO syntax errors,
+    //    uses POSIX/zsh silent prompt (`stty -echo; IFS= read -r P12_PASS; stty echo`), NEVER uses
+    //    Bash-only `read -s -p` / `read -p`, verifies P12_SHA == expected BEFORE `security import`,
+    //    and verifies leaf `CERT_SHA1` directly in `security find-identity -v -p codesigning`!
+    let script_p12 = format_signer_sudo_instructions(
+        &req_with_p12,
+        Some(tmp.path()),
+        Some("op-r5-6"),
+        Some(&expected_payload_sha),
+        Some(&expected_p12_sha),
+    )
+    .expect("format_signer_sudo_instructions succeeds");
+
+    assert!(
+        !script_p12.contains("read -r -s -p") && !script_p12.contains("read -s -p") && !script_p12.contains("read -p"),
+        "signing script MUST NOT use Bash-only `read -p` / `read -s -p`: {script_p12}"
+    );
+    assert!(script_p12.contains("printf 'P12 password: '; stty -echo; IFS= read -r P12_PASS; stty echo; printf '\\n'"));
+    assert!(script_p12.contains("ERROR: .p12 SHA-256 mismatch"));
+    assert!(script_p12.contains("-fingerprint -sha1"));
+    assert!(script_p12.contains("CERT_SHA1"));
+    assert!(script_p12.contains("find-identity -v -p codesigning"));
+    assert!(!script_p12.contains("find-certificate -a -Z"));
+
+    let p12_check_idx = script_p12
+        .find(&expected_p12_sha)
+        .expect("expected p12_sha256 check present");
+    let import_idx = script_p12
+        .find("/usr/bin/security import")
+        .expect("security import present");
+    assert!(
+        p12_check_idx < import_idx,
+        "P12_SHA verification MUST precede `security import`: {script_p12}"
+    );
+
+    let cert_sha1_idx = script_p12
+        .find("CERT_SHA1=")
+        .expect("CERT_SHA1 extraction present");
+    let find_id_idx = script_p12
+        .find("/usr/bin/security find-identity -v -p codesigning")
+        .expect("find-identity check present");
+    assert!(
+        cert_sha1_idx < find_id_idx,
+        "CERT_SHA1 extraction MUST precede `find-identity` verification"
+    );
+
+    // Run `/bin/zsh -n` and `/bin/sh -n` syntax checks on BOTH variants!
+    let mut req_no_p12 = req_with_p12.clone();
+    req_no_p12.temp_p12_path = None;
+    let script_no_p12 = format_signer_sudo_instructions(
+        &req_no_p12,
+        Some(tmp.path()),
+        Some("op-r5-6-nop12"),
+        Some(&expected_payload_sha),
+        None,
+    )
+    .expect("no-p12 script succeeds");
+
+    for (label, script) in [("with_p12", &script_p12), ("without_p12", &script_no_p12)] {
+        for shell in ["/bin/zsh", "/bin/sh"] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(["-n", "-c", script])
+                .output()
+                .expect("run shell syntax check");
+            assert!(
+                out.status.success(),
+                "{shell} -n failed for {label}: stderr={} script={script}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Round-5 Test 37 (#13): Unbootstrapped Host Missing `host.toml` Reports
+// `infrastructure_ready = false` Consistently Across `doctor_host` & `bootstrap_ops`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round5_finding_13_unbootstrapped_missing_host_toml_fails_ingress_and_readiness_consistently()
+{
+    use tsf_adapters::host_checks::evaluate_host_readiness_summary;
+    use tsf_bin::doctor_host::check_local_ingress_health;
+    use tsf_bin::ui::bootstrap_ops::evaluate_infrastructure_ready;
+
+    // Unbootstrapped host (`host.toml` missing -> `host_cfg = None`):
+    let ingress_check = check_local_ingress_health(None).await;
+    assert_eq!(
+        ingress_check.status,
+        CheckStatus::Fail,
+        "missing host.toml MUST fail ingress_health (not Skip): {ingress_check:?}"
+    );
+
+    // Even if Temporal + Keychain + OrbStack pass, missing `host.toml` -> `ingress_health = Fail`
+    // MUST make BOTH `evaluate_host_readiness_summary` AND `evaluate_infrastructure_ready` return false!
+    let checks = vec![
+        HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Pass,
+            detail: "reachable".into(),
+        },
+        HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Pass,
+            detail: "unlocked".into(),
+        },
+        HostCheckResult {
+            name: "orbstack".into(),
+            status: CheckStatus::Pass,
+            detail: "running".into(),
+        },
+        ingress_check,
+    ];
+    let summary = evaluate_host_readiness_summary(&checks);
+    assert!(
+        !summary.infrastructure_ready,
+        "doctor summary MUST NOT report infrastructure_ready=true when host.toml is missing"
+    );
+    assert!(
+        !evaluate_infrastructure_ready(false, true, &checks, false, true, true, true),
+        "bootstrap_ops MUST agree with doctor_host and report infrastructure_ready=false"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-5 Test 38 (#14): B2 Skip Propagates Persistence Errors (Never `let _ =`)
+// Across Both `/local/v1/bootstrap/steps/skip` and `host.configure_cli_auth { skip: true }`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round5_finding_14_b2_skip_propagates_checkpoint_errors_never_discards() {
+    use tsf_adapters::session_runtime::bootstrap_checkpoint_path;
+
+    let tmp = TempDir::new().unwrap();
+    let (state, _ledger) = build_test_state(
+        tmp.path(),
+        MockBootstrapBackend::new(MockHostState {
+            infrastructure_ready: true,
+            ..Default::default()
+        }),
+    );
+    let caller = local_uds_caller();
+
+    // Corrupt `bootstrap-checkpoint.json` on disk so checkpoint read/update fails!
+    fs::write(bootstrap_checkpoint_path(tmp.path()), b"{not-valid-json").unwrap();
+
+    // 1. `/local/v1/bootstrap/steps/skip` MUST propagate checkpoint failure (HTTP 500, never 200 OK!).
+    let skip_resp = handle_bootstrap_step_skip(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(BootstrapStepSkipRequest {
+            step_id: "B2".into(),
+            reason: Some("test corrupt checkpoint error propagation".into()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        skip_resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "skip endpoint MUST propagate checkpoint persistence error"
+    );
+
+    // 2. Approved `host.configure_cli_auth { skip: true }` MUST return `uncertain` when
+    //    checkpoint persistence fails (never silently discarding B3 checkpoint errors with `let _ =`)!
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.configure_cli_auth".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "skip": true,
+                "providers": [],
+                "stage": "B2",
+                "codex_device_auth": false,
+                "skip_probe": true
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("idempotency-key", HeaderValue::from_static("idemp-r5-14-err"));
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        hdrs,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let exec_body = read_body_json(exec_resp).await;
+    assert_eq!(
+        exec_body["status"], "uncertain_reconciling",
+        "host.configure_cli_auth skip MUST transition to uncertain_reconciling when checkpoint persistence fails: {exec_body}"
     );
 }
