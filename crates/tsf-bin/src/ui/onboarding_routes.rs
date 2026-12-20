@@ -14,7 +14,7 @@
 //!   `write_onboarding_dry_run_check_receipt` for fail-closed verification by
 //!   `HostOnboardingDryRunCheckVerifier` before Approval Card #1 and Approval Card #2.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
 use axum::extract::{Extension, Path as AxumPath, State};
@@ -152,47 +152,129 @@ pub(crate) fn is_safe_git_branch_name(branch: &str) -> bool {
     tsf_adapters::mcp_session::is_safe_git_branch_name(branch)
 }
 
+/// Structured failure mode for fail-closed repository-role verification before config PRs (P1 #3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigPrRepoRoleError {
+    /// Repository is registered with a non-`Primary` role (e.g. `public_release`, ADR-0011).
+    NonPrimaryRepo(String),
+    /// `<state_dir>/projects.toml` could not be stat'd, read, or parsed (FAIL CLOSED!).
+    RegistryUnavailable(String),
+}
+
+impl ConfigPrRepoRoleError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::NonPrimaryRepo(msg) | Self::RegistryUnavailable(msg) => msg,
+        }
+    }
+}
+
+/// Fail-closed loader for `<state_dir>/projects.toml` (P1 #3):
+/// - Returns `Ok(None)` ONLY when `projects.toml` truly does not exist (`ErrorKind::NotFound`).
+/// - Fails closed on ANY other I/O error (`PermissionDenied`, directory instead of regular file,
+///   dangling/unreadable symlink) or TOML parse error.
+pub(crate) fn load_projects_toml_from_state_dir_fail_closed(
+    state_dir: &Path,
+) -> Result<Option<ProjectsConfig>, String> {
+    let projects_path = state_dir.join("projects.toml");
+    match fs::symlink_metadata(&projects_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat '{}' to verify repo role before config PR: {e}",
+                projects_path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let meta = fs::metadata(&projects_path).map_err(|e| {
+        format!(
+            "failed to access '{}' (unreadable or dangling symlink) to verify repo role before config PR: {e}",
+            projects_path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "'{}' is not a regular file; refusing config PR without verifying repo role",
+            projects_path.display()
+        ));
+    }
+    let raw = fs::read_to_string(&projects_path).map_err(|e| {
+        format!(
+            "failed to read '{}' to verify repo role before config PR: {e}",
+            projects_path.display()
+        )
+    })?;
+    let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+        format!(
+            "failed to parse '{}' to verify repo role before config PR: {e}",
+            projects_path.display()
+        )
+    })?;
+    Ok(Some(cfg))
+}
+
+/// Look up the registered `ProjectEntry` for an already-enrolled `Primary` repository, failing
+/// closed on any `<state_dir>/projects.toml` read/parse/access error (P1 #3, P2 #5).
+pub(crate) fn find_registered_primary_project_fail_closed(
+    state_dir: Option<&Path>,
+    fallback_projects: Option<&ProjectsConfig>,
+    full_slug: &str,
+) -> Result<Option<ProjectEntry>, String> {
+    let find_in = |cfg: &ProjectsConfig| -> Option<ProjectEntry> {
+        cfg.projects
+            .iter()
+            .find(|p| {
+                p.repos.iter().any(|r| {
+                    r.full_name().eq_ignore_ascii_case(full_slug) && r.role == RepoRole::Primary
+                })
+            })
+            .cloned()
+    };
+    if let Some(sd) = state_dir
+        && let Some(cfg) = load_projects_toml_from_state_dir_fail_closed(sd)?
+        && let Some(found) = find_in(&cfg)
+    {
+        return Ok(Some(found));
+    }
+    if let Some(cfg) = fallback_projects
+        && let Some(found) = find_in(cfg)
+    {
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
 /// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/*`, `AGENTS.md`) MUST NEVER
 /// target any repository registered in `<state_dir>/projects.toml` (or the live registry) with a
 /// non-`Primary` role (especially `RepoRole::PublicRelease`), even if `project_entry` is omitted.
+/// Fails closed on ANY registry read/parse/access error (P1 #3).
 pub(crate) fn ensure_config_pr_repo_not_non_primary(
     state_dir: Option<&Path>,
     fallback_projects: Option<&ProjectsConfig>,
     full_slug: &str,
-) -> Result<(), String> {
-    let check_cfg = |cfg: &ProjectsConfig| -> Result<(), String> {
+) -> Result<(), ConfigPrRepoRoleError> {
+    let check_cfg = |cfg: &ProjectsConfig| -> Result<(), ConfigPrRepoRoleError> {
         for project in &cfg.projects {
             for repo in &project.repos {
                 if repo.full_name().eq_ignore_ascii_case(full_slug)
                     && repo.role != RepoRole::Primary
                 {
-                    return Err(format!(
+                    return Err(ConfigPrRepoRoleError::NonPrimaryRepo(format!(
                         "repository '{full_slug}' is registered with role '{:?}' in project '{}'; ADR-0011 forbids .tsf.toml / configuration PRs in non-primary or public_release repositories",
                         repo.role, project.project_id
-                    ));
+                    )));
                 }
             }
         }
         Ok(())
     };
 
-    if let Some(sd) = state_dir {
-        let projects_path = sd.join("projects.toml");
-        if projects_path.exists() {
-            let raw = fs::read_to_string(&projects_path).map_err(|e| {
-                format!(
-                    "failed to read '{}' to verify repo role before config PR: {e}",
-                    projects_path.display()
-                )
-            })?;
-            let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
-                format!(
-                    "failed to parse '{}' to verify repo role before config PR: {e}",
-                    projects_path.display()
-                )
-            })?;
-            check_cfg(&cfg)?;
-        }
+    if let Some(sd) = state_dir
+        && let Some(cfg) = load_projects_toml_from_state_dir_fail_closed(sd)
+            .map_err(ConfigPrRepoRoleError::RegistryUnavailable)?
+    {
+        check_cfg(&cfg)?;
     }
     if let Some(cfg) = fallback_projects {
         check_cfg(cfg)?;
@@ -203,20 +285,27 @@ pub(crate) fn ensure_config_pr_repo_not_non_primary(
 /// Validate a relative `extra_files` path permitted in `onboarding.open_config_pr` /
 /// `config.open_pr` / `pipeline.open_pr`.
 ///
-/// Security invariant (P1 #3): `.tsf.toml` (including `./.tsf.toml` or any case-insensitive
-/// variant on case-insensitive filesystems such as macOS APFS) is strictly RESERVED for the
-/// validated `tsf_toml` field covered by `OnboardingDryRunCheckReceipt` and is ALWAYS rejected
-/// inside `extra_files`. Only `AGENTS.md` or files under `.tsf/` with safe relative components
-/// are permitted.
+/// Security invariants (P1 #1, P1 #3):
+/// - Rejects ANY raw `/`-separated path segment equal to `""`, `"."`, `".."`, or `.git` (preventing
+///   normalization collisions such as `.tsf/watches/a` vs `.tsf/watches/./a` or `.tsf//watches/a`
+///   that `Path::components()` would otherwise silently fold away).
+/// - `.tsf.toml` (including any case-insensitive variant on macOS APFS) is strictly RESERVED for the
+///   validated `tsf_toml` field and is ALWAYS rejected inside `extra_files`.
+/// - Only `AGENTS.md` or files under `.tsf/` with canonical normalized relative components are
+///   permitted.
 pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed != path || trimmed.contains('\0') || trimmed.contains('\\') {
         return Err(format!("unsafe config PR file path '{path}'"));
     }
-    if trimmed.starts_with('/') || trimmed.starts_with("./") {
-        return Err(format!(
-            "config PR file path '{path}' must be a normalized relative path without leading '/' or './'"
-        ));
+    let mut raw_segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git") {
+            return Err(format!(
+                "config PR file path '{path}' contains forbidden or non-normalized path segment '{seg}'"
+            ));
+        }
+        raw_segments.push(seg);
     }
     let rel = Path::new(trimmed);
     let mut parts = Vec::new();
@@ -238,8 +327,10 @@ pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String>
             }
         }
     }
-    if parts.is_empty() {
-        return Err("empty config PR file path".into());
+    if parts.is_empty() || parts.len() != raw_segments.len() || parts.join("/") != trimmed {
+        return Err(format!(
+            "config PR file path '{path}' is not in canonical normalized relative form"
+        ));
     }
     if parts.len() == 1 && parts[0].eq_ignore_ascii_case(".tsf.toml") {
         return Err(
@@ -255,6 +346,24 @@ pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String>
         ));
     }
     Ok(rel.to_path_buf())
+}
+
+/// Validate every key in `extra_files`, rejecting unsafe/non-normalized paths AND duplicate or
+/// case-insensitive colliding paths (macOS/APFS protection, P1 #1).
+pub(crate) fn validate_config_pr_extra_files(
+    extra_files: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut seen_folded = BTreeSet::new();
+    for rel_path in extra_files.keys() {
+        validate_config_pr_rel_path(rel_path)?;
+        let folded = rel_path.to_lowercase();
+        if !seen_folded.insert(folded) {
+            return Err(format!(
+                "duplicate or case-colliding config PR extra_files path '{rel_path}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Extract validated normal path segments for confined scratch I/O (rejecting absolute paths,
@@ -1780,7 +1889,8 @@ pub async fn handle_onboarding_inspect(
     let full_slug = parsed_repo.full_name();
     // P2 #4: Ensure a bounded read-only pinned workspace snapshot exists under
     // `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/` even when an injectable
-    // `OnboardingInspector` (e.g., mock inspector) did not perform a live git checkout.
+    // `OnboardingInspector` (e.g., mock inspector) did not perform a live git checkout, while
+    // NEVER deleting pinned snapshots referenced by active non-closed onboarding sessions!
     if let Some(ref sd) = state.state_dir
         && let Some(pinned_ws) = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
             sd,
@@ -1788,15 +1898,27 @@ pub async fn handle_onboarding_inspect(
             &parsed_repo.name,
             &pinned_sha,
         )
-        && !pinned_ws.is_dir()
     {
-        let _ = persist_onboarding_pinned_workspace_minimal(
-            sd,
-            &parsed_repo.owner,
-            &parsed_repo.name,
-            &pinned_sha,
-            snapshot.existing_tsf_toml.as_deref(),
-        );
+        if !pinned_ws.is_dir() {
+            let active_shas = state
+                .ledger
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    tsf_adapters::mcp_session::active_pinned_shas_for_repo(&guard, &full_slug).ok()
+                })
+                .unwrap_or_default();
+            let _ = persist_onboarding_pinned_workspace_minimal_with_protected(
+                sd,
+                &parsed_repo.owner,
+                &parsed_repo.name,
+                &pinned_sha,
+                snapshot.existing_tsf_toml.as_deref(),
+                &active_shas,
+            );
+        } else {
+            tsf_adapters::mcp_session::touch_onboarding_snapshot_access(&pinned_ws);
+        }
     }
     let already_enrolled = is_repo_already_enrolled(&state, &full_slug, &parsed_repo.name);
 
@@ -1964,45 +2086,120 @@ fn copy_bounded_snapshot_tree(
     Ok(())
 }
 
+/// Maximum number of recent unreferenced SHA snapshots retained per repository (P2 #4).
+const ONBOARDING_SNAPSHOT_MAX_RETAINED_PER_REPO: usize = 5;
+
+fn snapshot_last_access_time(repo_dir: &Path, sha_name: &str, dir_path: &Path) -> SystemTime {
+    let dir_time = fs::metadata(dir_path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let marker = repo_dir.join(format!(".accessed-{}", sha_name.to_ascii_lowercase()));
+    let marker_time = fs::metadata(marker)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    dir_time.max(marker_time)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finalize_onboarding_pinned_workspace_staging(
+    state_dir: &Path,
+    repo_slug: &str,
     repo_dir: &Path,
     staging_dir: &Path,
     target_dir: &Path,
     pinned_sha: &str,
+    extra_protected_shas: &BTreeSet<String>,
 ) -> Result<PathBuf, String> {
-    if target_dir.exists() {
-        let _ = fs::remove_dir_all(target_dir);
-    }
-    fs::rename(staging_dir, target_dir).map_err(|e| {
+    // Swap staging directory into place cleanly if `target_dir` already exists.
+    let backup_dir = if target_dir.exists() {
+        let rand = random_hex(8)
+            .map_err(|e| format!("failed to generate backup suffix for onboarding snapshot: {e}"))?;
+        let backup = repo_dir.join(format!(".old-{pinned_sha}-{}", rand.as_str()));
+        fs::rename(target_dir, &backup).map_err(|e| {
+            let _ = fs::remove_dir_all(staging_dir);
+            format!(
+                "failed to move existing onboarding snapshot '{}' out of the way: {e}",
+                target_dir.display()
+            )
+        })?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    if let Err(e) = fs::rename(staging_dir, target_dir) {
+        if let Some(ref backup) = backup_dir {
+            let _ = fs::rename(backup, target_dir);
+        }
         let _ = fs::remove_dir_all(staging_dir);
-        format!(
+        return Err(format!(
             "failed to promote onboarding snapshot '{}' -> '{}': {e}",
             staging_dir.display(),
             target_dir.display()
-        )
-    })?;
-    // Clean up older SHA snapshots for the same repository.
+        ));
+    }
+    if let Some(backup) = backup_dir {
+        let _ = fs::remove_dir_all(backup);
+    }
+
+    tsf_adapters::mcp_session::touch_onboarding_snapshot_access(target_dir);
+
+    // P2 #4: Bounded LRU pruning that NEVER deletes snapshots referenced by any non-closed
+    // session in `RunsLedger`, AND retains up to `ONBOARDING_SNAPSHOT_MAX_RETAINED_PER_REPO` (5)
+    // most recently accessed SHA snapshots per repository!
+    let mut protected: BTreeSet<String> = extra_protected_shas
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    protected.insert(pinned_sha.trim().to_ascii_lowercase());
+
+    match tsf_adapters::mcp_session::active_pinned_shas_in_state_dir(state_dir, repo_slug) {
+        Ok(Some(db_shas)) => {
+            protected.extend(db_shas);
+        }
+        Ok(None) => {
+            // No `runs-ledger.db` yet; still retain up to 5 recent SHAs below.
+        }
+        Err(_) => {
+            // Fail safe: if the ledger DB exists but cannot be queried, skip pruning completely
+            // rather than risking deletion of an active session's pinned snapshot.
+            return Ok(target_dir.to_path_buf());
+        }
+    }
+
     if let Ok(entries) = fs::read_dir(repo_dir) {
+        let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == pinned_sha || name_str.starts_with(".staging-") {
+            let name_str = name.to_string_lossy().to_string();
+            if name_str.starts_with('.') {
                 continue;
             }
             let path = entry.path();
-            if path.is_dir() {
-                let _ = fs::remove_dir_all(&path);
-            } else {
-                let _ = fs::remove_file(&path);
+            if !path.is_dir() {
+                continue;
             }
+            let ts = snapshot_last_access_time(repo_dir, &name_str, &path);
+            candidates.push((ts, name_str, path));
+        }
+        // Sort newest-accessed first (deterministic tie-breaker by SHA descending).
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        for (idx, (_ts, name_str, path)) in candidates.into_iter().enumerate() {
+            let lower = name_str.to_ascii_lowercase();
+            if idx < ONBOARDING_SNAPSHOT_MAX_RETAINED_PER_REPO || protected.contains(&lower) {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&path);
+            let _ = fs::remove_file(repo_dir.join(format!(".accessed-{lower}")));
         }
     }
     Ok(target_dir.to_path_buf())
 }
 
 /// Persist a bounded read-only pinned checkout snapshot (zero `.git` metadata/hooks, zero
-/// symlinks) under `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/` and clean up
-/// older SHAs for that repository (P2 #4).
+/// symlinks) under `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/` while preserving
+/// recent snapshots (up to 5) and ALL snapshots referenced by non-closed sessions (P2 #4).
 pub(crate) fn persist_onboarding_pinned_workspace_from_checkout(
     state_dir: &Path,
     owner: &str,
@@ -2052,17 +2249,28 @@ pub(crate) fn persist_onboarding_pinned_workspace_from_checkout(
         return Err(err);
     }
 
-    finalize_onboarding_pinned_workspace_staging(repo_dir, &staging_dir, &target_dir, pinned_sha)
+    let full_slug = format!("{owner}/{repo}");
+    finalize_onboarding_pinned_workspace_staging(
+        state_dir,
+        &full_slug,
+        repo_dir,
+        &staging_dir,
+        &target_dir,
+        pinned_sha,
+        &BTreeSet::new(),
+    )
 }
 
 /// Persist a minimal pinned read-only workspace snapshot (used when an injectable inspector
-/// returned `existing_tsf_toml` without creating a live checkout directory).
-pub(crate) fn persist_onboarding_pinned_workspace_minimal(
+/// returned `existing_tsf_toml` without creating a live checkout directory), retaining recent
+/// snapshots and every snapshot referenced by active non-closed sessions (P2 #4).
+pub(crate) fn persist_onboarding_pinned_workspace_minimal_with_protected(
     state_dir: &Path,
     owner: &str,
     repo: &str,
     pinned_sha: &str,
     existing_tsf_toml: Option<&str>,
+    protected_shas: &BTreeSet<String>,
 ) -> Result<PathBuf, String> {
     let target_dir = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
         state_dir, owner, repo, pinned_sha,
@@ -2094,7 +2302,16 @@ pub(crate) fn persist_onboarding_pinned_workspace_minimal(
         );
     }
 
-    finalize_onboarding_pinned_workspace_staging(repo_dir, &staging_dir, &target_dir, pinned_sha)
+    let full_slug = format!("{owner}/{repo}");
+    finalize_onboarding_pinned_workspace_staging(
+        state_dir,
+        &full_slug,
+        repo_dir,
+        &staging_dir,
+        &target_dir,
+        pinned_sha,
+        protected_shas,
+    )
 }
 
 fn is_repo_already_enrolled(state: &UiConsoleState, full_slug: &str, repo_name: &str) -> bool {
@@ -3324,6 +3541,20 @@ fn verify_pr_head_repository(item: &serde_json::Value, owner: &str, repo: &str) 
     }
 }
 
+fn run_gh_api_json(bin: &Path, endpoint: &str) -> Result<serde_json::Value, String> {
+    let out = Command::new(bin)
+        .args(["api", endpoint])
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .map_err(|e| format!("failed to spawn gh api '{endpoint}': {e}"))?;
+    if !out.status.success() {
+        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
+        return Err(format!("gh api '{endpoint}' failed: {stderr}"));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid JSON from gh api '{endpoint}': {e}"))
+}
+
 fn run_gh_api_raw(bin: &Path, endpoint: &str) -> Result<String, String> {
     let out = Command::new(bin)
         .args([
@@ -3468,12 +3699,12 @@ fn verify_candidate_pr_commit_and_diff(
     // Inspect ALL paginated PR changed files: verify count matches PR metadata `changedFiles`
     // and reject any unapproved path outside `[.tsf.toml] ∪ extra_files.keys()` or unexpected
     // file status (P1 #1).
+    validate_config_pr_extra_files(probe.expected_extra_files)?;
     let mut expected_targets: BTreeMap<String, &str> = BTreeMap::new();
     if let Some(tsf) = probe.expected_tsf_toml {
         expected_targets.insert(".tsf.toml".to_string(), tsf);
     }
     for (rel_path, content) in probe.expected_extra_files {
-        validate_config_pr_rel_path(rel_path)?;
         expected_targets.insert(rel_path.clone(), content.as_str());
     }
     if expected_targets.is_empty() {
@@ -3530,6 +3761,76 @@ fn verify_candidate_pr_commit_and_diff(
         {
             return Err(format!(
                 "PR #{pr_number} reported duplicate file entry '{filename}'"
+            ));
+        }
+    }
+
+    // P1 #2: Verify Git tree entry types and modes at `head_sha` BEFORE reading Contents API
+    // (because GitHub's Contents API can dereference symlinks, hiding a `120000` symlink or
+    // `160000` submodule behind matching content!). Fail closed if `truncated == true` or if ANY
+    // approved path is missing or does not have `type == "blob"` AND `mode == "100644"`.
+    let tree_endpoint = format!(
+        "repos/{}/{}/git/trees/{head_sha}?recursive=1",
+        probe.owner, probe.repo
+    );
+    let tree_val = run_gh_api_json(bin, &tree_endpoint)?;
+    match tree_val.get("truncated").and_then(serde_json::Value::as_bool) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(format!(
+                "PR #{pr_number} git tree for '{head_sha}' is truncated; refusing reconciliation without complete tree-mode verification"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "PR #{pr_number} git tree response for '{head_sha}' is missing boolean 'truncated' field"
+            ));
+        }
+    }
+    let tree_items = tree_val
+        .get("tree")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            format!("PR #{pr_number} git tree response for '{head_sha}' missing 'tree' array")
+        })?;
+    let mut tree_entries: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for item in tree_items {
+        let path = item
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let entry_type = item
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mode = item
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        if tree_entries
+            .insert(
+                path.to_string(),
+                (entry_type.to_string(), mode.to_string()),
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "PR #{pr_number} git tree at '{head_sha}' contains duplicate path '{path}'"
+            ));
+        }
+    }
+    for rel_path in expected_targets.keys() {
+        let Some((entry_type, mode)) = tree_entries.get(rel_path) else {
+            return Err(format!(
+                "PR #{pr_number} git tree at '{head_sha}' is missing approved path '{rel_path}'"
+            ));
+        };
+        if entry_type != "blob" || mode != "100644" {
+            return Err(format!(
+                "PR #{pr_number} git tree entry '{rel_path}' at '{head_sha}' has disallowed type='{entry_type}' mode='{mode}' (expected regular blob mode '100644')"
             ));
         }
     }
@@ -3794,11 +4095,10 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         req.default_branch
                     )));
                 }
-                // P1 #3: Reject `.tsf.toml` or unsafe paths inside `extra_files` before touching git.
-                for rel_path in req.extra_files.keys() {
-                    validate_config_pr_rel_path(rel_path)
-                        .map_err(OpenConfigPrError::PreMutation)?;
-                }
+                // P1 #1 & #3: Reject `.tsf.toml`, non-normalized paths (`.`, `..`, `//`), unsafe
+                // paths, and duplicate/case-colliding keys inside `extra_files` before touching git.
+                validate_config_pr_extra_files(&req.extra_files)
+                    .map_err(OpenConfigPrError::PreMutation)?;
 
                 let scratch = ScratchTempDir::new("onboard-config-pr")
                     .map_err(OpenConfigPrError::PreMutation)?;
@@ -3831,7 +4131,7 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                 let push_auth = resolve_operator_push_git_auth(&remote_url, Some(&gh_bin))
                     .map_err(OpenConfigPrError::PreMutation)?;
 
-                let run_git = |args: &[&str], auth: &GitAuth| -> Result<String, String> {
+                let run_git_raw_bytes = |args: &[&str], auth: &GitAuth| -> Result<Vec<u8>, String> {
                     let mut cmd =
                         build_safe_git_command_with_bin(&git_bin, auth, Some(&remote_url));
                     cmd.arg("-C").arg(&workdir).args(args);
@@ -3846,7 +4146,11 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         );
                         return Err(format!("git {args:?} failed: {stderr}"));
                     }
-                    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    Ok(out.stdout)
+                };
+                let run_git = |args: &[&str], auth: &GitAuth| -> Result<String, String> {
+                    let stdout = run_git_raw_bytes(args, auth)?;
+                    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
                 };
 
                 run_git(&["init"], &GitAuth::None).map_err(OpenConfigPrError::PreMutation)?;
@@ -3901,22 +4205,26 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                     )));
                 }
 
-                // P1 #5: Defense-in-depth — recompute canonical diff against actual checked-out
-                // pinned files (via confined symlink-rejecting reads) BEFORE writing or pushing!
+                // P1 #1 & #5: Read actual checked-out pinned files (via confined symlink-rejecting
+                // reads) BEFORE writing so we can verify both pre-write diff AND final staged Git
+                // index blobs/paths against the approved manifest BEFORE `git commit` / `git push`!
+                let mut existing_files = BTreeMap::new();
+                let mut expected_files: BTreeMap<String, &str> = BTreeMap::new();
+                if let Some(ref tsf_toml) = req.tsf_toml {
+                    let existing = read_confined_file(&workdir, Path::new(".tsf.toml"))
+                        .map_err(OpenConfigPrError::PreMutation)?;
+                    existing_files.insert(".tsf.toml".to_string(), existing);
+                    expected_files.insert(".tsf.toml".to_string(), tsf_toml.as_str());
+                }
+                for (rel_path, content) in &req.extra_files {
+                    let validated = validate_config_pr_rel_path(rel_path)
+                        .map_err(OpenConfigPrError::PreMutation)?;
+                    let existing = read_confined_file(&workdir, &validated)
+                        .map_err(OpenConfigPrError::PreMutation)?;
+                    existing_files.insert(rel_path.clone(), existing);
+                    expected_files.insert(rel_path.clone(), content.as_str());
+                }
                 if let Some(ref expected_diff) = req.expected_diff_sha256 {
-                    let mut existing_files = BTreeMap::new();
-                    if req.tsf_toml.is_some() {
-                        let existing = read_confined_file(&workdir, Path::new(".tsf.toml"))
-                            .map_err(OpenConfigPrError::PreMutation)?;
-                        existing_files.insert(".tsf.toml".to_string(), existing);
-                    }
-                    for rel_path in req.extra_files.keys() {
-                        let validated = validate_config_pr_rel_path(rel_path)
-                            .map_err(OpenConfigPrError::PreMutation)?;
-                        let existing = read_confined_file(&workdir, &validated)
-                            .map_err(OpenConfigPrError::PreMutation)?;
-                        existing_files.insert(rel_path.clone(), existing);
-                    }
                     let recomputed = render_config_pr_canonical_diff(
                         &existing_files,
                         req.tsf_toml.as_deref(),
@@ -3968,6 +4276,129 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                     add_args.push(path.as_str());
                 }
                 run_git(&add_args, &GitAuth::None).map_err(OpenConfigPrError::PreMutation)?;
+
+                // P1 #1: Verify the final staged Git index tree BEFORE `git commit` / `git push`:
+                // 1) Exact staged path set (`git diff --cached --name-only -z`) matches expected
+                //    changed approved files (no extraneous/missing/collided paths).
+                // 2) Every approved path in the Git index is a regular `100644` blob whose staged
+                //    content (`git show :<path>`) matches the approved content byte-for-byte.
+                // 3) Recomputed unified diff from staged Git blobs matches `expected_diff_sha256`.
+                let expected_changed_paths: BTreeSet<String> = expected_files
+                    .iter()
+                    .filter(|(rel_path, approved_content)| {
+                        existing_files
+                            .get(*rel_path)
+                            .and_then(|o| o.as_deref())
+                            != Some(**approved_content)
+                    })
+                    .map(|(rel_path, _)| rel_path.clone())
+                    .collect();
+                let staged_raw =
+                    run_git_raw_bytes(&["diff", "--cached", "--name-only", "-z"], &GitAuth::None)
+                        .map_err(OpenConfigPrError::PreMutation)?;
+                let mut staged_paths = BTreeSet::new();
+                for entry in staged_raw.split(|&b| b == 0) {
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    let path_str = std::str::from_utf8(entry).map_err(|e| {
+                        OpenConfigPrError::PreMutation(format!(
+                            "staged git index contains non-UTF-8 path: {e}"
+                        ))
+                    })?;
+                    if !staged_paths.insert(path_str.to_string()) {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "staged git index reported duplicate path '{path_str}'"
+                        )));
+                    }
+                }
+                if staged_paths.is_empty() {
+                    return Err(OpenConfigPrError::PreMutation(
+                        "staged git index has zero changed files after git add".into(),
+                    ));
+                }
+                if staged_paths != expected_changed_paths {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "staged git path set {:?} does not match expected approved path set {:?}",
+                        staged_paths, expected_changed_paths
+                    )));
+                }
+                let mut staged_tsf_toml: Option<String> = None;
+                let mut staged_extra_files: BTreeMap<String, String> = BTreeMap::new();
+                for (rel_path, approved_content) in &expected_files {
+                    let stage_raw =
+                        run_git_raw_bytes(&["ls-files", "--stage", "-z", "--", rel_path], &GitAuth::None)
+                            .map_err(OpenConfigPrError::PreMutation)?;
+                    let stage_entries: Vec<&[u8]> = stage_raw
+                        .split(|&b| b == 0)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if stage_entries.len() != 1 {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "expected exactly 1 staged git index entry for '{rel_path}', found {}",
+                            stage_entries.len()
+                        )));
+                    }
+                    let stage_line = std::str::from_utf8(stage_entries[0]).map_err(|e| {
+                        OpenConfigPrError::PreMutation(format!(
+                            "non-UTF-8 git ls-files output for '{rel_path}': {e}"
+                        ))
+                    })?;
+                    let (meta_part, indexed_path) = stage_line.split_once('\t').ok_or_else(|| {
+                        OpenConfigPrError::PreMutation(format!(
+                            "malformed git ls-files --stage entry for '{rel_path}': '{stage_line}'"
+                        ))
+                    })?;
+                    let meta_fields: Vec<&str> = meta_part.split_whitespace().collect();
+                    if meta_fields.len() != 3 || meta_fields[0] != "100644" || meta_fields[2] != "0" {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "staged git index entry for '{rel_path}' has disallowed mode/stage '{meta_part}' (expected '100644 <oid> 0')"
+                        )));
+                    }
+                    if indexed_path != rel_path {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "staged git index path '{indexed_path}' does not match approved path '{rel_path}'"
+                        )));
+                    }
+
+                    let show_spec = format!(":{rel_path}");
+                    let staged_bytes =
+                        run_git_raw_bytes(&["show", &show_spec], &GitAuth::None)
+                            .map_err(OpenConfigPrError::PreMutation)?;
+                    if staged_bytes != approved_content.as_bytes() {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "staged git blob content for '{rel_path}' does not match approved manifest content"
+                        )));
+                    }
+                    let staged_text = String::from_utf8(staged_bytes).map_err(|e| {
+                        OpenConfigPrError::PreMutation(format!(
+                            "staged git blob for '{rel_path}' is not valid UTF-8: {e}"
+                        ))
+                    })?;
+                    if rel_path == ".tsf.toml" {
+                        staged_tsf_toml = Some(staged_text);
+                    } else {
+                        staged_extra_files.insert(rel_path.clone(), staged_text);
+                    }
+                }
+                let staged_diff = render_config_pr_canonical_diff(
+                    &existing_files,
+                    staged_tsf_toml.as_deref(),
+                    &staged_extra_files,
+                );
+                if staged_diff.is_empty() {
+                    return Err(OpenConfigPrError::PreMutation(
+                        "staged git tree canonical diff is empty before commit".into(),
+                    ));
+                }
+                if let Some(ref expected_diff) = req.expected_diff_sha256 {
+                    let staged_diff_sha = sha256_hex(staged_diff.as_bytes());
+                    if staged_diff_sha != *expected_diff {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "staged git tree diff_sha256 '{staged_diff_sha}' does not match approved manifest diff_sha256 '{expected_diff}'"
+                        )));
+                    }
+                }
 
                 let commit_msg = format!(
                     "{}\n\nOperation-Id: {}",
@@ -4210,25 +4641,43 @@ pub async fn handle_onboarding_open_config_pr(
             ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
         );
     }
-    // P1 #3: Reject `.tsf.toml` or unsafe paths inside `extra_files` at proposal time.
-    for rel_path in req.extra_files.keys() {
-        if let Err(err) = validate_config_pr_rel_path(rel_path) {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": err, "code": "forbidden_extra_file_path" }),
-            );
-        }
+    // P1 #1 & #3: Reject `.tsf.toml`, non-normalized paths (`.`, `..`, `//`), unsafe paths,
+    // and duplicate/case-colliding keys inside `extra_files` at proposal time.
+    if let Err(err) = validate_config_pr_extra_files(&req.extra_files) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": err, "code": "forbidden_extra_file_path" }),
+        );
     }
     let full_slug = parsed_repo.full_name();
-    // P1 #2: Check live `<state_dir>/projects.toml` (and in-memory registry) across ALL projects:
-    // ADR-0011 strictly forbids `.tsf.toml` / config PRs in `public_release` (non-`Primary`) repos.
-    let fallback_projects = state.projects.load_projects().ok();
+    // P1 #2 & #3: Check live `<state_dir>/projects.toml` AND in-memory registry across ALL
+    // projects, failing closed on ANY registry read/parse/access error!
+    let fallback_projects = match state.projects.load_projects() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "error": format!("failed to load projects registry to verify repo role before config PR: {err}"),
+                    "code": "projects_registry_unavailable",
+                }),
+            );
+        }
+    };
     if let Err(err) = ensure_config_pr_repo_not_non_primary(
         state.state_dir.as_deref(),
-        fallback_projects.as_ref(),
+        Some(&fallback_projects),
         &full_slug,
     ) {
-        return forbidden_response(err, "public_release_repo_forbidden");
+        return match err {
+            ConfigPrRepoRoleError::NonPrimaryRepo(msg) => {
+                forbidden_response(msg, "public_release_repo_forbidden")
+            }
+            ConfigPrRepoRoleError::RegistryUnavailable(msg) => json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": msg, "code": "projects_registry_unavailable" }),
+            ),
+        };
     }
     if req.project_entry.repos.iter().any(|r| {
         r.full_name().eq_ignore_ascii_case(&full_slug) && r.role != RepoRole::Primary
@@ -5183,15 +5632,34 @@ pub async fn handle_onboarding_enroll(
     }
 
     let full_slug = parsed_repo.full_name();
-    // P1 #2: Check live `<state_dir>/projects.toml` (and in-memory registry) across ALL projects:
-    // ADR-0011 strictly forbids `.tsf.toml` / config PRs in `public_release` (non-`Primary`) repos.
-    let fallback_projects = state.projects.load_projects().ok();
+    // P1 #2 & #3: Check live `<state_dir>/projects.toml` AND in-memory registry across ALL
+    // projects, failing closed on ANY registry read/parse/access error!
+    let fallback_projects = match state.projects.load_projects() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "error": format!("failed to load projects registry to verify repo role before enrollment: {err}"),
+                    "code": "projects_registry_unavailable",
+                }),
+            );
+        }
+    };
     if let Err(err) = ensure_config_pr_repo_not_non_primary(
         state.state_dir.as_deref(),
-        fallback_projects.as_ref(),
+        Some(&fallback_projects),
         &full_slug,
     ) {
-        return forbidden_response(err, "public_release_repo_forbidden");
+        return match err {
+            ConfigPrRepoRoleError::NonPrimaryRepo(msg) => {
+                forbidden_response(msg, "public_release_repo_forbidden")
+            }
+            ConfigPrRepoRoleError::RegistryUnavailable(msg) => json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": msg, "code": "projects_registry_unavailable" }),
+            ),
+        };
     }
     if req.project_entry.repos.iter().any(|r| {
         r.full_name().eq_ignore_ascii_case(&full_slug) && r.role != RepoRole::Primary

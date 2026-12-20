@@ -7584,3 +7584,92 @@ fn console_doctor_readiness_uses_shared_evaluate_host_readiness_summary() {
     assert!(!err_rep.infrastructure_ready);
     assert!(!err_rep.agent_providers_ready);
 }
+
+#[test]
+fn console_doctor_preserves_orbstack_and_ingress_health_infrastructure_checks() {
+    use tsf_adapters::host_checks::{CheckStatus, HostCheckResult};
+    use tsf_bin::ui::console_routes::build_doctor_report_from_checks;
+
+    let all_pass = build_doctor_report_from_checks(
+        Ok(vec![
+            HostCheckResult {
+                name: "temporal_grpc_endpoint".into(),
+                status: CheckStatus::Pass,
+                detail: "reachable".into(),
+            },
+            HostCheckResult {
+                name: "keychain_read".into(),
+                status: CheckStatus::Pass,
+                detail: "unlocked".into(),
+            },
+            HostCheckResult {
+                name: "orbstack".into(),
+                status: CheckStatus::Pass,
+                detail: "OrbStack / Docker daemon healthy".into(),
+            },
+            HostCheckResult {
+                name: "ingress_health".into(),
+                status: CheckStatus::Pass,
+                detail: "https://127.0.0.1:7334/ui/health reachable".into(),
+            },
+            HostCheckResult {
+                name: "codex_credentials".into(),
+                status: CheckStatus::Pass,
+                detail: "authenticated".into(),
+            },
+        ]),
+        1_765_500_000_000,
+    );
+    assert!(all_pass.infrastructure_ready);
+    assert!(all_pass.agent_providers_ready);
+    let orb = all_pass
+        .checks
+        .iter()
+        .find(|c| c.name == "orbstack")
+        .expect("orbstack check must be preserved without filtering");
+    assert_eq!(orb.category, "infrastructure");
+    assert_eq!(orb.status, "pass");
+    assert!(!orb.informational_only);
+    let ing = all_pass
+        .checks
+        .iter()
+        .find(|c| c.name == "ingress_health")
+        .expect("ingress_health check must be preserved without filtering");
+    assert_eq!(ing.category, "infrastructure");
+    assert_eq!(ing.status, "pass");
+    assert!(!ing.informational_only);
+
+    // Failing `orbstack` or `ingress_health` MUST flip `infrastructure_ready` to `false`.
+    for failing_name in ["orbstack", "ingress_health"] {
+        let rep = build_doctor_report_from_checks(
+            Ok(vec![
+                HostCheckResult {
+                    name: "temporal_grpc_endpoint".into(),
+                    status: CheckStatus::Pass,
+                    detail: "reachable".into(),
+                },
+                HostCheckResult {
+                    name: "keychain_read".into(),
+                    status: CheckStatus::Pass,
+                    detail: "unlocked".into(),
+                },
+                HostCheckResult {
+                    name: failing_name.into(),
+                    status: CheckStatus::Fail,
+                    detail: "unavailable".into(),
+                },
+                HostCheckResult {
+                    name: "codex_credentials".into(),
+                    status: CheckStatus::Pass,
+                    detail: "authenticated".into(),
+                },
+            ]),
+            1_765_500_000_000,
+        );
+        assert!(
+            !rep.infrastructure_ready,
+            "failing '{failing_name}' must mark infrastructure_ready=false"
+        );
+        assert!(rep.agent_providers_ready);
+    }
+}

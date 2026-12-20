@@ -96,7 +96,7 @@ use tsf_workflows::workitem::{
 
 use crate::build_id::current_build_id;
 use crate::ctl_release::{ReleaseCliError, ReleaseRestageArgs, ReleaseStageArgs};
-use crate::doctor_host::{HostDoctorOptions, collect_host_checks};
+use crate::doctor_host::{HostDoctorOptions, collect_host_checks_unprivileged};
 use crate::project::ProjectCliError;
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
@@ -368,7 +368,9 @@ pub async fn handle_get_doctor(State(state): State<Arc<UiConsoleState>>) -> Resp
         json: true,
     };
 
-    let raw_checks = collect_host_checks(&opts).await.map_err(|e| e.to_string());
+    let raw_checks = collect_host_checks_unprivileged(&opts)
+        .await
+        .map_err(|e| e.to_string());
     let report = build_doctor_report_from_checks(raw_checks, now_ms);
     json_no_store(StatusCode::OK, &report)
 }
@@ -1577,7 +1579,7 @@ async fn verify_human_only_blocker_requirement(
                 swag_webhook_url: DEFAULT_SWAG_WEBHOOK_URL.to_string(),
                 json: true,
             };
-            let checks = collect_host_checks(&opts)
+            let checks = collect_host_checks_unprivileged(&opts)
                 .await
                 .map_err(|err| format!("host doctor check collection failed: {err}"))?;
             let Some(found) = checks
@@ -5395,22 +5397,41 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         };
                     }
                     let full_slug = parsed_repo.full_name();
-                    // P1 #2: Check live `<state_dir>/projects.toml` (and in-memory registry)
-                    // across ALL projects BEFORE trusting the request (even if `project_entry`
-                    // is omitted): ADR-0011 forbids `.tsf.toml` / config PRs in `public_release`
-                    // (non-`Primary`) repositories.
-                    let fallback_projects = ctx.state.projects.load_projects().ok();
+                    // P1 #2 & #3: Check live `<state_dir>/projects.toml` AND in-memory registry
+                    // across ALL projects BEFORE trusting the request, failing closed on ANY
+                    // registry read/parse/access error (ADR-0011 forbids `.tsf.toml` / config PRs
+                    // in `public_release` / non-`Primary` repositories).
+                    let fallback_projects = match ctx.state.projects.load_projects() {
+                        Ok(cfg) => cfg,
+                        Err(err) => {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: projects_registry_unavailable: failed to load projects registry to verify repo role before config PR: {err}",
+                                    ctx.operation_id
+                                ),
+                            };
+                        }
+                    };
                     if let Err(err) =
                         crate::ui::onboarding_routes::ensure_config_pr_repo_not_non_primary(
                             Some(&state_dir),
-                            fallback_projects.as_ref(),
+                            Some(&fallback_projects),
                             &full_slug,
                         )
                     {
+                        let code = match err {
+                            crate::ui::onboarding_routes::ConfigPrRepoRoleError::NonPrimaryRepo(
+                                _,
+                            ) => "public_release_repo_forbidden",
+                            crate::ui::onboarding_routes::ConfigPrRepoRoleError::RegistryUnavailable(
+                                _,
+                            ) => "projects_registry_unavailable",
+                        };
                         return ApprovalExecutionOutcome::Failed {
                             reason: format!(
-                                "op={}: public_release_repo_forbidden: {err}",
-                                ctx.operation_id
+                                "op={}: {code}: {}",
+                                ctx.operation_id,
+                                err.message()
                             ),
                         };
                     }
@@ -5426,15 +5447,14 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         };
                     }
-                    // P1 #3: Reject `.tsf.toml` or unsafe paths inside `extra_files`.
-                    for rel_path in payload.extra_files.keys() {
-                        if let Err(err) =
-                            crate::ui::onboarding_routes::validate_config_pr_rel_path(rel_path)
-                        {
-                            return ApprovalExecutionOutcome::Failed {
-                                reason: format!("op={}: {err}", ctx.operation_id),
-                            };
-                        }
+                    // P1 #1 & #3: Reject `.tsf.toml`, non-normalized paths (`.`, `..`, `//`),
+                    // unsafe paths, and duplicate/case-colliding keys inside `extra_files`.
+                    if let Err(err) = crate::ui::onboarding_routes::validate_config_pr_extra_files(
+                        &payload.extra_files,
+                    ) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!("op={}: {err}", ctx.operation_id),
+                        };
                     }
 
                     let is_onboarding_pr = ctx.manifest.operation == "onboarding.open_config_pr";
@@ -5526,8 +5546,65 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         };
                     }
 
-                    // P1 #5 Check 3: Verify disposable dry-run receipt digest & candidate `.tsf.toml`
-                    // SHA and recompute canonical `validation_evidence_sha256` against manifest!
+                    // P1 #5 & P2 #5 Check 3: Verify disposable dry-run receipt digest & candidate
+                    // `.tsf.toml` SHA and recompute canonical `validation_evidence_sha256` against
+                    // manifest. For `pipeline.open_pr` in a `pipeline_authoring` session on an
+                    // already-enrolled primary repository (Spec §6.3), optional schema-only
+                    // validation against the registered `ProjectEntry` is supported when no dry-run
+                    // receipt was run; `onboarding.open_config_pr` ALWAYS strictly requires a
+                    // passing disposable Runner dry-run receipt!
+                    let is_pipeline_open_pr = ctx.manifest.operation == "pipeline.open_pr";
+                    let session_is_pipeline_authoring = ctx
+                        .state
+                        .ledger
+                        .lock()
+                        .ok()
+                        .and_then(|guard| {
+                            guard.get_interactive_session(&ctx.manifest.session_id).ok()
+                        })
+                        .flatten()
+                        .is_some_and(|s| s.profile == SessionProfile::PipelineAuthoring);
+                    let allow_pipeline_schema_only =
+                        is_pipeline_open_pr && session_is_pipeline_authoring;
+
+                    let compute_verified_pipeline_schema_digest =
+                        |repo_cfg: &RepoConfig, computed_sha: &str| -> Result<String, String> {
+                            let registered_entry = crate::ui::onboarding_routes::find_registered_primary_project_fail_closed(
+                                Some(&state_dir),
+                                Some(&fallback_projects),
+                                &full_slug,
+                            )?
+                            .ok_or_else(|| {
+                                format!(
+                                    "repository '{full_slug}' is not enrolled as a primary project in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project"
+                                )
+                            })?;
+                            repo_cfg.validate_against_project(&registered_entry).map_err(|e| {
+                                format!(
+                                    "candidate .tsf.toml failed cross-config validation against registered project '{}': {e}",
+                                    registered_entry.project_id
+                                )
+                            })?;
+                            if let Some(ref entry) = payload.project_entry {
+                                repo_cfg.validate_against_project(entry).map_err(|e| {
+                                    format!("candidate .tsf.toml failed cross-config validation against payload project_entry: {e}")
+                                })?;
+                            }
+                            let extra_sha = crate::ui::onboarding_routes::compute_extra_files_sha256(
+                                &payload.extra_files,
+                            );
+                            Ok(
+                                tsf_adapters::mcp_session::compute_pipeline_schema_validation_evidence_sha256(
+                                    &full_slug,
+                                    &expected_base_sha,
+                                    computed_sha,
+                                    &extra_sha,
+                                ),
+                            )
+                        };
+
+                    let mut verified_schema_only_evidence = false;
+                    let mut validated_tsf_for_schema: Option<(RepoConfig, String)> = None;
                     let dry_run_checks_sha256 = if let Some(ref tsf_toml_raw) = payload.tsf_toml {
                         let repo_cfg = match RepoConfig::from_toml_str(tsf_toml_raw) {
                             Ok(cfg) => cfg,
@@ -5551,6 +5628,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 ),
                             };
                         }
+                        validated_tsf_for_schema = Some((repo_cfg.clone(), computed_sha.clone()));
                         let verifier = Arc::clone(&ctx.state.dry_run_check_verifier);
                         let state_dir_v = state_dir.clone();
                         let owner_v = parsed_repo.owner.clone();
@@ -5571,12 +5649,41 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         match verify_res {
                             Ok(Ok(digest)) => Some(digest),
                             Ok(Err(reason)) => {
-                                return ApprovalExecutionOutcome::Failed {
-                                    reason: format!(
-                                        "op={}: disposable Runner dry-run receipt verification failed before opening config PR: {reason}",
-                                        ctx.operation_id
-                                    ),
-                                };
+                                if allow_pipeline_schema_only {
+                                    let (rcfg, csha) =
+                                        validated_tsf_for_schema.as_ref().expect("set above");
+                                    match compute_verified_pipeline_schema_digest(rcfg, csha) {
+                                        Ok(schema_digest)
+                                            if schema_digest == expected_validation_sha =>
+                                        {
+                                            verified_schema_only_evidence = true;
+                                            None
+                                        }
+                                        Ok(schema_digest) => {
+                                            return ApprovalExecutionOutcome::Failed {
+                                                reason: format!(
+                                                    "op={}: validation_evidence_sha256 mismatch (dry-run absent: {reason}; schema-only expected '{schema_digest}', manifest has '{expected_validation_sha}')",
+                                                    ctx.operation_id
+                                                ),
+                                            };
+                                        }
+                                        Err(schema_err) => {
+                                            return ApprovalExecutionOutcome::Failed {
+                                                reason: format!(
+                                                    "op={}: pipeline.open_pr schema validation failed: {schema_err}",
+                                                    ctx.operation_id
+                                                ),
+                                            };
+                                        }
+                                    }
+                                } else {
+                                    return ApprovalExecutionOutcome::Failed {
+                                        reason: format!(
+                                            "op={}: disposable Runner dry-run receipt verification failed before opening config PR: {reason}",
+                                            ctx.operation_id
+                                        ),
+                                    };
+                                }
                             }
                             Err(err) => {
                                 return ApprovalExecutionOutcome::Failed {
@@ -5591,112 +5698,128 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         None
                     };
 
-                    let state_dir_ev = state_dir.clone();
-                    let reconciler_ev = ctx.state.ruleset_reconciler.clone();
-                    let app_ids_ev = live_app_ids.clone();
-                    let base_sha_ev = expected_base_sha.clone();
-                    let tsf_raw_ev = payload.tsf_toml.clone();
-                    let entry_ev = payload.project_entry.clone();
-                    let extra_ev = payload.extra_files.clone();
-                    let checks_ev = dry_run_checks_sha256.clone();
-                    let recomputed_evidence = match tokio::task::spawn_blocking(move || {
-                        crate::ui::onboarding_routes::compute_config_pr_validation_evidence(
-                            &state_dir_ev,
-                            reconciler_ev.as_deref(),
-                            &app_ids_ev,
-                            &base_sha_ev,
-                            tsf_raw_ev.as_deref(),
-                            entry_ev.as_ref(),
-                            &extra_ev,
-                            checks_ev.as_deref(),
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(digest)) => digest,
-                        Ok(Err(err)) => {
-                            return ApprovalExecutionOutcome::Failed {
-                                reason: format!(
-                                    "op={}: validation_evidence_sha256 recomputation failed: {err}",
-                                    ctx.operation_id
-                                ),
-                            };
-                        }
-                        Err(err) => {
-                            return ApprovalExecutionOutcome::Failed {
-                                reason: format!(
-                                    "op={}: validation_evidence_sha256 task failed: {err}",
-                                    ctx.operation_id
-                                ),
-                            };
-                        }
-                    };
-                    if recomputed_evidence != expected_validation_sha {
-                        // P1 #2: Agent-turn MCP proposals (`tsf-mcp-session`) do not have live
-                        // `RulesetProtectionReconciler` access when computing the proposal digest
-                        // for `project_entry: Some(...)`. Because `recomputed_evidence` above
-                        // ALREADY verified live rulesets & registry dry-run succeeded, allow an
-                        // `AgentTurn` proposal whose `expected_validation_sha` matches the exact
-                        // reconciler-free canonical evidence digest.
-                        let agent_turn_reconciler_free_match = if ctx.state.ruleset_reconciler.is_some()
-                            && payload.project_entry.is_some()
+                    if !verified_schema_only_evidence {
+                        let state_dir_ev = state_dir.clone();
+                        let reconciler_ev = ctx.state.ruleset_reconciler.clone();
+                        let app_ids_ev = live_app_ids.clone();
+                        let base_sha_ev = expected_base_sha.clone();
+                        let tsf_raw_ev = payload.tsf_toml.clone();
+                        let entry_ev = payload.project_entry.clone();
+                        let extra_ev = payload.extra_files.clone();
+                        let checks_ev = dry_run_checks_sha256.clone();
+                        let recomputed_evidence = match tokio::task::spawn_blocking(move || {
+                            crate::ui::onboarding_routes::compute_config_pr_validation_evidence(
+                                &state_dir_ev,
+                                reconciler_ev.as_deref(),
+                                &app_ids_ev,
+                                &base_sha_ev,
+                                tsf_raw_ev.as_deref(),
+                                entry_ev.as_ref(),
+                                &extra_ev,
+                                checks_ev.as_deref(),
+                            )
+                        })
+                        .await
                         {
-                            let is_agent_turn = ctx
+                            Ok(Ok(digest)) => digest,
+                            Ok(Err(err)) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: validation_evidence_sha256 recomputation failed: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: validation_evidence_sha256 task failed: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        };
+                        if recomputed_evidence != expected_validation_sha {
+                            // P1 #2: Agent-turn MCP proposals (`tsf-mcp-session`) do not have live
+                            // `RulesetProtectionReconciler` access when computing the proposal digest
+                            // for `project_entry: Some(...)`. Because `recomputed_evidence` above
+                            // ALREADY verified live rulesets & registry dry-run succeeded, allow an
+                            // `AgentTurn` proposal whose `expected_validation_sha` matches the exact
+                            // reconciler-free canonical evidence digest.
+                            let agent_turn_reconciler_free_match = if ctx
                                 .state
-                                .ledger
-                                .lock()
-                                .ok()
-                                .and_then(|guard| {
-                                    guard
-                                        .list_session_proposals(&ctx.manifest.session_id)
-                                        .ok()
-                                })
-                                .and_then(|props| {
-                                    props
-                                        .into_iter()
-                                        .find(|p| p.proposal_id == ctx.manifest.proposal_id)
-                                })
-                                .is_some_and(|p| {
-                                    p.origin
-                                        == tsf_policy::console_contracts::ProposalOrigin::AgentTurn
-                                });
-                            if is_agent_turn {
-                                let state_dir_alt = state_dir.clone();
-                                let app_ids_alt = live_app_ids.clone();
-                                let base_sha_alt = expected_base_sha.clone();
-                                let tsf_raw_alt = payload.tsf_toml.clone();
-                                let entry_alt = payload.project_entry.clone();
-                                let extra_alt = payload.extra_files.clone();
-                                let checks_alt = dry_run_checks_sha256.clone();
-                                matches!(
-                                    tokio::task::spawn_blocking(move || {
-                                        crate::ui::onboarding_routes::compute_config_pr_validation_evidence(
-                                            &state_dir_alt,
-                                            None,
-                                            &app_ids_alt,
-                                            &base_sha_alt,
-                                            tsf_raw_alt.as_deref(),
-                                            entry_alt.as_ref(),
-                                            &extra_alt,
-                                            checks_alt.as_deref(),
-                                        )
+                                .ruleset_reconciler
+                                .is_some()
+                                && payload.project_entry.is_some()
+                            {
+                                let is_agent_turn = ctx
+                                    .state
+                                    .ledger
+                                    .lock()
+                                    .ok()
+                                    .and_then(|guard| {
+                                        guard
+                                            .list_session_proposals(&ctx.manifest.session_id)
+                                            .ok()
                                     })
-                                    .await,
-                                    Ok(Ok(alt)) if alt == expected_validation_sha
+                                    .and_then(|props| {
+                                        props
+                                            .into_iter()
+                                            .find(|p| p.proposal_id == ctx.manifest.proposal_id)
+                                    })
+                                    .is_some_and(|p| {
+                                        p.origin
+                                            == tsf_policy::console_contracts::ProposalOrigin::AgentTurn
+                                    });
+                                if is_agent_turn {
+                                    let state_dir_alt = state_dir.clone();
+                                    let app_ids_alt = live_app_ids.clone();
+                                    let base_sha_alt = expected_base_sha.clone();
+                                    let tsf_raw_alt = payload.tsf_toml.clone();
+                                    let entry_alt = payload.project_entry.clone();
+                                    let extra_alt = payload.extra_files.clone();
+                                    let checks_alt = dry_run_checks_sha256.clone();
+                                    matches!(
+                                        tokio::task::spawn_blocking(move || {
+                                            crate::ui::onboarding_routes::compute_config_pr_validation_evidence(
+                                                &state_dir_alt,
+                                                None,
+                                                &app_ids_alt,
+                                                &base_sha_alt,
+                                                tsf_raw_alt.as_deref(),
+                                                entry_alt.as_ref(),
+                                                &extra_alt,
+                                                checks_alt.as_deref(),
+                                            )
+                                        })
+                                        .await,
+                                        Ok(Ok(alt)) if alt == expected_validation_sha
+                                    )
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            let schema_only_match = if !agent_turn_reconciler_free_match
+                                && allow_pipeline_schema_only
+                                && let Some((rcfg, csha)) = validated_tsf_for_schema.as_ref()
+                            {
+                                matches!(
+                                    compute_verified_pipeline_schema_digest(rcfg, csha),
+                                    Ok(digest) if digest == expected_validation_sha
                                 )
                             } else {
                                 false
-                            }
-                        } else {
-                            false
-                        };
-                        if !agent_turn_reconciler_free_match {
-                            return ApprovalExecutionOutcome::Failed {
-                                reason: format!(
-                                    "op={}: validation_evidence_sha256 mismatch: manifest expects '{expected_validation_sha}', recomputed '{recomputed_evidence}'",
-                                    ctx.operation_id
-                                ),
                             };
+                            if !agent_turn_reconciler_free_match && !schema_only_match {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: validation_evidence_sha256 mismatch: manifest expects '{expected_validation_sha}', recomputed '{recomputed_evidence}'",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
                         }
                     }
 

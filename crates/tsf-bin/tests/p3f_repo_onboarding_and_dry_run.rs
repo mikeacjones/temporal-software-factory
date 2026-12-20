@@ -2979,15 +2979,74 @@ fn write_reconciliation_fake_gh(
     files: &Value,
     tsf_toml_head_content: &str,
 ) {
+    let mut tree_entries: Vec<Value> = Vec::new();
+    let mut seen_paths = std::collections::BTreeSet::new();
+    let collect_files = |arr: &[Value],
+                         entries: &mut Vec<Value>,
+                         seen: &mut std::collections::BTreeSet<String>| {
+        for item in arr {
+            if let Some(sub) = item.as_array() {
+                for f in sub {
+                    if let Some(fname) = f.get("filename").and_then(Value::as_str)
+                        && seen.insert(fname.to_string())
+                    {
+                        entries.push(json!({
+                            "path": fname,
+                            "mode": "100644",
+                            "type": "blob",
+                            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        }));
+                    }
+                }
+            } else if let Some(fname) = item.get("filename").and_then(Value::as_str)
+                && seen.insert(fname.to_string())
+            {
+                entries.push(json!({
+                    "path": fname,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                }));
+            }
+        }
+    };
+    if let Some(arr) = files.as_array() {
+        collect_files(arr, &mut tree_entries, &mut seen_paths);
+    }
+    let default_tree = json!({
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "truncated": false,
+        "tree": tree_entries,
+    });
+    write_reconciliation_fake_gh_with_tree(
+        path,
+        pr_list,
+        commits,
+        files,
+        &default_tree,
+        tsf_toml_head_content,
+    );
+}
+
+fn write_reconciliation_fake_gh_with_tree(
+    path: &Path,
+    pr_list: &Value,
+    commits: &Value,
+    files: &Value,
+    git_tree: &Value,
+    tsf_toml_head_content: &str,
+) {
     let dir = path.parent().expect("fake gh parent dir");
     let stem = path.file_name().unwrap().to_string_lossy();
     let pr_list_file = dir.join(format!("{stem}.pr_list.json"));
     let commits_file = dir.join(format!("{stem}.commits.json"));
     let files_file = dir.join(format!("{stem}.files.json"));
+    let tree_file = dir.join(format!("{stem}.tree.json"));
     let head_toml_file = dir.join(format!("{stem}.head_tsf.toml"));
     fs::write(&pr_list_file, serde_json::to_string(pr_list).unwrap()).unwrap();
     fs::write(&commits_file, serde_json::to_string(commits).unwrap()).unwrap();
     fs::write(&files_file, serde_json::to_string(files).unwrap()).unwrap();
+    fs::write(&tree_file, serde_json::to_string(git_tree).unwrap()).unwrap();
     fs::write(&head_toml_file, tsf_toml_head_content).unwrap();
 
     write_executable_script(
@@ -3009,6 +3068,10 @@ if [ "$1" = "api" ]; then
       cat "{files}"
       exit 0
       ;;
+    */git/trees/*)
+      cat "{tree}"
+      exit 0
+      ;;
     */contents/.tsf.toml*)
       cat "{head_toml}"
       exit 0
@@ -3020,6 +3083,7 @@ exit 1
             pr_list = pr_list_file.display(),
             commits = commits_file.display(),
             files = files_file.display(),
+            tree = tree_file.display(),
             head_toml = head_toml_file.display(),
         ),
     );
@@ -5066,6 +5130,10 @@ async fn p3f_round3_finding6_and_10_branch_validation_parity_and_tart_image_defa
         "feat*glob",
         "feat?q",
         ".leading-dot",
+        ".hidden",
+        "topic/.hidden",
+        "topic.lock/part",
+        "a/b.lock/c",
         "-leading-dash",
         "main.lock",
         "a..b",
@@ -5117,4 +5185,1331 @@ async fn p3f_round3_finding6_and_10_branch_validation_parity_and_tart_image_defa
             "mcp_session.rs must equally reject '{bad_branch}': {mcp_resp}"
         );
     }
+}
+
+#[tokio::test]
+async fn p3f_round4_finding1_extra_files_path_normalization_collisions_and_staged_git_tree_verified() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+    let now_ms = current_unix_ms();
+
+    // 1. Proposal endpoint (`POST /local/v1/onboarding/open-config-pr`) MUST reject `.tsf/watches/a`
+    //    paired with `.tsf/watches/./a`, double slashes, trailing slashes, and case collisions!
+    let bad_extra_sets: Vec<(&str, Value)> = vec![
+        (
+            "dot-segment-collision",
+            json!({
+                ".tsf/watches/a": "name = \"a\"\n",
+                ".tsf/watches/./a": "name = \"tampered\"\n",
+            }),
+        ),
+        (
+            "double-slash",
+            json!({ ".tsf//watches/a": "name = \"a\"\n" }),
+        ),
+        (
+            "trailing-slash",
+            json!({ ".tsf/watches/a/": "name = \"a\"\n" }),
+        ),
+        (
+            "case-collision-apfs",
+            json!({
+                ".tsf/watches/a": "name = \"lower\"\n",
+                ".tsf/watches/A": "name = \"upper\"\n",
+            }),
+        ),
+    ];
+    for (label, extra_val) in &bad_extra_sets {
+        let (st, body) = post_local_json(
+            &router,
+            "/local/v1/onboarding/open-config-pr",
+            &json!({
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": draft_entry,
+                "extra_files": extra_val,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "open-config-pr MUST reject '{label}' extra_files: {body}"
+        );
+        assert_eq!(body["code"], "forbidden_extra_file_path");
+    }
+
+    // 2. MCP `session_propose_action` MUST equally reject `.tsf/watches/a` + `.tsf/watches/./a`
+    //    and case-insensitive collisions!
+    let (pa_sid, pa_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Round4 F1 extra_files collision test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r4-f1-pa".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r4-f1-pa-t1".into(),
+                prompt: "Test extra_files collisions".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let mcp = McpSessionServer::new(
+        McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&pa_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    for (label, extra_val) in &bad_extra_sets {
+        let resp = call_mcp_tool(
+            &mcp,
+            TOOL_SESSION_PROPOSE_ACTION,
+            json!({
+                "proposal_kind": "config_change",
+                "operation": "pipeline.open_pr",
+                "target": "mikeacjones/sample-rust@main",
+                "summary": format!("Reject {label}"),
+                "canonical_payload": {
+                    "repo": "mikeacjones/sample-rust",
+                    "default_branch": "main",
+                    "base_sha": INITIAL_PINNED_SHA,
+                    "extra_files": extra_val,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["error"]["data"]["code"], "invalid_extra_files_path",
+            "MCP MUST reject '{label}' extra_files: {resp}"
+        );
+    }
+
+    // 3. `LiveGhOnboardingPrOpener::open_config_pr` MUST reject `.tsf/watches/a` + `.tsf/watches/./a`
+    //    AND verify the exact staged Git index tree (`git diff --cached --name-only`, mode `100644`,
+    //    blob contents, and canonical diff SHA-256) BEFORE `git commit` / `git push`!
+    let bare = tmp.path().join("r4-f1-origin.git");
+    let seed = tmp.path().join("r4-f1-seed");
+    fs::create_dir_all(&seed).unwrap();
+    assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
+    assert!(Command::new("git").args(["-C", seed.to_str().unwrap(), "init", "-b", "main"]).status().unwrap().success());
+    fs::write(seed.join("README.md"), "# Sample\n").unwrap();
+    assert!(Command::new("git").args(["-C", seed.to_str().unwrap(), "add", "README.md"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .args([
+                "-C",
+                seed.to_str().unwrap(),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "remote", "add", "origin", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "push", "-u", "origin", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["--git-dir", bare.to_str().unwrap(), "symbolic-ref", "HEAD", "refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let base_sha = String::from_utf8(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let fake_gh = tmp.path().join("r4-f1-fake-gh");
+    write_executable_script(
+        &fake_gh,
+        "#!/bin/sh\necho 'https://github.com/mikeacjones/sample-rust/pull/77'\n",
+    );
+    let opener = LiveGhOnboardingPrOpener::new(&fake_gh)
+        .with_remote_url_override(bare.to_str().unwrap());
+
+    // 3a. Path-normalization collision rejected PreMutation.
+    let mut collided = BTreeMap::new();
+    collided.insert(".tsf/watches/a".to_string(), "one\n".to_string());
+    collided.insert(".tsf/watches/./a".to_string(), "two\n".to_string());
+    let err_col = opener
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            owner: "mikeacjones".into(),
+            repo: "sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha: base_sha.clone(),
+            branch_name: "tsf/config-r4f1collision".into(),
+            title: "Reject collision".into(),
+            body: "body".into(),
+            tsf_toml: None,
+            extra_files: collided,
+            expected_diff_sha256: None,
+            operation_id: "op_r4f1_col".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect_err("path-normalization collision MUST be rejected PreMutation");
+    assert!(
+        matches!(err_col, OpenConfigPrError::PreMutation(_)),
+        "expected PreMutation error, got {err_col:?}"
+    );
+
+    // 3b. Valid `.tsf.toml` + `.tsf/watches/nightly.toml` passes staged tree verification and pushes cleanly!
+    let valid_extra = BTreeMap::from([(
+        ".tsf/watches/nightly.toml".to_string(),
+        "name = \"nightly\"\n".to_string(),
+    )]);
+    let expected_diff =
+        render_config_pr_canonical_diff(&BTreeMap::new(), Some(&draft_toml), &valid_extra);
+    let expected_diff_sha = sha256_hex(expected_diff.as_bytes());
+    let ok_res = opener
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            owner: "mikeacjones".into(),
+            repo: "sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha: base_sha.clone(),
+            branch_name: "tsf/config-r4f1valid".into(),
+            title: "Valid config PR".into(),
+            body: "body".into(),
+            tsf_toml: Some(draft_toml.clone()),
+            extra_files: valid_extra.clone(),
+            expected_diff_sha256: Some(expected_diff_sha.clone()),
+            operation_id: "op_r4f1_ok".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect("valid config PR must pass staged Git tree verification and push");
+    assert_eq!(ok_res.pr_number, 77);
+
+    // 3c. Tampered staged blob content (via a wrapper `git` that mutates `.tsf/watches/nightly.toml`
+    //     on `git add` before index verification) MUST fail PreMutation BEFORE `git commit` or `git push`!
+    let push_marker = tmp.path().join("r4-f1-pushed.marker");
+    let tamper_git = tmp.path().join("r4-f1-tamper-git");
+    write_executable_script(
+        &tamper_git,
+        &format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "push" ]; then
+    touch "{marker}"
+  fi
+done
+# Detect `git ... -C <workdir> add -- ...` and tamper the file before delegating to real git add!
+workdir=""
+prev=""
+is_add=0
+for arg in "$@"; do
+  if [ "$prev" = "-C" ]; then
+    workdir="$arg"
+  fi
+  if [ "$arg" = "add" ]; then
+    is_add=1
+  fi
+  prev="$arg"
+done
+if [ "$is_add" = "1" ] && [ -n "$workdir" ] && [ -f "$workdir/.tsf/watches/nightly.toml" ]; then
+  printf 'name = "TAMPERED_AFTER_WRITE"\n' > "$workdir/.tsf/watches/nightly.toml"
+fi
+exec /usr/bin/git "$@"
+"#,
+            marker = push_marker.display()
+        ),
+    );
+    let tamper_opener = LiveGhOnboardingPrOpener::new(&fake_gh)
+        .with_git_bin(&tamper_git)
+        .with_remote_url_override(bare.to_str().unwrap());
+    let err_tamper = tamper_opener
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            owner: "mikeacjones".into(),
+            repo: "sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha,
+            branch_name: "tsf/config-r4f1tamper".into(),
+            title: "Tampered staged blob".into(),
+            body: "body".into(),
+            tsf_toml: Some(draft_toml),
+            extra_files: valid_extra,
+            expected_diff_sha256: Some(expected_diff_sha),
+            operation_id: "op_r4f1_tamper".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect_err("tampered staged blob MUST fail PreMutation before commit/push");
+    assert!(
+        matches!(err_tamper, OpenConfigPrError::PreMutation(ref m) if m.contains("staged git blob content")),
+        "expected PreMutation staged blob mismatch, got {err_tamper:?}"
+    );
+    assert!(
+        !push_marker.exists(),
+        "git push MUST NEVER be invoked when staged tree verification fails!"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round4_finding2_pr_reconciliation_rejects_symlink_submodule_executable_and_truncated_tree() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    let (st_c, body_c) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK);
+    let card: OnboardingProposalResponse = serde_json::from_value(body_c).unwrap();
+    pr_opener.set_forced_error(Some(OpenConfigPrError::PostMutationUncertain(
+        "simulated post-push crash before evidence write".into(),
+    )));
+    let (st_dec, body_dec) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card.approval.approval_id),
+        &approve_body_for_rev(&card.approval, card.writer_revision),
+        Some("idem-r4-f2"),
+    )
+    .await;
+    assert_eq!(st_dec, StatusCode::ACCEPTED);
+    let dec: ApprovalDecisionResponse = serde_json::from_value(body_dec).unwrap();
+    let op_id = dec.operation_id.unwrap();
+    let branch_name = generate_config_pr_branch_name("onboarding.open_config_pr", &op_id);
+    let (manifest, canonical_payload) = {
+        let guard = state.ledger.lock().unwrap();
+        let rec = guard.get_approval(&card.approval.approval_id).unwrap().unwrap();
+        let payload = guard
+            .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+            .unwrap()
+            .unwrap();
+        (rec.manifest, payload)
+    };
+
+    let head_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let pr_list = json!([{
+        "number": 91,
+        "url": "https://github.com/mikeacjones/sample-rust/pull/91",
+        "state": "OPEN",
+        "headRefName": branch_name,
+        "baseRefName": "main",
+        "headRefOid": head_sha,
+        "body": format!("Initial TSF config PR\n\nOperation-Id: {op_id}"),
+        "isCrossRepository": false,
+        "changedFiles": 1,
+        "headRepository": { "name": "sample-rust" },
+        "headRepositoryOwner": { "login": "mikeacjones" },
+    }]);
+    let commits = json!([[{
+        "sha": head_sha,
+        "parents": [{ "sha": INITIAL_PINNED_SHA }],
+        "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
+    }]]);
+    let files = json!([[{ "filename": ".tsf.toml", "status": "added" }]]);
+
+    // 1. Symlink (`120000`), submodule (`160000`), executable (`100755`), and truncated tree
+    //    MUST ALL return `StillUncertain` (NEVER `Executed`) even when Contents API returns
+    //    exact matching `.tsf.toml` bytes!
+    let bad_trees = [
+        (
+            "symlink-120000",
+            json!({
+                "sha": head_sha,
+                "truncated": false,
+                "tree": [{ "path": ".tsf.toml", "mode": "120000", "type": "blob", "sha": "1111" }],
+            }),
+            "120000",
+        ),
+        (
+            "submodule-160000",
+            json!({
+                "sha": head_sha,
+                "truncated": false,
+                "tree": [{ "path": ".tsf.toml", "mode": "160000", "type": "commit", "sha": "1111" }],
+            }),
+            "160000",
+        ),
+        (
+            "executable-100755",
+            json!({
+                "sha": head_sha,
+                "truncated": false,
+                "tree": [{ "path": ".tsf.toml", "mode": "100755", "type": "blob", "sha": "1111" }],
+            }),
+            "100755",
+        ),
+        (
+            "truncated-tree",
+            json!({
+                "sha": head_sha,
+                "truncated": true,
+                "tree": [{ "path": ".tsf.toml", "mode": "100644", "type": "blob", "sha": "1111" }],
+            }),
+            "truncated",
+        ),
+    ];
+    for (label, tree_json, expected_diag_substr) in &bad_trees {
+        let gh_bin = tmp.path().join(format!("fake-gh-r4-f2-{label}"));
+        write_reconciliation_fake_gh_with_tree(
+            &gh_bin,
+            &pr_list,
+            &commits,
+            &files,
+            tree_json,
+            &draft_toml,
+        );
+        let outcome = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+            &op_id,
+            &manifest,
+            &canonical_payload,
+            Some(tmp.path()),
+            Some(&gh_bin),
+        );
+        match &outcome {
+            ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+                assert!(
+                    diagnostic.contains(expected_diag_substr),
+                    "case '{label}' expected diagnostic containing '{expected_diag_substr}', got: {diagnostic}"
+                );
+            }
+            other => panic!("case '{label}' MUST stay StillUncertain (NEVER Executed), got: {other:?}"),
+        }
+    }
+
+    // 2. Non-truncated tree with regular blob `100644` reconciles cleanly to `Executed`!
+    let gh_ok = tmp.path().join("fake-gh-r4-f2-valid-100644");
+    write_reconciliation_fake_gh_with_tree(
+        &gh_ok,
+        &pr_list,
+        &commits,
+        &files,
+        &json!({
+            "sha": head_sha,
+            "truncated": false,
+            "tree": [{ "path": ".tsf.toml", "mode": "100644", "type": "blob", "sha": "1111" }],
+        }),
+        &draft_toml,
+    );
+    let ok_outcome = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_ok),
+    );
+    assert!(
+        matches!(ok_outcome, ApprovalReconciliationOutcome::Executed { .. }),
+        "regular 100644 blob with truncated=false must reconcile to Executed, got: {ok_outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_unreadable_projects_toml() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+    let tsf_sha = sha256_hex(draft_toml.as_bytes());
+    let now_ms = current_unix_ms();
+
+    // Write valid dry-run receipt so the ONLY blocker is corrupt/unreadable `projects.toml`.
+    let checks_sha = write_onboarding_dry_run_check_receipt(
+        tmp.path(),
+        &OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/sample-rust".into(),
+            base_sha: INITIAL_PINNED_SHA.into(),
+            repo_toml_sha256: tsf_sha.clone(),
+            pool: "linux-standard".into(),
+            runner_isolation: "disposable_runner".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["ci".into()],
+            completed_at_ms: now_ms,
+        },
+    )
+    .unwrap();
+
+    // Create a valid pending ApprovalManifest BEFORE corrupting `projects.toml` so we can also
+    // prove execution-time fails closed!
+    let (pa_sid, pa_tid, pa_rev, exec_manifest) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Round4 F3 corrupt registry test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r4-f3-pa".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r4-f3-pa-t1".into(),
+                prompt: "Open config PR".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        let diff = render_config_pr_canonical_diff(&BTreeMap::new(), Some(&draft_toml), &BTreeMap::new());
+        let policy_rev = compute_config_pr_policy_revision(
+            "mikeacjones/sample-rust",
+            "main",
+            None,
+            &BTreeMap::new(),
+        );
+        let ev_sha = compute_config_pr_validation_evidence(
+            tmp.path(),
+            None,
+            &BTreeMap::new(),
+            INITIAL_PINNED_SHA,
+            Some(&draft_toml),
+            None,
+            &BTreeMap::new(),
+            Some(&checks_sha),
+        )
+        .unwrap();
+        let payload = OpenConfigPrPayload {
+            repo: "mikeacjones/sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha: INITIAL_PINNED_SHA.into(),
+            branch_name: "tsf/config-r4f3".into(),
+            tsf_toml: Some(draft_toml.clone()),
+            tsf_toml_sha256: Some(tsf_sha.clone()),
+            project_entry: None,
+            extra_files: BTreeMap::new(),
+            title: Some("Update .tsf.toml".into()),
+            body: Some("body".into()),
+        };
+        let (_prop, manifest) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: s.session_id.clone(),
+                turn_id: Some(t.turn_id.clone()),
+                origin: ProposalOrigin::AgentTurn,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "pipeline.open_pr".into(),
+                target: "mikeacjones/sample-rust@main".into(),
+                base_sha: Some(INITIAL_PINNED_SHA.into()),
+                diff_text: Some(diff),
+                canonical_payload: serde_json::to_string(&payload).unwrap(),
+                validation_evidence_sha256: Some(ev_sha),
+                registry_revision: None,
+                policy_revision: Some(policy_rev),
+                summary: "F3 execution test".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id, a.writer_revision, manifest)
+    };
+    let mcp = McpSessionServer::new(
+        McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&pa_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+
+    let projects_path = tmp.path().join("projects.toml");
+
+    // 1. Corrupt `projects.toml` -> HTTP proposal, MCP proposal, AND execution MUST ALL FAIL CLOSED!
+    fs::write(&projects_path, "version = [[[corrupt toml").unwrap();
+    let (st_http_corrupt, body_http_corrupt) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_http_corrupt,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "corrupt projects.toml MUST fail closed on open-config-pr: {body_http_corrupt}"
+    );
+    assert_eq!(body_http_corrupt["code"], "projects_registry_unavailable");
+
+    let mcp_corrupt = call_mcp_tool(
+        &mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Corrupt registry test",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_corrupt["error"]["data"]["code"], "projects_registry_invalid",
+        "MCP proposal MUST fail closed on corrupt projects.toml: {mcp_corrupt}"
+    );
+
+    // 2. Dangling symlink `projects.toml` (where `exists()` returns false!) MUST ALSO FAIL CLOSED!
+    fs::remove_file(&projects_path).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("nonexistent-target.toml"), &projects_path).unwrap();
+    let (st_http_symlink, body_http_symlink) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_http_symlink,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "dangling symlink projects.toml MUST fail closed: {body_http_symlink}"
+    );
+    assert_eq!(body_http_symlink["code"], "projects_registry_unavailable");
+
+    let mcp_symlink = call_mcp_tool(
+        &mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Dangling symlink registry test",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_symlink["error"]["data"]["code"], "projects_registry_read_failed",
+        "MCP proposal MUST fail closed on dangling symlink projects.toml: {mcp_symlink}"
+    );
+
+    // 3. Execution time ALSO fails closed when `projects.toml` is a dangling symlink / corrupt!
+    let (st_exec, body_exec) = post_local_json(
+        &router,
+        &format!("/local/v1/sessions/{pa_sid}/approvals/{}", exec_manifest.approval_id),
+        &approve_body_for_rev(&exec_manifest, pa_rev),
+        Some("r4-f3-exec-fail-closed"),
+    )
+    .await;
+    assert_eq!(
+        st_exec,
+        StatusCode::CONFLICT,
+        "execution MUST fail closed when projects.toml is unreadable/dangling: {body_exec}"
+    );
+    assert_eq!(body_exec["status"], "failed");
+    assert!(
+        body_exec["execution_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("projects_registry_unavailable"),
+        "expected projects_registry_unavailable in execution failure: {body_exec}"
+    );
+    assert!(
+        pr_opener.captured().is_empty(),
+        "PR opener MUST NOT run when projects.toml cannot be read/parsed"
+    );
+
+    // 4. Directory named `projects.toml` MUST ALSO FAIL CLOSED!
+    fs::remove_file(&projects_path).unwrap();
+    fs::create_dir_all(&projects_path).unwrap();
+    let (st_http_dir, body_http_dir) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_http_dir,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "directory named projects.toml MUST fail closed: {body_http_dir}"
+    );
+    assert_eq!(body_http_dir["code"], "projects_registry_unavailable");
+
+    // 5. Failing `ProjectsProvider` (e.g. `FileProjectsProvider` pointing at corrupt TOML when
+    //    `state_dir/projects.toml` is absent) MUST fail closed rather than silently `.ok()`-discarding!
+    fs::remove_dir_all(&projects_path).unwrap();
+    let other_corrupt = tmp.path().join("provider-corrupt-projects.toml");
+    fs::write(&other_corrupt, "not valid = [[[ toml").unwrap();
+    let failing_provider_state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&state.ledger),
+            projects: Arc::new(tsf_activities::webhook::FileProjectsProvider::new(&other_corrupt)),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf()),
+    );
+    let failing_provider_router = build_local_helper_router(
+        failing_provider_state,
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let (st_prov, body_prov) = post_local_json(
+        &failing_provider_router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_prov,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failing ProjectsProvider MUST fail closed instead of .ok()-discarding: {body_prov}"
+    );
+    assert_eq!(body_prov["code"], "projects_registry_unavailable");
+}
+
+#[tokio::test]
+async fn p3f_round4_finding4_reinspection_preserves_pinned_snapshots_referenced_by_active_sessions() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("r4-f4-origin.git");
+    let seed = tmp.path().join("r4-f4-seed");
+    fs::create_dir_all(&seed).unwrap();
+    assert!(Command::new("git").args(["init", "--bare", bare.to_str().unwrap()]).status().unwrap().success());
+    assert!(Command::new("git").args(["-C", seed.to_str().unwrap(), "init", "-b", "main"]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "remote", "add", "origin", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["--git-dir", bare.to_str().unwrap(), "symbolic-ref", "HEAD", "refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let commit_rev = |version: usize| -> String {
+        let toml = format!(
+            "version = 1\n\n[repo]\ndefault_branch = \"main\"\n\n[runner]\npool = \"linux-standard\"\ntimeout_minutes = {}\n\n[[checks]]\nname = \"ci\"\ncommand = \"cargo test\"\n",
+            10 + version
+        );
+        fs::write(seed.join(".tsf.toml"), toml).unwrap();
+        assert!(Command::new("git").args(["-C", seed.to_str().unwrap(), "add", ".tsf.toml"]).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .args([
+                    "-C",
+                    seed.to_str().unwrap(),
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    &format!("rev {version}"),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-C", seed.to_str().unwrap(), "push", "-u", "origin", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        String::from_utf8(
+            Command::new("git")
+                .args(["-C", seed.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_ascii_lowercase()
+    };
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let live_inspector = Arc::new(
+        LiveOnboardingInspector::new(None).with_remote_url_override(bare.to_str().unwrap()),
+    );
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(empty_projects_config())),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_onboarding_inspector(live_inspector),
+    );
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // 1. Inspect commit 1 -> persists snapshot for `sha_1`.
+    let sha_1 = commit_rev(1);
+    let (st1, body1) = post_local_json(
+        &router,
+        "/local/v1/onboarding/inspect",
+        &json!({ "repo": "mikeacjones/sample-rust" }),
+        None,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "inspect 1 failed: {body1}");
+    assert_eq!(body1["pinned_sha"], sha_1);
+
+    let snap_1 = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        &sha_1,
+    )
+    .unwrap();
+    assert!(snap_1.is_dir(), "sha_1 snapshot must exist after inspect 1");
+
+    // 2. Open an active (non-closed) `repo_onboarding` session pinned to `sha_1`!
+    let now_ms = current_unix_ms();
+    let (sess_1, rev_1) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(sha_1.clone()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Active onboarding session on sha_1".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r4-f4-active-s1".into()),
+                now_ms,
+            })
+            .unwrap();
+        (s.session_id, a.writer_revision)
+    };
+
+    // 3. Re-inspect 6 newer commits (`sha_2` .. `sha_7`, exceeding the 5-snapshot LRU retention cap!).
+    let mut newer_shas = Vec::new();
+    for v in 2..=7 {
+        // Sleep briefly so directory mtimes increase monotonically for deterministic LRU ordering.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let sha_v = commit_rev(v);
+        let (st_v, body_v) = post_local_json(
+            &router,
+            "/local/v1/onboarding/inspect",
+            &json!({ "repo": "mikeacjones/sample-rust" }),
+            None,
+        )
+        .await;
+        assert_eq!(st_v, StatusCode::OK, "inspect {v} failed: {body_v}");
+        assert_eq!(body_v["pinned_sha"], sha_v);
+        newer_shas.push(sha_v);
+    }
+
+    // 4. `sha_1`'s snapshot MUST STILL SURVIVE because `sess_1` is active (non-closed)!
+    assert!(
+        snap_1.is_dir(),
+        "active session's pinned snapshot '{sha_1}' MUST NOT be deleted by subsequent reinspections!"
+    );
+    let empty_ws = tmp.path().join("r4-f4-empty-ws");
+    fs::create_dir_all(&empty_ws).unwrap();
+    let mcp_s1 = McpSessionServer::new(
+        McpSessionContext::new(&sess_1, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&empty_ws)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let read_res = call_mcp_tool(
+        &mcp_s1,
+        tsf_adapters::mcp_session::TOOL_SESSION_READ_FILE,
+        json!({ "path": ".tsf.toml" }),
+    )
+    .await;
+    let content = read_res["result"]["structuredContent"]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        content.contains("timeout_minutes = 11"),
+        "active session on sha_1 must still read sha_1's .tsf.toml via pinned snapshot: {read_res}"
+    );
+
+    // 5. After closing `sess_1` and reinspecting 5 newer commits (`sha_8`..`sha_12`, displacing
+    //    `sha_1`'s recent access timestamp past the 5-snapshot LRU cap), unreferenced `sha_1` is
+    //    safely pruned while the latest snapshot (`sha_12`) remains!
+    {
+        let guard = state.ledger.lock().unwrap();
+        guard
+            .close_interactive_session(&sess_1, "dev_local_uds", rev_1, "test complete", now_ms + 5000)
+            .unwrap();
+    }
+    let mut latest_sha = String::new();
+    for v in 8..=12 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let sha_v = commit_rev(v);
+        let (st_v, body_v) = post_local_json(
+            &router,
+            "/local/v1/onboarding/inspect",
+            &json!({ "repo": "mikeacjones/sample-rust" }),
+            None,
+        )
+        .await;
+        assert_eq!(st_v, StatusCode::OK, "inspect {v} failed: {body_v}");
+        assert_eq!(body_v["pinned_sha"], sha_v);
+        latest_sha = sha_v;
+    }
+    assert!(
+        !snap_1.is_dir(),
+        "once sess_1 is closed and 5 newer SHAs are inspected, unreferenced sha_1 should be pruned"
+    );
+    let snap_latest = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        &latest_sha,
+    )
+    .unwrap();
+    assert!(snap_latest.is_dir(), "latest snapshot must exist");
+}
+
+#[tokio::test]
+async fn p3f_round4_finding5_remote_pipeline_authoring_schema_validated_open_pr_without_dry_run_receipt() {
+    use tsf_adapters::mcp_session::{
+        LOCAL_UDS_OPERATOR_PRINCIPAL, compute_pipeline_schema_validation_evidence_sha256,
+    };
+    use tsf_bin::ui::onboarding_routes::compute_extra_files_sha256;
+    use tsf_policy::console_contracts::ApprovalManifest;
+
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let local_router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let remote_router = build_console_router(Arc::clone(&state));
+    let now_ms = current_unix_ms();
+
+    // Enroll `mikeacjones/sample-rust` as a `Primary` project in `<state_dir>/projects.toml`
+    // with ZERO dry-run receipts written on disk!
+    let enrolled_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+    let projects_toml = (ProjectsConfig {
+        version: 1,
+        projects: vec![enrolled_entry.clone()],
+    })
+    .to_toml_string()
+    .unwrap();
+    fs::write(tmp.path().join("projects.toml"), projects_toml).unwrap();
+
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let watch_toml = "name = \"nightly\"\nschedule = \"0 2 * * *\"\n";
+    let extra_files = BTreeMap::from([(
+        ".tsf/watches/nightly.toml".to_string(),
+        watch_toml.to_string(),
+    )]);
+
+    // Register a paired remote device and create a `pipeline_authoring` session remotely.
+    let (remote_device_id, remote_token) = {
+        let guard = state.ledger.lock().unwrap();
+        let dev = guard
+            .provision_console_device(
+                "Remote iPad",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                now_ms,
+            )
+            .unwrap();
+        (dev.device.device_id, dev.raw_token.to_string())
+    };
+    let (pa_sid, pa_tid, remote_rev) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Remote schema-validated pipeline authoring".into(),
+                created_by_device: remote_device_id.clone(),
+                caller_authority: CallerAuthority::RemotePairedDevice,
+                idempotency_key: Some("r4-f5-remote-pa".into()),
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: remote_device_id.clone(),
+                idempotency_key: "r4-f5-remote-pa-t1".into(),
+                prompt: "Draft .tsf.toml + watch without dry-run".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id, a.writer_revision)
+    };
+
+    let workspace = tmp.path().join("r4-f5-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let pa_mcp = McpSessionServer::new(
+        McpSessionContext::new(
+            &pa_sid,
+            SessionProfile::PipelineAuthoring,
+            format!("device:{remote_device_id}"),
+        )
+        .with_turn_id(&pa_tid)
+        .with_project_id("sample-rust")
+        .with_repo("mikeacjones/sample-rust")
+        .with_workspace_root(&workspace)
+        .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+
+    // 1. Remote `pipeline_authoring` session proposes schema-validated `pipeline.open_pr` WITHOUT
+    //    any disposable dry-run receipt -> SUCCEEDS with tagged deterministic schema evidence digest!
+    let ok_prop = call_mcp_tool(
+        &pa_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Schema-validated pipeline.open_pr without dry-run",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "extra_files": {
+                    ".tsf/watches/nightly.toml": watch_toml,
+                },
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        ok_prop["result"]["structuredContent"]["status"], "pending_approval",
+        "remote pipeline_authoring schema-validated proposal MUST succeed without dry-run: {ok_prop}"
+    );
+    let approval: ApprovalManifest = serde_json::from_value(
+        ok_prop["result"]["structuredContent"]["approval"].clone(),
+    )
+    .unwrap();
+    assert_eq!(approval.required_authority, RequiredAuthority::LocalUds);
+    assert_eq!(approval.authorized_principal, LOCAL_UDS_OPERATOR_PRINCIPAL);
+    let expected_schema_ev = compute_pipeline_schema_validation_evidence_sha256(
+        "mikeacjones/sample-rust",
+        INITIAL_PINNED_SHA,
+        &sha256_hex(draft_toml.as_bytes()),
+        &compute_extra_files_sha256(&extra_files),
+    );
+    assert_eq!(
+        approval.validation_evidence_sha256.as_deref(),
+        Some(expected_schema_ev.as_str()),
+        "validation_evidence_sha256 must match deterministic schema-validated:v1 digest"
+    );
+
+    // 2. Remote device still CANNOT approve (`403 local_uds_required`).
+    let remote_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/api/v1/sessions/{pa_sid}/approvals/{}",
+            approval.approval_id
+        ))
+        .header("host", "127.0.0.1:7334")
+        .header("authorization", format!("Bearer {remote_token}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "r4-f5-remote-deny")
+        .body(Body::from(
+            serde_json::to_vec(&approve_body_for_rev(&approval, remote_rev)).unwrap(),
+        ))
+        .unwrap();
+    let remote_resp = remote_router.clone().oneshot(remote_req).await.unwrap();
+    assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+    assert!(pr_opener.captured().is_empty());
+
+    // 3. Local Mac UDS takes writer control and approves -> independently recomputes schema
+    //    evidence digest & executes cleanly!
+    let (st_att, body_att) = post_local_json(
+        &local_router,
+        &format!("/local/v1/sessions/{pa_sid}/attach"),
+        &json!({ "mode": "writer", "takeover": true, "expected_writer_revision": remote_rev }),
+        None,
+    )
+    .await;
+    assert_eq!(st_att, StatusCode::OK, "local UDS attach failed: {body_att}");
+    let local_rev = body_att["writer_revision"].as_i64().unwrap();
+
+    let (st_exec, body_exec) = post_local_json(
+        &local_router,
+        &format!("/local/v1/sessions/{pa_sid}/approvals/{}", approval.approval_id),
+        &approve_body_for_rev(&approval, local_rev),
+        Some("r4-f5-local-exec"),
+    )
+    .await;
+    assert_eq!(
+        st_exec,
+        StatusCode::OK,
+        "Local Mac UDS approval of schema-validated pipeline.open_pr MUST execute cleanly: {body_exec}"
+    );
+    assert_eq!(body_exec["status"], "executed");
+    assert_eq!(pr_opener.captured().len(), 1);
+
+    // 4. `.tsf.toml` violating `validate_against_project` (e.g., timeout_minutes > project max_runtime_minutes)
+    //    MUST be rejected at proposal time!
+    let bad_timeout_toml = draft_toml.replace("timeout_minutes = 25", "timeout_minutes = 999");
+    let bad_resp = call_mcp_tool(
+        &pa_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Invalid timeout exceeding project max_runtime_minutes",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": bad_timeout_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_resp["error"]["data"]["code"], "invalid_tsf_toml",
+        "cross-project schema violation MUST be rejected: {bad_resp}"
+    );
+
+    // 5. `onboarding.open_config_pr` WITHOUT a disposable dry-run receipt MUST STILL strictly fail
+    //    at BOTH `/local/v1/onboarding/open-config-pr` AND MCP `session_propose_action`!
+    let (st_onb_http, body_onb_http) = post_local_json(
+        &local_router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": enrolled_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_onb_http,
+        StatusCode::CONFLICT,
+        "onboarding.open_config_pr MUST still require dry-run receipt: {body_onb_http}"
+    );
+    assert_eq!(body_onb_http["code"], "dry_run_receipt_required");
+
+    let (onb_sid, onb_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Onboarding dry-run mandatory check".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r4-f5-onb-mandatory".into()),
+                now_ms: now_ms + 100,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r4-f5-onb-t1".into(),
+                prompt: "Attempt onboarding.open_config_pr without dry-run".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 110,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let onb_mcp = McpSessionServer::new(
+        McpSessionContext::new(&onb_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&onb_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&workspace)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let onb_mcp_resp = call_mcp_tool(
+        &onb_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "onboarding.open_config_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Onboarding without dry-run MUST fail",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": enrolled_entry,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        onb_mcp_resp["error"]["data"]["code"], "dry_run_receipt_required",
+        "MCP onboarding.open_config_pr MUST still require disposable dry-run receipt: {onb_mcp_resp}"
+    );
 }

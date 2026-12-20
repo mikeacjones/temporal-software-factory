@@ -14,7 +14,7 @@
 //! - Scrubs secrets from every tool response and persisted proposal/event via `scrub_secrets`
 //!   and `scrub_json_value`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -793,7 +793,12 @@ impl McpSessionServer {
         let pinned_sha = session_pinned_sha.as_deref()?;
         let candidate =
             onboarding_pinned_workspace_dir(state_dir, &parsed.owner, &parsed.name, pinned_sha)?;
-        candidate.is_dir().then_some(candidate)
+        if candidate.is_dir() {
+            touch_onboarding_snapshot_access(&candidate);
+            Some(candidate)
+        } else {
+            None
+        }
     }
 
     fn tool_read_file(&self, args: &Value) -> Result<Value, ToolCallFailure> {
@@ -1558,6 +1563,7 @@ impl McpSessionServer {
         // caller-supplied `validation_evidence_sha256`.
         if is_config_pr_op && is_structured_config_pr_payload(&scrubbed_payload_val) {
             let synthesized = synthesize_config_pr_proposal_metadata(
+                self.ctx.profile,
                 &operation,
                 &target,
                 &mut scrubbed_payload_val,
@@ -2064,19 +2070,143 @@ fn extract_repo_slug_from_config_pr_target(target: &str) -> Option<&str> {
     if slug.contains('/') { Some(slug) } else { None }
 }
 
-/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/*`, `AGENTS.md`) MUST NEVER
-/// target any repository registered in `<state_dir>/projects.toml` with a non-`Primary` role
-/// (especially `RepoRole::PublicRelease`), even if the caller omitted `project_entry`.
-fn ensure_repo_not_non_primary_in_projects_toml(
-    state_dir: Option<&Path>,
-    full_slug: &str,
-) -> Result<(), ToolCallFailure> {
-    let Some(sd) = state_dir else {
-        return Ok(());
+/// Record a best-effort last-access marker for a pinned onboarding workspace snapshot outside the
+/// read-only `<pinned_sha>/` tree (sibling `.accessed-<sha>` file in `<repo_hash>/`) so LRU
+/// retention keeps recently accessed snapshots without polluting `session_list_files` (P2 #4).
+pub fn touch_onboarding_snapshot_access(snapshot_dir: &Path) {
+    let Some(sha) = snapshot_dir.file_name().and_then(|s| s.to_str()) else {
+        return;
     };
-    let projects_path = sd.join("projects.toml");
-    if !projects_path.exists() {
-        return Ok(());
+    let Some(repo_dir) = snapshot_dir.parent() else {
+        return;
+    };
+    if !is_valid_40_hex_sha_mcp(sha) {
+        return;
+    }
+    let marker = repo_dir.join(format!(".accessed-{}", sha.to_ascii_lowercase()));
+    let _ = fs::write(marker, b"");
+}
+
+/// Return all lowercase 40-hex `pinned_sha` values currently referenced by any non-closed
+/// interactive session in `ledger` (optionally scoped to `repo_slug`, case-insensitive, plus any
+/// non-closed session whose `repo` is unset). Used so reinspection NEVER deletes a pinned
+/// snapshot still needed by an active onboarding session (P2 #4).
+pub fn active_pinned_shas_for_repo(
+    ledger: &RunsLedger,
+    repo_slug: &str,
+) -> Result<BTreeSet<String>, String> {
+    let mut stmt = ledger
+        .conn
+        .prepare(
+            "SELECT DISTINCT LOWER(TRIM(pinned_sha))
+             FROM interactive_sessions
+             WHERE state != 'closed'
+               AND pinned_sha IS NOT NULL
+               AND TRIM(pinned_sha) != ''
+               AND (repo IS NULL OR LOWER(TRIM(repo)) = LOWER(TRIM(?1)))",
+        )
+        .map_err(|e| format!("failed to prepare active pinned_sha query: {e}"))?;
+    let rows = stmt
+        .query_map(params![repo_slug], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("failed to query active pinned_sha values: {e}"))?;
+    let mut out = BTreeSet::new();
+    for row in rows {
+        let sha = row.map_err(|e| format!("failed to read active pinned_sha row: {e}"))?;
+        if is_valid_40_hex_sha_mcp(&sha) {
+            out.insert(sha);
+        }
+    }
+    Ok(out)
+}
+
+/// Inspect `<state_dir>/runs-ledger.db` (if present) and return active non-closed sessions'
+/// `pinned_sha` values for `repo_slug`. Returns `Ok(None)` ONLY when `runs-ledger.db` does not
+/// exist yet on a clean host; returns `Err(...)` if the DB exists but cannot be opened/queried so
+/// callers fail safe and skip pruning rather than risking deleting an active snapshot (P2 #4).
+pub fn active_pinned_shas_in_state_dir(
+    state_dir: &Path,
+    repo_slug: &str,
+) -> Result<Option<BTreeSet<String>>, String> {
+    let db_path = state_dir.join("runs-ledger.db");
+    match fs::symlink_metadata(&db_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat '{}' to check active onboarding snapshots: {e}",
+                db_path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let ledger = RunsLedger::open(&db_path).map_err(|e| {
+        format!(
+            "failed to open '{}' to check active onboarding snapshots: {e}",
+            db_path.display()
+        )
+    })?;
+    active_pinned_shas_for_repo(&ledger, repo_slug).map(Some)
+}
+
+/// Compute the deterministic schema-only `validation_evidence_sha256` digest for
+/// `pipeline.open_pr` (`SessionProfile::PipelineAuthoring` on an already-enrolled primary repo)
+/// when no optional disposable Runner dry-run receipt was produced (Spec §6.3, P2 #5).
+pub fn compute_pipeline_schema_validation_evidence_sha256(
+    repo: &str,
+    base_sha: &str,
+    tsf_toml_sha256: &str,
+    extra_files_sha256: &str,
+) -> String {
+    let material = format!(
+        "schema-validated:v1:{}:{}:{}:{}",
+        repo.trim().to_ascii_lowercase(),
+        base_sha.trim().to_ascii_lowercase(),
+        tsf_toml_sha256.trim().to_ascii_lowercase(),
+        extra_files_sha256.trim().to_ascii_lowercase(),
+    );
+    sha256_hex(material.as_bytes())
+}
+
+/// Fail-closed loader for `<state_dir>/projects.toml` (P1 #3):
+/// - Returns `Ok(None)` ONLY when `projects.toml` truly does not exist (`ErrorKind::NotFound`).
+/// - Fails closed on ANY other I/O error (`PermissionDenied`, directory instead of regular file,
+///   dangling/unreadable symlink) or TOML parse error.
+fn load_projects_toml_fail_closed(
+    state_dir: &Path,
+) -> Result<Option<ProjectsConfig>, ToolCallFailure> {
+    let projects_path = state_dir.join("projects.toml");
+    match fs::symlink_metadata(&projects_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INTERNAL,
+                "projects_registry_read_failed",
+                format!(
+                    "failed to stat '{}' to verify repo role before config PR proposal: {e}",
+                    projects_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let meta = fs::metadata(&projects_path).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INTERNAL,
+            "projects_registry_read_failed",
+            format!(
+                "failed to access '{}' (unreadable or dangling symlink) to verify repo role before config PR proposal: {e}",
+                projects_path.display()
+            ),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INTERNAL,
+            "projects_registry_read_failed",
+            format!(
+                "'{}' is not a regular file; refusing config PR proposal without verifying repo role",
+                projects_path.display()
+            ),
+        ));
     }
     let raw = fs::read_to_string(&projects_path).map_err(|e| {
         ToolCallFailure::new(
@@ -2098,6 +2228,22 @@ fn ensure_repo_not_non_primary_in_projects_toml(
             ),
         )
     })?;
+    Ok(Some(cfg))
+}
+
+/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/*`, `AGENTS.md`) MUST NEVER
+/// target any repository registered in `<state_dir>/projects.toml` with a non-`Primary` role
+/// (especially `RepoRole::PublicRelease`), even if the caller omitted `project_entry`.
+fn ensure_repo_not_non_primary_in_projects_toml(
+    state_dir: Option<&Path>,
+    full_slug: &str,
+) -> Result<(), ToolCallFailure> {
+    let Some(sd) = state_dir else {
+        return Ok(());
+    };
+    let Some(cfg) = load_projects_toml_fail_closed(sd)? else {
+        return Ok(());
+    };
     for project in &cfg.projects {
         for repo in &project.repos {
             if repo.full_name().eq_ignore_ascii_case(full_slug) && repo.role != RepoRole::Primary {
@@ -2116,23 +2262,21 @@ fn ensure_repo_not_non_primary_in_projects_toml(
 }
 
 /// Strict shared Git branch-name validator used identically by both `tsf-mcp-session` and
-/// `onboarding_routes` (P2 #6):
+/// `onboarding_routes` (P2 #6, enforcing `git check-ref-format --branch` per-component rules):
 /// - non-empty, no leading/trailing whitespace, max 128 bytes
 /// - allowed ASCII charset `[A-Za-z0-9._/-]` only (no control chars, whitespace, `~`, `^`, `:`, `\`, etc.)
-/// - no leading `-`, `.`, or `/`
-/// - no trailing `.`, `/`, or `.lock`
+/// - no leading `-` and no trailing `.`
 /// - no `..`, `//`, or `@{`
+/// - EVERY `/`-separated path segment MUST be non-empty, MUST NOT start with `.`, MUST NOT end
+///   with `.lock`, and MUST NOT contain `..` or `@{` (rejecting `topic/.hidden`,
+///   `topic.lock/part`, `.hidden`, `a/b.lock/c`, etc.).
 pub fn is_safe_git_branch_name(branch: &str) -> bool {
     let b = branch.trim();
     if b.is_empty()
         || b != branch
         || b.len() > 128
         || b.starts_with('-')
-        || b.starts_with('.')
-        || b.starts_with('/')
         || b.ends_with('.')
-        || b.ends_with('/')
-        || b.ends_with(".lock")
         || b.contains("..")
         || b.contains("//")
         || b.contains("@{")
@@ -2140,8 +2284,19 @@ pub fn is_safe_git_branch_name(branch: &str) -> bool {
     {
         return false;
     }
-    b.bytes()
+    if !b
+        .bytes()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'/'))
+    {
+        return false;
+    }
+    b.split('/').all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && !seg.ends_with(".lock")
+            && !seg.contains("..")
+            && !seg.contains("@{")
+    })
 }
 
 fn validate_mcp_config_pr_extra_path(path: &str) -> Result<PathBuf, String> {
@@ -2149,10 +2304,16 @@ fn validate_mcp_config_pr_extra_path(path: &str) -> Result<PathBuf, String> {
     if trimmed.is_empty() || trimmed != path || trimmed.contains('\0') || trimmed.contains('\\') {
         return Err(format!("unsafe config PR file path '{path}'"));
     }
-    if trimmed.starts_with('/') || trimmed.starts_with("./") {
-        return Err(format!(
-            "config PR file path '{path}' must be a normalized relative path without leading '/' or './'"
-        ));
+    // Check raw `/`-delimited segments BEFORE `Path::components()` (which silently normalizes
+    // interior `.` and `//` segments like `.tsf/watches/./a` or `.tsf//watches/a`, P1 #1).
+    let mut raw_segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git") {
+            return Err(format!(
+                "config PR file path '{path}' contains forbidden or non-normalized path segment '{seg}'"
+            ));
+        }
+        raw_segments.push(seg);
     }
     let rel = Path::new(trimmed);
     let mut parts = Vec::new();
@@ -2174,8 +2335,10 @@ fn validate_mcp_config_pr_extra_path(path: &str) -> Result<PathBuf, String> {
             }
         }
     }
-    if parts.is_empty() {
-        return Err("empty config PR file path".into());
+    if parts.is_empty() || parts.len() != raw_segments.len() || parts.join("/") != trimmed {
+        return Err(format!(
+            "config PR file path '{path}' is not in canonical normalized relative form"
+        ));
     }
     if parts.len() == 1 && parts[0].eq_ignore_ascii_case(".tsf.toml") {
         return Err(
@@ -2191,6 +2354,23 @@ fn validate_mcp_config_pr_extra_path(path: &str) -> Result<PathBuf, String> {
         ));
     }
     Ok(rel.to_path_buf())
+}
+
+/// Validate every key in `extra_files`, rejecting unsafe/non-normalized paths AND duplicate or
+/// case-insensitive colliding paths (protecting macOS/APFS checkouts from overwrite collisions,
+/// P1 #1).
+fn validate_mcp_config_pr_extra_files(extra_files: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut seen_folded = BTreeSet::new();
+    for rel_path in extra_files.keys() {
+        validate_mcp_config_pr_extra_path(rel_path)?;
+        let folded = rel_path.to_lowercase();
+        if !seen_folded.insert(folded) {
+            return Err(format!(
+                "duplicate or case-colliding config PR extra_files path '{rel_path}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn read_confined_workspace_file(
@@ -2468,6 +2648,7 @@ fn compute_mcp_config_pr_policy_revision(
 }
 
 fn synthesize_config_pr_proposal_metadata(
+    profile: SessionProfile,
     operation: &str,
     target: &str,
     payload_val: &mut Value,
@@ -2542,16 +2723,15 @@ fn synthesize_config_pr_proposal_metadata(
         ));
     }
 
-    // Reject `.tsf.toml` or unsafe/unallowlisted paths inside `extra_files`.
-    for rel_path in parsed.extra_files.keys() {
-        validate_mcp_config_pr_extra_path(rel_path).map_err(|err| {
-            ToolCallFailure::new(
-                JSONRPC_ERR_INVALID_PARAMS,
-                "invalid_extra_files_path",
-                err,
-            )
-        })?;
-    }
+    // Reject `.tsf.toml`, non-normalized paths (`.`, `..`, `//`), unsafe/unallowlisted paths,
+    // and duplicate / case-colliding paths inside `extra_files` (P1 #1).
+    validate_mcp_config_pr_extra_files(&parsed.extra_files).map_err(|err| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_extra_files_path",
+            err,
+        )
+    })?;
 
     if operation == "onboarding.open_config_pr" && parsed.tsf_toml.is_none() {
         return Err(ToolCallFailure::new(
@@ -2640,61 +2820,127 @@ fn synthesize_config_pr_proposal_metadata(
         if let Some(obj) = payload_val.as_object_mut() {
             obj.insert("tsf_toml_sha256".to_string(), json!(tsf_toml_sha256));
         }
-        let sd = state_dir.ok_or_else(|| {
-            ToolCallFailure::new(
-                JSONRPC_ERR_INVALID_PARAMS,
-                "dry_run_receipt_required",
-                format!(
-                    "cannot verify disposable Runner dry-run receipt for '{full_slug}@{base_sha}' (state_dir not configured); run disposable dry-run validation first"
-                ),
-            )
-        })?;
-        let checks_sha = verify_mcp_dry_run_receipt(
-            sd,
-            &parsed_repo.owner,
-            &parsed_repo.name,
-            &base_sha,
-            &tsf_toml_sha256,
-            &repo_cfg,
-        )
-        .map_err(|reason| {
-            ToolCallFailure::new(
-                JSONRPC_ERR_INVALID_PARAMS,
-                "dry_run_receipt_required",
-                reason,
-            )
-        })?;
+        let dry_run_result = match state_dir {
+            Some(sd) => verify_mcp_dry_run_receipt(
+                sd,
+                &parsed_repo.owner,
+                &parsed_repo.name,
+                &base_sha,
+                &tsf_toml_sha256,
+                &repo_cfg,
+            ),
+            None => Err(format!(
+                "cannot verify disposable Runner dry-run receipt for '{full_slug}@{base_sha}' (state_dir not configured); run disposable dry-run validation first"
+            )),
+        };
 
-        if let Some(ref entry) = parsed.project_entry {
-            repo_cfg.validate_against_project(entry).map_err(|e| {
-                ToolCallFailure::new(
-                    JSONRPC_ERR_INVALID_PARAMS,
-                    "invalid_project_entry",
-                    format!("cross-config validation error: {e}"),
-                )
-            })?;
-            let canonical_project_toml = (ProjectsConfig {
-                version: 1,
-                projects: vec![entry.clone()],
-            })
-            .to_toml_string()
-            .map_err(|e| {
-                ToolCallFailure::new(
-                    JSONRPC_ERR_INVALID_PARAMS,
-                    "invalid_project_entry",
-                    format!("project_entry validation error: {e}"),
-                )
-            })?;
-            let material = format!(
-                "tsf-open-config-pr-evidence-v2\nrepo_toml_sha256={tsf_toml_sha256}\nproject_entry_sha256={}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
-                sha256_hex(canonical_project_toml.as_bytes()),
-            );
-            sha256_hex(material.as_bytes())
-        } else {
-            let material = format!(
-                "tsf-config-pr-evidence-v2\nbase_sha={base_sha}\nrepo_toml_sha256={tsf_toml_sha256}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
-            );
-            sha256_hex(material.as_bytes())
+        match dry_run_result {
+            Ok(checks_sha) => {
+                if let Some(ref entry) = parsed.project_entry {
+                    repo_cfg.validate_against_project(entry).map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "invalid_project_entry",
+                            format!("cross-config validation error: {e}"),
+                        )
+                    })?;
+                    let canonical_project_toml = (ProjectsConfig {
+                        version: 1,
+                        projects: vec![entry.clone()],
+                    })
+                    .to_toml_string()
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "invalid_project_entry",
+                            format!("project_entry validation error: {e}"),
+                        )
+                    })?;
+                    let material = format!(
+                        "tsf-open-config-pr-evidence-v2\nrepo_toml_sha256={tsf_toml_sha256}\nproject_entry_sha256={}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
+                        sha256_hex(canonical_project_toml.as_bytes()),
+                    );
+                    sha256_hex(material.as_bytes())
+                } else {
+                    let material = format!(
+                        "tsf-config-pr-evidence-v2\nbase_sha={base_sha}\nrepo_toml_sha256={tsf_toml_sha256}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
+                    );
+                    sha256_hex(material.as_bytes())
+                }
+            }
+            Err(dry_run_err) => {
+                // Spec §6.3 (P2 #5): For `pipeline.open_pr` in a `pipeline_authoring` session on an
+                // already-enrolled primary repository, disposable dry-runs are OPTIONAL; fall back
+                // to strict schema + cross-project validation against the registered `ProjectEntry`
+                // and emit a tagged deterministic schema-validation evidence digest.
+                // `onboarding.open_config_pr` ALWAYS strictly requires a passing dry-run receipt!
+                if operation == "pipeline.open_pr" && profile == SessionProfile::PipelineAuthoring {
+                    let sd = state_dir.ok_or_else(|| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "project_not_enrolled",
+                            format!(
+                                "cannot validate pipeline.open_pr against registered project for '{full_slug}' (state_dir not configured)"
+                            ),
+                        )
+                    })?;
+                    let projects_cfg = load_projects_toml_fail_closed(sd)?.ok_or_else(|| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "project_not_enrolled",
+                            format!(
+                                "repository '{full_slug}' is not enrolled in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project ({dry_run_err})"
+                            ),
+                        )
+                    })?;
+                    let registered_entry = projects_cfg
+                        .projects
+                        .iter()
+                        .find(|p| {
+                            p.repos.iter().any(|r| {
+                                r.full_name().eq_ignore_ascii_case(&full_slug)
+                                    && r.role == RepoRole::Primary
+                            })
+                        })
+                        .ok_or_else(|| {
+                            ToolCallFailure::new(
+                                JSONRPC_ERR_INVALID_PARAMS,
+                                "project_not_enrolled",
+                                format!(
+                                    "repository '{full_slug}' is not enrolled as a primary project in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project"
+                                ),
+                            )
+                        })?;
+                    repo_cfg.validate_against_project(registered_entry).map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "invalid_tsf_toml",
+                            format!("cross-config validation against registered project '{}' failed: {e}", registered_entry.project_id),
+                        )
+                    })?;
+                    if let Some(ref entry) = parsed.project_entry {
+                        repo_cfg.validate_against_project(entry).map_err(|e| {
+                            ToolCallFailure::new(
+                                JSONRPC_ERR_INVALID_PARAMS,
+                                "invalid_project_entry",
+                                format!("cross-config validation error: {e}"),
+                            )
+                        })?;
+                    }
+                    compute_pipeline_schema_validation_evidence_sha256(
+                        &full_slug,
+                        &base_sha,
+                        &tsf_toml_sha256,
+                        &extra_sha,
+                    )
+                } else {
+                    return Err(ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "dry_run_receipt_required",
+                        dry_run_err,
+                    ));
+                }
+            }
         }
     } else {
         let material = format!(
@@ -2728,7 +2974,12 @@ fn synthesize_config_pr_proposal_metadata(
                     &parsed_repo.name,
                     &base_sha,
                 )?;
-                pinned.is_dir().then_some(pinned)
+                if pinned.is_dir() {
+                    touch_onboarding_snapshot_access(&pinned);
+                    Some(pinned)
+                } else {
+                    None
+                }
             })
         })
         .or_else(|| workspace_root.map(Path::to_path_buf));
@@ -3466,6 +3717,11 @@ mod tests {
             "main ",
             "-leading-dash",
             ".leading-dot",
+            ".hidden",
+            "topic/.hidden",
+            "a/b/.hidden/c",
+            "topic.lock/part",
+            "a/b.lock/c",
             "/leading-slash",
             "trailing-dot.",
             "trailing-slash/",
@@ -3473,6 +3729,7 @@ mod tests {
             "a..b",
             "a//b",
             "main@{1}",
+            "topic/sub@{0}",
             "feat~1",
             "feat^2",
             "feat:colon",
@@ -3491,5 +3748,46 @@ mod tests {
                 "expected unsafe branch '{invalid:?}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn mcp_extra_files_validator_rejects_normalization_and_case_collisions() {
+        assert!(validate_mcp_config_pr_extra_path(".tsf/watches/a.toml").is_ok());
+        assert!(validate_mcp_config_pr_extra_path("AGENTS.md").is_ok());
+
+        for bad in [
+            ".tsf/watches/./a",
+            ".tsf/watches/./a.toml",
+            ".tsf/watches/.",
+            ".tsf//watches/a",
+            ".tsf/watches/a/",
+            "/.tsf/watches/a",
+            "./.tsf/watches/a",
+            ".tsf/../AGENTS.md",
+            ".tsf/.git/config",
+            ".tsf.toml",
+            ".TSF.TOML",
+        ] {
+            assert!(
+                validate_mcp_config_pr_extra_path(bad).is_err(),
+                "expected non-normalized or unsafe path '{bad}' to be rejected"
+            );
+        }
+
+        let mut collision = BTreeMap::new();
+        collision.insert(".tsf/watches/a".to_string(), "one".to_string());
+        collision.insert(".tsf/watches/./a".to_string(), "two".to_string());
+        assert!(
+            validate_mcp_config_pr_extra_files(&collision).is_err(),
+            "expected path-normalization collision to be rejected"
+        );
+
+        let mut case_collision = BTreeMap::new();
+        case_collision.insert(".tsf/watches/a".to_string(), "one".to_string());
+        case_collision.insert(".tsf/watches/A".to_string(), "two".to_string());
+        assert!(
+            validate_mcp_config_pr_extra_files(&case_collision).is_err(),
+            "expected case-insensitive collision to be rejected"
+        );
     }
 }
