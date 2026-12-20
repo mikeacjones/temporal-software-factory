@@ -92,11 +92,11 @@ use tsf_policy::adversarial::{RedOnBaseFailureKind, Stage2UiRuntimeToolGrant};
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{AutonomyMode, CheckTier, ProjectsConfig, RepoRole, RunnerPool};
 use tsf_policy::console_contracts::{
-    CallerAuthority, CheckpointPackageDto, ConsoleDevicePlatform, ConsoleFeaturePlanningLimits,
-    ConsoleHumanOnlyBlockerStatus, ConsoleMetaResponse, ConsolePlanAuthorizationState,
-    ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY, ERROR_CODE_LOCAL_UDS_REQUIRED, PairChallengeResponse,
-    PairExchangeResponse, RequestFeaturePlanChangesResponse, RevokeDeviceResponse,
-    SessionEventKind,
+    CallerAuthority, CheckpointPackageDto, ConsoleDevicePlatform, ConsoleFeatureInvolvement,
+    ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus,
+    ConsoleMetaResponse, ConsolePlanAuthorizationState, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
+    ERROR_CODE_LOCAL_UDS_REQUIRED, PairChallengeResponse, PairExchangeResponse,
+    RequestFeaturePlanChangesResponse, RevokeDeviceResponse, SessionEventKind,
 };
 use tsf_policy::contract::{ContractCheck, VerificationContract, compute_contract_sha256};
 use tsf_policy::decompose::{
@@ -142,8 +142,9 @@ use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::workitem::{
     ApproveFeaturePlanSignal, FeaturePlanningStatus, NotifyChildMergedSignal,
-    ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal, WorkItemSignal, WorkItemWorkflow,
-    WorkItemWorkflowInput, workitem_issue_workflow_id,
+    ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal, ResolveHumanBlockerSignal,
+    WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, WorkItemWorkflowSnapshot,
+    workitem_issue_workflow_id,
 };
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
@@ -443,9 +444,12 @@ fn sample_contract(cmd: &str) -> VerificationContract {
     }
 }
 
+type ObservedAdv1Contracts = Vec<(Option<VerificationContract>, Option<String>)>;
+
 #[derive(Default)]
 struct P3hActivityState {
     next_parent_issue: u64,
+    next_pr_number: u64,
     agent_runs: Vec<ExecuteAgentRunInput>,
     arbiter_calls_by_workitem: BTreeMap<String, u32>,
     spec_calls_by_workitem: BTreeMap<String, u32>,
@@ -455,10 +459,17 @@ struct P3hActivityState {
     verified_merged_prs: BTreeSet<u64>,
     merged_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
     promoted_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
+    /// Exact `VerificationContract` propagated from `Decompose` -> `PublishDecomposeEffects`
+    /// keyed by `(repo, child_issue_number)`.
+    propagated_child_contracts: BTreeMap<(String, u64), VerificationContract>,
+    /// Mapping from real PR number published by `PublishImplementEffects` to `(repo, issue_number)`.
+    pr_to_issue: BTreeMap<u64, (String, u64)>,
     // Real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) activity state keyed by `workitem_id`:
     delivery_fail_check_workitems: BTreeSet<String>,
     delivery_check_runs: BTreeMap<String, u32>,
+    delivery_check_contracts: BTreeMap<String, Vec<Option<VerificationContract>>>,
     delivery_adversarial_stage1_runs: BTreeMap<String, u32>,
+    delivery_adversarial_stage1_contracts: BTreeMap<String, ObservedAdv1Contracts>,
     delivery_adversarial_stage2_runs: BTreeMap<String, u32>,
     delivery_review_runs: BTreeMap<String, u32>,
     delivery_automerge_calls: BTreeMap<String, Vec<ExecuteAutonomousMergeInput>>,
@@ -837,6 +848,10 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
             let should_fail = {
                 let mut st = self.state.lock().unwrap();
                 *st.delivery_check_runs.entry(wf_key.clone()).or_insert(0) += 1;
+                st.delivery_check_contracts
+                    .entry(wf_key.clone())
+                    .or_default()
+                    .push(input.verification_contract.clone());
                 st.delivery_fail_check_workitems.contains(&wf_key)
             };
             Ok(ExecuteCheckRunOutput {
@@ -882,13 +897,19 @@ impl AdversarialStage1Executor for P3hDeliveryExecutor {
         Box<dyn Future<Output = Result<ExecuteAdversarialStage1Output, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            *self
-                .state
-                .lock()
-                .unwrap()
-                .delivery_adversarial_stage1_runs
-                .entry(input.workitem_id.clone())
-                .or_insert(0) += 1;
+            {
+                let mut st = self.state.lock().unwrap();
+                *st.delivery_adversarial_stage1_runs
+                    .entry(input.workitem_id.clone())
+                    .or_insert(0) += 1;
+                st.delivery_adversarial_stage1_contracts
+                    .entry(input.workitem_id.clone())
+                    .or_default()
+                    .push((
+                        input.verification_contract.clone(),
+                        input.contract_sha256.clone(),
+                    ));
+            }
             Ok(ExecuteAdversarialStage1Output {
                 run_id: input.run_id,
                 passed: true,
@@ -929,7 +950,19 @@ impl WorkItemContextFetcher for P3hDeliveryExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let contract = sample_contract(&format!("cargo test child_{}", input.issue_number));
+            let contract = self
+                .state
+                .lock()
+                .unwrap()
+                .propagated_child_contracts
+                .get(&(input.repo.clone(), input.issue_number))
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing propagated VerificationContract from Decompose for {}/#{}",
+                        input.repo, input.issue_number
+                    )
+                });
             let contract_sha = compute_contract_sha256(&contract);
             Ok(FetchWorkItemContextOutput {
                 issue_number: input.issue_number,
@@ -963,7 +996,17 @@ impl ImplementEffectsPublisher for P3hDeliveryExecutor {
         Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let pr_num = 10_000 + input.issue_number;
+            let pr_num = {
+                let mut st = self.state.lock().unwrap();
+                if st.next_pr_number == 0 {
+                    st.next_pr_number = 10_000;
+                }
+                st.next_pr_number += 1;
+                let assigned = st.next_pr_number;
+                st.pr_to_issue
+                    .insert(assigned, (input.repo.clone(), input.issue_number));
+                assigned
+            };
             match &input.effect {
                 ImplementEffectKind::CodeChange {
                     base_sha,
@@ -1066,8 +1109,26 @@ impl AdversarialStage2ContextFetcher for P3hDeliveryExecutor {
         >,
     > {
         Box::pin(async move {
-            let issue_num = input.pr_number.saturating_sub(10_000);
-            let contract = sample_contract(&format!("cargo test child_{issue_num}"));
+            let (issue_num, contract) = {
+                let st = self.state.lock().unwrap();
+                let (repo, num) = st
+                    .pr_to_issue
+                    .get(&input.pr_number)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!("unknown PR #{} in fetch_adversarial_stage2_context", input.pr_number)
+                    });
+                let contract = st
+                    .propagated_child_contracts
+                    .get(&(repo.clone(), num))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing propagated VerificationContract for {repo}/#{num} in Stage-2 context"
+                        )
+                    });
+                (num, contract)
+            };
             let contract_sha = compute_contract_sha256(&contract);
             Ok(FetchAdversarialStage2ContextOutput {
                 pr_number: input.pr_number,
@@ -1100,8 +1161,26 @@ impl ReviewContextFetcher for P3hDeliveryExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<FetchReviewContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let issue_num = input.pr_number.saturating_sub(10_000);
-            let contract = sample_contract(&format!("cargo test child_{issue_num}"));
+            let (issue_num, contract) = {
+                let st = self.state.lock().unwrap();
+                let (repo, num) = st
+                    .pr_to_issue
+                    .get(&input.pr_number)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!("unknown PR #{} in fetch_review_context", input.pr_number)
+                    });
+                let contract = st
+                    .propagated_child_contracts
+                    .get(&(repo.clone(), num))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing propagated VerificationContract for {repo}/#{num} in review context"
+                        )
+                    });
+                (num, contract)
+            };
             let contract_sha = compute_contract_sha256(&contract);
             Ok(FetchReviewContextOutput {
                 pr_number: input.pr_number,
@@ -1154,8 +1233,24 @@ impl ReworkContextFetcher for P3hDeliveryExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<FetchReworkContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let issue_num = input.issue_number.unwrap_or(0);
-            let contract = sample_contract(&format!("cargo test child_{issue_num}"));
+            let (issue_num, contract) = {
+                let st = self.state.lock().unwrap();
+                let (repo, num) = st
+                    .pr_to_issue
+                    .get(&input.pr_number)
+                    .cloned()
+                    .unwrap_or_else(|| (input.repo.clone(), input.issue_number.unwrap_or(0)));
+                let contract = st
+                    .propagated_child_contracts
+                    .get(&(repo.clone(), num))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing propagated VerificationContract for {repo}/#{num} in rework context"
+                        )
+                    });
+                (num, contract)
+            };
             let contract_sha = compute_contract_sha256(&contract);
             Ok(FetchReworkContextOutput {
                 pr_number: input.pr_number,
@@ -1189,13 +1284,14 @@ impl AutonomousMergeExecutor for P3hDeliveryExecutor {
     > {
         Box::pin(async move {
             let pr_num = input.pr_number;
-            self.state
-                .lock()
-                .unwrap()
-                .delivery_automerge_calls
-                .entry(input.workitem_id.clone())
-                .or_default()
-                .push(input.clone());
+            {
+                let mut st = self.state.lock().unwrap();
+                st.delivery_automerge_calls
+                    .entry(input.workitem_id.clone())
+                    .or_default()
+                    .push(input.clone());
+                st.verified_merged_prs.insert(pr_num);
+            }
             Ok(ExecuteAutonomousMergeOutput {
                 run_id: input.run_id,
                 disposition: AutonomousMergeDisposition::Merged {
@@ -1210,26 +1306,64 @@ impl AutonomousMergeExecutor for P3hDeliveryExecutor {
     }
 }
 
-/// Drive a real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) through Implement +
-/// VerificationContract + Check + Adversarial (Stage 1 & 2) + AutomatedReview + Merge Eligibility,
-/// proving end-to-end merge governance for the cell's `AutonomyMode`!
+/// Drive a real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) for an actual promoted child
+/// ticket through Implement, propagated `VerificationContract`, Check, Adversarial (Stage 1 & 2),
+/// AutomatedReview, and Merge Eligibility, proving end-to-end merge governance for the cell's
+/// `AutonomyMode` and returning the completed child `WorkItemWorkflowSnapshot` (including real
+/// `pr_number` and `merged_commit_sha`).
+#[allow(clippy::too_many_arguments)]
 async fn verify_real_child_delivery_workflow(
     client: &Client,
     act_state: &Arc<Mutex<P3hActivityState>>,
     project_id: &str,
     repo: &str,
     issue_number: u64,
+    expected_contract: &VerificationContract,
     autonomy_mode: AutonomyMode,
     inject_failing_check_brake: bool,
-) {
+) -> WorkItemWorkflowSnapshot {
     let wf_id = workitem_issue_workflow_id("mikeacjones", repo, issue_number);
-    if inject_failing_check_brake {
-        act_state
-            .lock()
-            .unwrap()
-            .delivery_fail_check_workitems
-            .insert(wf_id.clone());
-    }
+    let expected_contract_sha = compute_contract_sha256(expected_contract);
+    let (
+        prev_check_runs,
+        prev_adv1_runs,
+        prev_adv2_runs,
+        prev_review_runs,
+        prev_merge_calls,
+        prev_check_contracts_len,
+        prev_adv1_contracts_len,
+    ) = {
+        let mut st = act_state.lock().unwrap();
+        if inject_failing_check_brake {
+            st.delivery_fail_check_workitems.insert(wf_id.clone());
+        } else {
+            st.delivery_fail_check_workitems.remove(&wf_id);
+        }
+        (
+            st.delivery_check_runs.get(&wf_id).copied().unwrap_or(0),
+            st.delivery_adversarial_stage1_runs
+                .get(&wf_id)
+                .copied()
+                .unwrap_or(0),
+            st.delivery_adversarial_stage2_runs
+                .get(&wf_id)
+                .copied()
+                .unwrap_or(0),
+            st.delivery_review_runs.get(&wf_id).copied().unwrap_or(0),
+            st.delivery_automerge_calls
+                .get(&wf_id)
+                .map(Vec::len)
+                .unwrap_or(0),
+            st.delivery_check_contracts
+                .get(&wf_id)
+                .map(Vec::len)
+                .unwrap_or(0),
+            st.delivery_adversarial_stage1_contracts
+                .get(&wf_id)
+                .map(Vec::len)
+                .unwrap_or(0),
+        )
+    };
 
     let wf_input = WorkItemWorkflowInput {
         workitem_id: wf_id.clone(),
@@ -1255,7 +1389,7 @@ async fn verify_real_child_delivery_workflow(
         explore_auto_ready: false,
     };
     let ready_sig = WorkItemSignal {
-        delivery_id: format!("del-p3h-{repo}-{issue_number}"),
+        delivery_id: format!("del-p3h-{repo}-{issue_number}-{prev_check_runs}"),
         event_type: "issues".into(),
         action: Some("labeled".into()),
         issue_number: Some(issue_number),
@@ -1309,24 +1443,50 @@ async fn verify_real_child_delivery_workflow(
     });
 
     {
-        let st = act_state.lock().unwrap();
-        let check_runs = st.delivery_check_runs.get(&wf_id).copied().unwrap_or(0);
+        let mut st = act_state.lock().unwrap();
+        st.delivery_fail_check_workitems.remove(&wf_id);
+        let check_runs = st
+            .delivery_check_runs
+            .get(&wf_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(prev_check_runs);
         let adv1_runs = st
             .delivery_adversarial_stage1_runs
             .get(&wf_id)
             .copied()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_sub(prev_adv1_runs);
         let adv2_runs = st
             .delivery_adversarial_stage2_runs
             .get(&wf_id)
             .copied()
-            .unwrap_or(0);
-        let review_runs = st.delivery_review_runs.get(&wf_id).copied().unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_sub(prev_adv2_runs);
+        let review_runs = st
+            .delivery_review_runs
+            .get(&wf_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(prev_review_runs);
         let merge_calls = st
             .delivery_automerge_calls
             .get(&wf_id)
             .map(Vec::len)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_sub(prev_merge_calls);
+
+        let observed_check_contracts = st
+            .delivery_check_contracts
+            .get(&wf_id)
+            .map(|v| &v[prev_check_contracts_len..])
+            .unwrap_or(&[]);
+        assert!(
+            observed_check_contracts
+                .iter()
+                .any(|c| c.as_ref() == Some(expected_contract)),
+            "child '{wf_id}' ExecuteCheckRun MUST receive the exact VerificationContract propagated from Decompose/PromoteReadyTickets"
+        );
 
         assert!(
             check_runs >= 1,
@@ -1352,6 +1512,19 @@ async fn verify_real_child_delivery_workflow(
             assert!(adv1_runs >= 1, "child '{wf_id}' MUST run Stage-1 Adversarial Brake");
             assert!(adv2_runs >= 1, "child '{wf_id}' MUST run Stage-2 Adversarial Brake");
             assert!(review_runs >= 1, "child '{wf_id}' MUST run AutomatedReview Brake");
+
+            let observed_adv1_contracts = st
+                .delivery_adversarial_stage1_contracts
+                .get(&wf_id)
+                .map(|v| &v[prev_adv1_contracts_len..])
+                .unwrap_or(&[]);
+            assert!(
+                observed_adv1_contracts.iter().any(|(c, sha)| {
+                    c.as_ref() == Some(expected_contract)
+                        && sha.as_deref() == Some(expected_contract_sha.as_str())
+                }),
+                "child '{wf_id}' Stage-1 Adversarial Brake MUST receive exact propagated VerificationContract & SHA"
+            );
 
             match autonomy_mode {
                 AutonomyMode::HumanMerge => {
@@ -1392,6 +1565,7 @@ async fn verify_real_child_delivery_workflow(
         .get_result(WorkflowGetResultOptions::default())
         .await
         .expect("join closed child delivery workflow");
+    snap
 }
 
 struct P3hDecomposeExecutor {
@@ -1445,35 +1619,45 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                         *autonomy_mode,
                         plan_authorization.clone(),
                     );
-                    let nodes: Vec<ReconciledDecomposeNodeSummary> = plan
-                        .children
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, c)| {
-                            let num = 101 + idx as u64;
-                            let blocked_by = if c.depends_on.is_empty() {
-                                vec![]
-                            } else {
-                                vec![101]
-                            };
-                            ReconciledDecomposeNodeSummary {
-                                node_slug: c.id.clone(),
-                                issue_number: num,
-                                issue_database_id: 900_000 + num,
-                                title: c.title.clone(),
-                                created: true,
-                                blocked_by_issue_numbers: blocked_by,
-                                initial_label: lbl.into(),
-                                contract_sha256: format!("contract-sha-{num}"),
-                            }
-                        })
-                        .collect();
-                    let started = if lbl == "tsf:ready" {
-                        nodes
+                    let mut nodes = Vec::with_capacity(plan.children.len());
+                    for (idx, c) in plan.children.iter().enumerate() {
+                        let num = 101 + idx as u64;
+                        let blocked_by = if c.depends_on.is_empty() {
+                            vec![]
+                        } else {
+                            vec![101]
+                        };
+                        let contract = c.contract.clone().expect(
+                            "Decompose child ticket MUST carry an immutable VerificationContract",
+                        );
+                        let contract_sha256 = compute_contract_sha256(&contract);
+                        st.propagated_child_contracts
+                            .insert((input.repo.clone(), num), contract);
+                        nodes.push(ReconciledDecomposeNodeSummary {
+                            node_slug: c.id.clone(),
+                            issue_number: num,
+                            issue_database_id: 900_000 + num,
+                            title: c.title.clone(),
+                            created: true,
+                            blocked_by_issue_numbers: blocked_by,
+                            initial_label: lbl.into(),
+                            contract_sha256,
+                        });
+                    }
+                    let started: Vec<u64> = if lbl == "tsf:ready" {
+                        let ready: Vec<u64> = nodes
                             .iter()
                             .filter(|n| n.blocked_by_issue_numbers.is_empty())
                             .map(|n| n.issue_number)
-                            .collect()
+                            .collect();
+                        let promoted = st
+                            .promoted_children_by_parent
+                            .entry(input.parent_issue_number)
+                            .or_default();
+                        for &issue_num in &ready {
+                            promoted.insert(issue_num);
+                        }
+                        ready
                     } else {
                         vec![]
                     };
@@ -2208,15 +2392,27 @@ max_replans = 2
             ));
             assert_eq!(st1_active.dispatched_child_issues, vec![101, 103]);
             assert_eq!(st1_active.blocked_child_issues, vec![102]);
-            // Cell 1 invariant: real child delivery WorkItemWorkflow under `human_merge` runs ALL
-            // Brakes (Check + Stage 1/2 Adversarial + AutomatedReview) and NEVER calls auto_squash_merge!
+            // Cell 1 invariant: real child delivery WorkItemWorkflow for actual promoted child #101
+            // with its propagated VerificationContract under `human_merge` runs ALL Brakes
+            // (Check + Stage 1/2 Adversarial + AutomatedReview) and NEVER calls auto_squash_merge!
+            let cell1_child_101 = st1_active.dispatched_child_issues[0];
+            assert_eq!(cell1_child_101, 101);
+            let cell1_contract_101 = act_state
+                .lock()
+                .unwrap()
+                .propagated_child_contracts
+                .get(&("demo-human-merge".into(), cell1_child_101))
+                .cloned()
+                .expect("propagated VerificationContract for promoted child #101");
+            assert_eq!(cell1_contract_101, sample_contract("cargo test child_a"));
             assert_merge_eligibility_matrix(st1_active.project_autonomy_mode, false);
-            verify_real_child_delivery_workflow(
+            let _snap_cell1_101 = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                1101,
+                cell1_child_101,
+                &cell1_contract_101,
                 st1_active.project_autonomy_mode,
                 false,
             )
@@ -2336,25 +2532,44 @@ max_replans = 2
                 PlanAuthorization::OperatorApproved { .. }
             ));
             assert_eq!(st2_active.project_autonomy_mode, AutonomyMode::AutonomousSquash);
-            // Cell 2 invariant: real child delivery WorkItemWorkflow under `autonomous_squash`:
-            // failing Brake does NOT merge (0 calls); ALL Brakes green invokes auto_squash_merge (1 call)!
+            assert_eq!(st2_active.dispatched_child_issues, vec![101, 103]);
+            // Cell 2 invariant: real child delivery WorkItemWorkflows for actual promoted children
+            // #103 (failing Brake -> 0 auto-merges) and #101 (all Brakes green -> 1 auto-merge)
+            // with their exact propagated VerificationContracts!
+            let (cell2_contract_101, cell2_contract_103) = {
+                let st = act_state.lock().unwrap();
+                (
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 101))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #101"),
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 103))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #103"),
+                )
+            };
+            assert_eq!(cell2_contract_101, sample_contract("cargo test child_a"));
+            assert_eq!(cell2_contract_103, sample_contract("cargo test child_c"));
             assert_merge_eligibility_matrix(st2_active.project_autonomy_mode, true);
-            verify_real_child_delivery_workflow(
+            let _snap_cell2_103_fail = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                2101,
+                st2_active.dispatched_child_issues[1],
+                &cell2_contract_103,
                 st2_active.project_autonomy_mode,
                 true,
             )
             .await;
-            verify_real_child_delivery_workflow(
+            let _snap_cell2_101_ok = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                2102,
+                st2_active.dispatched_child_issues[0],
+                &cell2_contract_101,
                 st2_active.project_autonomy_mode,
                 false,
             )
@@ -2577,13 +2792,23 @@ max_replans = 2
             })
             .await;
             assert_eq!(st3_active.planning_revision, 2);
+            assert_eq!(st3_active.dispatched_child_issues, vec![101, 103]);
+            let cell3_contract_101 = act_state
+                .lock()
+                .unwrap()
+                .propagated_child_contracts
+                .get(&("demo-human-merge".into(), 101))
+                .cloned()
+                .expect("propagated VerificationContract for promoted child #101");
+            assert_eq!(cell3_contract_101, sample_contract("cargo test child_a"));
             assert_merge_eligibility_matrix(st3_active.project_autonomy_mode, false);
-            verify_real_child_delivery_workflow(
+            let _snap_cell3_101 = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                3101,
+                st3_active.dispatched_child_issues[0],
+                &cell3_contract_101,
                 st3_active.project_autonomy_mode,
                 false,
             )
@@ -2652,23 +2877,39 @@ max_replans = 2
                 st4_active.plan_authorization,
                 PlanAuthorization::OperatorApproved { .. }
             ));
+            assert_eq!(st4_active.dispatched_child_issues, vec![101, 103]);
+            let (cell4_contract_101, cell4_contract_103) = {
+                let st = act_state.lock().unwrap();
+                (
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 101))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #101"),
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 103))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #103"),
+                )
+            };
             assert_merge_eligibility_matrix(st4_active.project_autonomy_mode, true);
-            verify_real_child_delivery_workflow(
+            let _snap_cell4_103_fail = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                4101,
+                st4_active.dispatched_child_issues[1],
+                &cell4_contract_103,
                 st4_active.project_autonomy_mode,
                 true,
             )
             .await;
-            verify_real_child_delivery_workflow(
+            let _snap_cell4_101_ok = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                4102,
+                st4_active.dispatched_child_issues[0],
+                &cell4_contract_101,
                 st4_active.project_autonomy_mode,
                 false,
             )
@@ -2713,19 +2954,58 @@ max_replans = 2
             assert_eq!(st5_active.dispatched_child_issues, vec![101, 103]);
             assert_eq!(st5_active.blocked_child_issues, vec![102]);
             // NON-NEGOTIABLE: autonomous planning on human_merge grants STRICTLY ZERO merge authority!
-            // Prove with a REAL child delivery WorkItemWorkflow where EVERY Brake passes!
+            // Drive BOTH actual promoted children #101 and #103 emitted by `PromoteReadyTickets`
+            // with their exact propagated VerificationContracts where EVERY Brake passes!
             assert_eq!(st5_active.project_autonomy_mode, AutonomyMode::HumanMerge);
             assert_merge_eligibility_matrix(st5_active.project_autonomy_mode, false);
-            verify_real_child_delivery_workflow(
+            let (cell5_contract_101, cell5_contract_102, cell5_contract_103) = {
+                let st = act_state.lock().unwrap();
+                (
+                    st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 101))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #101"),
+                    st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 102))
+                        .cloned()
+                        .expect("propagated VerificationContract for child #102"),
+                    st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 103))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #103"),
+                )
+            };
+            assert_eq!(cell5_contract_101, sample_contract("cargo test child_a"));
+            assert_eq!(cell5_contract_102, sample_contract("cargo test child_b"));
+            assert_eq!(cell5_contract_103, sample_contract("cargo test child_c"));
+            let snap_cell5_101 = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                5101,
+                st5_active.dispatched_child_issues[0],
+                &cell5_contract_101,
                 st5_active.project_autonomy_mode,
                 false,
             )
             .await;
+            let snap_cell5_103 = verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                st5_active.dispatched_child_issues[1],
+                &cell5_contract_103,
+                st5_active.project_autonomy_mode,
+                false,
+            )
+            .await;
+            let pr_cell5_101 = snap_cell5_101
+                .pr_number
+                .expect("real child #101 delivery workflow must publish a PR");
+            let pr_cell5_103 = snap_cell5_103
+                .pr_number
+                .expect("real child #103 delivery workflow must publish a PR");
 
             // Park branch #102 on a typed HumanOnlyBlocker (MissingCredential) while keeping
             // independent parallel branch #103 running at 0 idle capacity leases!
@@ -2783,15 +3063,15 @@ max_replans = 2
                 coord_status.active_leases
             );
 
-            // Independent parallel branch #103 delivers & merges cleanly while #102 stays parked!
-            act_state.lock().unwrap().verified_merged_prs.insert(303);
+            // Independent parallel branch #103 delivers & human-merges cleanly while #102 stays parked!
+            act_state.lock().unwrap().verified_merged_prs.insert(pr_cell5_103);
             wf5_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
                         child_issue_number: 103,
-                        pr_number: 303,
-                        merged_commit_sha: Some("sha-merged-303".into()),
+                        pr_number: pr_cell5_103,
+                        merged_commit_sha: Some(format!("sha-human-merged-{pr_cell5_103}")),
                         target_branch: Some("main".into()),
                     },
                     WorkflowSignalOptions::default(),
@@ -2805,13 +3085,13 @@ max_replans = 2
                 .await;
             assert_eq!(st5_parallel_done.parked_branch_issues, vec![102]);
 
-            // Unverified PR #301 merge MUST fail closed and NOT unblock #102.
+            // Unverified PR for #101 merge MUST fail closed and NOT unblock #102.
             wf5_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
                         child_issue_number: 101,
-                        pr_number: 301,
+                        pr_number: pr_cell5_101,
                         merged_commit_sha: None,
                         target_branch: Some("main".into()),
                     },
@@ -2826,15 +3106,15 @@ max_replans = 2
             })
             .await;
 
-            // Now verify PR #301 merged on main -> #101 recorded merged, #102 STILL parked by blocker!
-            act_state.lock().unwrap().verified_merged_prs.insert(301);
+            // Now verify human merge of PR for #101 on main -> #101 recorded merged, #102 STILL parked by blocker!
+            act_state.lock().unwrap().verified_merged_prs.insert(pr_cell5_101);
             wf5_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
                         child_issue_number: 101,
-                        pr_number: 301,
-                        merged_commit_sha: Some("sha-merged-301".into()),
+                        pr_number: pr_cell5_101,
+                        merged_commit_sha: Some(format!("sha-human-merged-{pr_cell5_101}")),
                         target_branch: Some("main".into()),
                     },
                     WorkflowSignalOptions::default(),
@@ -2886,6 +3166,19 @@ max_replans = 2
                 })
                 .await;
             assert!(st5_resumed.active_blockers.is_empty());
+            // Drive newly promoted child #102 under `human_merge` with its propagated VerificationContract:
+            // passes ALL Brakes and parks at `awaiting_human_review` (0 ExecuteAutonomousMerge calls)!
+            let _snap_cell5_102 = verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                102,
+                &cell5_contract_102,
+                st5_active.project_autonomy_mode,
+                false,
+            )
+            .await;
             poll_ledger_condition(Duration::from_secs(5), || {
                 ledger
                     .lock()
@@ -2927,38 +3220,72 @@ max_replans = 2
             ));
             assert_eq!(st6_active.dispatched_child_issues, vec![101, 103]);
             assert_eq!(st6_active.blocked_child_issues, vec![102]);
+            let (cell6_contract_101, cell6_contract_102, cell6_contract_103) = {
+                let st = act_state.lock().unwrap();
+                (
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 101))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #101"),
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 102))
+                        .cloned()
+                        .expect("propagated VerificationContract for child #102"),
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 103))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #103"),
+                )
+            };
+            assert_eq!(cell6_contract_101, sample_contract("cargo test child_a"));
+            assert_eq!(cell6_contract_102, sample_contract("cargo test child_b"));
+            assert_eq!(cell6_contract_103, sample_contract("cargo test child_c"));
             assert_merge_eligibility_matrix(st6_active.project_autonomy_mode, true);
-            verify_real_child_delivery_workflow(
+
+            // First prove failing Check Brake blocks autonomous merge on promoted child #103!
+            let _snap_cell6_103_fail = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                6101,
+                st6_active.dispatched_child_issues[1],
+                &cell6_contract_103,
                 st6_active.project_autonomy_mode,
                 true,
             )
             .await;
-            verify_real_child_delivery_workflow(
+
+            // Drive actual promoted child #101 through ALL Brakes -> real `ExecuteAutonomousMerge`
+            // -> `phase_label == "merged"`, and ONLY THEN notify parent feature workflow of #101's merge!
+            let snap_cell6_101 = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                6102,
+                st6_active.dispatched_child_issues[0],
+                &cell6_contract_101,
                 st6_active.project_autonomy_mode,
                 false,
             )
             .await;
+            assert_eq!(snap_cell6_101.phase_label, "merged");
+            let pr_cell6_101 = snap_cell6_101
+                .pr_number
+                .expect("merged child #101 must have a real PR number");
+            let merged_sha_cell6_101 = snap_cell6_101
+                .merged_commit_sha
+                .clone()
+                .expect("merged child #101 must have a real merged_commit_sha from ExecuteAutonomousMerge");
 
-            // Verify native DAG ordering: verified merge of #101 promotes #102!
+            // Verify native DAG ordering: real autonomous merge of #101 promotes #102!
             let wf6_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf6_id);
-            act_state.lock().unwrap().verified_merged_prs.insert(6011);
             wf6_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
                         child_issue_number: 101,
-                        pr_number: 6011,
-                        merged_commit_sha: Some("sha-merged-6011".into()),
+                        pr_number: pr_cell6_101,
+                        merged_commit_sha: Some(merged_sha_cell6_101),
                         target_branch: Some("main".into()),
                     },
                     WorkflowSignalOptions::default(),
@@ -2969,6 +3296,21 @@ max_replans = 2
                 s.merged_child_issues.contains(&101) && s.dispatched_child_issues.contains(&102)
             })
             .await;
+
+            // Drive newly promoted actual child #102 with its exact propagated VerificationContract
+            // under `autonomous_squash` -> reaches `phase_label == "merged"` via real ExecuteAutonomousMerge!
+            let snap_cell6_102 = verify_real_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                102,
+                &cell6_contract_102,
+                st6_active.project_autonomy_mode,
+                false,
+            )
+            .await;
+            assert_eq!(snap_cell6_102.phase_label, "merged");
 
             // Live emergency demotion immediately revokes merge authority back to human_merge!
             let (st_demote, body_demote) = api_json_request(
@@ -2993,12 +3335,15 @@ max_replans = 2
                 .unwrap();
             assert_eq!(demoted_proj.autonomy_mode, AutonomyMode::HumanMerge);
             assert_merge_eligibility_matrix(demoted_proj.autonomy_mode, false);
-            verify_real_child_delivery_workflow(
+            // Drive actual promoted child #103 under demoted `human_merge` with all Brakes passing:
+            // MUST park at `awaiting_human_review` with 0 ExecuteAutonomousMerge calls!
+            let _snap_cell6_103_demoted = verify_real_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                6103,
+                103,
+                &cell6_contract_103,
                 demoted_proj.autonomy_mode,
                 false,
             )
@@ -3057,6 +3402,7 @@ max_replans = 2
 struct FlakyRequestChangesOrchestrator {
     fail_next: AtomicBool,
     calls: Arc<Mutex<Vec<(String, RequestFeaturePlanChangesSignal)>>>,
+    approve_calls: Arc<Mutex<Vec<(String, ApproveFeaturePlanSignal)>>>,
 }
 
 impl UiOrchestratorClient for FlakyRequestChangesOrchestrator {
@@ -3073,6 +3419,20 @@ impl UiOrchestratorClient for FlakyRequestChangesOrchestrator {
         _choice: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn signal_approve_feature_plan<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeaturePlanSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.approve_calls
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(())
+        })
     }
 
     fn signal_request_feature_plan_changes<'a>(
@@ -3133,9 +3493,11 @@ role = "primary"
     };
 
     let signal_calls = Arc::new(Mutex::new(Vec::new()));
+    let approve_calls = Arc::new(Mutex::new(Vec::new()));
     let flaky_orch = Arc::new(FlakyRequestChangesOrchestrator {
         fail_next: AtomicBool::new(true),
         calls: Arc::clone(&signal_calls),
+        approve_calls: Arc::clone(&approve_calls),
     });
 
     let console = Arc::new(
@@ -3193,7 +3555,9 @@ role = "primary"
             .unwrap();
     }
 
-    // 1. Transient Temporal failure -> 503 orchestrator_dispatch_failed; pending checkpoint stays intact!
+    // 1. Ambiguous Temporal 503 -> checkpoint transitions to intent-locked `uncertain_revision`
+    //    (NEVER back to `pending`): competing `approve` AND modified-feedback `request-changes`
+    //    MUST fail closed with 409 `checkpoint_decision_uncertain` without signaling Temporal!
     let (st_503, body_503) = api_json_request(
         &router,
         &token,
@@ -3208,17 +3572,58 @@ role = "primary"
     .await;
     assert_eq!(st_503, StatusCode::SERVICE_UNAVAILABLE, "{body_503}");
     assert_eq!(body_503["code"], "orchestrator_dispatch_failed");
-    assert!(
-        ledger
-            .lock()
+    {
+        let guard = ledger.lock().unwrap();
+        let cp_state = guard
+            .get_feature_checkpoint_state(&feature_id)
             .unwrap()
-            .get_pending_feature_checkpoint(&feature_id)
-            .unwrap()
-            .is_some(),
-        "503 dispatch failure must NOT prematurely invalidate the pending checkpoint"
+            .expect("checkpoint row must remain persisted");
+        assert_eq!(
+            cp_state.status, "uncertain_revision",
+            "503 dispatch failure on request-changes MUST transition to intent-locked uncertain_revision"
+        );
+    }
+
+    // 1a. Competing `approve` while `uncertain_revision` MUST return 409 and NEVER signal Temporal!
+    let (st_opp_app, body_opp_app) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": plan_sha,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_opp_app, StatusCode::CONFLICT, "{body_opp_app}");
+    assert_eq!(body_opp_app["code"], "checkpoint_decision_uncertain");
+    assert_eq!(
+        approve_calls.lock().unwrap().len(),
+        0,
+        "competing approve against uncertain_revision MUST NEVER signal Temporal"
     );
 
-    // 2. Operator retries safely -> 200 OK `revision_requested`, Temporal signaled exactly once!
+    // 1b. Different feedback while `uncertain_revision` MUST also return 409 without signaling Temporal!
+    let (st_diff_fb, body_diff_fb) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": plan_sha,
+            "feedback": "Different feedback while prior request-changes is uncertain"
+        })),
+    )
+    .await;
+    assert_eq!(st_diff_fb, StatusCode::CONFLICT, "{body_diff_fb}");
+    assert_eq!(body_diff_fb["code"], "checkpoint_decision_uncertain");
+    assert_eq!(signal_calls.lock().unwrap().len(), 0);
+
+    // 2. Operator retries the EXACT same `request-changes` intent -> 200 OK `revision_requested`,
+    //    Temporal signaled exactly once!
     let (st_ok, body_ok) = api_json_request(
         &router,
         &token,
@@ -3941,6 +4346,7 @@ role = "primary"
 struct FlakyApproveOrchestrator {
     fail_next: AtomicBool,
     approve_calls: Arc<Mutex<Vec<(String, ApproveFeaturePlanSignal)>>>,
+    change_calls: Arc<Mutex<Vec<(String, RequestFeaturePlanChangesSignal)>>>,
 }
 
 impl UiOrchestratorClient for FlakyApproveOrchestrator {
@@ -3969,6 +4375,20 @@ impl UiOrchestratorClient for FlakyApproveOrchestrator {
                 return Err("synthetic transient Temporal approve dispatch error".into());
             }
             self.approve_calls
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(())
+        })
+    }
+
+    fn signal_request_feature_plan_changes<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: RequestFeaturePlanChangesSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.change_calls
                 .lock()
                 .unwrap()
                 .push((workflow_id, signal));
@@ -4020,9 +4440,11 @@ role = "primary"
     };
 
     let approve_calls = Arc::new(Mutex::new(Vec::new()));
+    let change_calls = Arc::new(Mutex::new(Vec::new()));
     let flaky_orch = Arc::new(FlakyApproveOrchestrator {
         fail_next: AtomicBool::new(true),
         approve_calls: Arc::clone(&approve_calls),
+        change_calls: Arc::clone(&change_calls),
     });
     let console = Arc::new(
         UiConsoleState::new(UiConsoleConfig {
@@ -4079,7 +4501,8 @@ role = "primary"
             .unwrap();
     }
 
-    // 1. Transient Temporal 503 -> checkpoint reverts to `pending` AND plan_authorization_state stays `AwaitingOperator`!
+    // 1. Ambiguous Temporal 503 -> checkpoint moves to intent-locked `uncertain_approve`
+    //    (NEVER back to `pending`) AND plan_authorization_state stays `AwaitingOperator`!
     let (st_503, body_503) = api_json_request(
         &router,
         &token,
@@ -4097,12 +4520,13 @@ role = "primary"
     assert_eq!(approve_calls.lock().unwrap().len(), 0);
     {
         let guard = ledger.lock().unwrap();
-        assert!(
-            guard
-                .get_pending_feature_checkpoint(&feature_id)
-                .unwrap()
-                .is_some(),
-            "503 approval dispatch failure MUST revert checkpoint back to pending"
+        let cp_state = guard
+            .get_feature_checkpoint_state(&feature_id)
+            .unwrap()
+            .expect("checkpoint row must remain persisted");
+        assert_eq!(
+            cp_state.status, "uncertain_approve",
+            "503 approval dispatch failure MUST transition checkpoint to intent-locked uncertain_approve"
         );
         let feat = guard.get_feature_request(&feature_id).unwrap().unwrap();
         assert_eq!(
@@ -4113,7 +4537,29 @@ role = "primary"
         assert!(feat.authorized_plan_sha256.is_none());
     }
 
-    // 2. Retry approve -> succeeds 200 OK with OperatorApproved!
+    // 1a. Competing `request-changes` against `uncertain_approve` MUST be REJECTED with 409
+    //     `checkpoint_decision_uncertain` and NEVER signal Temporal!
+    let (st_opp_chg, body_opp_chg) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": plan_sha,
+            "feedback": "Attempt opposite decision after uncertain approve"
+        })),
+    )
+    .await;
+    assert_eq!(st_opp_chg, StatusCode::CONFLICT, "{body_opp_chg}");
+    assert_eq!(body_opp_chg["code"], "checkpoint_decision_uncertain");
+    assert_eq!(
+        change_calls.lock().unwrap().len(),
+        0,
+        "competing request-changes against uncertain_approve MUST NEVER signal Temporal"
+    );
+
+    // 2. Retry the EXACT same `approve` intent -> succeeds 200 OK with OperatorApproved!
     let (st_ok, body_ok) = api_json_request(
         &router,
         &token,
@@ -4963,4 +5409,424 @@ max_replans = 0
 
     let _ = env.shutdown().await;
     test_result.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test 7 (P1 #1 + P1 #2): Startup Recovery to Intent-Locked `uncertain_approve`
+//                         & Codex 4-Step Claim-Bound Single-Shot Replan Cap Blocker Sequence
+// ---------------------------------------------------------------------------
+
+struct RecordingCheckpointBlockerOrchestrator {
+    approve_calls: Arc<Mutex<Vec<(String, ApproveFeaturePlanSignal)>>>,
+    change_calls: Arc<Mutex<Vec<(String, RequestFeaturePlanChangesSignal)>>>,
+    blocker_resolve_calls: Arc<Mutex<Vec<(String, ResolveHumanBlockerSignal)>>>,
+}
+
+impl UiOrchestratorClient for RecordingCheckpointBlockerOrchestrator {
+    fn start_inception_workflow<'a>(
+        &'a self,
+        _input: WorkItemWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async { Ok("wf".into()) })
+    }
+
+    fn pick_inception_slug<'a>(
+        &'a self,
+        _workflow_id: String,
+        _choice: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn signal_approve_feature_plan<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeaturePlanSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.approve_calls
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(())
+        })
+    }
+
+    fn signal_request_feature_plan_changes<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: RequestFeaturePlanChangesSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.change_calls
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(())
+        })
+    }
+
+    fn signal_resolve_human_blocker<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ResolveHumanBlockerSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.blocker_resolve_calls
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn p3h_startup_recovery_and_claim_bound_replan_cap_blocker_sequence() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cidrs = vec!["127.0.0.0/8".to_string(), "192.168.1.0/24".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let db_path = state_dir.join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&db_path).unwrap()));
+    let projects = Arc::new(StaticProjectsProvider::new(
+        ProjectsConfig::from_toml_str(
+            r#"version = 1
+[[projects]]
+project_id = "temporal-sdk-zig"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "temporal-sdk-zig"
+role = "primary"
+"#,
+        )
+        .unwrap(),
+    ));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Startup & Claim-Bound Test Device",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_700_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    // Part A (P1 #1): Seed a stale (>60s) crashed `dispatching_approve` claim BEFORE startup!
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let feat_a_id = {
+        let guard = ledger.lock().unwrap();
+        let stale_ts = 1_700_000_000_000_i64; // well over 60s before current wall clock
+        let feat_a = guard
+            .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
+                project_id: "temporal-sdk-zig".into(),
+                repo: "mikeacjones/temporal-sdk-zig".into(),
+                parent_issue_number: 741,
+                workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue-741".into(),
+                involvement: ConsoleFeatureInvolvement::Checkpoint,
+                request_body: "Stale dispatching_approve crash recovery".into(),
+                policy_revision: "pol_crash_1".into(),
+                limits: ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_crash".into(),
+                now_ms: stale_ts,
+            })
+            .unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat_a.feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha_a.into(),
+                    spec_summary_md: "## Spec Crash A".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                stale_ts + 10,
+            )
+            .unwrap();
+        guard
+            .claim_feature_checkpoint_approval(
+                &feat_a.feature_id,
+                1,
+                sha_a,
+                &[101, 102],
+                "clm_crashed_app",
+                stale_ts + 20,
+            )
+            .unwrap();
+        feat_a.feature_id
+    };
+
+    let approve_calls = Arc::new(Mutex::new(Vec::new()));
+    let change_calls = Arc::new(Mutex::new(Vec::new()));
+    let blocker_resolve_calls = Arc::new(Mutex::new(Vec::new()));
+    let orch = Arc::new(RecordingCheckpointBlockerOrchestrator {
+        approve_calls: Arc::clone(&approve_calls),
+        change_calls: Arc::clone(&change_calls),
+        blocker_resolve_calls: Arc::clone(&blocker_resolve_calls),
+    });
+
+    // Startup recovery runs inside `UiConsoleState::with_state_dir`!
+    let console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects,
+            secret_store: secrets,
+            ui_allowed_cidrs: allowlist.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_state_dir(state_dir)
+        .with_orchestrator(orch),
+    );
+    let router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: allowlist,
+        }),
+        Some(console),
+    );
+
+    // Assert stale `dispatching_approve` transitioned to `uncertain_approve` (NOT `pending`)!
+    {
+        let guard = ledger.lock().unwrap();
+        let st = guard
+            .get_feature_checkpoint_state(&feat_a_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, "uncertain_approve");
+        assert_eq!(st.claim_id.as_deref(), Some("clm_crashed_app"));
+        assert!(guard.get_pending_feature_checkpoint(&feat_a_id).unwrap().is_none());
+    }
+
+    // Competing `request-changes` after crash recovery MUST return 409 and NEVER signal Temporal!
+    let (st_blocked_rev, body_blocked_rev) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_a_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_a,
+            "feedback": "Opposite decision after crash recovery"
+        })),
+    )
+    .await;
+    assert_eq!(st_blocked_rev, StatusCode::CONFLICT, "{body_blocked_rev}");
+    assert_eq!(body_blocked_rev["code"], "checkpoint_decision_uncertain");
+    assert_eq!(change_calls.lock().unwrap().len(), 0);
+
+    // Exact same-intent `approve` retry after crash recovery MUST succeed 200 OK -> `approved`!
+    let (st_retry_app, body_retry_app) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_a_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_a,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_retry_app, StatusCode::OK, "{body_retry_app}");
+    assert_eq!(body_retry_app["plan_authorization_state"], "operator_approved");
+    assert_eq!(approve_calls.lock().unwrap().len(), 1);
+
+    // Part B (P1 #2): Reproduce Codex's exact 4-step sequence over real HTTP + worker calls!
+    let (st_fb, feat_b) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        "/api/v1/features",
+        Some(json!({
+            "project_id": "temporal-sdk-zig",
+            "request": "Codex 4-step claim-bound replan cap blocker sequence",
+            "involvement": "checkpoint",
+            "parent_issue_number": 742
+        })),
+    )
+    .await;
+    assert_eq!(st_fb, StatusCode::CREATED, "{feat_b}");
+    let feat_b_id = feat_b["feature_id"].as_str().unwrap().to_string();
+    let wf_b_id = feat_b["workitem_id"].as_str().unwrap().to_string();
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat_b_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha_b.into(),
+                    spec_summary_md: "## Spec B rev 1".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                1_797_700_000_100,
+            )
+            .unwrap();
+    }
+
+    // Step 1: Operator submits first `request-changes` (`claim-1`), and worker records
+    //         `ReplanCapExceeded` blocker `blk-1` for rev 1 capturing `claim-1`!
+    let (st_chg1, body_chg1) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_b_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_b,
+            "feedback": "First change request triggering replan cap"
+        })),
+    )
+    .await;
+    assert_eq!(st_chg1, StatusCode::OK, "{body_chg1}");
+    let claim_1 = ledger
+        .lock()
+        .unwrap()
+        .get_feature_checkpoint_state(&feat_b_id)
+        .unwrap()
+        .unwrap()
+        .claim_id
+        .expect("revision_requested checkpoint must preserve claim_1");
+    let blk1 = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&tsf_adapters::ledger_sessions::CreateHumanOnlyBlockerParams {
+                feature_id: feat_b_id.clone(),
+                workitem_id: wf_b_id.clone(),
+                kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+                summary: "max_replans reached".into(),
+                required_action: "Confirm cap override".into(),
+                verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                    confirmation_key: "cap_override:rev1:blk1".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_797_700_000_200,
+            })
+            .unwrap()
+    };
+
+    // Step 2: HTTP `handle_resolve_feature_blocker` resolves `blk-1` -> restores rev 1 to `pending`
+    //         and marks `checkpoint_restored = 1`!
+    let (st_res1, body_res1) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_b_id}/blockers/{}/resolve", blk1.blocker_id),
+        Some(json!({ "verification_note": "cap_override:rev1:blk1" })),
+    )
+    .await;
+    assert_eq!(st_res1, StatusCode::OK, "{body_res1}");
+    assert_eq!(blocker_resolve_calls.lock().unwrap().len(), 1);
+    assert!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_pending_feature_checkpoint(&feat_b_id)
+            .unwrap()
+            .is_some(),
+        "HTTP resolve of blk-1 must restore rev 1 checkpoint to pending"
+    );
+
+    // Step 3: Operator submits a NEW `request-changes` -> creates `claim-2` (`revision_requested`)!
+    let (st_chg2, body_chg2) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_b_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_b,
+            "feedback": "Second change request creating claim-2"
+        })),
+    )
+    .await;
+    assert_eq!(st_chg2, StatusCode::OK, "{body_chg2}");
+    let claim_2 = ledger
+        .lock()
+        .unwrap()
+        .get_feature_checkpoint_state(&feat_b_id)
+        .unwrap()
+        .unwrap()
+        .claim_id
+        .expect("second revision_requested checkpoint must preserve claim_2");
+    assert_ne!(claim_1, claim_2);
+
+    // Step 4: Worker-side `resolve_human_only_blocker(blk-1)` AND
+    //         `record_feature_planning_stage("awaiting_plan_approval")` run ->
+    //         rev 1 MUST STAY `revision_requested` (`claim-2`) and competing HTTP `approve`
+    //         MUST be REJECTED with 409 Conflict (NEVER signaling Temporal)!
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .resolve_human_only_blocker(
+                &feat_b_id,
+                &blk1.blocker_id,
+                "device:dev_test",
+                "cap_override:rev1:blk1",
+                1_797_700_000_300,
+            )
+            .unwrap();
+        guard
+            .record_feature_planning_stage(&feat_b_id, 1, "awaiting_plan_approval", 1_797_700_000_310)
+            .unwrap();
+        let cp_after = guard
+            .get_feature_checkpoint_state(&feat_b_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cp_after.status, "revision_requested",
+            "late worker blocker resolve + stage sync MUST NOT reopen claim-2 to pending"
+        );
+        assert_eq!(cp_after.claim_id.as_deref(), Some(claim_2.as_str()));
+    }
+
+    let approve_count_before = approve_calls.lock().unwrap().len();
+    let (st_competing_app, body_competing_app) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_b_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_b,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_competing_app,
+        StatusCode::CONFLICT,
+        "competing approve against claim-2 revision_requested MUST be rejected with 409: {body_competing_app}"
+    );
+    assert_eq!(
+        approve_calls.lock().unwrap().len(),
+        approve_count_before,
+        "rejected competing approve MUST NEVER signal Temporal"
+    );
 }

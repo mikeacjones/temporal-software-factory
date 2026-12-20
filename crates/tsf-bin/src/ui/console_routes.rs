@@ -235,6 +235,9 @@ pub(crate) fn map_session_ledger_err(err: SessionLedgerError) -> Response {
         SessionLedgerError::CheckpointDecisionInFlight(msg) => {
             conflict_response(msg, "checkpoint_decision_in_flight", None, None, None)
         }
+        SessionLedgerError::CheckpointDecisionUncertain(msg) => {
+            conflict_response(msg, "checkpoint_decision_uncertain", None, None, None)
+        }
         SessionLedgerError::BlockerVerificationFailed(msg) => {
             conflict_response(msg, "blocker_verification_failed", None, None, None)
         }
@@ -1513,6 +1516,9 @@ fn map_checkpoint_claim_err(err: SessionLedgerError) -> Response {
         SessionLedgerError::CheckpointDecisionInFlight(msg) => {
             conflict_response(msg, "checkpoint_decision_in_flight", None, None, None)
         }
+        SessionLedgerError::CheckpointDecisionUncertain(msg) => {
+            conflict_response(msg, "checkpoint_decision_uncertain", None, None, None)
+        }
         SessionLedgerError::PlanConflict(msg) => {
             let code = if msg.contains("no pending server-generated checkpoint") {
                 "checkpoint_missing"
@@ -1555,7 +1561,8 @@ pub async fn handle_approve_feature_plan(
     };
 
     // Phase 2: Dispatch Temporal signal while holding the exclusive `dispatching_approve` claim.
-    // On transient Temporal outage, atomically release the claim back to `pending` so retries work!
+    // On ambiguous Temporal error (503), transition to intent-locked `uncertain_approve` (NEVER
+    // back to `pending`) so opposite decisions fail closed while exact same-intent retries succeed!
     if let Some(orch) = &state.orchestrator {
         let sig = ApproveFeaturePlanSignal {
             planning_revision: claimed.feature.planning_revision,
@@ -1568,7 +1575,7 @@ pub async fn handle_approve_feature_plan(
             .await
         {
             let guard = state.ledger.lock().expect("runs-ledger mutex");
-            let _ = guard.release_feature_checkpoint_claim(
+            let _ = guard.mark_feature_checkpoint_claim_uncertain(
                 &feature_id,
                 req.expected_planning_revision,
                 &claimed.claim_id,
@@ -1674,7 +1681,8 @@ pub async fn handle_request_feature_plan_changes(
     };
 
     // Phase 2: Dispatch Temporal signal while holding the exclusive `dispatching_revision` claim.
-    // On transient Temporal outage, atomically release the claim back to `pending` so retries work!
+    // On ambiguous Temporal error (503), transition to intent-locked `uncertain_revision` (NEVER
+    // back to `pending`) so opposite decisions fail closed while exact same-intent retries succeed!
     if let Some(orch) = &state.orchestrator {
         let sig = RequestFeaturePlanChangesSignal {
             planning_revision: req.expected_planning_revision,
@@ -1685,7 +1693,7 @@ pub async fn handle_request_feature_plan_changes(
             .await
         {
             let guard = state.ledger.lock().expect("runs-ledger mutex");
-            let _ = guard.release_feature_checkpoint_claim(
+            let _ = guard.mark_feature_checkpoint_claim_uncertain(
                 &feature_id,
                 req.expected_planning_revision,
                 &claimed.claim_id,
@@ -1956,9 +1964,10 @@ pub async fn handle_resolve_feature_blocker(
 
         if blocker.kind == ConsoleHumanOnlyBlockerKind::ReplanCapExceeded {
             let guard = state.ledger.lock().expect("runs-ledger mutex");
-            let _ = guard.restore_feature_checkpoint_pending_after_cap_override(
+            let _ = guard.restore_feature_checkpoint_pending_for_blocker(
                 &feature_id,
                 blocker.planning_revision,
+                &blocker_id,
                 current_unix_ms(),
             );
         }

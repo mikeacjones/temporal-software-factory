@@ -2946,10 +2946,12 @@ CREATE TABLE IF NOT EXISTS human_only_blockers (
     required_action       TEXT NOT NULL,
     verification_json     TEXT NOT NULL,
     planning_revision     INTEGER NOT NULL,
-    status                TEXT NOT NULL CHECK (status IN ('open','verifying','resolved','cancelled')),
-    resolved_by_principal TEXT,
-    created_at_ms         INTEGER NOT NULL,
-    resolved_at_ms        INTEGER
+    status                        TEXT NOT NULL CHECK (status IN ('open','verifying','resolved','cancelled')),
+    resolved_by_principal         TEXT,
+    created_at_ms                 INTEGER NOT NULL,
+    resolved_at_ms                INTEGER,
+    triggered_checkpoint_claim_id TEXT,
+    checkpoint_restored           INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_blockers_status ON human_only_blockers(status, created_at_ms DESC);
 ";
