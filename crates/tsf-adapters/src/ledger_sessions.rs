@@ -3280,12 +3280,15 @@ impl RunsLedger {
 
         self.conn.execute(
             "INSERT INTO feature_checkpoints (
-                feature_id, planning_revision, plan_sha256, checkpoint_json, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                feature_id, planning_revision, plan_sha256, checkpoint_json,
+                status, revision_feedback, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'pending', NULL, ?5, ?5)
              ON CONFLICT(feature_id) DO UPDATE SET
                 planning_revision = excluded.planning_revision,
                 plan_sha256 = excluded.plan_sha256,
                 checkpoint_json = excluded.checkpoint_json,
+                status = 'pending',
+                revision_feedback = NULL,
                 updated_at_ms = excluded.updated_at_ms",
             params![
                 checkpoint.feature_id,
@@ -3336,13 +3339,14 @@ impl RunsLedger {
         if !table_exists {
             return Ok(None);
         }
+        let sql = if feature_checkpoints_has_status_col(&self.conn)? {
+            "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1 AND status != 'revision_requested'"
+        } else {
+            "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1"
+        };
         let raw: Option<String> = self
             .conn
-            .query_row(
-                "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1",
-                params![feature_id],
-                |r| r.get(0),
-            )
+            .query_row(sql, params![feature_id], |r| r.get(0))
             .optional()?;
         let Some(json_str) = raw else {
             return Ok(None);
@@ -3365,9 +3369,16 @@ impl RunsLedger {
         now_ms: i64,
     ) -> Result<(FeatureSummaryDto, Vec<u64>), SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
         let existing = self
             .get_feature_request(feature_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
+        if existing.plan_authorization_state != ConsolePlanAuthorizationState::AwaitingOperator {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "feature '{feature_id}' plan is already authorized ({:?})",
+                existing.plan_authorization_state
+            )));
+        }
         if existing.planning_revision != expected_planning_revision {
             return Err(SessionLedgerError::PlanConflict(format!(
                 "planning_revision mismatch: expected {}, current {}",
@@ -3391,7 +3402,11 @@ impl RunsLedger {
                 pending.planning_revision, expected_planning_revision
             )));
         }
-        if pending.plan_sha256 != expected_plan_sha256 {
+        if !pending
+            .plan_sha256
+            .trim()
+            .eq_ignore_ascii_case(expected_plan_sha256.trim())
+        {
             return Err(SessionLedgerError::PlanConflict(
                 "expected_plan_sha256 does not match server-generated pending checkpoint".into(),
             ));
@@ -3414,7 +3429,9 @@ impl RunsLedger {
              SET plan_authorization_state = 'operator_approved',
                  authorized_plan_sha256 = ?2,
                  updated_at_ms = ?3
-             WHERE feature_id = ?1 AND planning_revision = ?4",
+             WHERE feature_id = ?1
+               AND planning_revision = ?4
+               AND plan_authorization_state = 'awaiting_operator'",
             params![
                 feature_id,
                 pending.plan_sha256,
@@ -3424,15 +3441,126 @@ impl RunsLedger {
         )?;
         if changed == 0 {
             return Err(SessionLedgerError::PlanConflict(
-                "feature planning_revision changed concurrently".into(),
+                "feature planning_revision or authorization state changed concurrently".into(),
             ));
         }
+        self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'approved',
+                 updated_at_ms = ?2
+             WHERE feature_id = ?1
+               AND planning_revision = ?3
+               AND status = 'pending'",
+            params![feature_id, now_ms, expected_planning_revision as i64],
+        )?;
         tx.commit()?;
         self.bump_ui_change();
         let updated = self
             .get_feature_request(feature_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
         Ok((updated, pending.child_issue_numbers))
+    }
+
+    /// Atomically mark a pending server-generated checkpoint as `revision_requested` after
+    /// dispatching `WorkItemWorkflow::request_feature_plan_changes` (or in ledger-only tests).
+    ///
+    /// - Rejects stale approvals of `(expected_planning_revision, expected_plan_sha256)` immediately
+    ///   without prematurely incrementing `feature_requests.planning_revision` (owned by `WorkItemWorkflow`).
+    /// - If the workflow has already processed the signal and synced a newer revision
+    ///   (`existing.planning_revision > expected_planning_revision`), leaves the newer revision
+    ///   untouched and returns `Ok(false)`.
+    pub fn mark_feature_checkpoint_revision_requested(
+        &self,
+        feature_id: &str,
+        expected_planning_revision: u64,
+        expected_plan_sha256: &str,
+        feedback: &str,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        let trimmed_feedback = feedback.trim();
+        if trimmed_feedback.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "feedback must be non-empty".into(),
+            ));
+        }
+        let trimmed_sha = expected_plan_sha256.trim();
+        if trimmed_sha.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "expected_plan_sha256 must be non-empty".into(),
+            ));
+        }
+
+        let tx = ImmediateTx::begin(&self.conn)?;
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
+        let existing = self
+            .get_feature_request(feature_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
+
+        // If WorkItemWorkflow already processed the change-request signal and synced rev N+1
+        // before this post-signal ledger update ran, do NOT clobber the newer checkpoint!
+        if existing.planning_revision > expected_planning_revision {
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        if existing.plan_authorization_state != ConsolePlanAuthorizationState::AwaitingOperator {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "feature '{feature_id}' plan is already authorized ({:?})",
+                existing.plan_authorization_state
+            )));
+        }
+        if existing.planning_revision != expected_planning_revision {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "planning_revision mismatch: expected {}, current {}",
+                expected_planning_revision, existing.planning_revision
+            )));
+        }
+
+        let Some(pending) = load_pending_feature_checkpoint_conn(&self.conn, feature_id)? else {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "no pending server-generated checkpoint exists for feature '{feature_id}'"
+            )));
+        };
+        if pending.planning_revision != expected_planning_revision {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "pending checkpoint revision {} does not match expected revision {}",
+                pending.planning_revision, expected_planning_revision
+            )));
+        }
+        if !pending
+            .plan_sha256
+            .trim()
+            .eq_ignore_ascii_case(trimmed_sha)
+        {
+            return Err(SessionLedgerError::PlanConflict(
+                "expected_plan_sha256 does not match server-generated pending checkpoint".into(),
+            ));
+        }
+
+        let scrubbed_feedback = scrub_secrets(trimmed_feedback);
+        let changed = self.conn.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'revision_requested',
+                 revision_feedback = ?2,
+                 updated_at_ms = ?3
+             WHERE feature_id = ?1
+               AND planning_revision = ?4
+               AND status = 'pending'",
+            params![
+                feature_id,
+                scrubbed_feedback,
+                now_ms,
+                expected_planning_revision as i64,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "pending checkpoint for feature '{feature_id}' rev {expected_planning_revision} was concurrently consumed"
+            )));
+        }
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(true)
     }
 
     pub fn create_human_only_blocker(
@@ -4003,6 +4131,17 @@ fn verify_active_writer_lease(
     Ok(())
 }
 
+fn feature_checkpoints_has_status_col(conn: &Connection) -> Result<bool, SessionLedgerError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(feature_checkpoints)")?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for col in cols {
+        if col? == "status" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS feature_checkpoints (
@@ -4010,10 +4149,18 @@ fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), Sessio
             planning_revision INTEGER NOT NULL,
             plan_sha256       TEXT NOT NULL,
             checkpoint_json   TEXT NOT NULL,
+            status            TEXT NOT NULL DEFAULT 'pending',
+            revision_feedback TEXT,
             created_at_ms     INTEGER NOT NULL,
             updated_at_ms     INTEGER NOT NULL
          );",
     )?;
+    if !feature_checkpoints_has_status_col(conn)? {
+        conn.execute_batch(
+            "ALTER TABLE feature_checkpoints ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';
+             ALTER TABLE feature_checkpoints ADD COLUMN revision_feedback TEXT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -4029,12 +4176,13 @@ fn load_pending_feature_checkpoint_conn(
     if !table_exists {
         return Ok(None);
     }
+    let sql = if feature_checkpoints_has_status_col(conn)? {
+        "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1 AND status = 'pending'"
+    } else {
+        "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1"
+    };
     let raw: Option<String> = conn
-        .query_row(
-            "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1",
-            params![feature_id],
-            |r| r.get(0),
-        )
+        .query_row(sql, params![feature_id], |r| r.get(0))
         .optional()?;
     let Some(json_str) = raw else {
         return Ok(None);

@@ -1317,6 +1317,25 @@ pub struct ApproveFeaturePlanResponse {
     pub approved_child_issue_numbers: Vec<u64>,
 }
 
+/// `POST /api/v1/features/{id}/checkpoint/request-changes` and `/request-changes` request
+/// (Spec §8.1, §8.6, P3H `#126`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RequestFeaturePlanChangesRequest {
+    pub expected_planning_revision: u64,
+    pub expected_plan_sha256: String,
+    pub feedback: String,
+}
+
+/// Response from `POST /api/v1/features/{id}/checkpoint/request-changes` and `/request-changes`
+/// (HTTP `200 OK`, P3H `#126`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RequestFeaturePlanChangesResponse {
+    pub feature_id: String,
+    pub workitem_id: String,
+    pub planning_revision: u64,
+    pub status: String,
+}
+
 /// `POST /api/v1/features/{id}/blockers/{blocker_id}/resolve` request.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ResolveBlockerRequest {

@@ -221,12 +221,24 @@ pub fn build_local_helper_router(
         )
         .route("/features/{id}", get(console_routes::handle_get_feature))
         .route(
+            "/features/{id}/approve-stage",
+            post(console_routes::handle_approve_feature_stage),
+        )
+        .route(
             "/features/{id}/approve-plan",
             post(console_routes::handle_approve_feature_plan),
         )
         .route(
             "/features/{id}/checkpoint/approve",
             post(console_routes::handle_approve_feature_plan),
+        )
+        .route(
+            "/features/{id}/checkpoint/request-changes",
+            post(console_routes::handle_request_feature_plan_changes),
+        )
+        .route(
+            "/features/{id}/request-changes",
+            post(console_routes::handle_request_feature_plan_changes),
         )
         .route(
             "/features/{id}/blockers/{blocker_id}/resolve",

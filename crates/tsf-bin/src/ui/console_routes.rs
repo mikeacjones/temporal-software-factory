@@ -76,7 +76,8 @@ use tsf_policy::console_contracts::{
     InterruptSessionResponse, OnboardingValidateRequest, OnboardingValidateResponse,
     OpsStatusResponse, PairExchangeRequest, PairExchangeResponse,
     ReleaseActionResponse,
-    ReleaseCandidateDto, ReleasesResponse, RequiredAuthority, ResolveBlockerRequest,
+    ReleaseCandidateDto, ReleasesResponse, RequestFeaturePlanChangesRequest,
+    RequestFeaturePlanChangesResponse, RequiredAuthority, ResolveBlockerRequest,
     ResolveBlockerResponse,
     RestageReleaseRequest, RevokeDeviceRequest, SSE_CATCHUP_POLL_INTERVAL_MS,
     SSE_HEARTBEAT_INTERVAL_MS, SessionDetailResponse, SessionEventsResponse, SessionExecutionMode,
@@ -102,8 +103,8 @@ use tsf_workflows::session_turn::{
     InteractiveTurnWorkflow, InteractiveTurnWorkflowInput, session_turn_workflow_id,
 };
 use tsf_workflows::workitem::{
-    ApproveFeaturePlanSignal, ApproveFeatureStageSignal, ResolveHumanBlockerSignal,
-    StartFeaturePlanningSignal, WorkItemWorkflowInput,
+    ApproveFeaturePlanSignal, ApproveFeatureStageSignal, RequestFeaturePlanChangesSignal,
+    ResolveHumanBlockerSignal, StartFeaturePlanningSignal, WorkItemWorkflowInput,
 };
 
 use crate::build_id::current_build_id;
@@ -1555,6 +1556,173 @@ pub async fn handle_approve_feature_plan(
             plan_authorization_state: updated.plan_authorization_state,
             authorized_plan_sha256,
             approved_child_issue_numbers: approved_children,
+        },
+    )
+}
+
+/// `POST /api/v1/features/{id}/checkpoint/request-changes` and `/request-changes`:
+/// revision+SHA-bound operator feedback requesting re-planning from the Consolidated Checkpoint
+/// Review Package (`WorkItemWorkflow::request_feature_plan_changes`, Spec §8.1, §8.6, P3H `#126`).
+pub async fn handle_request_feature_plan_changes(
+    State(state): State<Arc<UiConsoleState>>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    AxumPath(feature_id): AxumPath<String>,
+    Json(req): Json<RequestFeaturePlanChangesRequest>,
+) -> Response {
+    if let Err(resp) = require_authority(&caller, ConsoleOperation::FeatureRequestManage) {
+        return resp;
+    }
+
+    let trimmed_feedback = req.feedback.trim();
+    if trimmed_feedback.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": "feedback must be non-empty",
+                "code": "invalid_feedback",
+            }),
+        );
+    }
+    let trimmed_sha = req.expected_plan_sha256.trim();
+    if trimmed_sha.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": "expected_plan_sha256 must be non-empty",
+                "code": "invalid_plan_sha256",
+            }),
+        );
+    }
+
+    // Atomically validate feature + pending checkpoint binding under the ledger mutex.
+    let validated_feature = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        let feature = match guard.get_feature_request(&feature_id) {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                return json_no_store(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": format!("feature '{feature_id}' not found") }),
+                );
+            }
+            Err(err) => return map_session_ledger_err(err),
+        };
+        if feature.plan_authorization_state
+            != tsf_policy::console_contracts::ConsolePlanAuthorizationState::AwaitingOperator
+        {
+            return conflict_response(
+                format!(
+                    "change request rejected: feature '{}' plan is already authorized ({:?})",
+                    feature.feature_id, feature.plan_authorization_state
+                ),
+                "plan_conflict",
+                None,
+                None,
+                None,
+            );
+        }
+        if feature.planning_revision != req.expected_planning_revision {
+            return conflict_response(
+                format!(
+                    "planning_revision mismatch: expected {}, current {}",
+                    req.expected_planning_revision, feature.planning_revision
+                ),
+                "plan_conflict",
+                None,
+                None,
+                None,
+            );
+        }
+        let pending = match guard.get_pending_feature_checkpoint(&feature_id) {
+            Ok(Some(cp)) => cp,
+            Ok(None) => {
+                return conflict_response(
+                    format!(
+                        "no pending server-generated checkpoint exists for feature '{}'",
+                        feature.feature_id
+                    ),
+                    "checkpoint_missing",
+                    None,
+                    None,
+                    None,
+                );
+            }
+            Err(err) => return map_session_ledger_err(err),
+        };
+        if pending.planning_revision != req.expected_planning_revision {
+            return conflict_response(
+                format!(
+                    "pending checkpoint revision {} does not match expected revision {}",
+                    pending.planning_revision, req.expected_planning_revision
+                ),
+                "plan_conflict",
+                None,
+                None,
+                None,
+            );
+        }
+        if !pending
+            .plan_sha256
+            .trim()
+            .eq_ignore_ascii_case(trimmed_sha)
+        {
+            return conflict_response(
+                "expected_plan_sha256 does not match server-generated pending checkpoint",
+                "plan_conflict",
+                None,
+                None,
+                None,
+            );
+        }
+        feature
+    };
+
+    // Crash-safe / retry-safe ordering: signal Temporal FIRST so a transient Temporal outage
+    // returns `503 orchestrator_dispatch_failed` without invalidating the pending checkpoint.
+    if let Some(orch) = &state.orchestrator {
+        let sig = RequestFeaturePlanChangesSignal {
+            planning_revision: req.expected_planning_revision,
+            feedback: trimmed_feedback.to_string(),
+        };
+        if let Err(err) = orch
+            .signal_request_feature_plan_changes(validated_feature.workitem_id.clone(), sig)
+            .await
+        {
+            return json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!(
+                        "failed to signal request_feature_plan_changes on '{}': {err}",
+                        validated_feature.workitem_id
+                    ),
+                    "code": "orchestrator_dispatch_failed",
+                }),
+            );
+        }
+    }
+
+    let now_ms = current_unix_ms();
+    let mark_res = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard.mark_feature_checkpoint_revision_requested(
+            &validated_feature.feature_id,
+            req.expected_planning_revision,
+            trimmed_sha,
+            trimmed_feedback,
+            now_ms,
+        )
+    };
+    if let Err(err) = mark_res {
+        return map_session_ledger_err(err);
+    }
+
+    json_no_store(
+        StatusCode::OK,
+        &RequestFeaturePlanChangesResponse {
+            feature_id: validated_feature.feature_id,
+            workitem_id: validated_feature.workitem_id,
+            planning_revision: req.expected_planning_revision,
+            status: "revision_requested".to_string(),
         },
     )
 }

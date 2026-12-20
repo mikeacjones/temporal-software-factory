@@ -950,6 +950,14 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
             post(console_routes::handle_approve_feature_plan),
         )
         .route(
+            "/features/{id}/checkpoint/request-changes",
+            post(console_routes::handle_request_feature_plan_changes),
+        )
+        .route(
+            "/features/{id}/request-changes",
+            post(console_routes::handle_request_feature_plan_changes),
+        )
+        .route(
             "/features/{id}/blockers/{blocker_id}/resolve",
             post(console_routes::handle_resolve_feature_blocker),
         )
