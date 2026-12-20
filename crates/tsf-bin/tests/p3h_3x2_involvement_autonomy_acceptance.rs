@@ -2911,7 +2911,7 @@ max_replans = 2
             // invoked production `kickoff_frontier_children_with_trigger` to launch real child
             // `WorkItemWorkflow`s #6011 and #6013 under `human_merge` -> BOTH run ALL Brakes and
             // NEVER call `ExecuteAutonomousMerge`!
-            let (cell1_contract_a, cell1_contract_c) = {
+            let (cell1_contract_a, cell1_contract_b, cell1_contract_c) = {
                 let st = act_state.lock().unwrap();
                 (
                     st.propagated_child_contracts
@@ -2919,15 +2919,20 @@ max_replans = 2
                         .cloned()
                         .expect("propagated VerificationContract for promoted child #6011"),
                     st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 6012))
+                        .cloned()
+                        .expect("propagated VerificationContract for dependent child #6012"),
+                    st.propagated_child_contracts
                         .get(&("demo-human-merge".into(), 6013))
                         .cloned()
                         .expect("propagated VerificationContract for promoted child #6013"),
                 )
             };
             assert_eq!(cell1_contract_a, sample_contract("cargo test child_a"));
+            assert_eq!(cell1_contract_b, sample_contract("cargo test child_b"));
             assert_eq!(cell1_contract_c, sample_contract("cargo test child_c"));
             assert_merge_eligibility_matrix(st1_active.project_autonomy_mode, false);
-            let _snap_cell1_a = observe_parent_started_child_delivery_workflow(
+            let snap_cell1_a = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
@@ -2945,6 +2950,123 @@ max_replans = 2
                 "demo-human-merge",
                 6013,
                 &cell1_contract_c,
+                AutonomyMode::HumanMerge,
+                false,
+            )
+            .await;
+
+            // Spec §8.3 & §8.7 end-to-end closed-but-unmerged parent reconciliation check on a
+            // real `human_merge` parent (`wf1_id`) with unparked dependent `#6012`:
+            // 1. Close upstream `#6011` while its PR awaits human merge (`verified_merged_prs`
+            //    does NOT contain `pr_cell1_a`), trigger reconciliation THROUGH parent `wf1_id`,
+            //    and assert `#6011` is NOT marked merged, `#6012` remains blocked, and `#6012`
+            //    receives strictly ZERO kickoffs!
+            let pr_cell1_a = snap_cell1_a
+                .pr_number
+                .expect("human_merge child #6011 must have an open PR awaiting human review");
+            let wf_6012_id = workitem_issue_workflow_id("mikeacjones", "demo-human-merge", 6012);
+            {
+                let mut st = act_state.lock().unwrap();
+                assert!(
+                    !st.verified_merged_prs.contains(&pr_cell1_a)
+                        && !st.verified_merged_issues.contains(&6011),
+                    "#6011 PR #{pr_cell1_a} must be awaiting human merge (not verified merged)"
+                );
+                st.closed_issues.insert(6011);
+            }
+            let wf1_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf1_id);
+            wf1_handle
+                .signal(
+                    WorkItemWorkflow::notify_child_merged,
+                    NotifyChildMergedSignal {
+                        child_issue_number: 6011,
+                        pr_number: pr_cell1_a,
+                        merged_commit_sha: None,
+                        target_branch: Some("main".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("signal parent wf1 with closed-but-unmerged #6011");
+            let st1_closed_unmerged =
+                poll_feature_status(&client, &wf1_id, Duration::from_secs(15), |s| {
+                    s.last_frontier_note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("NOT verified merged on main"))
+                })
+                .await;
+            assert!(
+                !st1_closed_unmerged.merged_child_issues.contains(&6011),
+                "parent WorkItemWorkflow MUST NOT treat manually-closed #6011 as merged"
+            );
+            assert!(
+                !st1_closed_unmerged.dispatched_child_issues.contains(&6012),
+                "parent WorkItemWorkflow MUST NOT dispatch #6012 while #6011 is closed-but-unmerged"
+            );
+            assert_eq!(
+                st1_closed_unmerged.blocked_child_issues,
+                vec![6012],
+                "dependent #6012 MUST remain blocked on parent while #6011 is closed-but-unmerged"
+            );
+            {
+                let st = act_state.lock().unwrap();
+                let cell1_reconciles = st
+                    .reconcile_calls
+                    .iter()
+                    .filter(|c| c.parent_issue_number == 601)
+                    .count();
+                assert_eq!(
+                    cell1_reconciles, 1,
+                    "parent wf1 must have executed real reconcile_feature_frontier for closed-but-unmerged #6011"
+                );
+                let wf_6012_kickoffs = st
+                    .captured_kickoffs
+                    .iter()
+                    .filter(|(wf_in, _)| wf_in.workitem_id == wf_6012_id)
+                    .count();
+                assert_eq!(
+                    wf_6012_kickoffs, 0,
+                    "#6012 MUST have strictly 0 kickoffs while #6011 is closed-but-unmerged"
+                );
+            }
+
+            // 2. Now verify human merge of PR `#pr_cell1_a`, trigger reconciliation THROUGH parent
+            //    `wf1_id`, and assert `#6012` receives strictly ONE kickoff via production
+            //    `kickoff_frontier_children_with_trigger` and parks at `awaiting_human_review`!
+            {
+                let mut st = act_state.lock().unwrap();
+                st.verified_merged_prs.insert(pr_cell1_a);
+            }
+            wf1_handle
+                .signal(
+                    WorkItemWorkflow::notify_child_merged,
+                    NotifyChildMergedSignal {
+                        child_issue_number: 6011,
+                        pr_number: pr_cell1_a,
+                        merged_commit_sha: Some("human-merged-sha-6011".into()),
+                        target_branch: Some("main".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("signal parent wf1 after verified human merge of #6011");
+            let st1_after_merge =
+                poll_feature_status(&client, &wf1_id, Duration::from_secs(15), |s| {
+                    s.merged_child_issues.contains(&6011)
+                        && s.dispatched_child_issues.contains(&6012)
+                })
+                .await;
+            assert!(
+                st1_after_merge.blocked_child_issues.is_empty(),
+                "#6012 must be unblocked after verified merge of #6011"
+            );
+            let _snap_cell1_b = observe_parent_started_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                6012,
+                &cell1_contract_b,
                 AutonomyMode::HumanMerge,
                 false,
             )
@@ -3886,80 +4008,6 @@ max_replans = 2
                 );
             }
 
-            // Spec §8.3 regression: mark blocker `#6061` as closed on GitHub WITHOUT a verified
-            // merged PR (`closed_issues` contains `6061`, `verified_merged_issues` does NOT!) and
-            // run `reconcile_feature_frontier` -> assert the closed-but-unmerged blocker STILL
-            // prevents dependent child `#6062` from being promoted or dispatched!
-            {
-                let mut st = act_state.lock().unwrap();
-                assert!(
-                    !st.verified_merged_issues.contains(&6061),
-                    "#6061 must not be recorded in verified_merged_issues before verified merge reconciliation"
-                );
-                st.closed_issues.insert(6061);
-            }
-            let closed_unmerged_reconcile = decompose_exec
-                .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
-                    run_id: tsf_policy::id::RunId::from_parts(1_797_700_006_061, 1),
-                    workitem_id: wf6_id.clone(),
-                    project_id: "demo-auto-squash".into(),
-                    owner: "mikeacjones".into(),
-                    repo: "demo-auto-squash".into(),
-                    parent_issue_number: 606,
-                    merged_child_issue_number: None,
-                    merged_pr_number: None,
-                    merged_commit_sha: None,
-                    plan_authorization: st6_active.plan_authorization.clone(),
-                    autonomy_mode: AutonomyMode::AutonomousSquash,
-                    max_project_workitems: 6,
-                    max_parallel_tickets: Some(6),
-                    default_pool: RunnerPool::LinuxStandard,
-                    base_branch: "main".into(),
-                    branch_prefix: "tsf/".into(),
-                    operator_login: "mikeacjones".into(),
-                    already_dispatched_issue_numbers: st6_active.dispatched_child_issues.clone(),
-                    parked_branch_issue_numbers: vec![],
-                    verified_merged_issue_numbers: vec![],
-                })
-                .await
-                .expect("reconcile_feature_frontier with closed-but-unmerged #6061");
-            assert!(closed_unmerged_reconcile.merge_verified);
-            assert_eq!(
-                closed_unmerged_reconcile.closed_issue_numbers,
-                vec![6061],
-                "closed_issue_numbers must observe manually-closed #6061"
-            );
-            assert!(
-                closed_unmerged_reconcile
-                    .verified_merged_child_issues
-                    .is_empty(),
-                "manually-closed #6061 MUST NOT appear in verified_merged_child_issues"
-            );
-            assert!(
-                closed_unmerged_reconcile.promoted_issue_numbers.is_empty()
-                    && closed_unmerged_reconcile
-                        .started_frontier_issue_numbers
-                        .is_empty(),
-                "closed-but-unmerged #6061 MUST NOT promote or dispatch dependent child #6062"
-            );
-            assert_eq!(
-                closed_unmerged_reconcile.blocked_issue_numbers,
-                vec![6062],
-                "dependent child #6062 MUST stay blocked while #6061 is closed without verified merged PR"
-            );
-            {
-                let st = act_state.lock().unwrap();
-                let wf_6062_kickoffs = st
-                    .captured_kickoffs
-                    .iter()
-                    .filter(|(wf_in, _)| wf_in.workitem_id == wf_6062_id)
-                    .count();
-                assert_eq!(
-                    wf_6062_kickoffs, 0,
-                    "#6062 MUST have 0 kickoffs while #6061 is closed-but-unmerged"
-                );
-            }
-
             // Verify native DAG ordering: real autonomous merge of #6061 causes parent's
             // `reconcile_feature_frontier` to directly launch #6062 via production kickoff!
             let wf6_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf6_id);
@@ -4134,7 +4182,7 @@ max_replans = 2
                     .iter()
                     .filter(|c| c.parent_issue_number == 606)
                     .count();
-                if cell6_reconciles >= 4 {
+                if cell6_reconciles >= 3 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -4147,8 +4195,8 @@ max_replans = 2
                     .filter(|c| c.parent_issue_number == 606)
                     .collect();
                 assert!(
-                    cell6_reconciles.len() >= 4,
-                    "Cell 6 MUST execute closed-unmerged + repeated frontier reconciliation passes (got {})",
+                    cell6_reconciles.len() >= 3,
+                    "Cell 6 MUST execute repeated frontier reconciliation passes (got {})",
                     cell6_reconciles.len()
                 );
                 let last_reconcile = cell6_reconciles.last().unwrap();
