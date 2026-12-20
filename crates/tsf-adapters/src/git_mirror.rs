@@ -92,13 +92,55 @@ pub fn git_commit_exists(mirror_dir: &Path, sha: &str) -> bool {
     if sha.is_empty() || !mirror_dir.exists() {
         return false;
     }
-    Command::new("git")
+    git_command(&GitAuth::None, false)
         .arg("--git-dir")
         .arg(mirror_dir)
         .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// Inspect a bare mirror's local git config (`--local --list -z`) and fail closed if it contains
+/// any URL-rewrite (`url.*`, `remote.*.insteadOf`, `remote.*.pushInsteadOf`), config-include
+/// (`include.*`, `includeIf.*`), or protocol override (`protocol.*`) entries (P1 #3).
+pub fn verify_mirror_local_config_clean(mirror_dir: &Path) -> Result<(), GitMirrorError> {
+    let mut cmd = git_command(&GitAuth::None, false);
+    cmd.arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["config", "--local", "--list", "-z"]);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(GitMirrorError::GitCommandFailed {
+            args: "config --local --list -z".into(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    for entry in output.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let key_bytes = match entry.iter().position(|&b| b == b'\n') {
+            Some(idx) => &entry[..idx],
+            None => entry,
+        };
+        let key = String::from_utf8_lossy(key_bytes).to_ascii_lowercase();
+        if key.starts_with("url.")
+            || key.starts_with("include.")
+            || key.starts_with("includeif.")
+            || key.starts_with("protocol.")
+            || (key.starts_with("remote.")
+                && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof")))
+        {
+            return Err(GitMirrorError::GitCommandFailed {
+                args: "config --local --list -z".into(),
+                stderr: format!(
+                    "bare mirror '{}' contains forbidden local git config entry '{key}'",
+                    mirror_dir.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the remote repository's default branch `HEAD` commit SHA via
@@ -108,8 +150,22 @@ pub fn resolve_remote_default_head(
     remote_url: &str,
     auth: &GitAuth,
 ) -> Result<String, GitMirrorError> {
-    let mut cmd = git_command(auth, true);
-    cmd.args(["ls-remote", remote_url, "HEAD"]);
+    resolve_remote_default_head_with_file_protocol(remote_url, auth, is_local_git_url(remote_url))
+}
+
+/// Resolve the remote repository's default branch `HEAD` commit SHA from a clean temporary
+/// working directory with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_DIR`
+/// unset, and explicit `protocol.file.allow` enforcement (`never` when `allow_file_protocol`
+/// is `false`) (P1 #3).
+pub fn resolve_remote_default_head_with_file_protocol(
+    remote_url: &str,
+    auth: &GitAuth,
+    allow_file_protocol: bool,
+) -> Result<String, GitMirrorError> {
+    let clean_dir = TempDir::new()?;
+    let mut cmd = git_command(auth, allow_file_protocol);
+    cmd.current_dir(clean_dir.path())
+        .args(["ls-remote", remote_url, "HEAD"]);
     let stdout = run_git_checked(cmd, &format!("ls-remote {remote_url} HEAD"))?;
     for line in stdout.lines() {
         let Some((sha, refname)) = line.split_once('\t') else {
@@ -139,17 +195,39 @@ pub fn read_remote_blob_at_commit_ephemeral(
     commit_sha: &str,
     file_path: &str,
 ) -> Result<Option<Vec<u8>>, GitMirrorError> {
+    read_remote_blob_at_commit_ephemeral_with_file_protocol(
+        remote_url,
+        auth,
+        commit_sha,
+        file_path,
+        is_local_git_url(remote_url),
+    )
+}
+
+/// Fetch `commit_sha` from `remote_url` into a private ephemeral `0700` temporary bare repository
+/// with explicit `protocol.file.allow` enforcement (`never` when `allow_file_protocol` is `false`),
+/// `GIT_CONFIG_GLOBAL=/dev/null`, and `GIT_CONFIG_NOSYSTEM=1` (P1 #3).
+pub fn read_remote_blob_at_commit_ephemeral_with_file_protocol(
+    remote_url: &str,
+    auth: &GitAuth,
+    commit_sha: &str,
+    file_path: &str,
+    allow_file_protocol: bool,
+) -> Result<Option<Vec<u8>>, GitMirrorError> {
     let tmp = TempDir::new()?;
     let tmp_path = tmp.path();
     fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o700))?;
 
     let mut init = git_command(&GitAuth::None, false);
-    init.args(["init", "--bare", "--quiet"]).arg(tmp_path);
+    init.current_dir(tmp_path)
+        .args(["init", "--bare", "--quiet"])
+        .arg(tmp_path);
     run_git_checked(init, "init --bare (ephemeral)")?;
 
-    let is_local = is_local_git_url(remote_url);
-    let mut fetch_sha = git_command(auth, is_local);
+    let is_local = allow_file_protocol && is_local_git_url(remote_url);
+    let mut fetch_sha = git_command(auth, allow_file_protocol);
     fetch_sha
+        .current_dir(tmp_path)
         .arg("--git-dir")
         .arg(tmp_path)
         .args(["fetch", "--quiet", "--no-tags", "--depth", "1"]);
@@ -164,16 +242,20 @@ pub fn read_remote_blob_at_commit_ephemeral(
     if run_git_checked(fetch_sha, &format!("fetch --depth 1 {remote_url} {commit_sha}")).is_err()
         || !git_commit_exists(tmp_path, commit_sha)
     {
-        let mut fetch_head = git_command(auth, is_local);
-        fetch_head.arg("--git-dir").arg(tmp_path).args([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--depth",
-            "1",
-            remote_url,
-            "HEAD",
-        ]);
+        let mut fetch_head = git_command(auth, allow_file_protocol);
+        fetch_head
+            .current_dir(tmp_path)
+            .arg("--git-dir")
+            .arg(tmp_path)
+            .args([
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth",
+                "1",
+                remote_url,
+                "HEAD",
+            ]);
         run_git_checked(fetch_head, &format!("fetch --depth 1 {remote_url} HEAD"))?;
         if !git_commit_exists(tmp_path, commit_sha) {
             return Err(GitMirrorError::GitCommandFailed {
@@ -285,11 +367,13 @@ impl BareMirrorStore {
         let mirror_path = self.repo_mirror_path(&req.owner, &req.repo)?;
         ensure_dir_0700(&self.mirrors_dir)?;
 
+        let allow_file_protocol = is_local_git_url(&req.remote_url);
         let created = sync_bare_mirror(
             &mirror_path,
             &req.remote_url,
             &req.auth,
             &req.extra_refspecs,
+            allow_file_protocol,
         )?;
 
         let rev = req.target_rev.as_deref().unwrap_or("HEAD");
@@ -305,6 +389,7 @@ impl BareMirrorStore {
                 prefix: "",
             },
             &req.auth,
+            allow_file_protocol,
             &mut visited,
             &mut submodules,
         )?;
@@ -359,14 +444,13 @@ impl BareMirrorStore {
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
         }
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command(&GitAuth::None, false);
         cmd.arg("--git-dir")
             .arg(&mirror_path)
             .args(["ls-tree", "-r", "--name-only", rev]);
         if !path_prefix.trim().is_empty() {
             cmd.arg("--").arg(path_prefix.trim());
         }
-        cmd.env("GIT_TERMINAL_PROMPT", "0");
         let output = cmd.output()?;
         if !output.status.success() {
             return Err(GitMirrorError::GitCommandFailed {
@@ -470,6 +554,7 @@ impl BareMirrorStore {
         &self,
         parent: &SubmoduleNode<'_>,
         auth: &GitAuth,
+        allow_file_protocol: bool,
         visited: &mut BTreeSet<(PathBuf, String)>,
         out: &mut Vec<SyncedSubmodule>,
     ) -> Result<(), GitMirrorError> {
@@ -499,10 +584,16 @@ impl BareMirrorStore {
                 continue;
             }
 
-            sync_bare_mirror(&sub_mirror, &resolved_url, auth, &[])?;
+            sync_bare_mirror(&sub_mirror, &resolved_url, auth, &[], allow_file_protocol)?;
             if !commit_exists_in_git_dir(&sub_mirror, pinned_sha)? {
                 let extra = [pinned_sha.clone()];
-                sync_bare_mirror(&sub_mirror, &resolved_url, auth, &extra)?;
+                sync_bare_mirror(
+                    &sub_mirror,
+                    &resolved_url,
+                    auth,
+                    &extra,
+                    allow_file_protocol,
+                )?;
             }
 
             let display_path = join_display_path(parent.prefix, &entry.path);
@@ -522,6 +613,7 @@ impl BareMirrorStore {
                     prefix: &display_path,
                 },
                 auth,
+                allow_file_protocol,
                 visited,
                 out,
             )?;
@@ -616,11 +708,10 @@ pub fn read_blob_from_git_dir(
     file_path: &str,
 ) -> Result<Option<Vec<u8>>, GitMirrorError> {
     let spec = format!("{rev}:{file_path}");
-    let output = Command::new("git")
+    let output = git_command(&GitAuth::None, false)
         .arg("--git-dir")
         .arg(git_dir)
         .args(["cat-file", "-p", &spec])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
 
     if output.status.success() {
@@ -784,15 +875,22 @@ fn sync_bare_mirror(
     remote_url: &str,
     auth: &GitAuth,
     extra_refspecs: &[String],
+    allow_file_protocol: bool,
 ) -> Result<bool, GitMirrorError> {
-    let is_local = is_local_git_url(remote_url);
+    let is_local = allow_file_protocol && is_local_git_url(remote_url);
     let created = if !mirror_path.exists() {
         let mut cmd = git_command(auth, is_local);
+        if let Some(parent) = mirror_path.parent() {
+            cmd.current_dir(parent);
+        }
         cmd.args(["clone", "--mirror", "--quiet", remote_url])
             .arg(mirror_path);
         run_git_checked(cmd, &format!("clone --mirror {remote_url}"))?;
         true
     } else {
+        // P1 #3: Reject any forbidden local `url.*` / `insteadOf` / `include.*` / `protocol.*`
+        // entries in an existing bare mirror BEFORE fetching!
+        verify_mirror_local_config_clean(mirror_path)?;
         let current_url = read_origin_url(mirror_path).unwrap_or_default();
         if current_url != remote_url {
             let mut set_url = git_command(&GitAuth::None, false);
@@ -803,7 +901,8 @@ fn sync_bare_mirror(
             run_git_checked(set_url, "remote set-url origin")?;
         }
         let mut cmd = git_command(auth, is_local);
-        cmd.arg("--git-dir")
+        cmd.current_dir(mirror_path)
+            .arg("--git-dir")
             .arg(mirror_path)
             .args(["fetch", "--prune", "--quiet", "origin"]);
         run_git_checked(cmd, "fetch --prune origin")?;
@@ -821,7 +920,8 @@ fn sync_bare_mirror(
             .collect();
         if !needed.is_empty() {
             let mut cmd = git_command(auth, is_local);
-            cmd.arg("--git-dir")
+            cmd.current_dir(mirror_path)
+                .arg("--git-dir")
                 .arg(mirror_path)
                 .args(["fetch", "--quiet"]);
             if is_local {
@@ -963,11 +1063,10 @@ fn resolve_commit_in_git_dir(git_dir: &Path, rev: &str) -> Result<String, GitMir
 }
 
 fn commit_exists_in_git_dir(git_dir: &Path, sha: &str) -> Result<bool, GitMirrorError> {
-    let output = Command::new("git")
+    let output = git_command(&GitAuth::None, false)
         .arg("--git-dir")
         .arg(git_dir)
         .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
     Ok(output.status.success())
 }
@@ -976,8 +1075,8 @@ fn read_origin_url(git_dir: &Path) -> Result<String, GitMirrorError> {
     let mut cmd = git_command(&GitAuth::None, false);
     cmd.arg("--git-dir")
         .arg(git_dir)
-        .args(["config", "--get", "remote.origin.url"]);
-    let out = run_git_checked(cmd, "config --get remote.origin.url")?;
+        .args(["config", "--local", "--get", "remote.origin.url"]);
+    let out = run_git_checked(cmd, "config --local --get remote.origin.url")?;
     Ok(out.trim().to_string())
 }
 
@@ -985,9 +1084,22 @@ fn git_command(auth: &GitAuth, allow_file_protocol: bool) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
-        .env("GIT_HTTP_LOW_SPEED_TIME", "20");
+        .env("GIT_HTTP_LOW_SPEED_TIME", "20")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_OBJECT_DIRECTORY");
     if allow_file_protocol {
         cmd.args(["-c", "protocol.file.allow=always"]);
+    } else {
+        cmd.args(["-c", "protocol.file.allow=never"]);
     }
     if let GitAuth::HttpsBearerToken(token) = auth {
         let encoded = encode_base64(format!("x-access-token:{}", token.as_str()).as_bytes());
@@ -1180,5 +1292,125 @@ mod ephemeral_read_tests {
             .unwrap()
             .expect("expected .tsf.toml blob at pinned sha");
         assert_eq!(String::from_utf8(bytes).unwrap(), "version = 1\n");
+    }
+
+    #[test]
+    fn codex_r5_p1_3_protocol_file_allow_never_and_mirror_local_url_config_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let origin = tmp.path().join("origin-p13.git");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "--initial-branch=main"])
+                .arg(&origin)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "--initial-branch=main"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (k, v) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(["config", k, v])
+                    .current_dir(&work)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(work.join(".tsf.toml"), "version = 1\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", ".tsf.toml"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let remote_url = format!("file://{}", origin.display());
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", &remote_url])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["push", "-u", "origin", "main"])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let sha = resolve_remote_default_head_with_file_protocol(&remote_url, &GitAuth::None, true)
+            .expect("allow_file_protocol=true must succeed on local file:// remote");
+
+        // 1. With allow_file_protocol=false (production mode), Git transport MUST reject file://!
+        let err_head =
+            resolve_remote_default_head_with_file_protocol(&remote_url, &GitAuth::None, false)
+                .expect_err("P1 #3: allow_file_protocol=false MUST reject file:// ls-remote");
+        assert!(
+            err_head.to_string().contains("file") || err_head.to_string().contains("protocol"),
+            "expected protocol.file.allow=never failure, got: {err_head}"
+        );
+        let err_eph = read_remote_blob_at_commit_ephemeral_with_file_protocol(
+            &remote_url,
+            &GitAuth::None,
+            &sha,
+            ".tsf.toml",
+            false,
+        )
+        .expect_err("P1 #3: allow_file_protocol=false MUST reject file:// ephemeral fetch");
+        assert!(
+            err_eph.to_string().contains("file") || err_eph.to_string().contains("protocol"),
+            "expected protocol.file.allow=never failure, got: {err_eph}"
+        );
+
+        // 2. Mirror local config with url.*.insteadOf / include.path / protocol.* MUST fail closed!
+        verify_mirror_local_config_clean(&origin).expect("clean bare mirror must pass");
+        assert!(
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(&origin)
+                .args([
+                    "config",
+                    "--local",
+                    &format!("url.{remote_url}.insteadOf"),
+                    "https://github.com/mikeacjones/spoof.git",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cfg_err = verify_mirror_local_config_clean(&origin)
+            .expect_err("P1 #3: local url.*.insteadOf in mirror config MUST fail closed");
+        assert!(
+            cfg_err.to_string().contains("forbidden local git config entry"),
+            "unexpected error: {cfg_err}"
+        );
     }
 }

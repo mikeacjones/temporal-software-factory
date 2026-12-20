@@ -13,7 +13,6 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use temporalio_client::WorkflowStartOptions;
 use thiserror::Error;
-use tsf_adapters::crypto::projects_registry_revision;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, GhRulesetsError, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
@@ -22,7 +21,11 @@ use tsf_adapters::git_mirror::{
     resolve_remote_default_head,
 };
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
-use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
+use tsf_adapters::github_inception::{
+    ProjectsRegistryReadError, RegistryFlockGuard, read_projects_registry_raw_and_revision,
+    write_projects_toml_unlocked,
+};
+use tsf_adapters::host_checks::HostConfigFlockGuard;
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::config::{
@@ -717,7 +720,6 @@ pub fn onboard_project(
     // Validate candidate registry state before touching mirrors, GitHub, or disk.
     let mut upsert_outcome = projects_cfg.upsert_project(entry.clone())?;
 
-    let host_app_ids = load_optional_host_app_ids(state_dir)?;
     let mirror_store = BareMirrorStore::in_state_dir(state_dir);
     let gh_client = match &args.gh_bin {
         Some(path) => GhCliRulesetClient::new(path),
@@ -844,12 +846,17 @@ pub fn onboard_project(
         ));
     }
 
-    // P1 #1, #2 & #5: Acquire `RegistryFlockGuard` BEFORE any live GitHub Rulesets/Release write,
-    // verify `live_rev == initial_registry_revision` AND re-verify EVERY pinned repo's remote
-    // `HEAD == pinned_sha` IMMEDIATELY inside the lock BEFORE executing Phase 2 GitHub mutations,
-    // and keep that SAME `RegistryFlockGuard` held continuously across Phase 2 GitHub mutations,
-    // Phase 3 pinned HEAD re-verification, and atomic `projects.toml` commit!
-    let registry_lock = if !args.dry_run {
+    // P1 #1, #2, #5 & P2 #5 (global lock order: `HostConfigFlockGuard` -> `RegistryFlockGuard`):
+    // Acquire `HostConfigFlockGuard` FIRST (before `RegistryFlockGuard`), reload authoritative
+    // `host.toml` App IDs inside `HostConfigFlockGuard` (failing closed on malformed `host.toml`),
+    // then acquire `RegistryFlockGuard`, verify `live_rev == initial_registry_revision` AND
+    // re-verify EVERY pinned repo's remote `HEAD == pinned_sha` BEFORE Phase 2 GitHub mutations,
+    // and keep BOTH locks held continuously across Phase 2 GitHub mutations, Phase 3 pinned HEAD
+    // re-verification, and atomic `projects.toml` commit!
+    let (_host_lock, registry_lock, host_app_ids) = if !args.dry_run {
+        let host_lock = HostConfigFlockGuard::acquire(state_dir)
+            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+        let app_ids = load_optional_host_app_ids(state_dir)?;
         let lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
         let (_, live_rev) = read_projects_config_with_revision(state_dir)?;
@@ -878,9 +885,9 @@ pub fn onboard_project(
                 }
             }
         }
-        Some(lock)
+        (Some(host_lock), Some(lock), app_ids)
     } else {
-        None
+        (None, None, load_optional_host_app_ids(state_dir)?)
     };
 
     // Phase 2: Reconcile GitHub protections (read-only in `--dry-run`, live under `registry_lock` otherwise).
@@ -955,6 +962,7 @@ pub fn onboard_project(
             .map_err(ProjectCliError::Serialize)?;
     }
     drop(registry_lock);
+    drop(_host_lock);
 
     let registry_action = match upsert_outcome {
         ProjectUpsertOutcome::Registered => "registered",
@@ -1085,21 +1093,30 @@ fn resolve_remote_url(repo: &ProjectRepoEntry, overrides: &BTreeMap<String, Stri
 pub(crate) fn read_projects_config_with_revision(
     state_dir: &Path,
 ) -> Result<(ProjectsConfig, String), ProjectCliError> {
-    let path = state_dir.join("projects.toml");
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((
+    let snap = read_projects_registry_raw_and_revision(state_dir).map_err(|err| match err {
+        ProjectsRegistryReadError::Symlink { path } => ProjectCliError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to follow or overwrite symlink at '{}'",
+                path.display()
+            ),
+        )),
+        ProjectsRegistryReadError::Io { source, .. } => ProjectCliError::Io(source),
+    })?;
+    match snap.bytes {
+        None => Ok((
             ProjectsConfig {
                 version: 1,
                 projects: Vec::new(),
             },
-            projects_registry_revision(None),
+            snap.revision,
         )),
-        Err(e) => Err(ProjectCliError::Io(e)),
-        Ok(_) => {
-            let raw = fs::read_to_string(&path)?;
+        Some(bytes) => {
+            let raw = String::from_utf8(bytes).map_err(|e| {
+                ProjectCliError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
             let cfg = ProjectsConfig::from_toml_str(&raw)?;
-            let rev = projects_registry_revision(Some(raw.as_bytes()));
-            Ok((cfg, rev))
+            Ok((cfg, snap.revision))
         }
     }
 }

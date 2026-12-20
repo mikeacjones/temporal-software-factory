@@ -8729,6 +8729,7 @@ role = "primary"
         None,
         MoveCompanionAndDeleteToml(PathBuf),
         CorruptProjectsToml(PathBuf, String),
+        CreateDanglingSymlink(PathBuf, PathBuf),
     }
     struct HookedReconciler {
         hook: Mutex<ReconcileHook>,
@@ -8747,6 +8748,9 @@ role = "primary"
                     }
                     ReconcileHook::CorruptProjectsToml(path, bad_toml) => {
                         fs::write(path, bad_toml).unwrap();
+                    }
+                    ReconcileHook::CreateDanglingSymlink(link_path, nonexistent_target) => {
+                        std::os::unix::fs::symlink(nonexistent_target, link_path).unwrap();
                     }
                 }
             }
@@ -9201,5 +9205,178 @@ role = "primary"
         fs::read(&first_projects_path).unwrap(),
         b"",
         "R4 P2 #8: concurrent 0-byte projects.toml MUST NOT be overwritten!"
+    );
+
+    // ── Codex R5 P2 #4: First enrollment (absent `projects.toml`) MUST detect a concurrently
+    //    created DANGLING SYMLINK at `projects.toml` via `symlink_metadata`, return HTTP `409 Conflict`
+    //    (`code = "registry_conflict"`, `status = "uncertain_reconciling"`), and preserve the
+    //    dangling symlink untouched (NEVER treating it as `NotFound` and NEVER overwriting it)!
+    let sym_dir = tempfile::tempdir().unwrap();
+    let sym_state_dir = sym_dir.path().to_path_buf();
+    let sym_projects_path = sym_state_dir.join("projects.toml");
+    let dangling_target = sym_state_dir.join("does-not-exist-target.toml");
+    assert!(
+        fs::symlink_metadata(&sym_projects_path).is_err(),
+        "precondition: projects.toml must be absent before first enrollment"
+    );
+
+    let sym_dry_checks_sha = write_onboarding_dry_run_check_receipt(
+        &sym_state_dir,
+        &OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/p27-primary".into(),
+            base_sha: primary_sha.into(),
+            repo_toml_sha256: toml_sha.clone(),
+            pool: "linux-standard".into(),
+            runner_isolation: "disposable_runner".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["unit".into()],
+            completed_at_ms: current_unix_ms(),
+            attempt_generation: 0,
+        },
+    )
+    .unwrap();
+    let sym_dry_run_sha = dry_run_onboarding_registry_merge(&sym_state_dir, &entry).unwrap();
+    let sym_validation_sha = compute_enrollment_validation_evidence_with_companions(
+        VALID_TSF,
+        &entry,
+        &ruleset_preview,
+        &sym_dry_run_sha,
+        &sym_dry_checks_sha,
+        &companion_evidence,
+    )
+    .unwrap();
+
+    fs::write(&gh_mode_path, "initial").unwrap();
+    *reconciler.hook.lock().unwrap() = ReconcileHook::CreateDanglingSymlink(
+        sym_projects_path.clone(),
+        dangling_target.clone(),
+    );
+
+    let sym_ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let sym_state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&sym_ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(sym_state_dir.clone())
+        .with_app_ids_by_owner(BTreeMap::from([("mikeacjones".to_string(), 111111_u64)]))
+        .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+        .with_repo_head_verifier(
+            Arc::new(LiveGhOnboardingRepoHeadVerifier::new(&fake_gh))
+                as Arc<dyn OnboardingRepoHeadVerifier>,
+        ),
+    );
+
+    let (sid_sym, apr_sym, nonce_sym, rev_sym) = {
+        let guard = sym_ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: Some("p27-proj".into()),
+                repo: Some("mikeacjones/p27-primary".into()),
+                workitem_id: None,
+                pinned_sha: Some(primary_sha.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "R5 P2 #4 concurrent dangling symlink at projects.toml on first enrollment"
+                    .into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r5-p2-4-sym-sess".into()),
+                now_ms: now_ms + 60,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.enroll".into(),
+                target: "p27-proj:mikeacjones/p27-primary".into(),
+                summary: "First enrollment of p27-proj (symlink race)".into(),
+                diff_text: Some(first_diff.clone()),
+                canonical_payload: enroll_payload.clone(),
+                base_sha: Some(primary_sha.into()),
+                validation_evidence_sha256: Some(sym_validation_sha.clone()),
+                registry_revision: Some(absent_rev.clone()),
+                policy_revision: Some(policy_rev.clone()),
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: local_caller.principal(),
+                now_ms: now_ms + 70,
+            })
+            .unwrap();
+        (sess.session_id, apr.approval_id, apr.nonce, att.writer_revision)
+    };
+
+    let router_sym =
+        tsf_bin::ui::helper_uds::build_local_helper_router(Arc::clone(&sym_state), cap.clone());
+    let dec_sym = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: nonce_sym,
+        expected_diff_sha256: sha256_hex(first_diff.as_bytes()),
+        expected_base_sha: Some(primary_sha.into()),
+        expected_validation_evidence_sha256: Some(sym_validation_sha.clone()),
+        expected_registry_revision: Some(absent_rev.clone()),
+        expected_policy_revision: Some(policy_rev.clone()),
+        writer_revision: rev_sym,
+    };
+    let resp_sym = router_sym
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/local/v1/sessions/{sid_sym}/approvals/{apr_sym}"))
+                .header("x-tsf-local-capability", cap.as_str())
+                .header("idempotency-key", "idemp-r5-p2-4-sym")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&dec_sym).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_sym.status(),
+        StatusCode::CONFLICT,
+        "R5 P2 #4: concurrent dangling symlink at projects.toml during first enrollment MUST return HTTP 409 Conflict!"
+    );
+    let body_sym: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_sym.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body_sym["code"], "registry_conflict",
+        "R5 P2 #4: response body MUST carry code=\"registry_conflict\", got: {body_sym}"
+    );
+    assert_eq!(
+        body_sym["status"], "uncertain_reconciling",
+        "R5 P2 #4: response body MUST preserve uncertain_reconciling, got: {body_sym}"
+    );
+    let sym_meta = fs::symlink_metadata(&sym_projects_path)
+        .expect("R5 P2 #4: dangling symlink at projects.toml MUST remain present");
+    assert!(
+        sym_meta.file_type().is_symlink(),
+        "R5 P2 #4: dangling symlink at projects.toml MUST NOT be overwritten with a regular file!"
+    );
+    assert_eq!(
+        fs::read_link(&sym_projects_path).unwrap(),
+        dangling_target,
+        "R5 P2 #4: dangling symlink target MUST remain untouched!"
+    );
+
+    // Also verify dry-run merge helper rejects an existing dangling symlink fail-closed!
+    let dry_merge_err = dry_run_onboarding_registry_merge(&sym_state_dir, &entry)
+        .expect_err("R5 P2 #4: dry_run_onboarding_registry_merge MUST reject dangling symlink");
+    assert!(
+        dry_merge_err.iter().any(|m| m.contains("symlink")),
+        "R5 P2 #4: expected symlink error from dry_run_onboarding_registry_merge, got: {dry_merge_err:?}"
     );
 }

@@ -518,6 +518,119 @@ pub fn reserve_inception_slug_atomic(
     Ok(record)
 }
 
+/// Error returned by [`read_projects_registry_raw_and_revision`].
+#[derive(Debug)]
+pub enum ProjectsRegistryReadError {
+    /// `<state_dir>/projects.toml` is a symlink (valid or dangling); refused fail-closed (P2 #4).
+    Symlink { path: PathBuf },
+    /// Underlying filesystem I/O error.
+    Io { path: PathBuf, source: std::io::Error },
+}
+
+impl std::fmt::Display for ProjectsRegistryReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symlink { path } => write!(
+                f,
+                "refusing to follow or overwrite symlink at '{}'",
+                path.display()
+            ),
+            Self::Io { path, source } => {
+                write!(f, "failed to read '{}': {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProjectsRegistryReadError {}
+
+/// Raw bytes + canonical CAS revision snapshot of `<state_dir>/projects.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectsRegistrySnapshot {
+    /// Raw on-disk bytes (`None` ONLY when `symlink_metadata` reported `NotFound`).
+    pub bytes: Option<Vec<u8>>,
+    /// Canonical `sha256:<64-hex>` CAS revision (`projects_registry_revision(bytes.as_deref())`).
+    pub revision: String,
+}
+
+/// Canonical fail-closed reader for `<state_dir>/projects.toml` raw bytes + CAS revision (P2 #4).
+///
+/// Inspects `std::fs::symlink_metadata` FIRST:
+/// - `NotFound` -> genuinely absent (`bytes: None`, `revision: projects_registry_revision(None)`).
+/// - Any symlink (valid OR dangling!) -> `Err(ProjectsRegistryReadError::Symlink)` so callers
+///   NEVER misclassify a dangling symlink as absent and NEVER overwrite it!
+/// - Regular file -> reads raw bytes with `O_NOFOLLOW` on Unix so a concurrent symlink swap also
+///   fails closed as `Symlink`.
+pub fn read_projects_registry_raw_and_revision(
+    state_dir: &Path,
+) -> Result<ProjectsRegistrySnapshot, ProjectsRegistryReadError> {
+    let path = state_dir.join("projects.toml");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectsRegistrySnapshot {
+                bytes: None,
+                revision: crate::crypto::projects_registry_revision(None),
+            });
+        }
+        Err(source) => return Err(ProjectsRegistryReadError::Io { path, source }),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ProjectsRegistryReadError::Symlink { path });
+    }
+    #[cfg(unix)]
+    let bytes = {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|source| {
+                if source.raw_os_error() == Some(libc::ELOOP) {
+                    ProjectsRegistryReadError::Symlink { path: path.clone() }
+                } else {
+                    ProjectsRegistryReadError::Io {
+                        path: path.clone(),
+                        source,
+                    }
+                }
+            })?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)
+            .map_err(|source| ProjectsRegistryReadError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        buf
+    };
+    #[cfg(not(unix))]
+    let bytes = fs::read(&path).map_err(|source| ProjectsRegistryReadError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let revision = crate::crypto::projects_registry_revision(Some(&bytes));
+    Ok(ProjectsRegistrySnapshot {
+        bytes: Some(bytes),
+        revision,
+    })
+}
+
+fn reject_symlink_at_projects_path(projects_path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(projects_path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to overwrite symlink at {}",
+            projects_path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to inspect {}: {e}",
+            projects_path.display()
+        )),
+    }
+}
+
 /// Atomically persist pre-validated, pre-serialized `projects.toml` bytes (`0600`) while the caller
 /// already holds an active [`RegistryFlockGuard`] on `<state_dir>/.projects.toml.lock`.
 pub fn write_projects_toml_rendered_unlocked(
@@ -536,6 +649,9 @@ pub fn write_projects_toml_rendered_unlocked(
     let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
 
     let projects_path = state_dir.join("projects.toml");
+    // P2 #4: Refuse fail-closed to overwrite any symlink (valid or dangling) at `projects.toml`.
+    reject_symlink_at_projects_path(&projects_path)?;
+
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = state_dir.join(format!(".projects.toml.tmp.{}.{seq}", std::process::id()));
     let mut f = fs::OpenOptions::new()
@@ -549,6 +665,10 @@ pub fn write_projects_toml_rendered_unlocked(
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
     drop(f);
+    if let Err(err) = reject_symlink_at_projects_path(&projects_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     fs::rename(&tmp_path, &projects_path)
         .map_err(|e| format!("failed to rename {}: {e}", projects_path.display()))?;
 
@@ -605,16 +725,19 @@ pub fn upsert_inception_project_atomic(
     }
 
     let projects_path = state_dir.join("projects.toml");
-    let mut cfg = if projects_path.exists() {
-        let raw = fs::read_to_string(&projects_path)
-            .map_err(|e| format!("failed to read {}: {e}", projects_path.display()))?;
-        ProjectsConfig::from_toml_str(&raw)
-            .map_err(|e| format!("invalid {}: {e}", projects_path.display()))?
-    } else {
-        ProjectsConfig {
+    let snap = read_projects_registry_raw_and_revision(state_dir)
+        .map_err(|e| e.to_string())?;
+    let mut cfg = match snap.bytes {
+        Some(bytes) => {
+            let raw = String::from_utf8(bytes)
+                .map_err(|e| format!("invalid UTF-8 in {}: {e}", projects_path.display()))?;
+            ProjectsConfig::from_toml_str(&raw)
+                .map_err(|e| format!("invalid {}: {e}", projects_path.display()))?
+        }
+        None => ProjectsConfig {
             version: 1,
             projects: Vec::new(),
-        }
+        },
     };
 
     let entry = tsf_policy::inception::build_inception_project_entry(owner, slug);

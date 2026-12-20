@@ -39,7 +39,10 @@ use tsf_policy::console_contracts::{
     SessionEventKind, SessionProfile,
 };
 
-use crate::crypto::{projects_registry_revision, sha256_hex};
+use crate::crypto::sha256_hex;
+use crate::github_inception::{
+    ProjectsRegistryReadError, read_projects_registry_raw_and_revision,
+};
 use crate::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
@@ -4043,41 +4046,48 @@ fn synthesize_enroll_proposal_metadata(
         )
     })?;
 
-    // Load live `<state_dir>/projects.toml` fail-closed and compute CAS `registry_revision` + canonical diff.
-    let projects_path = sd.join("projects.toml");
-    let (mut cfg, current_raw, current_rev) = match fs::symlink_metadata(&projects_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+    // Load live `<state_dir>/projects.toml` fail-closed (rejecting symlinks, including dangling
+    // symlinks) and compute CAS `registry_revision` + canonical diff (P2 #4).
+    let snap = read_projects_registry_raw_and_revision(sd).map_err(|err| match err {
+        ProjectsRegistryReadError::Symlink { path } => ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "registry_conflict",
+            format!(
+                "refusing to follow or overwrite symlink at {}",
+                path.display()
+            ),
+        ),
+        ProjectsRegistryReadError::Io { path, source } => ToolCallFailure::new(
+            JSONRPC_ERR_INTERNAL,
+            "projects_registry_unavailable",
+            format!("failed to read {}: {source}", path.display()),
+        ),
+    })?;
+    let current_rev = snap.revision;
+    let (mut cfg, current_raw) = match snap.bytes {
+        None => (
             ProjectsConfig {
                 version: 1,
                 projects: Vec::new(),
             },
             String::new(),
-            projects_registry_revision(None),
         ),
-        Err(e) => {
-            return Err(ToolCallFailure::new(
-                JSONRPC_ERR_INTERNAL,
-                "projects_registry_unavailable",
-                format!("failed to stat {}: {e}", projects_path.display()),
-            ));
-        }
-        Ok(_) => {
-            let raw = fs::read_to_string(&projects_path).map_err(|e| {
+        Some(bytes) => {
+            let raw = String::from_utf8(bytes).map_err(|e| {
                 ToolCallFailure::new(
                     JSONRPC_ERR_INTERNAL,
                     "projects_registry_unavailable",
-                    format!("failed to read {}: {e}", projects_path.display()),
+                    format!("invalid UTF-8 in projects.toml: {e}"),
                 )
             })?;
             let parsed_cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
                 ToolCallFailure::new(
                     JSONRPC_ERR_INTERNAL,
                     "projects_registry_unavailable",
-                    format!("failed to parse {}: {e}", projects_path.display()),
+                    format!("failed to parse projects.toml: {e}"),
                 )
             })?;
-            let rev = projects_registry_revision(Some(raw.as_bytes()));
-            (parsed_cfg, raw, rev)
+            (parsed_cfg, raw)
         }
     };
     if let Some(caller_rev) = caller_registry_revision

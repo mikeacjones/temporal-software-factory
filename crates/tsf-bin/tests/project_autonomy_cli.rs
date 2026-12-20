@@ -2465,3 +2465,441 @@ probe = "always"
         "P2 #7: --dry-run MUST NOT create persistent mirrors/ directory!"
     );
 }
+
+#[test]
+fn codex_r5_p1_3_production_graduation_ignores_url_insteadof_and_mirror_local_rewrites() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "insteadof-spoof"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "insteadof-spoof"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    // Seed a local backup bare repo containing a valid `.tsf.toml`, outside any trusted root.
+    let backup_bare = tmp
+        .path()
+        .join("local-backup")
+        .join("mikeacjones")
+        .join("insteadof-spoof.git");
+    fs::create_dir_all(backup_bare.parent().unwrap()).unwrap();
+    let backup_work = tmp.path().join("backup-work");
+    fs::create_dir_all(&backup_work).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(&backup_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "--initial-branch=main"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (k, v) in [
+        ("user.name", "Backup Seeder"),
+        ("user.email", "backup@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&backup_work)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(backup_work.join(".tsf.toml"), valid_tsf).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "valid backup commit"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let backup_url = format!("file://{}", backup_bare.display());
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin", &backup_url])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    seed_full_rung3_ledger(&state_dir, "insteadof-spoof", "mikeacjones/insteadof-spoof");
+
+    // Create a temporary global gitconfig that rewrites the canonical GitHub HTTPS URL to the
+    // local backup bare repo (mimicking a host `~/.gitconfig` `url.*.insteadOf` entry).
+    let evil_gitconfig = tmp.path().join("evil-gitconfig");
+    fs::write(
+        &evil_gitconfig,
+        format!(
+            "[url \"{backup_url}\"]\n\tinsteadOf = https://github.com/mikeacjones/insteadof-spoof.git\n[protocol \"file\"]\n\tallow = always\n"
+        ),
+    )
+    .unwrap();
+
+    // Precondition proof: plain `git ls-remote` WITH `GIT_CONFIG_GLOBAL=<evil_gitconfig>` WOULD
+    // rewrite the HTTPS URL to the local backup and succeed even with HTTPS_PROXY pointing at a
+    // closed port!
+    let probe = Command::new("git")
+        .args([
+            "ls-remote",
+            "https://github.com/mikeacjones/insteadof-spoof.git",
+            "HEAD",
+        ])
+        .env("GIT_CONFIG_GLOBAL", &evil_gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success() && !String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
+        "precondition: evil GIT_CONFIG_GLOBAL url.*.insteadOf must redirect plain git ls-remote to local backup; stderr={}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+
+    // 1. Production CLI (`trusted_local_remotes_root == None`) MUST ignore `GIT_CONFIG_GLOBAL` AND
+    //    `GIT_CONFIG_KEY_0` `url.*.insteadOf` rewrites in BOTH `--dry-run` and live mode and FAIL
+    //    CLOSED without ever validating the local backup!
+    for dry_run in [true, false] {
+        let mut cmd = Command::new(TSF_BIN);
+        cmd.args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "insteadof-spoof",
+            "autonomous_squash",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+        ]);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        cmd.env("GIT_CONFIG_GLOBAL", &evil_gitconfig)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("url.{backup_url}.insteadOf"))
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                "https://github.com/mikeacjones/insteadof-spoof.git",
+            )
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("https_proxy", "http://127.0.0.1:1");
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "P1 #3: production graduation (dry_run={dry_run}) MUST ignore url.*.insteadOf and fail closed! stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Persistent bare mirror with canonical `remote.origin.url` PLUS a local `url.*.insteadOf`
+    //    entry in `<mirror>/config` MUST ALSO fail closed in BOTH `--dry-run` and live mode!
+    let mirror_dir = BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "insteadof-spoof")
+        .unwrap();
+    fs::create_dir_all(mirror_dir.parent().unwrap()).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(&mirror_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(&mirror_dir)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/mikeacjones/insteadof-spoof.git",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(&mirror_dir)
+            .args([
+                "config",
+                "--local",
+                &format!("url.{backup_url}.insteadOf"),
+                "https://github.com/mikeacjones/insteadof-spoof.git",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for dry_run in [true, false] {
+        let err = set_project_autonomy_with_options(
+            &state_dir,
+            ProjectSetAutonomyArgs {
+                project_id: "insteadof-spoof".into(),
+                mode: "autonomous_squash".into(),
+                dry_run,
+                gh_bin: Some(fake_gh.clone()),
+                json: true,
+            },
+            SetProjectAutonomyOptions {
+                trusted_local_remotes_root: None,
+            },
+        )
+        .expect_err("P1 #3: mirror-local url.*.insteadOf MUST fail closed!");
+        assert!(
+            err.to_string().contains("forbidden local git config entry"),
+            "P1 #3: expected forbidden local git config entry error (dry_run={dry_run}), got: {err}"
+        );
+    }
+
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P1 #3: zero gh API calls allowed when graduation fails closed on url.*.insteadOf!"
+    );
+    let after = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+}
+
+#[test]
+fn codex_r5_p2_2_dry_run_rejects_symlink_remote_escaping_trusted_root() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "symlink-escape"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "symlink-escape"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    // Seed a real bare repo OUTSIDE `trusted_local_remotes_root`, then plant a symlink inside
+    // `trusted_local_remotes_root/mikeacjones/symlink-escape.git` pointing outside!
+    let outside_bare = tmp
+        .path()
+        .join("outside-escape")
+        .join("mikeacjones")
+        .join("symlink-escape.git");
+    fs::create_dir_all(outside_bare.parent().unwrap()).unwrap();
+    let outside_work = tmp.path().join("outside-work");
+    fs::create_dir_all(&outside_work).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(&outside_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "--initial-branch=main"])
+            .current_dir(&outside_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (k, v) in [
+        ("user.name", "Outside Seeder"),
+        ("user.email", "outside@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&outside_work)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(outside_work.join(".tsf.toml"), valid_tsf).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&outside_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "outside commit"])
+            .current_dir(&outside_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let outside_url = format!("file://{}", outside_bare.display());
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin", &outside_url])
+            .current_dir(&outside_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(&outside_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let trusted_owner_dir = trusted_remotes_root(&state_dir).join("mikeacjones");
+    fs::create_dir_all(&trusted_owner_dir).unwrap();
+    let symlink_remote = trusted_owner_dir.join("symlink-escape.git");
+    std::os::unix::fs::symlink(&outside_bare, &symlink_remote).unwrap();
+
+    seed_full_rung3_ledger(&state_dir, "symlink-escape", "mikeacjones/symlink-escape");
+
+    // Precondition: no persistent mirror exists.
+    let mirror_path = BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "symlink-escape")
+        .unwrap();
+    assert!(!mirror_path.exists());
+
+    // `--dry-run` MUST validate the derived remote URL through `remote_url_matches_enrolled_repo`
+    // and fail closed with `MirrorRemoteIdentityMismatch`!
+    let err = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "symlink-escape",
+        "autonomous_squash",
+        true,
+        &fake_gh,
+    )
+    .expect_err("P2 #2: --dry-run MUST reject derived symlink remote escaping trusted_local_remotes_root!");
+    assert!(
+        matches!(err, ProjectCliError::MirrorRemoteIdentityMismatch { .. }),
+        "P2 #2: expected MirrorRemoteIdentityMismatch, got: {err}"
+    );
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P2 #2: zero gh API calls allowed on symlink remote escape!"
+    );
+    assert!(
+        !state_dir.join("mirrors").exists(),
+        "P2 #2: --dry-run must not create persistent mirrors/"
+    );
+}

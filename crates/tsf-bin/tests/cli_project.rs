@@ -1507,3 +1507,241 @@ exec '{real_git}' "$@"
         "projects.toml must not be written when onboarding aborts before Phase 2"
     );
 }
+
+#[test]
+fn codex_r5_p2_5_onboard_reloads_rotated_host_app_ids_under_host_config_flock() {
+    use std::time::{Duration, Instant};
+    use tsf_adapters::host_checks::HostConfigFlockGuard;
+
+    fn render_host_toml(app_id: u64) -> String {
+        format!(
+            r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "127.0.0.1:8080"
+ui_bind = "127.0.0.1:8081"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.1/32"]
+
+[capacity]
+total_ram_gib = 64
+host_reserve_gib = 16
+linux_pool_gib = 24
+macos_slot_gib = 12
+macos_slots = 2
+tart_base_image = "tsf-macos-base"
+runner_cache_ceiling_gib = 100
+run_archive_ceiling_gib = 50
+free_ssd_floor_gib = 40
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+reserve_pct_agy_gemini = 10
+reserve_pct_claude_max = 10
+reserve_pct_agy_3p = 10
+
+[signing]
+committer_name = "TSF Bot"
+committer_email = "tsf@example.com"
+ssh_signing_keychain_account = "tsf-ssh-sign"
+codesign_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+
+[github.apps.mikeacjones]
+app_slug = "tsf-app"
+app_id = {app_id}
+installation_id = 4242
+private_key_keychain_account = "tsf-gh-pem-mikeacjones"
+webhook_secret_keychain_account = "tsf-gh-webhook-mikeacjones"
+
+[observability]
+ops_repo = "mikeacjones/tsf-ops"
+desktop_notifications = false
+"#
+        )
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed initial `host.toml` with App ID 111111 BEFORE onboarding starts.
+    fs::write(state_dir.join("host.toml"), render_host_toml(111_111)).unwrap();
+
+    let remotes_dir = tmp.path().join("remotes");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&remotes_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    let repo_dir = create_bare_repo_with_files(
+        &remotes_dir,
+        &work_dir,
+        "rotated-app-id",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+
+    let (fake_gh, gh_state_path, gh_log) = create_fake_gh(tmp.path());
+
+    let real_git = String::from_utf8(
+        Command::new("which")
+            .arg("git")
+            .output()
+            .expect("which git")
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let phase1_pause_entered = tmp.path().join("r5-p2-5-entered.marker");
+    let phase1_pause_release = tmp.path().join("r5-p2-5-release.marker");
+    let bin_dir = tmp.path().join("wrapped-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let git_wrapper = bin_dir.join("git");
+    // Pause during Phase 1 when reading `.tsf.toml` — AFTER onboarding started (when old code
+    // had already loaded stale `host_app_ids = 111111`) and BEFORE Phase 2 acquires
+    // `HostConfigFlockGuard` -> `RegistryFlockGuard`!
+    fs::write(
+        &git_wrapper,
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        *:.tsf.toml)
+            if [ ! -f '{entered}' ]; then
+                touch '{entered}'
+                while [ ! -f '{release}' ]; do
+                    sleep 0.02
+                done
+            fi
+            ;;
+    esac
+done
+exec '{real_git}' "$@"
+"#,
+            entered = phase1_pause_entered.display(),
+            release = phase1_pause_release.display(),
+            real_git = real_git,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let wrapped_path = format!("{}:{orig_path}", bin_dir.display());
+
+    let child = Command::new(TSF_BIN)
+        .env("PATH", wrapped_path)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/rotated-app-id",
+            "--repo-url",
+            &format!("mikeacjones/rotated-app-id={}", repo_dir.display()),
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn onboard");
+
+    let start = Instant::now();
+    while !phase1_pause_entered.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for onboard Phase 1 pause"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Hold `HostConfigFlockGuard`, release Phase 1 so `onboard_project` blocks waiting on
+    // `HostConfigFlockGuard`, rotate `host.toml` App ID from 111111 -> 999999 under the lock,
+    // and then drop `HostConfigFlockGuard`!
+    let held_host_lock = HostConfigFlockGuard::acquire(&state_dir).unwrap();
+    fs::write(&phase1_pause_release, "go").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Verify zero `gh` calls occurred while `HostConfigFlockGuard` was held!
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P2 #5: onboard MUST block on HostConfigFlockGuard BEFORE calling gh!"
+    );
+
+    fs::write(state_dir.join("host.toml"), render_host_toml(999_999)).unwrap();
+    drop(held_host_lock);
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "P2 #5: onboard must succeed after HostConfigFlockGuard release! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Inspect reconciled GitHub Ruleset in `gh_state.json`: every `required_status_checks` entry
+    // MUST carry the rotated `integration_id == 999999` (NEVER stale `111111`)!
+    let gh_state: Value =
+        serde_json::from_str(&fs::read_to_string(&gh_state_path).unwrap()).unwrap();
+    let rulesets = gh_state["repos"]["mikeacjones/rotated-app-id"]["rulesets"]
+        .as_object()
+        .expect("reconciled rulesets");
+    let default_branch_rs = rulesets
+        .values()
+        .find(|rs| rs["name"] == "tsf-default-branch")
+        .expect("tsf-default-branch ruleset");
+    let status_checks_rule = default_branch_rs["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "required_status_checks")
+        .expect("required_status_checks rule");
+    let checks = status_checks_rule["parameters"]["required_status_checks"]
+        .as_array()
+        .expect("required_status_checks array");
+    assert!(!checks.is_empty());
+    for chk in checks {
+        assert_eq!(
+            chk["integration_id"], 999_999,
+            "P2 #5: onboard MUST reconcile GitHub protections with rotated App ID 999999 (not stale 111111)! got: {chk}"
+        );
+    }
+
+    // Also verify malformed `host.toml` fails closed with zero `gh` calls.
+    let bad_dir = TempDir::new().unwrap();
+    let bad_state = bad_dir.path().join("state");
+    fs::create_dir_all(&bad_state).unwrap();
+    fs::write(bad_state.join("host.toml"), "[[[malformed host.toml ===\n").unwrap();
+    let (bad_gh, _, bad_gh_log) = create_fake_gh(bad_dir.path());
+    let bad_out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            bad_state.to_str().unwrap(),
+            "--gh-bin",
+            bad_gh.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/rotated-app-id",
+            "--repo-url",
+            &format!("mikeacjones/rotated-app-id={}", repo_dir.display()),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_out.status.success(),
+        "P2 #5: malformed host.toml MUST fail onboard closed!"
+    );
+    assert!(
+        read_calls(&bad_gh_log).is_empty(),
+        "P2 #5: zero gh API calls allowed when host.toml is malformed!"
+    );
+}

@@ -31,7 +31,10 @@ use tokio::sync::oneshot;
 use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::{projects_registry_revision, sha256_hex};
 use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
-use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
+use tsf_adapters::github_inception::{
+    ProjectsRegistryReadError, RegistryFlockGuard, read_projects_registry_raw_and_revision,
+    write_projects_toml_rendered_unlocked,
+};
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult, HostConfigFlockGuard,
     compute_enrollment_validation_evidence as compute_shared_enrollment_validation_evidence,
@@ -3239,17 +3242,13 @@ pub fn dry_run_onboarding_registry_merge(
     state_dir: &Path,
     entry: &ProjectEntry,
 ) -> Result<String, Vec<String>> {
-    let projects_path = state_dir.join("projects.toml");
-    let mut cfg = if projects_path.exists() {
-        match read_projects_toml_raw_and_rev(state_dir) {
-            Ok((cfg, _, _)) => cfg,
-            Err((_, msg)) => return Err(vec![msg]),
-        }
-    } else {
-        ProjectsConfig {
+    let mut cfg = match read_projects_toml_raw_and_rev(state_dir) {
+        Ok((cfg, _, _)) => cfg,
+        Err((StatusCode::NOT_FOUND, _)) => ProjectsConfig {
             version: 1,
             projects: Vec::new(),
-        }
+        },
+        Err((_, msg)) => return Err(vec![msg]),
     };
     if cfg.projects.iter().any(|p| p.project_id == entry.project_id) {
         return Err(vec![format!(
@@ -4044,28 +4043,38 @@ fn is_valid_40_hex_sha(sha: &str) -> bool {
 pub(crate) fn read_projects_toml_raw_and_rev(
     state_dir: &Path,
 ) -> Result<(ProjectsConfig, String, String), (StatusCode, String)> {
-    let path = state_dir.join("projects.toml");
-    let raw = fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            (
-                StatusCode::NOT_FOUND,
-                format!("projects.toml not found in '{}'", state_dir.display()),
-            )
-        } else {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to read '{}': {e}", path.display()),
-            )
-        }
+    let snap = read_projects_registry_raw_and_revision(state_dir).map_err(|err| match err {
+        ProjectsRegistryReadError::Symlink { path } => (
+            StatusCode::CONFLICT,
+            format!(
+                "projects.toml registry_conflict: refusing to follow or overwrite symlink at '{}'",
+                path.display()
+            ),
+        ),
+        ProjectsRegistryReadError::Io { path, source } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read '{}': {source}", path.display()),
+        ),
     })?;
-    let rev = projects_registry_revision(Some(raw.as_bytes()));
+    let Some(bytes) = snap.bytes else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("projects.toml not found in '{}'", state_dir.display()),
+        ));
+    };
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("invalid UTF-8 in projects.toml: {e}"),
+        )
+    })?;
     let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("invalid projects.toml: {e}"),
         )
     })?;
-    Ok((cfg, raw, rev))
+    Ok((cfg, raw, snap.revision))
 }
 
 /// Durable operation-specific evidence marker written inside `RegistryFlockGuard` alongside
@@ -5435,22 +5444,29 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     message: e,
                                 }
                             })?;
-                            let projects_path = state_dir.join("projects.toml");
-                            let pre_bytes_opt = match fs::read(&projects_path) {
-                                Ok(bytes) => Some(bytes),
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                                Err(e) => {
-                                    return Err(ProjectsMutationError::PreCommit {
-                                        status: StatusCode::INTERNAL_SERVER_ERROR,
-                                        message: format!(
-                                            "failed to read '{}': {e}",
-                                            projects_path.display()
-                                        ),
-                                    });
-                                }
-                            };
-                            let current_rev =
-                                projects_registry_revision(pre_bytes_opt.as_deref());
+                            let pre_snap = read_projects_registry_raw_and_revision(&state_dir)
+                                .map_err(|err| match err {
+                                    ProjectsRegistryReadError::Symlink { path } => {
+                                        ProjectsMutationError::PreCommit {
+                                            status: StatusCode::CONFLICT,
+                                            message: format!(
+                                                "projects.toml registry_conflict: refusing to follow or overwrite symlink at '{}'",
+                                                path.display()
+                                            ),
+                                        }
+                                    }
+                                    ProjectsRegistryReadError::Io { path, source } => {
+                                        ProjectsMutationError::PreCommit {
+                                            status: StatusCode::INTERNAL_SERVER_ERROR,
+                                            message: format!(
+                                                "failed to read '{}': {source}",
+                                                path.display()
+                                            ),
+                                        }
+                                    }
+                                })?;
+                            let pre_bytes_opt = pre_snap.bytes;
+                            let current_rev = pre_snap.revision;
                             if manifest_rev != current_rev {
                                 return Err(ProjectsMutationError::PreCommit {
                                     status: StatusCode::CONFLICT,
@@ -5980,26 +5996,39 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 });
                             }
 
-                            // P1 #2 & P2 #8: IMMEDIATELY BEFORE atomic replacement of `projects.toml`
-                            // (still inside `RegistryFlockGuard`), read RAW BYTES of `projects.toml`
-                            // FIRST and compare `sha256_hex(&live_bytes)` against `manifest_rev`
-                            // BEFORE calling UTF-8 decoding or `ProjectsConfig::from_toml_str`, so
-                            // ANY concurrent edit (including malformed TOML!) deterministically
-                            // returns HTTP `409 Conflict` (`code = "registry_conflict"`).
-                            let live_bytes_opt = match fs::read(&projects_path) {
-                                Ok(bytes) => Some(bytes),
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                                Err(e) => {
-                                    return Err(ProjectsMutationError::PostCommitUncertain {
-                                        message: format!(
-                                            "failed to re-read live projects.toml before enrollment commit after reconciling {:?}: {e}",
-                                            reconciled_repos
-                                        ),
-                                    });
-                                }
-                            };
-                            let fresh_rev =
-                                projects_registry_revision(live_bytes_opt.as_deref());
+                            // P1 #2, P2 #4 & P2 #8: IMMEDIATELY BEFORE atomic replacement of
+                            // `projects.toml` (still inside `RegistryFlockGuard`), inspect
+                            // `symlink_metadata` + read RAW BYTES FIRST via the canonical helper:
+                            // - Any symlink (including a dangling symlink!) fails closed with
+                            //   HTTP `409 Conflict` (`code = "registry_conflict"`), NEVER treated
+                            //   as `NotFound` and NEVER overwritten.
+                            // - Any concurrent byte edit (including malformed TOML!) compares
+                            //   `fresh_rev != manifest_rev` BEFORE UTF-8/TOML parsing and
+                            //   deterministically returns HTTP `409 Conflict` (`registry_conflict`).
+                            let live_snap = read_projects_registry_raw_and_revision(&state_dir)
+                                .map_err(|err| match err {
+                                    ProjectsRegistryReadError::Symlink { path } => {
+                                        ProjectsMutationError::PostCommitUncertainConflict {
+                                            code: "registry_conflict",
+                                            message: format!(
+                                                "projects.toml became a symlink at '{}' before enrollment commit (reconciled {:?}, projects.toml not overwritten)",
+                                                path.display(),
+                                                reconciled_repos
+                                            ),
+                                        }
+                                    }
+                                    ProjectsRegistryReadError::Io { path, source } => {
+                                        ProjectsMutationError::PostCommitUncertain {
+                                            message: format!(
+                                                "failed to re-read live '{}' before enrollment commit after reconciling {:?}: {source}",
+                                                path.display(),
+                                                reconciled_repos
+                                            ),
+                                        }
+                                    }
+                                })?;
+                            let live_bytes_opt = live_snap.bytes;
+                            let fresh_rev = live_snap.revision;
                             if fresh_rev != manifest_rev {
                                 return Err(ProjectsMutationError::PostCommitUncertainConflict {
                                     code: "registry_conflict",
@@ -6072,11 +6101,23 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 &fresh_after_toml,
                                 &lock,
                             )
-                            .map_err(|e| ProjectsMutationError::PostCommitUncertain {
-                                message: format!(
-                                    "failed to write projects.toml after reconciling GitHub protections for {:?}: {e}",
-                                    reconciled_repos
-                                ),
+                            .map_err(|e| {
+                                if e.contains("symlink") {
+                                    ProjectsMutationError::PostCommitUncertainConflict {
+                                        code: "registry_conflict",
+                                        message: format!(
+                                            "refused to overwrite symlink at projects.toml after reconciling GitHub protections for {:?}: {e}",
+                                            reconciled_repos
+                                        ),
+                                    }
+                                } else {
+                                    ProjectsMutationError::PostCommitUncertain {
+                                        message: format!(
+                                            "failed to write projects.toml after reconciling GitHub protections for {:?}: {e}",
+                                            reconciled_repos
+                                        ),
+                                    }
+                                }
                             })?;
                             drop(_dry_run_receipt_lock);
 

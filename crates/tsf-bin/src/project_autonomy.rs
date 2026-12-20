@@ -18,7 +18,8 @@ use tsf_adapters::gh_rulesets::{
 };
 use tsf_adapters::git_mirror::{
     BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists,
-    read_remote_blob_at_commit_ephemeral, resolve_remote_default_head,
+    read_remote_blob_at_commit_ephemeral_with_file_protocol,
+    resolve_remote_default_head_with_file_protocol, verify_mirror_local_config_clean,
 };
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::host_checks::HostConfigFlockGuard;
@@ -305,11 +306,11 @@ fn derive_canonical_enrolled_remote_url(
 ) -> String {
     if let Some(root) = trusted_local_remotes_root {
         let bare_candidate = root.join(owner).join(format!("{name}.git"));
-        if bare_candidate.exists() {
+        if bare_candidate.symlink_metadata().is_ok() {
             return format!("file://{}", bare_candidate.display());
         }
         let plain_candidate = root.join(owner).join(name);
-        if plain_candidate.exists() {
+        if plain_candidate.symlink_metadata().is_ok() {
             return format!("file://{}", plain_candidate.display());
         }
         return format!("file://{}", bare_candidate.display());
@@ -323,31 +324,79 @@ fn resolve_and_verify_mirror_remote_url(
     name: &str,
     trusted_local_remotes_root: Option<&Path>,
 ) -> Result<String, ProjectCliError> {
-    if mirror_dir.exists()
-        && let Ok(out) = Command::new("git")
+    let slug = format!("{owner}/{name}");
+    if mirror_dir.exists() {
+        // P1 #3: Inspect existing bare mirror local config fail-closed BEFORE trusting origin URL
+        // or running `git ls-remote` / `git fetch`, rejecting any local `url.*`, `insteadOf`,
+        // `include.*`, or `protocol.*` entries.
+        verify_mirror_local_config_clean(mirror_dir).map_err(|source| {
+            ProjectCliError::Mirror {
+                repo: slug.clone(),
+                source,
+            }
+        })?;
+        let out = Command::new("git")
             .arg("--git-dir")
             .arg(mirror_dir)
-            .args(["config", "--get", "remote.origin.url"])
+            .args(["config", "--local", "--get-all", "remote.origin.url"])
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
             .output()
-        && out.status.success()
-    {
-        let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !url.is_empty() {
-            if !remote_url_matches_enrolled_repo(&url, owner, name, trusted_local_remotes_root) {
+            .map_err(ProjectCliError::Io)?;
+        if out.status.success() {
+            let urls: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if urls.len() > 1 {
                 return Err(ProjectCliError::MirrorRemoteIdentityMismatch {
-                    repo: format!("{owner}/{name}"),
-                    remote_url: sanitize_remote_url_for_diagnostics(&url),
+                    repo: slug,
+                    remote_url: urls
+                        .iter()
+                        .map(|u| sanitize_remote_url_for_diagnostics(u))
+                        .collect::<Vec<_>>()
+                        .join(", "),
                 });
             }
-            return Ok(url);
+            if let Some(url) = urls.into_iter().next() {
+                if !remote_url_matches_enrolled_repo(&url, owner, name, trusted_local_remotes_root)
+                {
+                    return Err(ProjectCliError::MirrorRemoteIdentityMismatch {
+                        repo: slug,
+                        remote_url: sanitize_remote_url_for_diagnostics(&url),
+                    });
+                }
+                return Ok(url);
+            }
+        } else if out.status.code() != Some(1) {
+            return Err(ProjectCliError::Mirror {
+                repo: slug,
+                source: tsf_adapters::git_mirror::GitMirrorError::GitCommandFailed {
+                    args: "config --local --get-all remote.origin.url".into(),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                },
+            });
         }
     }
-    Ok(derive_canonical_enrolled_remote_url(
-        owner,
-        name,
-        trusted_local_remotes_root,
-    ))
+    // P2 #2: ALWAYS validate the derived canonical remote URL via `remote_url_matches_enrolled_repo`
+    // (which canonicalizes symlinks and enforces strict containment inside
+    // `trusted_local_remotes_root`) BEFORE running `git ls-remote` or ephemeral fetch!
+    let derived = derive_canonical_enrolled_remote_url(owner, name, trusted_local_remotes_root);
+    if !remote_url_matches_enrolled_repo(&derived, owner, name, trusted_local_remotes_root) {
+        return Err(ProjectCliError::MirrorRemoteIdentityMismatch {
+            repo: slug,
+            remote_url: sanitize_remote_url_for_diagnostics(&derived),
+        });
+    }
+    Ok(derived)
 }
 
 fn validate_tsf_toml_at_pinned_sha(
@@ -357,6 +406,7 @@ fn validate_tsf_toml_at_pinned_sha(
     remote_url: &str,
     auth: &GitAuth,
     pinned_sha: &str,
+    allow_file_protocol: bool,
 ) -> Result<RepoConfig, ProjectCliError> {
     let slug = repo.full_name();
     let mirror_path = mirror_store
@@ -373,14 +423,20 @@ fn validate_tsf_toml_at_pinned_sha(
                 source,
             })?
     } else {
-        // P2 #3 & P2 #7: Read remote commits read-only via an ephemeral `0700` temporary bare
-        // clone without creating or mutating the persistent host bare mirror!
-        read_remote_blob_at_commit_ephemeral(remote_url, auth, pinned_sha, ".tsf.toml").map_err(
-            |source| ProjectCliError::Mirror {
-                repo: slug.clone(),
-                source,
-            },
-        )?
+        // P2 #3, P2 #7 & P1 #3: Read remote commits read-only via an ephemeral `0700` temporary
+        // bare clone with explicit `protocol.file.allow` enforcement (`never` in production) and
+        // clean gitconfig env without creating or mutating the persistent host bare mirror!
+        read_remote_blob_at_commit_ephemeral_with_file_protocol(
+            remote_url,
+            auth,
+            pinned_sha,
+            ".tsf.toml",
+            allow_file_protocol,
+        )
+        .map_err(|source| ProjectCliError::Mirror {
+            repo: slug.clone(),
+            source,
+        })?
     }
     .ok_or_else(|| ProjectCliError::MissingRepoConfig { repo: slug.clone() })?;
     let raw = String::from_utf8(bytes).map_err(|err| ProjectCliError::InvalidRepoConfig {
@@ -405,14 +461,18 @@ fn reverify_pinned_working_repos(
     mirror_store: &BareMirrorStore,
     project: &ProjectEntry,
     pinned_working_repos: &[(ProjectRepoEntry, String, GitAuth, String)],
+    allow_file_protocol: bool,
 ) -> Result<(), ProjectCliError> {
     for (repo, remote_url, auth, expected_sha) in pinned_working_repos {
         let slug = repo.full_name();
-        let live_sha = resolve_remote_default_head(remote_url, auth).map_err(|source| {
-            ProjectCliError::Mirror {
-                repo: slug.clone(),
-                source,
-            }
+        let live_sha = resolve_remote_default_head_with_file_protocol(
+            remote_url,
+            auth,
+            allow_file_protocol,
+        )
+        .map_err(|source| ProjectCliError::Mirror {
+            repo: slug.clone(),
+            source,
         })?;
         if !live_sha.eq_ignore_ascii_case(expected_sha) {
             return Err(ProjectCliError::RemoteHeadChanged {
@@ -428,6 +488,7 @@ fn reverify_pinned_working_repos(
             remote_url,
             auth,
             expected_sha,
+            allow_file_protocol,
         )?;
     }
     Ok(())
@@ -550,16 +611,17 @@ pub fn set_project_autonomy_with_options(
         })?;
 
     let mirror_store = BareMirrorStore::in_state_dir(state_dir);
+    let allow_file_protocol = options.trusted_local_remotes_root.is_some();
     let mut pinned_working_repos: Vec<(ProjectRepoEntry, String, GitAuth, String)> = Vec::new();
     let mut pinned_revs: BTreeMap<String, String> = BTreeMap::new();
     let mut pinned_configs: BTreeMap<String, RepoConfig> = BTreeMap::new();
 
     let readiness = if target_mode == AutonomyMode::AutonomousSquash {
         let project = &cfg.projects[proj_idx];
-        // P1 #2, P1 #4, P2 #3: Bind every working repo's remote URL to the enrolled `{owner}/{repo}`
-        // identity, resolve its remote default branch `HEAD` SHA (`pinned_sha`), and validate
-        // `.tsf.toml` at `pinned_sha` (strictly read-only in `--dry-run`, syncing persistent mirror
-        // only in live mode).
+        // P1 #2, P1 #3, P1 #4, P2 #2, P2 #3: Bind every working repo's remote URL to the enrolled
+        // `{owner}/{repo}` identity, resolve its remote default branch `HEAD` SHA (`pinned_sha`),
+        // and validate `.tsf.toml` at `pinned_sha` (strictly read-only in `--dry-run`, syncing
+        // persistent mirror only in live mode; `protocol.file.allow=never` in production).
         for repo in project
             .repos
             .iter()
@@ -589,13 +651,15 @@ pub fn set_project_autonomy_with_options(
                     &repo.name,
                     args.gh_bin.as_deref(),
                 );
-                let pinned_sha =
-                    resolve_remote_default_head(&remote_url, &auth).map_err(|source| {
-                        ProjectCliError::Mirror {
-                            repo: slug.clone(),
-                            source,
-                        }
-                    })?;
+                let pinned_sha = resolve_remote_default_head_with_file_protocol(
+                    &remote_url,
+                    &auth,
+                    allow_file_protocol,
+                )
+                .map_err(|source| ProjectCliError::Mirror {
+                    repo: slug.clone(),
+                    source,
+                })?;
                 let repo_cfg = validate_tsf_toml_at_pinned_sha(
                     &mirror_store,
                     project,
@@ -603,6 +667,7 @@ pub fn set_project_autonomy_with_options(
                     &remote_url,
                     &auth,
                     &pinned_sha,
+                    allow_file_protocol,
                 )?;
                 pinned_revs.insert(slug.to_ascii_lowercase(), pinned_sha);
                 pinned_configs.insert(slug.to_ascii_lowercase(), repo_cfg);
@@ -620,13 +685,15 @@ pub fn set_project_autonomy_with_options(
                     &repo.name,
                     args.gh_bin.as_deref(),
                 );
-                let pinned_sha =
-                    resolve_remote_default_head(&remote_url, &auth).map_err(|source| {
-                        ProjectCliError::Mirror {
-                            repo: slug.clone(),
-                            source,
-                        }
-                    })?;
+                let pinned_sha = resolve_remote_default_head_with_file_protocol(
+                    &remote_url,
+                    &auth,
+                    allow_file_protocol,
+                )
+                .map_err(|source| ProjectCliError::Mirror {
+                    repo: slug.clone(),
+                    source,
+                })?;
                 mirror_store
                     .sync_repo(&MirrorSyncRequest {
                         owner: repo.owner.clone(),
@@ -647,6 +714,7 @@ pub fn set_project_autonomy_with_options(
                     &remote_url,
                     &auth,
                     &pinned_sha,
+                    allow_file_protocol,
                 )?;
                 pinned_revs.insert(slug.to_ascii_lowercase(), pinned_sha.clone());
                 pinned_configs.insert(slug.to_ascii_lowercase(), repo_cfg);
@@ -709,6 +777,7 @@ pub fn set_project_autonomy_with_options(
                 &mirror_store,
                 &cfg.projects[proj_idx],
                 &pinned_working_repos,
+                allow_file_protocol,
             )?;
         }
         (Some(host_lock), Some(lock), app_ids)
@@ -783,6 +852,7 @@ pub fn set_project_autonomy_with_options(
                     &mirror_store,
                     &cfg.projects[proj_idx],
                     &pinned_working_repos,
+                    allow_file_protocol,
                 )?;
             }
             let (mut live_cfg, live_rev) = read_projects_config_with_revision(state_dir)?;
