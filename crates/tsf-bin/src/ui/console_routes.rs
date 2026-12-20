@@ -5617,6 +5617,48 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 };
                             }
                         };
+                        // Round-5 P1 #1: Whenever `<owner>/<repo>` is registered in
+                        // `<state_dir>/projects.toml` (or live registry), ALWAYS enforce
+                        // `repo_cfg.validate_against_project(&registered_project)` regardless of
+                        // whether a passing dry-run receipt exists or whether `project_entry` was
+                        // supplied!
+                        match crate::ui::onboarding_routes::find_registered_primary_project_fail_closed(
+                            Some(&state_dir),
+                            Some(&fallback_projects),
+                            &full_slug,
+                        ) {
+                            Ok(Some(registered_entry)) => {
+                                if let Err(err) =
+                                    repo_cfg.validate_against_project(&registered_entry)
+                                {
+                                    return ApprovalExecutionOutcome::Failed {
+                                        reason: format!(
+                                            "op={}: candidate .tsf.toml exceeds registered project '{}' limits: {err}",
+                                            ctx.operation_id, registered_entry.project_id
+                                        ),
+                                    };
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: projects_registry_unavailable: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        }
+                        if let Some(ref entry) = payload.project_entry
+                            && let Err(err) = repo_cfg.validate_against_project(entry)
+                        {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: candidate .tsf.toml failed cross-config validation against payload project_entry: {err}",
+                                    ctx.operation_id
+                                ),
+                            };
+                        }
                         let computed_sha = sha256_hex(tsf_toml_raw.as_bytes());
                         if let Some(ref declared) = payload.tsf_toml_sha256
                             && !declared.trim().eq_ignore_ascii_case(&computed_sha)
@@ -5702,6 +5744,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         let state_dir_ev = state_dir.clone();
                         let reconciler_ev = ctx.state.ruleset_reconciler.clone();
                         let app_ids_ev = live_app_ids.clone();
+                        let repo_slug_ev = full_slug.clone();
                         let base_sha_ev = expected_base_sha.clone();
                         let tsf_raw_ev = payload.tsf_toml.clone();
                         let entry_ev = payload.project_entry.clone();
@@ -5712,6 +5755,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 &state_dir_ev,
                                 reconciler_ev.as_deref(),
                                 &app_ids_ev,
+                                &repo_slug_ev,
                                 &base_sha_ev,
                                 tsf_raw_ev.as_deref(),
                                 entry_ev.as_ref(),
@@ -5774,6 +5818,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 if is_agent_turn {
                                     let state_dir_alt = state_dir.clone();
                                     let app_ids_alt = live_app_ids.clone();
+                                    let repo_slug_alt = full_slug.clone();
                                     let base_sha_alt = expected_base_sha.clone();
                                     let tsf_raw_alt = payload.tsf_toml.clone();
                                     let entry_alt = payload.project_entry.clone();
@@ -5785,6 +5830,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                                 &state_dir_alt,
                                                 None,
                                                 &app_ids_alt,
+                                                &repo_slug_alt,
                                                 &base_sha_alt,
                                                 tsf_raw_alt.as_deref(),
                                                 entry_alt.as_ref(),

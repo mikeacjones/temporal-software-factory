@@ -2231,7 +2231,7 @@ fn load_projects_toml_fail_closed(
     Ok(Some(cfg))
 }
 
-/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/*`, `AGENTS.md`) MUST NEVER
+/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/watches/*`, `AGENTS.md`) MUST NEVER
 /// target any repository registered in `<state_dir>/projects.toml` with a non-`Primary` role
 /// (especially `RepoRole::PublicRelease`), even if the caller omitted `project_entry`.
 fn ensure_repo_not_non_primary_in_projects_toml(
@@ -2261,9 +2261,32 @@ fn ensure_repo_not_non_primary_in_projects_toml(
     Ok(())
 }
 
+/// Look up the registered `ProjectEntry` for an already-enrolled `Primary` repository in
+/// `<state_dir>/projects.toml`, failing closed on any registry read/parse/access error (P1 #1).
+fn find_registered_primary_project_in_projects_toml(
+    state_dir: Option<&Path>,
+    full_slug: &str,
+) -> Result<Option<ProjectEntry>, ToolCallFailure> {
+    let Some(sd) = state_dir else {
+        return Ok(None);
+    };
+    let Some(cfg) = load_projects_toml_fail_closed(sd)? else {
+        return Ok(None);
+    };
+    Ok(cfg
+        .projects
+        .into_iter()
+        .find(|p| {
+            p.repos.iter().any(|r| {
+                r.full_name().eq_ignore_ascii_case(full_slug) && r.role == RepoRole::Primary
+            })
+        }))
+}
+
 /// Strict shared Git branch-name validator used identically by both `tsf-mcp-session` and
 /// `onboarding_routes` (P2 #6, enforcing `git check-ref-format --branch` per-component rules):
 /// - non-empty, no leading/trailing whitespace, max 128 bytes
+/// - rejects reserved ref name `HEAD` (matching `git check-ref-format --branch HEAD`)
 /// - allowed ASCII charset `[A-Za-z0-9._/-]` only (no control chars, whitespace, `~`, `^`, `:`, `\`, etc.)
 /// - no leading `-` and no trailing `.`
 /// - no `..`, `//`, or `@{`
@@ -2274,6 +2297,7 @@ pub fn is_safe_git_branch_name(branch: &str) -> bool {
     let b = branch.trim();
     if b.is_empty()
         || b != branch
+        || b == "HEAD"
         || b.len() > 128
         || b.starts_with('-')
         || b.ends_with('.')
@@ -2347,10 +2371,10 @@ fn validate_mcp_config_pr_extra_path(path: &str) -> Result<PathBuf, String> {
         );
     }
     let allowed = (parts.len() == 1 && parts[0] == "AGENTS.md")
-        || (parts.len() >= 2 && parts[0] == ".tsf");
+        || (parts.len() >= 3 && parts[0] == ".tsf" && parts[1] == "watches");
     if !allowed {
         return Err(format!(
-            "config PR extra_files path '{path}' is outside allowlisted paths (.tsf/*, AGENTS.md)"
+            "config PR extra_files path '{path}' is outside allowlisted paths (.tsf/watches/*, AGENTS.md)"
         ));
     }
     Ok(rel.to_path_buf())
@@ -2416,14 +2440,22 @@ fn read_confined_workspace_file(
     Ok(Some(raw))
 }
 
-fn render_mcp_file_canonical_diff(rel_path: &str, before: &str, after: &str) -> String {
-    if before == after {
+fn render_mcp_file_canonical_diff(rel_path: &str, before: Option<&str>, after: &str) -> String {
+    if let Some(old) = before
+        && old == after
+    {
         return String::new();
     }
-    let before_lines: Vec<&str> = before.lines().collect();
+    if before.is_none() && after.is_empty() {
+        return format!(
+            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +0,0 @@\n"
+        );
+    }
+    let before_str = before.unwrap_or("");
+    let before_lines: Vec<&str> = before_str.lines().collect();
     let after_lines: Vec<&str> = after.lines().collect();
     let mut out = String::new();
-    if before.is_empty() {
+    if before.is_none() {
         out.push_str("--- /dev/null\n");
     } else {
         out.push_str(&format!("--- a/{rel_path}\n"));
@@ -2463,10 +2495,7 @@ fn render_mcp_config_pr_canonical_diff(
     }
     let mut out = String::new();
     for (rel_path, after) in targets {
-        let before = existing_files
-            .get(rel_path)
-            .and_then(|opt| opt.as_deref())
-            .unwrap_or("");
+        let before = existing_files.get(rel_path).and_then(|opt| opt.as_deref());
         let part = render_mcp_file_canonical_diff(rel_path, before, after);
         if !part.is_empty() {
             out.push_str(&part);
@@ -2804,6 +2833,32 @@ fn synthesize_config_pr_proposal_metadata(
                 format!(".tsf.toml validation error: {e}"),
             )
         })?;
+        // Round-5 P1 #1: Whenever `<owner>/<repo>` is registered in `<state_dir>/projects.toml`,
+        // ALWAYS enforce `repo_cfg.validate_against_project(&registered_project)` regardless of
+        // whether a passing dry-run receipt exists or whether `project_entry` was supplied!
+        let registered_project =
+            find_registered_primary_project_in_projects_toml(state_dir, &full_slug)?;
+        if let Some(ref registered_entry) = registered_project {
+            repo_cfg.validate_against_project(registered_entry).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_tsf_toml",
+                    format!(
+                        "cross-config validation against registered project '{}' failed: {e}",
+                        registered_entry.project_id
+                    ),
+                )
+            })?;
+        }
+        if let Some(ref entry) = parsed.project_entry {
+            repo_cfg.validate_against_project(entry).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    format!("cross-config validation error: {e}"),
+                )
+            })?;
+        }
         let tsf_toml_sha256 = sha256_hex(tsf_raw.as_bytes());
         if let Some(ref declared) = parsed.tsf_toml_sha256
             && !declared.trim().eq_ignore_ascii_case(&tsf_toml_sha256)
@@ -2837,13 +2892,6 @@ fn synthesize_config_pr_proposal_metadata(
         match dry_run_result {
             Ok(checks_sha) => {
                 if let Some(ref entry) = parsed.project_entry {
-                    repo_cfg.validate_against_project(entry).map_err(|e| {
-                        ToolCallFailure::new(
-                            JSONRPC_ERR_INVALID_PARAMS,
-                            "invalid_project_entry",
-                            format!("cross-config validation error: {e}"),
-                        )
-                    })?;
                     let canonical_project_toml = (ProjectsConfig {
                         version: 1,
                         projects: vec![entry.clone()],
@@ -2875,7 +2923,7 @@ fn synthesize_config_pr_proposal_metadata(
                 // and emit a tagged deterministic schema-validation evidence digest.
                 // `onboarding.open_config_pr` ALWAYS strictly requires a passing dry-run receipt!
                 if operation == "pipeline.open_pr" && profile == SessionProfile::PipelineAuthoring {
-                    let sd = state_dir.ok_or_else(|| {
+                    let _sd = state_dir.ok_or_else(|| {
                         ToolCallFailure::new(
                             JSONRPC_ERR_INVALID_PARAMS,
                             "project_not_enrolled",
@@ -2884,48 +2932,14 @@ fn synthesize_config_pr_proposal_metadata(
                             ),
                         )
                     })?;
-                    let projects_cfg = load_projects_toml_fail_closed(sd)?.ok_or_else(|| {
-                        ToolCallFailure::new(
+                    if registered_project.is_none() {
+                        return Err(ToolCallFailure::new(
                             JSONRPC_ERR_INVALID_PARAMS,
                             "project_not_enrolled",
                             format!(
-                                "repository '{full_slug}' is not enrolled in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project ({dry_run_err})"
+                                "repository '{full_slug}' is not enrolled as a primary project in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project ({dry_run_err})"
                             ),
-                        )
-                    })?;
-                    let registered_entry = projects_cfg
-                        .projects
-                        .iter()
-                        .find(|p| {
-                            p.repos.iter().any(|r| {
-                                r.full_name().eq_ignore_ascii_case(&full_slug)
-                                    && r.role == RepoRole::Primary
-                            })
-                        })
-                        .ok_or_else(|| {
-                            ToolCallFailure::new(
-                                JSONRPC_ERR_INVALID_PARAMS,
-                                "project_not_enrolled",
-                                format!(
-                                    "repository '{full_slug}' is not enrolled as a primary project in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project"
-                                ),
-                            )
-                        })?;
-                    repo_cfg.validate_against_project(registered_entry).map_err(|e| {
-                        ToolCallFailure::new(
-                            JSONRPC_ERR_INVALID_PARAMS,
-                            "invalid_tsf_toml",
-                            format!("cross-config validation against registered project '{}' failed: {e}", registered_entry.project_id),
-                        )
-                    })?;
-                    if let Some(ref entry) = parsed.project_entry {
-                        repo_cfg.validate_against_project(entry).map_err(|e| {
-                            ToolCallFailure::new(
-                                JSONRPC_ERR_INVALID_PARAMS,
-                                "invalid_project_entry",
-                                format!("cross-config validation error: {e}"),
-                            )
-                        })?;
+                        ));
                     }
                     compute_pipeline_schema_validation_evidence_sha256(
                         &full_slug,
@@ -3713,6 +3727,7 @@ mod tests {
         let too_long = "a".repeat(129);
         for invalid in [
             "",
+            "HEAD",
             " main",
             "main ",
             "-leading-dash",
@@ -3753,9 +3768,15 @@ mod tests {
     #[test]
     fn mcp_extra_files_validator_rejects_normalization_and_case_collisions() {
         assert!(validate_mcp_config_pr_extra_path(".tsf/watches/a.toml").is_ok());
+        assert!(validate_mcp_config_pr_extra_path(".tsf/watches/upstream.toml").is_ok());
         assert!(validate_mcp_config_pr_extra_path("AGENTS.md").is_ok());
 
         for bad in [
+            ".tsf/skills/poison.md",
+            ".tsf/hooks/run.sh",
+            ".tsf/watches",
+            ".tsf/other.toml",
+            ".tsf/WATCHES/upstream.toml",
             ".tsf/watches/./a",
             ".tsf/watches/./a.toml",
             ".tsf/watches/.",
@@ -3789,5 +3810,27 @@ mod tests {
             validate_mcp_config_pr_extra_files(&case_collision).is_err(),
             "expected case-insensitive collision to be rejected"
         );
+    }
+
+    #[test]
+    fn mcp_canonical_diff_explicitly_represents_newly_created_empty_files() {
+        let mut extra = BTreeMap::new();
+        extra.insert("AGENTS.md".to_string(), String::new());
+
+        // Missing at base_sha (`None` or absent) + empty new content -> explicit new-file hunk!
+        let missing_existing = BTreeMap::from([("AGENTS.md".to_string(), None)]);
+        let diff_new_empty = render_mcp_config_pr_canonical_diff(&missing_existing, None, &extra);
+        assert_eq!(
+            diff_new_empty,
+            "diff --git a/AGENTS.md b/AGENTS.md\nnew file mode 100644\n--- /dev/null\n+++ b/AGENTS.md\n@@ -0,0 +0,0 @@\n"
+        );
+        assert_eq!(
+            render_mcp_config_pr_canonical_diff(&BTreeMap::new(), None, &extra),
+            diff_new_empty
+        );
+
+        // Pre-existing empty file (`Some("")`) + empty new content -> unchanged (empty diff)!
+        let already_empty = BTreeMap::from([("AGENTS.md".to_string(), Some(String::new()))]);
+        assert!(render_mcp_config_pr_canonical_diff(&already_empty, None, &extra).is_empty());
     }
 }

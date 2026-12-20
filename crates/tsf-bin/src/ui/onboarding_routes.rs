@@ -245,7 +245,7 @@ pub(crate) fn find_registered_primary_project_fail_closed(
     Ok(None)
 }
 
-/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/*`, `AGENTS.md`) MUST NEVER
+/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/watches/*`, `AGENTS.md`) MUST NEVER
 /// target any repository registered in `<state_dir>/projects.toml` (or the live registry) with a
 /// non-`Primary` role (especially `RepoRole::PublicRelease`), even if `project_entry` is omitted.
 /// Fails closed on ANY registry read/parse/access error (P1 #3).
@@ -291,8 +291,8 @@ pub(crate) fn ensure_config_pr_repo_not_non_primary(
 ///   that `Path::components()` would otherwise silently fold away).
 /// - `.tsf.toml` (including any case-insensitive variant on macOS APFS) is strictly RESERVED for the
 ///   validated `tsf_toml` field and is ALWAYS rejected inside `extra_files`.
-/// - Only `AGENTS.md` or files under `.tsf/` with canonical normalized relative components are
-///   permitted.
+/// - Only `AGENTS.md` or files strictly under `.tsf/watches/` with canonical normalized relative
+///   components are permitted (Spec §6.1 / §6.3).
 pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed != path || trimmed.contains('\0') || trimmed.contains('\\') {
@@ -339,10 +339,10 @@ pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String>
         );
     }
     let allowed = (parts.len() == 1 && parts[0] == "AGENTS.md")
-        || (parts.len() >= 2 && parts[0] == ".tsf");
+        || (parts.len() >= 3 && parts[0] == ".tsf" && parts[1] == "watches");
     if !allowed {
         return Err(format!(
-            "config PR extra_files path '{path}' is outside allowlisted paths (.tsf/*, AGENTS.md)"
+            "config PR extra_files path '{path}' is outside allowlisted paths (.tsf/watches/*, AGENTS.md)"
         ));
     }
     Ok(rel.to_path_buf())
@@ -925,15 +925,24 @@ fn truncate_and_scrub(raw: &str, max_bytes: usize) -> String {
     }
 }
 
-/// Render a deterministic unified diff between `before` and `after` for a single file path.
-pub fn render_file_canonical_diff(rel_path: &str, before: &str, after: &str) -> String {
-    if before == after {
+/// Render a deterministic unified diff between `before` (`None` = file did not exist at
+/// `base_sha`, `Some("")` = existed as empty file) and `after` for a single file path.
+pub fn render_file_canonical_diff(rel_path: &str, before: Option<&str>, after: &str) -> String {
+    if let Some(old) = before
+        && old == after
+    {
         return String::new();
     }
-    let before_lines: Vec<&str> = before.lines().collect();
+    if before.is_none() && after.is_empty() {
+        return format!(
+            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +0,0 @@\n"
+        );
+    }
+    let before_str = before.unwrap_or("");
+    let before_lines: Vec<&str> = before_str.lines().collect();
     let after_lines: Vec<&str> = after.lines().collect();
     let mut out = String::new();
-    if before.is_empty() {
+    if before.is_none() {
         out.push_str("--- /dev/null\n");
     } else {
         out.push_str(&format!("--- a/{rel_path}\n"));
@@ -975,10 +984,7 @@ pub fn render_config_pr_canonical_diff(
     }
     let mut out = String::new();
     for (rel_path, after) in targets {
-        let before = existing_files
-            .get(rel_path)
-            .and_then(|opt| opt.as_deref())
-            .unwrap_or("");
+        let before = existing_files.get(rel_path).and_then(|opt| opt.as_deref());
         let part = render_file_canonical_diff(rel_path, before, after);
         if !part.is_empty() {
             out.push_str(&part);
@@ -1032,6 +1038,7 @@ pub fn compute_config_pr_validation_evidence(
     state_dir: &Path,
     ruleset_reconciler: Option<&dyn RulesetProtectionReconciler>,
     app_ids: &BTreeMap<String, u64>,
+    repo_slug: &str,
     base_sha: &str,
     tsf_toml: Option<&str>,
     project_entry: Option<&ProjectEntry>,
@@ -1049,6 +1056,22 @@ pub fn compute_config_pr_validation_evidence(
             })?;
         let repo_cfg = RepoConfig::from_toml_str(tsf_raw)
             .map_err(|e| format!(".tsf.toml validation error: {e}"))?;
+        // Round-5 P1 #1: Whenever `<owner>/<repo>` is registered in `<state_dir>/projects.toml`,
+        // ALWAYS validate `.tsf.toml` against the registered host `ProjectEntry` ceilings
+        // regardless of whether a dry-run receipt exists or whether `project_entry` was supplied!
+        if !repo_slug.trim().is_empty()
+            && let Some(registered_entry) =
+                find_registered_primary_project_fail_closed(Some(state_dir), None, repo_slug)?
+        {
+            repo_cfg
+                .validate_against_project(&registered_entry)
+                .map_err(|e| {
+                    format!(
+                        "cross-config validation against registered project '{}' failed: {e}",
+                        registered_entry.project_id
+                    )
+                })?;
+        }
         let tsf_toml_sha256 = sha256_hex(tsf_raw.as_bytes());
         if let Some(entry) = project_entry {
             repo_cfg
@@ -3734,10 +3757,11 @@ fn verify_candidate_pr_commit_and_diff(
 
     let mut pr_file_statuses: BTreeMap<String, String> = BTreeMap::new();
     for entry in &all_files {
+        // Round-5 P2 #3: NEVER trim or normalize Git filenames returned by GitHub's PR files API;
+        // compare exact raw paths so `"AGENTS.md "` is NEVER aliased to `"AGENTS.md"`.
         let filename = entry
             .get("filename")
             .and_then(serde_json::Value::as_str)
-            .map(str::trim)
             .unwrap_or("");
         let status = entry
             .get("status")
@@ -4739,6 +4763,34 @@ pub async fn handle_onboarding_open_config_pr(
             &json!({ "error": format!("cross-config validation error: {err}") }),
         );
     }
+    // Round-5 P1 #1: Whenever `<owner>/<repo>` is already registered in `<state_dir>/projects.toml`
+    // (or live registry), ALWAYS enforce the registered host `ProjectEntry` ceilings as well!
+    match find_registered_primary_project_fail_closed(
+        state.state_dir.as_deref(),
+        Some(&fallback_projects),
+        &full_slug,
+    ) {
+        Ok(Some(registered_entry)) => {
+            if let Err(err) = repo_cfg.validate_against_project(&registered_entry) {
+                return json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "error": format!(
+                            "cross-config validation against registered project '{}' failed: {err}",
+                            registered_entry.project_id
+                        ),
+                    }),
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err, "code": "projects_registry_unavailable" }),
+            );
+        }
+    }
     if let Err(errs) = validate_onboarding_configs(&req.tsf_toml, None, None, None) {
         return json_no_store(
             StatusCode::BAD_REQUEST,
@@ -4855,6 +4907,7 @@ pub async fn handle_onboarding_open_config_pr(
     let state_dir_ev = state_dir.clone();
     let reconciler_ev = state.ruleset_reconciler.clone();
     let app_ids_ev = app_ids.clone();
+    let repo_slug_ev = full_slug.clone();
     let base_sha_ev = base_sha.clone();
     let tsf_raw_ev = req.tsf_toml.clone();
     let entry_ev = req.project_entry.clone();
@@ -4865,6 +4918,7 @@ pub async fn handle_onboarding_open_config_pr(
             &state_dir_ev,
             reconciler_ev.as_deref(),
             &app_ids_ev,
+            &repo_slug_ev,
             &base_sha_ev,
             Some(&tsf_raw_ev),
             Some(&entry_ev),

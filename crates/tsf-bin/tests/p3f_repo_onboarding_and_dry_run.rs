@@ -1204,6 +1204,7 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
         tmp.path(),
         Some(reconciler.as_ref()),
         &app_ids,
+        "mikeacjones/sample-rust",
         INITIAL_PINNED_SHA,
         Some(&draft_toml),
         None,
@@ -1752,6 +1753,7 @@ async fn p3f_finding2_config_pr_forbids_default_branch_and_uses_server_generated
         tmp.path(),
         None,
         &app_ids,
+        "mikeacjones/sample-rust",
         &base_sha,
         None,
         None,
@@ -2263,7 +2265,7 @@ async fn p3f_finding5_card1_enforces_real_diff_validation_evidence_and_policy_re
                 operation: "onboarding.open_config_pr".into(),
                 target: "mikeacjones/sample-rust@main".into(),
                 base_sha: Some(INITIAL_PINNED_SHA.into()),
-                diff_text: Some(render_file_canonical_diff(".tsf.toml", "", &draft_toml)),
+                diff_text: Some(render_file_canonical_diff(".tsf.toml", None, &draft_toml)),
                 canonical_payload: serde_json::to_string(&payload).unwrap(),
                 validation_evidence_sha256: None, // missing validation evidence!
                 registry_revision: None,
@@ -5124,6 +5126,7 @@ async fn p3f_round3_finding6_and_10_branch_validation_parity_and_tart_image_defa
 
     let too_long = "b".repeat(129);
     for bad_branch in [
+        "HEAD",
         "feat~1",
         "feat^2",
         "feat:colon",
@@ -5759,6 +5762,7 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
             tmp.path(),
             None,
             &BTreeMap::new(),
+            "mikeacjones/sample-rust",
             INITIAL_PINNED_SHA,
             Some(&draft_toml),
             None,
@@ -6511,5 +6515,816 @@ async fn p3f_round4_finding5_remote_pipeline_authoring_schema_validated_open_pr_
     assert_eq!(
         onb_mcp_resp["error"]["data"]["code"], "dry_run_receipt_required",
         "MCP onboarding.open_config_pr MUST still require disposable dry-run receipt: {onb_mcp_resp}"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round5_finding1_passing_dry_run_receipt_cannot_bypass_registered_project_limits() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let local_router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // Register `mikeacjones/sample-rust` in `<state_dir>/projects.toml` with strict ceiling `max_timeout_minutes = 20`.
+    let mut enrolled_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 20);
+    enrolled_entry.max_timeout_minutes = 20;
+    assert_eq!(enrolled_entry.max_timeout_minutes, 20);
+    let projects_toml = (ProjectsConfig {
+        version: 1,
+        projects: vec![enrolled_entry.clone()],
+    })
+    .to_toml_string()
+    .unwrap();
+    fs::write(tmp.path().join("projects.toml"), &projects_toml).unwrap();
+
+    // Candidate `.tsf.toml` is schema-valid (`35 <= HOST_MAX_TIMEOUT_MINUTES`), yet EXCEEDS the
+    // registered project's `max_timeout_minutes = 20`.
+    let exceeding_toml =
+        synthesize_draft_tsf_toml("main", &["rust".to_string()]).replace("timeout_minutes = 25", "timeout_minutes = 35");
+    assert!(
+        tsf_policy::config::RepoConfig::from_toml_str(&exceeding_toml).is_ok(),
+        "test fixture must be standalone schema-valid so only registered ProjectEntry ceiling rejects it"
+    );
+
+    // 1. Produce a genuine passing disposable Runner dry-run receipt for `exceeding_toml`.
+    let (st_dry, body_dry) = post_local_json(
+        &local_router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": exceeding_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK, "dry-run failed: {body_dry}");
+    let dry_res: OnboardingDryRunResponse = serde_json::from_value(body_dry).unwrap();
+    let checks_sha = dry_res.dry_run_checks_sha256.expect("passing dry-run digest");
+
+    // 2. MCP `pipeline.open_pr` omitting `project_entry` MUST be rejected at proposal creation
+    //    despite the passing dry-run receipt!
+    let workspace = tmp.path().join("r5-f1-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let now_ms = current_unix_ms();
+    let (pa_sid, pa_tid, writer_rev) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "R5 F1 ceiling check".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r5-f1-pa".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r5-f1-pa-t1".into(),
+                prompt: "Attempt pipeline.open_pr exceeding project max_timeout_minutes".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id, a.writer_revision)
+    };
+    let pa_mcp = McpSessionServer::new(
+        McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&pa_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&workspace)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let mcp_resp = call_mcp_tool(
+        &pa_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Timeout 45m exceeding registered project ceiling 20m with passing dry-run receipt",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": exceeding_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_resp["error"]["data"]["code"], "invalid_tsf_toml",
+        "MCP pipeline.open_pr MUST reject registered-project ceiling violation even with passing dry-run receipt: {mcp_resp}"
+    );
+    assert!(
+        mcp_resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_timeout_minutes"),
+        "expected ceiling error mentioning max_timeout_minutes, got: {mcp_resp}"
+    );
+
+    // 3. HTTP `POST /local/v1/onboarding/open-config-pr` MUST ALSO enforce the registered project's
+    //    `max_timeout_minutes = 20` even if the request supplies a higher `project_entry.max_timeout_minutes = 40`!
+    let higher_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 40);
+    let (st_http, body_http) = post_local_json(
+        &local_router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": exceeding_toml,
+            "project_entry": higher_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_http,
+        StatusCode::BAD_REQUEST,
+        "HTTP onboarding open-config-pr MUST enforce registered project ceiling: {body_http}"
+    );
+    assert!(
+        body_http["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_timeout_minutes"),
+        "expected ceiling violation in error body, got: {body_http}"
+    );
+
+    // 4. `compute_config_pr_validation_evidence` MUST ALSO reject when `projects.toml` registers the repo!
+    let ev_err = compute_config_pr_validation_evidence(
+        tmp.path(),
+        None,
+        &BTreeMap::new(),
+        "mikeacjones/sample-rust",
+        INITIAL_PINNED_SHA,
+        Some(&exceeding_toml),
+        None,
+        &BTreeMap::new(),
+        Some(&checks_sha),
+    )
+    .expect_err("compute_config_pr_validation_evidence MUST reject registered project ceiling violation");
+    assert!(
+        ev_err.contains("max_timeout_minutes"),
+        "expected max_timeout_minutes in evidence error, got: {ev_err}"
+    );
+
+    // 5. Executor (`console_routes`) MUST ALSO reject an approval card omitting `project_entry`
+    //    with a valid passing dry-run receipt whose `.tsf.toml` exceeds `registered_project.max_timeout_minutes`!
+    let diff = render_config_pr_canonical_diff(&BTreeMap::new(), Some(&exceeding_toml), &BTreeMap::new());
+    let policy_rev = compute_config_pr_policy_revision(
+        "mikeacjones/sample-rust",
+        "main",
+        None,
+        &BTreeMap::new(),
+    );
+    let tsf_sha = sha256_hex(exceeding_toml.as_bytes());
+    let extra_sha = tsf_bin::ui::onboarding_routes::compute_extra_files_sha256(&BTreeMap::new());
+    let forged_ev = sha256_hex(
+        format!(
+            "tsf-config-pr-evidence-v2\nbase_sha={INITIAL_PINNED_SHA}\nrepo_toml_sha256={tsf_sha}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n"
+        )
+        .as_bytes(),
+    );
+    let payload = OpenConfigPrPayload {
+        repo: "mikeacjones/sample-rust".into(),
+        default_branch: "main".into(),
+        base_sha: INITIAL_PINNED_SHA.into(),
+        branch_name: "tsf/config-r5f1".into(),
+        tsf_toml: Some(exceeding_toml.clone()),
+        tsf_toml_sha256: Some(tsf_sha),
+        project_entry: None,
+        title: Some("Ceiling bypass attempt".into()),
+        body: Some("Attempt bypass with passing dry-run receipt".into()),
+        extra_files: BTreeMap::new(),
+    };
+    let approval = {
+        let guard = state.ledger.lock().unwrap();
+        let (_, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: pa_sid.clone(),
+                turn_id: Some(pa_tid.clone()),
+                origin: ProposalOrigin::AgentTurn,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "pipeline.open_pr".into(),
+                target: "mikeacjones/sample-rust@main".into(),
+                base_sha: Some(INITIAL_PINNED_SHA.into()),
+                diff_text: Some(diff),
+                canonical_payload: serde_json::to_string(&payload).unwrap(),
+                validation_evidence_sha256: Some(forged_ev),
+                registry_revision: None,
+                policy_revision: Some(policy_rev),
+                summary: "Executor ceiling enforcement check".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        apr
+    };
+    let (st_exec, body_exec) = post_local_json(
+        &local_router,
+        &format!("/local/v1/sessions/{pa_sid}/approvals/{}", approval.approval_id),
+        &approve_body_for_rev(&approval, writer_rev),
+        Some("idem-r5-f1-exec"),
+    )
+    .await;
+    assert_eq!(
+        st_exec,
+        StatusCode::CONFLICT,
+        "executor MUST fail closed on registered-project ceiling violation even with passing dry-run receipt: {body_exec}"
+    );
+    assert_eq!(body_exec["status"], "failed");
+    assert!(
+        body_exec["execution_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_timeout_minutes"),
+        "expected ceiling error mentioning max_timeout_minutes, got: {body_exec}"
+    );
+    assert!(
+        pr_opener.captured().is_empty(),
+        "PR opener MUST NOT be invoked when registered project limits are exceeded"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round5_finding2_approval_diff_explicitly_represents_newly_created_empty_files() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("r5-f2-origin.git");
+    let seed = tmp.path().join("r5-f2-seed");
+    fs::create_dir_all(&seed).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "init", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(seed.join("README.md"), "# sample\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "add", "README.md"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "-C",
+                seed.to_str().unwrap(),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "remote", "add", "origin", bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "push", "-u", "origin", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["--git-dir", bare.to_str().unwrap(), "symbolic-ref", "HEAD", "refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let base_sha = String::from_utf8(
+        Command::new("git")
+            .args(["-C", seed.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // 1. Canonical diff for a newly created empty `AGENTS.md` MUST emit an explicit new-file hunk!
+    let extra_empty = BTreeMap::from([("AGENTS.md".to_string(), String::new())]);
+    let missing_map = BTreeMap::from([("AGENTS.md".to_string(), None)]);
+    let expected_new_empty_diff =
+        "diff --git a/AGENTS.md b/AGENTS.md\nnew file mode 100644\n--- /dev/null\n+++ b/AGENTS.md\n@@ -0,0 +0,0 @@\n";
+    let rendered_diff = render_config_pr_canonical_diff(&missing_map, None, &extra_empty);
+    assert_eq!(rendered_diff, expected_new_empty_diff);
+
+    // Pre-existing empty `AGENTS.md` (`Some("")`) produces NO diff (unchanged).
+    let already_empty_map = BTreeMap::from([("AGENTS.md".to_string(), Some(String::new()))]);
+    assert!(
+        render_config_pr_canonical_diff(&already_empty_map, None, &extra_empty).is_empty(),
+        "pre-existing empty AGENTS.md with unchanged empty content must produce empty diff"
+    );
+
+    // 2. MCP proposal creation MUST render the exact same visible diff entry for brand-new empty `AGENTS.md`!
+    let h = build_test_harness();
+    let now_ms = current_unix_ms();
+    let (pa_sid, pa_tid) = {
+        let guard = h.state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(base_sha.clone()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "R5 F2 empty file diff".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r5-f2-pa".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r5-f2-pa-t1".into(),
+                prompt: "Create empty AGENTS.md".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let mcp = McpSessionServer::new(
+        McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&pa_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&seed)
+            .with_state_dir(h.tmp.path()),
+        Arc::clone(&h.state.ledger),
+    );
+    let mcp_resp = call_mcp_tool(
+        &mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Add new empty AGENTS.md",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": base_sha,
+                "extra_files": {
+                    "AGENTS.md": "",
+                },
+            },
+        }),
+    )
+    .await;
+    assert!(
+        mcp_resp.get("error").is_none(),
+        "MCP proposal creating new empty AGENTS.md must succeed: {mcp_resp}"
+    );
+    let mcp_approval_id = mcp_resp["result"]["structuredContent"]["approval"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    let (mcp_diff_text, mcp_diff_sha) = {
+        let guard = h.state.ledger.lock().unwrap();
+        let apr = guard.get_approval(&mcp_approval_id).unwrap().unwrap();
+        let prop = guard
+            .list_session_proposals(&pa_sid)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.proposal_id == apr.manifest.proposal_id)
+            .unwrap();
+        (prop.diff_text.unwrap(), apr.manifest.diff_sha256)
+    };
+    assert_eq!(mcp_diff_text, expected_new_empty_diff);
+    assert_eq!(mcp_diff_sha, sha256_hex(expected_new_empty_diff.as_bytes()));
+
+    // 3. Execution-time staged diff verification in `LiveGhOnboardingPrOpener::open_config_pr`
+    //    MUST match `mcp_diff_sha` and push cleanly!
+    let fake_gh = tmp.path().join("r5-f2-fake-gh");
+    write_executable_script(
+        &fake_gh,
+        "#!/bin/sh\necho 'https://github.com/mikeacjones/sample-rust/pull/88'\n",
+    );
+    let opener = LiveGhOnboardingPrOpener::new(&fake_gh)
+        .with_remote_url_override(bare.to_str().unwrap());
+    let opened = opener
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            owner: "mikeacjones".into(),
+            repo: "sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha: base_sha.clone(),
+            branch_name: "tsf/config-r5f2empty".into(),
+            title: "Add empty AGENTS.md".into(),
+            body: "body".into(),
+            tsf_toml: None,
+            extra_files: extra_empty,
+            expected_diff_sha256: Some(mcp_diff_sha),
+            operation_id: "op_r5f2_empty".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect("execution-time staged diff verification MUST match reviewed new-empty-file diff");
+    assert_eq!(opened.pr_number, 88);
+}
+
+#[tokio::test]
+async fn p3f_round5_finding3_pr_reconciliation_rejects_trailing_whitespace_filename_aliasing() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+    let agents_content = "# TSF Agent Instructions\n";
+
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    let (st_c, body_c) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+            "extra_files": {
+                "AGENTS.md": agents_content,
+            },
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK, "proposal failed: {body_c}");
+    let card: OnboardingProposalResponse = serde_json::from_value(body_c).unwrap();
+    pr_opener.set_forced_error(Some(OpenConfigPrError::PostMutationUncertain(
+        "simulated post-push crash before evidence write".into(),
+    )));
+    let (st_dec, body_dec) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card.approval.approval_id),
+        &approve_body_for_rev(&card.approval, card.writer_revision),
+        Some("idem-r5-f3"),
+    )
+    .await;
+    assert_eq!(st_dec, StatusCode::ACCEPTED);
+    let dec: ApprovalDecisionResponse = serde_json::from_value(body_dec).unwrap();
+    let op_id = dec.operation_id.unwrap();
+    let branch_name = generate_config_pr_branch_name("onboarding.open_config_pr", &op_id);
+    let (manifest, canonical_payload) = {
+        let guard = state.ledger.lock().unwrap();
+        let rec = guard.get_approval(&card.approval.approval_id).unwrap().unwrap();
+        let payload = guard
+            .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+            .unwrap()
+            .unwrap();
+        (rec.manifest, payload)
+    };
+
+    let head_sha = "ffffffffffffffffffffffffffffffffffffffff";
+    let pr_list = json!([{
+        "number": 95,
+        "url": "https://github.com/mikeacjones/sample-rust/pull/95",
+        "state": "OPEN",
+        "headRefName": branch_name,
+        "baseRefName": "main",
+        "headRefOid": head_sha,
+        "body": format!("Initial TSF config PR\n\nOperation-Id: {op_id}"),
+        "isCrossRepository": false,
+        "changedFiles": 2,
+        "headRepository": { "name": "sample-rust" },
+        "headRepositoryOwner": { "login": "mikeacjones" },
+    }]);
+    let commits = json!([[{
+        "sha": head_sha,
+        "parents": [{ "sha": INITIAL_PINNED_SHA }],
+        "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
+    }]]);
+    // Tampered PR modifies `"AGENTS.md "` (with trailing space!) instead of `"AGENTS.md"`!
+    let tampered_files = json!([[
+        { "filename": ".tsf.toml", "status": "added" },
+        { "filename": "AGENTS.md ", "status": "added" },
+    ]]);
+    let tree_with_both = json!({
+        "sha": head_sha,
+        "truncated": false,
+        "tree": [
+            { "path": ".tsf.toml", "mode": "100644", "type": "blob", "sha": "1111" },
+            { "path": "AGENTS.md", "mode": "100644", "type": "blob", "sha": "2222" },
+            { "path": "AGENTS.md ", "mode": "100644", "type": "blob", "sha": "3333" },
+        ],
+    });
+
+    let gh_bin = tmp.path().join("fake-gh-r5-f3-trailing-space");
+    let pr_list_file = tmp.path().join("r5f3.pr_list.json");
+    let commits_file = tmp.path().join("r5f3.commits.json");
+    let files_file = tmp.path().join("r5f3.files.json");
+    let tree_file = tmp.path().join("r5f3.tree.json");
+    let head_toml_file = tmp.path().join("r5f3.head_tsf.toml");
+    let head_agents_file = tmp.path().join("r5f3.head_agents.md");
+    fs::write(&pr_list_file, serde_json::to_string(&pr_list).unwrap()).unwrap();
+    fs::write(&commits_file, serde_json::to_string(&commits).unwrap()).unwrap();
+    fs::write(&files_file, serde_json::to_string(&tampered_files).unwrap()).unwrap();
+    fs::write(&tree_file, serde_json::to_string(&tree_with_both).unwrap()).unwrap();
+    fs::write(&head_toml_file, &draft_toml).unwrap();
+    fs::write(&head_agents_file, agents_content).unwrap();
+    write_executable_script(
+        &gh_bin,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  cat "{pr_list}"
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  eval "endpoint=\${{$#}}"
+  case "$endpoint" in
+    */pulls/*/commits*) cat "{commits}"; exit 0 ;;
+    */pulls/*/files*) cat "{files}"; exit 0 ;;
+    */git/trees/*) cat "{tree}"; exit 0 ;;
+    */contents/.tsf.toml*) cat "{head_toml}"; exit 0 ;;
+    */contents/AGENTS.md*) cat "{head_agents}"; exit 0 ;;
+  esac
+fi
+exit 1
+"#,
+            pr_list = pr_list_file.display(),
+            commits = commits_file.display(),
+            files = files_file.display(),
+            tree = tree_file.display(),
+            head_toml = head_toml_file.display(),
+            head_agents = head_agents_file.display(),
+        ),
+    );
+
+    let outcome = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_bin),
+    );
+    match &outcome {
+        ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+            assert!(
+                diagnostic.contains("AGENTS.md ") && diagnostic.contains("unapproved file"),
+                "expected diagnostic rejecting exact raw 'AGENTS.md ' path, got: {diagnostic}"
+            );
+        }
+        other => panic!(
+            "PR modifying 'AGENTS.md ' (trailing space) MUST NEVER alias to 'AGENTS.md' — expected StillUncertain, got: {other:?}"
+        ),
+    }
+
+    // Confirm exact `"AGENTS.md"` (without trailing space) reconciles cleanly to `Executed`.
+    let clean_files = json!([[
+        { "filename": ".tsf.toml", "status": "added" },
+        { "filename": "AGENTS.md", "status": "added" },
+    ]]);
+    fs::write(&files_file, serde_json::to_string(&clean_files).unwrap()).unwrap();
+    let ok_outcome = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_bin),
+    );
+    assert!(
+        matches!(ok_outcome, ApprovalReconciliationOutcome::Executed { .. }),
+        "exact 'AGENTS.md' match must reconcile to Executed, got: {ok_outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round5_finding4_extra_files_allowlist_restricted_to_watches_and_agents_md() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    let now_ms = current_unix_ms();
+    let (pa_sid, pa_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "R5 F4 allowlist check".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r5-f4-pa".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r5-f4-pa-t1".into(),
+                prompt: "Validate extra_files allowlist".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let workspace = tmp.path().join("r5-f4-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let mcp = McpSessionServer::new(
+        McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&pa_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&workspace)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+
+    // 1. Arbitrary `.tsf/*` paths outside `.tsf/watches/*` MUST be rejected by BOTH HTTP and MCP!
+    for forbidden_path in [
+        ".tsf/skills/poison.md",
+        ".tsf/hooks/run.sh",
+        ".tsf/watches",
+        ".tsf/other.toml",
+    ] {
+        let (st_http, body_http) = post_local_json(
+            &router,
+            "/local/v1/onboarding/open-config-pr",
+            &json!({
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": draft_entry,
+                "extra_files": { forbidden_path: "poison\n" },
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_http,
+            StatusCode::BAD_REQUEST,
+            "HTTP open-config-pr MUST reject forbidden extra_files path '{forbidden_path}': {body_http}"
+        );
+        assert_eq!(body_http["code"], "forbidden_extra_file_path");
+
+        let mcp_resp = call_mcp_tool(
+            &mcp,
+            TOOL_SESSION_PROPOSE_ACTION,
+            json!({
+                "proposal_kind": "config_change",
+                "operation": "pipeline.open_pr",
+                "target": "mikeacjones/sample-rust@main",
+                "summary": "Forbidden extra_files path",
+                "canonical_payload": {
+                    "repo": "mikeacjones/sample-rust",
+                    "default_branch": "main",
+                    "base_sha": INITIAL_PINNED_SHA,
+                    "extra_files": { forbidden_path: "poison\n" },
+                },
+            }),
+        )
+        .await;
+        assert_eq!(
+            mcp_resp["error"]["data"]["code"], "invalid_extra_files_path",
+            "MCP session_propose_action MUST reject forbidden extra_files path '{forbidden_path}': {mcp_resp}"
+        );
+    }
+
+    // 2. `.tsf/watches/upstream.toml` and `AGENTS.md` MUST be accepted by BOTH HTTP and MCP!
+    let (st_ok, body_ok) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+            "extra_files": {
+                ".tsf/watches/upstream.toml": "name = \"upstream\"\n",
+                "AGENTS.md": "# Agents\n",
+            },
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_ok,
+        StatusCode::OK,
+        "HTTP open-config-pr MUST accept .tsf/watches/upstream.toml and AGENTS.md: {body_ok}"
+    );
+
+    let mcp_ok = call_mcp_tool(
+        &mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Allowlisted watch + AGENTS.md",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "extra_files": {
+                    ".tsf/watches/upstream.toml": "name = \"upstream\"\n",
+                    "AGENTS.md": "# Agents\n",
+                },
+            },
+        }),
+    )
+    .await;
+    assert!(
+        mcp_ok.get("error").is_none(),
+        "MCP session_propose_action MUST accept .tsf/watches/upstream.toml and AGENTS.md: {mcp_ok}"
     );
 }
