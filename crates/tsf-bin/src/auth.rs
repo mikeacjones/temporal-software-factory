@@ -14,7 +14,7 @@ use tsf_adapters::app_store_connect::{
     ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, StoredAscKey, asc_keychain_account,
     mint_asc_jwt,
 };
-use tsf_adapters::host_checks::HostConfigFlockGuard;
+use tsf_adapters::host_checks::{HostConfigFlockGuard, resolve_temporal_config_file_path};
 use tsf_adapters::keychain::{
     FactoryKeychain, KeychainError, default_state_dir, random_hex,
 };
@@ -348,24 +348,31 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
     };
 
     if args.init_keychain {
-        kc.init()?;
-        let cert_sha1 = kc.ensure_codesign_identity()?;
+        // P1 #5: Acquire `.host.toml.lock` (`HostConfigFlockGuard`) BEFORE initializing Keychain,
+        // generating/reading the Ed25519 SSH signing key, writing `ssh-signing.pub`, or updating
+        // `host.toml` (matching B4 `init_keychain_and_signing`) so concurrent CLI and B4 runs can
+        // never split the private key in Keychain from `ssh-signing.pub` or `host.toml`.
+        let (cert_sha1, ssh_pub) = {
+            let host_lock = HostConfigFlockGuard::acquire(&state_dir)
+                .map_err(|e| AuthError::Io(std::io::Error::other(e)))?;
+            kc.init()?;
+            let cert_sha1 = kc.ensure_codesign_identity()?;
 
-        if !args.skip_codesign {
-            codesign_fresh_inode(&kc, &cert_sha1, &bin_path)?;
-        }
+            if !args.skip_codesign {
+                codesign_fresh_inode(&kc, &cert_sha1, &bin_path)?;
+            }
 
-        let ssh_pub = ensure_ssh_signing_key(&kc, &bin_path)?;
-        let pub_file = state_dir.join("ssh-signing.pub");
-        fs::write(&pub_file, format!("{ssh_pub}\n"))?;
-        fs::set_permissions(&pub_file, fs::Permissions::from_mode(0o644))?;
+            let ssh_pub = ensure_ssh_signing_key(&kc, &bin_path)?;
+            write_ssh_signing_pub_atomic_0644(&state_dir, &ssh_pub)?;
 
-        ensure_ui_operator_secret(&kc, &bin_path)?;
+            ensure_ui_operator_secret(&kc, &bin_path)?;
 
-        update_host_config_locked(&state_dir, |host_cfg| {
-            host_cfg.signing.codesign_cert_sha1 = cert_sha1.clone();
-        })?;
-        ensure_projects_config(&state_dir)?;
+            update_host_config_unlocked(&state_dir, &host_lock, |host_cfg| {
+                host_cfg.signing.codesign_cert_sha1 = cert_sha1.clone();
+            })?;
+            ensure_projects_config(&state_dir)?;
+            (cert_sha1, ssh_pub)
+        };
 
         report.codesign_cert_sha1 = Some(cert_sha1);
         report.ssh_signing_public_key = Some(ssh_pub);
@@ -538,11 +545,17 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         }
     };
 
+    // P2 #8: Resolve the single authoritative Temporal config path ONCE using
+    // `resolve_temporal_config_file_path` (`--temporal-config-path` > `TEMPORAL_CONFIG_FILE` >
+    // `$HOME/.config/temporalio/temporal.toml`) and pass that exact resolved path across
+    // `--write-temporal-profile`, `LaunchAgentConfig.temporal_config_file`, and `--reconcile-temporal`.
+    let resolved_temporal_config_path =
+        resolve_temporal_config_file_path(args.temporal_config_path.as_deref());
+
     if args.write_temporal_profile {
-        let cfg_path = match &args.temporal_config_path {
-            Some(p) => p.clone(),
-            None => default_temporal_config_path()?,
-        };
+        let cfg_path = resolved_temporal_config_path
+            .clone()
+            .ok_or(KeychainError::HomeDirUnavailable)?;
         let address = args
             .temporal_address
             .as_deref()
@@ -574,7 +587,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             state_dir: state_dir.clone(),
             logs_dir,
             include_state_dir_arg: true,
-            temporal_config_file: args.temporal_config_path.clone(),
+            temporal_config_file: resolved_temporal_config_path.clone(),
             temporal_profile: Some(temporal_profile.to_string()),
         };
         let specs = all_factory_launch_agents(&cfg);
@@ -587,7 +600,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             args.temporal_address.as_deref(),
             args.temporal_namespace.as_deref(),
             temporal_profile,
-            args.temporal_config_path.as_deref(),
+            resolved_temporal_config_path.as_deref(),
         )
         .await?;
         let ns = client.namespace();
@@ -952,12 +965,24 @@ fn probe_agy_usage_json() -> Result<(), AuthError> {
     Ok(())
 }
 
-fn default_temporal_config_path() -> Result<PathBuf, AuthError> {
-    let home = std::env::var_os("HOME").ok_or(KeychainError::HomeDirUnavailable)?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("temporalio")
-        .join("temporal.toml"))
+fn write_ssh_signing_pub_atomic_0644(state_dir: &Path, ssh_pub: &str) -> Result<(), AuthError> {
+    let pub_file = state_dir.join("ssh-signing.pub");
+    let nonce = random_hex(6)
+        .map(|z| z.to_string())
+        .unwrap_or_else(|_| "0".into());
+    let tmp = state_dir.join(format!(".ssh-signing.pub.tmp.{}.{nonce}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(&tmp)?;
+    f.write_all(format!("{ssh_pub}\n").as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+    fs::rename(&tmp, &pub_file)?;
+    Ok(())
 }
 
 fn write_temporal_profile(

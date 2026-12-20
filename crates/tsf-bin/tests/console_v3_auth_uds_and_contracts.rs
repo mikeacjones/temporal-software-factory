@@ -7675,3 +7675,140 @@ fn console_doctor_preserves_orbstack_and_ingress_health_infrastructure_checks() 
         assert!(rep.agent_providers_ready);
     }
 }
+
+#[tokio::test]
+async fn codex_p2_10_startup_recovery_records_failed_transition_errors_in_report() {
+    use tsf_adapters::ledger_sessions::{
+        ClaimApprovalParams, CreateProposalAndApprovalParams, CreateSessionParams,
+    };
+    use tsf_policy::console_contracts::{
+        ApprovalDecision, ApprovalDecisionRequest, ProposalKind, ProposalOrigin, RequiredAuthority,
+        SessionExecutionMode, SessionProfile,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ledger_path = tmp.path().join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&ledger_path).unwrap()));
+    let now_ms = 1_700_000_000_000_i64;
+
+    // Create an approval and claim it into `ApprovedExecuting` (simulating a mid-flight crash).
+    let approval_id = {
+        let guard = ledger.lock().unwrap();
+        let (sess, _lease) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::HostOnboarding,
+                project_id: None,
+                repo: None,
+                pinned_sha: None,
+                workitem_id: None,
+                title: "Recovery failure reporting test".into(),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("p2-10-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: None,
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 31
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: None,
+                policy_revision: None,
+                summary: "Crashed before write".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 100,
+            })
+            .unwrap();
+        guard
+            .claim_approval_for_execution(&ClaimApprovalParams {
+                session_id: sess.session_id,
+                approval_id: apr.approval_id.clone(),
+                decision_idemp_key: "p2-10-transition-err".into(),
+                caller_device_id: "dev_local_uds".into(),
+                caller_principal: "device:dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                request: ApprovalDecisionRequest {
+                    decision: ApprovalDecision::Approve,
+                    expected_nonce: apr.nonce.clone(),
+                    expected_diff_sha256: apr.diff_sha256.clone(),
+                    expected_base_sha: None,
+                    expected_validation_evidence_sha256: None,
+                    expected_registry_revision: None,
+                    expected_policy_revision: None,
+                    writer_revision: 1,
+                },
+                now_ms: now_ms + 200,
+            })
+            .unwrap();
+        apr.approval_id
+    };
+
+    // Inject a SQLite BEFORE UPDATE trigger on `approvals` so `recover_interrupted_approval_by_id`
+    // returns an Err(...) instead of succeeding.
+    {
+        let raw_conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_recovery_transition
+                 BEFORE UPDATE ON interactive_approvals
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected recovery transition failure');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    let state = UiConsoleState::new(UiConsoleConfig {
+        ledger: Arc::clone(&ledger),
+        projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+        secret_store: Arc::new(InMemorySecretStore::default()),
+        ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 50,
+        default_long_poll_timeout_ms: 500,
+    })
+    .with_state_dir(tmp.path().to_path_buf());
+
+    // 1. Async startup recovery MUST record `failed_transitions == 1`, `still_uncertain == 1`,
+    //    and preserve the error diagnostic in `transition_errors` (NEVER silently swallow Err)!
+    let async_report = state.reconcile_interrupted_approvals().await;
+    assert_eq!(async_report.recovered_to_uncertain, 0);
+    assert_eq!(async_report.failed_transitions, 1);
+    assert_eq!(async_report.still_uncertain, 1);
+    assert_eq!(async_report.transition_errors.len(), 1);
+    assert!(
+        async_report.transition_errors[0].contains(&approval_id)
+            && async_report.transition_errors[0].contains("injected recovery transition failure"),
+        "P2 #10: async recovery report must surface transition error diagnostic, got: {:?}",
+        async_report.transition_errors
+    );
+
+    // 2. Blocking startup recovery MUST identically record and surface the transition error!
+    let blocking_report = state.reconcile_interrupted_approvals_blocking();
+    assert_eq!(blocking_report.recovered_to_uncertain, 0);
+    assert_eq!(blocking_report.failed_transitions, 1);
+    assert_eq!(blocking_report.still_uncertain, 1);
+    assert_eq!(blocking_report.transition_errors.len(), 1);
+    assert!(
+        blocking_report.transition_errors[0].contains(&approval_id)
+            && blocking_report.transition_errors[0].contains("injected recovery transition failure"),
+        "P2 #10: blocking recovery report must surface transition error diagnostic, got: {:?}",
+        blocking_report.transition_errors
+    );
+}

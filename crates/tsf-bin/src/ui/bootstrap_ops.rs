@@ -1458,10 +1458,31 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 }
                 Err(err) => return Err(format!("read SSH signing key from Keychain: {err}")),
             };
+            // Caller (`execute_approved_bootstrap_host_op`) holds `HostConfigFlockGuard` across
+            // the entire `init_keychain_and_signing` execution so Keychain SSH key creation,
+            // atomic `ssh-signing.pub` write, and `host.toml` update are serialized against CLI
+            // `tsf auth bootstrap --init-keychain` (P1 #5).
             let pub_file = state_dir.join("ssh-signing.pub");
-            fs::write(&pub_file, format!("{ssh_pub}\n"))
-                .map_err(|e| format!("write ssh-signing.pub: {e}"))?;
-            let _ = fs::set_permissions(&pub_file, fs::Permissions::from_mode(0o644));
+            let tmp_pub = state_dir.join(format!(
+                ".ssh-signing.pub.tmp.{}.{}",
+                std::process::id(),
+                current_unix_ms()
+            ));
+            {
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o644)
+                    .open(&tmp_pub)
+                    .map_err(|e| format!("create temp ssh-signing.pub: {e}"))?;
+                f.write_all(format!("{ssh_pub}\n").as_bytes())
+                    .and_then(|_| f.sync_all())
+                    .map_err(|e| format!("write temp ssh-signing.pub: {e}"))?;
+            }
+            let _ = fs::set_permissions(&tmp_pub, fs::Permissions::from_mode(0o644));
+            fs::rename(&tmp_pub, &pub_file)
+                .map_err(|e| format!("commit ssh-signing.pub atomically: {e}"))?;
 
             let tls_identity = ensure_console_tls_identity(
                 &state_dir.join("tls"),

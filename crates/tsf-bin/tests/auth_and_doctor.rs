@@ -1037,3 +1037,166 @@ fn codex_p2_10_reconcile_temporal_honors_trimmed_custom_profile_and_explicit_con
         "P2 #10: expected trimmed profile name in envconfig error, got: {stderr_missing}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_p1_5_init_keychain_blocks_on_host_config_flock_before_touching_ssh_signing_pub() {
+    use std::time::Duration;
+    use tsf_adapters::host_checks::HostConfigFlockGuard;
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Acquire `.host.toml.lock` (`HostConfigFlockGuard`) BEFORE launching `--init-keychain`.
+    let lock = HostConfigFlockGuard::acquire(&state_dir).unwrap();
+
+    let child = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--init-keychain",
+            "--skip-codesign",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn tsf auth bootstrap --init-keychain");
+
+    // While we hold `.host.toml.lock`, `--init-keychain` MUST block BEFORE touching
+    // `tsf.keychain-db`, `ssh-signing.pub`, or `host.toml`!
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !state_dir.join("ssh-signing.pub").exists()
+            && !state_dir.join("tsf.keychain-db").exists()
+            && !state_dir.join("host.toml").exists(),
+        "P1 #5: --init-keychain MUST block on HostConfigFlockGuard BEFORE creating Keychain, ssh-signing.pub, or host.toml!"
+    );
+
+    // Release `.host.toml.lock` and verify `--init-keychain` finishes cleanly and writes matching files.
+    drop(lock);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "init-keychain failed after lock release: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(state_dir.join("tsf.keychain-db").is_file());
+    assert!(state_dir.join("ssh-signing.pub").is_file());
+    assert!(state_dir.join("host.toml").is_file());
+    let pub_text = fs::read_to_string(state_dir.join("ssh-signing.pub")).unwrap();
+    assert!(
+        pub_text.trim().starts_with("ssh-ed25519 "),
+        "ssh-signing.pub must contain a valid Ed25519 OpenSSH public key, got: {pub_text}"
+    );
+}
+
+#[test]
+fn codex_p2_8_temporal_config_file_env_unified_across_profile_write_launch_agents_and_reconcile() {
+    use std::net::TcpListener;
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let agents_dir = dir.path().join("LaunchAgents");
+    let logs_dir = dir.path().join("logs");
+    let env_temporal_cfg = dir.path().join("custom-env").join("temporal.toml");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::create_dir_all(&logs_dir).unwrap();
+
+    // Grab an unused ephemeral loopback port so `--reconcile-temporal` attempts to connect to the
+    // exact address written into `$TEMPORAL_CONFIG_FILE`.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    // 1. Run `--write-temporal-profile` + `--install-launch-agents` WITHOUT `--temporal-config-path`
+    //    while `TEMPORAL_CONFIG_FILE` is set in the environment!
+    let out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--write-temporal-profile",
+            "--temporal-address",
+            &closed_addr,
+            "--temporal-namespace",
+            "env-ns",
+            "--temporal-profile",
+            "env-prof",
+            "--install-launch-agents",
+            "--launch-agents-dir",
+            agents_dir.to_str().unwrap(),
+            "--logs-dir",
+            logs_dir.to_str().unwrap(),
+            "--skip-codesign",
+            "--json",
+        ])
+        .env("HOME", dir.path().to_str().unwrap())
+        .env("TEMPORAL_CONFIG_FILE", env_temporal_cfg.to_str().unwrap())
+        .output()
+        .expect("spawn tsf auth bootstrap with TEMPORAL_CONFIG_FILE");
+    assert!(
+        out.status.success(),
+        "bootstrap with TEMPORAL_CONFIG_FILE failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Profile MUST have been written to `$TEMPORAL_CONFIG_FILE` (NOT `$HOME/.config/temporalio/temporal.toml`)!
+    assert!(
+        env_temporal_cfg.is_file(),
+        "P2 #8: --write-temporal-profile MUST honor TEMPORAL_CONFIG_FILE"
+    );
+    assert!(
+        !dir.path()
+            .join(".config")
+            .join("temporalio")
+            .join("temporal.toml")
+            .exists(),
+        "P2 #8: default $HOME temporal.toml must NOT be created when TEMPORAL_CONFIG_FILE is set"
+    );
+    let written = fs::read_to_string(&env_temporal_cfg).unwrap();
+    assert!(written.contains("[profile.env-prof]") && written.contains(&closed_addr));
+
+    // LaunchAgent plists MUST embed the exact `$TEMPORAL_CONFIG_FILE` path!
+    let worker_plist =
+        fs::read_to_string(agents_dir.join("com.mikeacjones.tsf.worker.plist")).unwrap();
+    let ingress_plist =
+        fs::read_to_string(agents_dir.join("com.mikeacjones.tsf.ingress.plist")).unwrap();
+    assert!(
+        worker_plist.contains(env_temporal_cfg.to_str().unwrap())
+            && ingress_plist.contains(env_temporal_cfg.to_str().unwrap()),
+        "P2 #8: LaunchAgent plists MUST embed resolved TEMPORAL_CONFIG_FILE path, got:\n{worker_plist}\n{ingress_plist}"
+    );
+
+    // 2. Run `--reconcile-temporal` WITHOUT `--temporal-config-path` or `--temporal-address`
+    //    while `TEMPORAL_CONFIG_FILE` is set -> MUST resolve `[profile.env-prof]` from `env_temporal_cfg`!
+    let out_rec = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--reconcile-temporal",
+            "--temporal-profile",
+            "env-prof",
+            "--skip-codesign",
+        ])
+        .env("HOME", dir.path().to_str().unwrap())
+        .env("TEMPORAL_CONFIG_FILE", env_temporal_cfg.to_str().unwrap())
+        .output()
+        .expect("spawn --reconcile-temporal with TEMPORAL_CONFIG_FILE");
+    assert!(!out_rec.status.success());
+    let stderr = String::from_utf8_lossy(&out_rec.stderr);
+    assert!(
+        stderr.contains("failed to connect to Temporal server")
+            && !stderr.contains("failed to load Temporal envconfig profile"),
+        "P2 #8: --reconcile-temporal MUST resolve profile from TEMPORAL_CONFIG_FILE, got: {stderr}"
+    );
+}

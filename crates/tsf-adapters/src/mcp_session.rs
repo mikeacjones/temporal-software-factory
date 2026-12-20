@@ -540,6 +540,22 @@ impl DefaultOnboardingCompanionRepoVerifier {
     }
 }
 
+/// Percent-encode a Git branch/ref name for safe interpolation into GitHub REST API URL paths
+/// (`repos/{owner}/{repo}/git/ref/heads/{encoded_branch}`), preserving `/` delimiters while
+/// percent-encoding every non-unreserved byte (notably `#`, `%`, `?`, spaces, etc.) (P1 #4).
+pub fn percent_encode_git_ref_path(branch: &str) -> String {
+    let mut encoded = String::with_capacity(branch.len());
+    for byte in branch.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            encoded.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 impl OnboardingCompanionRepoVerifier for DefaultOnboardingCompanionRepoVerifier {
     fn verify_companion_repo(
         &self,
@@ -558,13 +574,40 @@ impl OnboardingCompanionRepoVerifier for DefaultOnboardingCompanionRepoVerifier 
             .ok_or_else(|| format!("GitHub repo '{owner}/{repo}' response missing default_branch"))?
             .to_string();
 
-        let head_endpoint = format!("repos/{owner}/{repo}/commits/{default_branch}");
-        let head_json_raw = self.run_gh_api(&["api", &head_endpoint])?;
-        let head_json: Value = serde_json::from_str(&head_json_raw).map_err(|e| {
-            format!("invalid GitHub commit JSON for '{owner}/{repo}@{default_branch}': {e}")
+        let encoded_branch = percent_encode_git_ref_path(&default_branch);
+        let ref_endpoint = format!("repos/{owner}/{repo}/git/ref/heads/{encoded_branch}");
+        let ref_json_raw = self.run_gh_api(&["api", &ref_endpoint])?;
+        let ref_json: Value = serde_json::from_str(&ref_json_raw).map_err(|e| {
+            format!("invalid GitHub ref JSON for '{owner}/{repo}@{default_branch}': {e}")
         })?;
-        let live_head_sha = head_json
-            .get("sha")
+        let expected_full_ref = format!("refs/heads/{default_branch}");
+        let actual_ref = ref_json
+            .as_object()
+            .and_then(|obj| obj.get("ref"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "GitHub ref response for '{owner}/{repo}@{default_branch}' is not a single ref object matching '{expected_full_ref}'"
+                )
+            })?;
+        if actual_ref != expected_full_ref {
+            return Err(format!(
+                "GitHub ref mismatch for '{owner}/{repo}': expected '{expected_full_ref}', got '{actual_ref}'"
+            ));
+        }
+        if let Some(obj_type) = ref_json
+            .get("object")
+            .and_then(|o| o.get("type"))
+            .and_then(Value::as_str)
+            && obj_type != "commit"
+        {
+            return Err(format!(
+                "GitHub default branch ref '{expected_full_ref}' for '{owner}/{repo}' has unexpected object.type '{obj_type}'"
+            ));
+        }
+        let live_head_sha = ref_json
+            .get("object")
+            .and_then(|o| o.get("sha"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| is_valid_40_hex_sha_mcp(s))
@@ -3266,7 +3309,19 @@ fn verify_mcp_dry_run_receipt(
                 ));
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // P2 #7: Only allow a missing `.gen` sidecar for legacy unstamped receipts
+            // (`attempt_generation == 0`). Stamped receipts (`attempt_generation > 0`) MUST fail
+            // closed if their `.gen` token is missing.
+            if receipt.attempt_generation > 0 {
+                return Err(format!(
+                    "disposable Runner dry-run receipt at {} has attempt_generation {} but generation token '{}' is missing",
+                    path.display(),
+                    receipt.attempt_generation,
+                    gen_path.display()
+                ));
+            }
+        }
         Err(err) => {
             return Err(format!(
                 "failed to read dry-run generation token '{}': {err}",
@@ -5052,5 +5107,184 @@ mod tests {
         // Pre-existing empty file (`Some("")`) + empty new content -> unchanged (empty diff)!
         let already_empty = BTreeMap::from([("AGENTS.md".to_string(), Some(String::new()))]);
         assert!(render_mcp_config_pr_canonical_diff(&already_empty, None, &extra).is_empty());
+    }
+
+    #[test]
+    fn codex_p1_4_percent_encodes_default_branch_and_rejects_mismatched_ref() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        assert_eq!(percent_encode_git_ref_path("main"), "main");
+        assert_eq!(percent_encode_git_ref_path("release/v1.0"), "release/v1.0");
+        assert_eq!(percent_encode_git_ref_path("release#2"), "release%232");
+        assert_eq!(
+            percent_encode_git_ref_path("feat/100%?a b"),
+            "feat/100%25%3Fa%20b"
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sha = "abcdef1234567890abcdef1234567890abcdef12";
+        let valid_tsf = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#;
+        let tsf_path = tmp.path().join("tsf.toml");
+        fs::write(&tsf_path, valid_tsf).unwrap();
+
+        // 1. Exact ref match on percent-encoded `release%232` succeeds (and rejects raw `#`).
+        let gh_ok = tmp.path().join("gh-ok.sh");
+        fs::write(
+            &gh_ok,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/companion" ]; then
+    echo '{{"default_branch":"release#2"}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/companion/git/ref/heads/release%232" ]; then
+    echo '{{"ref":"refs/heads/release#2","object":{{"sha":"{sha}","type":"commit"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "-H" ] && [ "$4" = "repos/mikeacjones/companion/contents/.tsf.toml?ref={sha}" ]; then
+    cat '{tsf}'
+    exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+                sha = sha,
+                tsf = tsf_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let verified = DefaultOnboardingCompanionRepoVerifier::with_gh_bin(&gh_ok)
+            .verify_companion_repo("mikeacjones", "companion")
+            .expect("percent-encoded release#2 with exact refs/heads/release#2 MUST succeed");
+        assert_eq!(verified.head_sha, sha);
+
+        // 2. Mismatched ref `"refs/heads/release"` MUST be rejected!
+        let gh_mismatch = tmp.path().join("gh-mismatch.sh");
+        fs::write(
+            &gh_mismatch,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/companion" ]; then
+    echo '{{"default_branch":"release#2"}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/companion/git/ref/heads/release%232" ]; then
+    echo '{{"ref":"refs/heads/release","object":{{"sha":"{sha}","type":"commit"}}}}'
+    exit 0
+fi
+exit 1
+"#,
+                sha = sha
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh_mismatch, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = DefaultOnboardingCompanionRepoVerifier::with_gh_bin(&gh_mismatch)
+            .verify_companion_repo("mikeacjones", "companion")
+            .expect_err("mismatched ref refs/heads/release MUST be rejected");
+        assert!(
+            err.contains("GitHub ref mismatch") && err.contains("refs/heads/release#2"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn codex_p2_7_mcp_verifier_rejects_missing_gen_when_attempt_generation_positive() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dry_run_dir = tmp.path().join("onboarding-dry-run");
+        fs::create_dir_all(&dry_run_dir).unwrap();
+
+        let sha = "1111111111111111111111111111111111111111";
+        let valid_tsf = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#;
+        let repo_cfg = RepoConfig::from_toml_str(valid_tsf).unwrap();
+        let toml_sha = sha256_hex(valid_tsf.as_bytes());
+        let receipt_path = dry_run_dir.join(format!("mikeacjones__demo__{sha}.json"));
+
+        // Stamped receipt (`attempt_generation: 2`) WITHOUT `.gen` sidecar -> MUST fail closed!
+        let stamped_receipt = json!({
+            "repo": "mikeacjones/demo",
+            "base_sha": sha,
+            "repo_toml_sha256": toml_sha,
+            "runner_isolation": "disposable_runner",
+            "pool": "linux-standard",
+            "preflight_passed": true,
+            "checks_passed": true,
+            "passed_checks": ["unit"],
+            "completed_at_ms": 1750000000000_i64,
+            "attempt_generation": 2
+        });
+        fs::write(
+            &receipt_path,
+            serde_json::to_string_pretty(&stamped_receipt).unwrap(),
+        )
+        .unwrap();
+        let err = verify_mcp_dry_run_receipt(
+            tmp.path(),
+            "mikeacjones",
+            "demo",
+            sha,
+            &toml_sha,
+            &repo_cfg,
+        )
+        .expect_err("P2 #7: receipt with attempt_generation=2 and missing .gen MUST be rejected");
+        assert!(
+            err.contains("attempt_generation 2") && err.contains("missing"),
+            "expected missing generation token error, got: {err}"
+        );
+
+        // Legacy unstamped receipt (`attempt_generation: 0`) WITHOUT `.gen` -> still accepted.
+        let legacy_receipt = json!({
+            "repo": "mikeacjones/demo",
+            "base_sha": sha,
+            "repo_toml_sha256": toml_sha,
+            "runner_isolation": "disposable_runner",
+            "pool": "linux-standard",
+            "preflight_passed": true,
+            "checks_passed": true,
+            "passed_checks": ["unit"],
+            "completed_at_ms": 1750000000000_i64,
+            "attempt_generation": 0
+        });
+        fs::write(
+            &receipt_path,
+            serde_json::to_string_pretty(&legacy_receipt).unwrap(),
+        )
+        .unwrap();
+        verify_mcp_dry_run_receipt(
+            tmp.path(),
+            "mikeacjones",
+            "demo",
+            sha,
+            &toml_sha,
+            &repo_cfg,
+        )
+        .expect("legacy unstamped receipt (attempt_generation=0) without .gen must remain valid");
     }
 }

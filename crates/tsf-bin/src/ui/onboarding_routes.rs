@@ -3818,11 +3818,20 @@ impl LiveGhOnboardingPrOpener {
     }
 }
 
+/// Return `true` iff `body` contains an exact standalone line (after trimming surrounding
+/// whitespace) equal to `expected_marker` (e.g. `Operation-Id: <op_id>`), never matching longer
+/// operation IDs (`<op_id>_extra`) or inline prose mentions (P2 #9).
+fn pr_body_has_exact_operation_id_line(body: &str, expected_marker: &str) -> bool {
+    body.replace("\r\n", "\n")
+        .lines()
+        .any(|line| line.trim() == expected_marker)
+}
+
 /// Ensure PR body always contains an explicit `Operation-Id: <operation_id>` marker so startup
 /// reconciliation can conclusively verify PR ownership (P1 #12).
 fn ensure_operation_id_in_pr_body(body: &str, operation_id: &str) -> String {
     let marker = format!("Operation-Id: {operation_id}");
-    if body.contains(&marker) {
+    if pr_body_has_exact_operation_id_line(body, &marker) {
         body.to_string()
     } else if body.trim().is_empty() {
         marker
@@ -4068,9 +4077,9 @@ fn verify_candidate_pr_commit_and_diff(
         .and_then(|c| c.get("message"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if !commit_msg.contains(&marker) {
+    if !commit_message_has_exact_trailing_trailer(commit_msg, &marker) {
         return Err(format!(
-            "PR #{pr_number} commit message does not contain required '{marker}'"
+            "PR #{pr_number} commit message does not contain exact trailing Git trailer '{marker}'"
         ));
     }
 
@@ -4397,9 +4406,12 @@ pub fn probe_config_pr_for_reconciliation(
             ));
             continue;
         }
-        if !body.contains(&marker) || pr_url.is_empty() || head_sha.is_empty() {
+        if !pr_body_has_exact_operation_id_line(body, &marker)
+            || pr_url.is_empty()
+            || head_sha.is_empty()
+        {
             rejection_reasons.push(format!(
-                "PR #{pr_number} on branch '{}' failed marker/URL/headRefOid check",
+                "PR #{pr_number} on branch '{}' failed exact Operation-Id/URL/headRefOid check",
                 probe.expected_branch
             ));
             continue;

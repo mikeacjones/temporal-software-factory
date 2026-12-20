@@ -3688,7 +3688,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]),
         &json!([{ "filename": ".tsf.toml", "status": "added" }]),
         &draft_toml,
@@ -3726,7 +3726,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]),
         &json!([{ "filename": ".tsf.toml", "status": "added" }]),
         &tampered_toml,
@@ -3763,7 +3763,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]),
         &json!([
             { "filename": ".tsf.toml", "status": "added" },
@@ -3803,7 +3803,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": MOVED_HEAD_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]),
         &json!([{ "filename": ".tsf.toml", "status": "added" }]),
         &draft_toml,
@@ -3905,7 +3905,7 @@ async fn p3f_round2_finding7_reconciliation_evidence_write_failure_stays_still_u
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]),
         &json!([{ "filename": ".tsf.toml", "status": "added" }]),
         &draft_toml,
@@ -4175,7 +4175,7 @@ async fn p3f_round3_finding1_pr_reconciliation_paginates_all_files_and_verifies_
         &json!([[{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]]),
         &json!([page1, page2]),
         &draft_toml,
@@ -4213,7 +4213,7 @@ async fn p3f_round3_finding1_pr_reconciliation_paginates_all_files_and_verifies_
         &json!([[{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]]),
         &json!([[{ "filename": ".tsf.toml", "status": "added" }]]),
         &draft_toml,
@@ -4250,7 +4250,7 @@ async fn p3f_round3_finding1_pr_reconciliation_paginates_all_files_and_verifies_
         &json!([[{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]]),
         &json!([[{ "filename": ".tsf.toml", "status": "added" }]]),
         &draft_toml,
@@ -5064,7 +5064,7 @@ async fn p3f_round3_finding5_partial_pr_evidence_does_not_bypass_reconciliation(
         &json!([[{
             "sha": MOCK_PR_HEAD_SHA,
             "parents": [{ "sha": INITIAL_PINNED_SHA }],
-            "commit": { "message": format!("Operation-Id: {op_id}") },
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
         }]]),
         &json!([[{ "filename": ".tsf.toml", "status": "added" }]]),
         &draft_toml,
@@ -10893,4 +10893,426 @@ exit 1
         }
         other => panic!("expected StillUncertain unverified for hidden file in tree diff, got: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn codex_p1_3_enrollment_holds_shared_dry_run_receipt_flock_across_github_reconciliation_and_commit()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use tsf_adapters::gh_rulesets::{ImmutableReleasesOutcome, RulesetReconcileOutcome};
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+        begin_onboarding_dry_run_attempt, publish_onboarding_dry_run_check_receipt_if_current,
+    };
+
+    struct GatingLiveRulesetReconciler {
+        entered_live: Arc<AtomicBool>,
+        release_live: Arc<AtomicBool>,
+    }
+
+    impl RulesetProtectionReconciler for GatingLiveRulesetReconciler {
+        fn reconcile_protections(
+            &self,
+            req: &tsf_adapters::gh_rulesets::ReconcileRepoProtectionsRequest,
+        ) -> Result<tsf_adapters::gh_rulesets::RepoProtectionReport, String> {
+            if !req.dry_run {
+                self.entered_live.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.release_live.load(Ordering::SeqCst) {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "timed out waiting to release live GitHub reconciliation gate"
+                    );
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            Ok(tsf_adapters::gh_rulesets::RepoProtectionReport {
+                repo: format!("{}/{}", req.owner, req.repo),
+                role: req.role,
+                dry_run: req.dry_run,
+                default_branch: RulesetReconcileOutcome {
+                    name: "tsf-default-branch".into(),
+                    action: if req.dry_run {
+                        "would_create".into()
+                    } else {
+                        "created".into()
+                    },
+                    ruleset_id: Some(1),
+                    applied: !req.dry_run,
+                },
+                immutable_tags: RulesetReconcileOutcome {
+                    name: "tsf-immutable-tags".into(),
+                    action: "unchanged".into(),
+                    ruleset_id: Some(2),
+                    applied: !req.dry_run,
+                },
+                immutable_releases: ImmutableReleasesOutcome {
+                    action: "already_enabled".into(),
+                    applied: !req.dry_run,
+                },
+            })
+        }
+    }
+
+    struct StaticPrimaryVerifier {
+        tsf_toml: String,
+    }
+
+    impl OnboardingRepoHeadVerifier for StaticPrimaryVerifier {
+        fn verify_live_head_and_tsf_toml<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            expected_base_sha: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+            let raw = self.tsf_toml.clone();
+            let sha = expected_base_sha.to_string();
+            Box::pin(async move {
+                Ok(VerifiedRepoHead {
+                    default_branch: "main".into(),
+                    head_sha: sha,
+                    tsf_toml_sha256: sha256_hex(raw.as_bytes()),
+                    tsf_toml_raw: raw,
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let valid_toml = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 25
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+"#
+    .to_string();
+    let toml_sha = sha256_hex(valid_toml.as_bytes());
+    let parsed_cfg = RepoConfig::from_toml_str(&valid_toml).unwrap();
+
+    // Seed generation 1 and publish passing stamped receipt.
+    let gen1 = begin_onboarding_dry_run_attempt(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        INITIAL_PINNED_SHA,
+        &toml_sha,
+    )
+    .unwrap();
+    let receipt = OnboardingDryRunCheckReceipt {
+        repo: "mikeacjones/sample-rust".into(),
+        base_sha: INITIAL_PINNED_SHA.into(),
+        repo_toml_sha256: toml_sha.clone(),
+        pool: parsed_cfg.runner.pool.as_str().into(),
+        runner_isolation: "disposable_runner".into(),
+        preflight_passed: true,
+        checks_passed: true,
+        passed_checks: vec!["unit".into()],
+        completed_at_ms: 1_750_000_000_000,
+        attempt_generation: 0,
+    };
+    publish_onboarding_dry_run_check_receipt_if_current(tmp.path(), &receipt, gen1)
+        .unwrap()
+        .expect("generation 1 receipt must publish");
+
+    let entered_live = Arc::new(AtomicBool::new(false));
+    let release_live = Arc::new(AtomicBool::new(false));
+    let reconciler = Arc::new(GatingLiveRulesetReconciler {
+        entered_live: Arc::clone(&entered_live),
+        release_live: Arc::clone(&release_live),
+    });
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            })),
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_repo_head_verifier(Arc::new(StaticPrimaryVerifier {
+            tsf_toml: valid_toml.clone(),
+        }))
+        .with_ruleset_reconciler(reconciler),
+    );
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 35);
+    let (st_ok, body_ok) = post_local_json(
+        &router,
+        "/local/v1/onboarding/enroll",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "enrolled_base_sha": INITIAL_PINNED_SHA,
+            "project_entry": entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "proposal failed: {body_ok}");
+    let approval_id = body_ok["approval"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rec = ledger
+        .lock()
+        .unwrap()
+        .get_approval(&approval_id)
+        .unwrap()
+        .unwrap();
+    let canonical_payload = ledger
+        .lock()
+        .unwrap()
+        .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+        .unwrap()
+        .unwrap();
+
+    // Launch enrollment execution on a tokio task.
+    let state_exec = Arc::clone(&state);
+    let manifest_exec = rec.manifest.clone();
+    let payload_exec = canonical_payload.clone();
+    let exec_task = tokio::spawn(async move {
+        let executor = DefaultApprovalOperationExecutor;
+        let caller = tsf_bin::ui::auth::AuthenticatedCaller::local_uds();
+        executor
+            .execute(ApprovalExecutionContext {
+                state: &state_exec,
+                caller: &caller,
+                operation_id: "op_codex_p1_3_receipt_lock",
+                manifest: &manifest_exec,
+                canonical_payload: &payload_exec,
+            })
+            .await
+    });
+
+    // Wait until live GitHub reconciliation starts (enrollment is inside the mutation boundary).
+    let start = Instant::now();
+    while !entered_live.load(Ordering::SeqCst) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for enrollment to reach live GitHub reconciliation"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Attempt a concurrent dry-run rerun (`begin_onboarding_dry_run_attempt`) on a blocking thread.
+    // Because enrollment MUST hold shared `DryRunReceiptFlockGuard` across GitHub reconciliation
+    // and `projects.toml` commit, `begin_onboarding_dry_run_attempt` (which takes exclusive flock)
+    // MUST block until enrollment finishes committing `projects.toml`!
+    let rerun_finished = Arc::new(AtomicBool::new(false));
+    let rerun_saw_enrolled_projects = Arc::new(AtomicBool::new(false));
+    let rerun_finished_bg = Arc::clone(&rerun_finished);
+    let rerun_saw_bg = Arc::clone(&rerun_saw_enrolled_projects);
+    let state_dir_bg = tmp.path().to_path_buf();
+    let toml_sha_bg = toml_sha.clone();
+    let rerun_thread = std::thread::spawn(move || {
+        let gen2 = begin_onboarding_dry_run_attempt(
+            &state_dir_bg,
+            "mikeacjones",
+            "sample-rust",
+            INITIAL_PINNED_SHA,
+            &toml_sha_bg,
+        )
+        .unwrap();
+        assert_eq!(gen2, 2);
+        rerun_finished_bg.store(true, Ordering::SeqCst);
+        if state_dir_bg.join("projects.toml").exists() {
+            rerun_saw_bg.store(true, Ordering::SeqCst);
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !rerun_finished.load(Ordering::SeqCst),
+        "P1 #3: concurrent begin_onboarding_dry_run_attempt MUST block while enrollment holds shared DryRunReceiptFlockGuard!"
+    );
+
+    // Release live GitHub reconciliation -> enrollment completes & commits `projects.toml` BEFORE
+    // concurrent rerun acquires exclusive `DryRunReceiptFlockGuard` and invalidates the receipt!
+    release_live.store(true, Ordering::SeqCst);
+    let outcome = exec_task.await.unwrap();
+    assert!(
+        matches!(outcome, ApprovalExecutionOutcome::Executed { .. }),
+        "expected Executed enrollment outcome, got: {outcome:?}"
+    );
+    rerun_thread.join().unwrap();
+    assert!(rerun_finished.load(Ordering::SeqCst));
+    assert!(
+        rerun_saw_enrolled_projects.load(Ordering::SeqCst),
+        "P1 #3: concurrent rerun MUST NOT run until AFTER enrollment commits projects.toml!"
+    );
+}
+
+#[test]
+fn codex_p2_9_open_pr_reconciliation_rejects_prefix_and_inline_operation_id_matches() {
+    use tsf_bin::ui::onboarding_routes::generate_config_pr_branch_name;
+    use tsf_policy::console_contracts::{ApprovalManifest, ApprovalStatus, RequiredAuthority};
+
+    let tmp = TempDir::new().unwrap();
+    let op_id = "op_12345";
+    let expected_branch = generate_config_pr_branch_name("onboarding.open_config_pr", op_id);
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    let canonical_diff = render_file_canonical_diff(".tsf.toml", None, &draft_toml);
+    let diff_sha256 = sha256_hex(canonical_diff.as_bytes());
+    let canonical_payload = serde_json::to_string(&json!({
+        "repo": "mikeacjones/sample-rust",
+        "branch": expected_branch,
+        "default_branch": "main",
+        "base_sha": INITIAL_PINNED_SHA,
+        "tsf_toml": draft_toml,
+    }))
+    .unwrap();
+    let payload_sha256 = sha256_hex(canonical_payload.as_bytes());
+    let manifest = ApprovalManifest {
+        approval_id: "appr_p2_9_strict".into(),
+        proposal_id: "prop_p2_9_strict".into(),
+        session_id: "sess_p2_9_strict".into(),
+        operation: "onboarding.open_config_pr".into(),
+        target: "mikeacjones/sample-rust@main".into(),
+        nonce: "nonce_p2_9_strict".into(),
+        base_sha: Some(INITIAL_PINNED_SHA.into()),
+        diff_sha256,
+        payload_sha256,
+        validation_evidence_sha256: Some("ev".into()),
+        registry_revision: None,
+        policy_revision: Some("pol".into()),
+        authorized_principal: "device:dev_local_uds".into(),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: 9_999_999_999_999,
+        status: ApprovalStatus::UncertainReconciling,
+    };
+
+    // Case 1: Open PR containing `Operation-Id: op_12345_extra` (longer prefix-matching ID!)
+    // MUST NOT match `op_12345`!
+    let gh_prefix = tmp.path().join("gh-p2-9-prefix");
+    write_reconciliation_fake_gh(
+        &gh_prefix,
+        &json!([{
+            "number": 301,
+            "url": "https://github.com/mikeacjones/sample-rust/pull/301",
+            "state": "OPEN",
+            "body": format!("Adds .tsf.toml\n\nOperation-Id: {op_id}_extra"),
+            "headRefName": expected_branch,
+            "baseRefName": "main",
+            "headRefOid": MOCK_PR_HEAD_SHA,
+            "isCrossRepository": false,
+            "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
+            "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
+        }]),
+        &json!([{
+            "sha": MOCK_PR_HEAD_SHA,
+            "parents": [{ "sha": INITIAL_PINNED_SHA }],
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}_extra") },
+        }]),
+        &json!([{ "filename": ".tsf.toml", "status": "added" }]),
+        &draft_toml,
+    );
+    let res_prefix = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_prefix),
+    );
+    assert!(
+        matches!(&res_prefix, ApprovalReconciliationOutcome::StillUncertain { diagnostic } if diagnostic.contains("failed exact Operation-Id")),
+        "P2 #9: open PR with `Operation-Id: op_12345_extra` MUST NOT match `op_12345`, got: {res_prefix:?}"
+    );
+
+    // Case 2: Open PR mentioning `Operation-Id: op_12345` inline in prose (not standalone line)
+    // MUST NOT match `op_12345`!
+    let gh_inline = tmp.path().join("gh-p2-9-inline");
+    write_reconciliation_fake_gh(
+        &gh_inline,
+        &json!([{
+            "number": 302,
+            "url": "https://github.com/mikeacjones/sample-rust/pull/302",
+            "state": "OPEN",
+            "body": format!("See Operation-Id: {op_id} in audit log"),
+            "headRefName": expected_branch,
+            "baseRefName": "main",
+            "headRefOid": MOCK_PR_HEAD_SHA,
+            "isCrossRepository": false,
+            "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
+            "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
+        }]),
+        &json!([{
+            "sha": MOCK_PR_HEAD_SHA,
+            "parents": [{ "sha": INITIAL_PINNED_SHA }],
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}") },
+        }]),
+        &json!([{ "filename": ".tsf.toml", "status": "added" }]),
+        &draft_toml,
+    );
+    let res_inline = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_inline),
+    );
+    assert!(
+        matches!(&res_inline, ApprovalReconciliationOutcome::StillUncertain { diagnostic } if diagnostic.contains("failed exact Operation-Id")),
+        "P2 #9: inline prose mention of Operation-Id in PR body MUST NOT match, got: {res_inline:?}"
+    );
+
+    // Case 3: PR body has exact standalone line, but commit message has `Operation-Id: op_12345_extra`
+    // or non-trailing prose after trailer -> MUST NOT match `op_12345`!
+    let gh_bad_commit = tmp.path().join("gh-p2-9-bad-commit");
+    write_reconciliation_fake_gh(
+        &gh_bad_commit,
+        &json!([{
+            "number": 303,
+            "url": "https://github.com/mikeacjones/sample-rust/pull/303",
+            "state": "OPEN",
+            "body": format!("Adds .tsf.toml\n\nOperation-Id: {op_id}"),
+            "headRefName": expected_branch,
+            "baseRefName": "main",
+            "headRefOid": MOCK_PR_HEAD_SHA,
+            "isCrossRepository": false,
+            "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
+            "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
+        }]),
+        &json!([{
+            "sha": MOCK_PR_HEAD_SHA,
+            "parents": [{ "sha": INITIAL_PINNED_SHA }],
+            "commit": { "message": format!("chore(tsf): add .tsf.toml\n\nOperation-Id: {op_id}_extra") },
+        }]),
+        &json!([{ "filename": ".tsf.toml", "status": "added" }]),
+        &draft_toml,
+    );
+    let res_bad_commit = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_bad_commit),
+    );
+    assert!(
+        matches!(&res_bad_commit, ApprovalReconciliationOutcome::StillUncertain { diagnostic } if diagnostic.contains("exact trailing Git trailer")),
+        "P2 #9: commit message with `Operation-Id: op_12345_extra` MUST NOT match `op_12345`, got: {res_bad_commit:?}"
+    );
 }

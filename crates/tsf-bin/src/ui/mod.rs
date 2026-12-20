@@ -133,6 +133,8 @@ pub struct ApprovalReconciliationReport {
     pub reconciled_failed: usize,
     pub still_uncertain: usize,
     pub skipped_locked: usize,
+    pub failed_transitions: usize,
+    pub transition_errors: Vec<String>,
 }
 
 /// Dispatcher for on-demand Temporal schedule reconciliation (`POST /local/v1/schedules/reconcile`).
@@ -296,11 +298,15 @@ impl UiConsoleState {
     pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
         self.state_dir = Some(state_dir);
         let report = self.reconcile_interrupted_approvals_blocking();
-        if report.reconciled_executed > 0 || report.reconciled_failed > 0 {
+        if report.reconciled_executed > 0
+            || report.reconciled_failed > 0
+            || report.failed_transitions > 0
+        {
             tracing::info!(
                 executed = report.reconciled_executed,
                 failed = report.reconciled_failed,
                 still_uncertain = report.still_uncertain,
+                failed_transitions = report.failed_transitions,
                 "reconciled interrupted approvals against host state_dir on startup"
             );
         }
@@ -368,7 +374,20 @@ impl UiConsoleState {
                             current = rec;
                         }
                         Ok(None) => continue,
-                        Err(_) => continue,
+                        Err(err) => {
+                            let diag = format!(
+                                "approval '{approval_id}': failed to transition interrupted approval to uncertain_reconciling: {err}"
+                            );
+                            tracing::error!(
+                                approval_id = %approval_id,
+                                error = %err,
+                                "failed to transition interrupted approval to uncertain_reconciling during startup recovery"
+                            );
+                            report.failed_transitions += 1;
+                            report.still_uncertain += 1;
+                            report.transition_errors.push(diag);
+                            continue;
+                        }
                     }
                 } else if current.manifest.status
                     != tsf_policy::console_contracts::ApprovalStatus::UncertainReconciling
@@ -462,7 +481,20 @@ impl UiConsoleState {
                             current = rec;
                         }
                         Ok(None) => continue,
-                        Err(_) => continue,
+                        Err(err) => {
+                            let diag = format!(
+                                "approval '{approval_id}': failed to transition interrupted approval to uncertain_reconciling: {err}"
+                            );
+                            tracing::error!(
+                                approval_id = %approval_id,
+                                error = %err,
+                                "failed to transition interrupted approval to uncertain_reconciling during startup recovery"
+                            );
+                            report.failed_transitions += 1;
+                            report.still_uncertain += 1;
+                            report.transition_errors.push(diag);
+                            continue;
+                        }
                     }
                 } else if current.manifest.status
                     != tsf_policy::console_contracts::ApprovalStatus::UncertainReconciling

@@ -11,7 +11,8 @@ use tsf_policy::config::{
     RepoRole,
 };
 use tsf_policy::readiness::{
-    ProjectReadinessReport, RungReadinessVerdict, evaluate_project_readiness,
+    ProjectReadinessMetrics, ProjectReadinessReport, RungReadinessVerdict,
+    evaluate_project_readiness,
 };
 
 use crate::project::ProjectCliError;
@@ -32,6 +33,24 @@ pub struct ProjectReadinessArgs {
 pub fn evaluate_enrolled_project_readiness(
     state_dir: &Path,
     project_id: &str,
+) -> Result<ProjectReadinessReport, ProjectCliError> {
+    evaluate_enrolled_project_readiness_inner(state_dir, project_id, false)
+}
+
+/// Strictly read-only variant of [`evaluate_enrolled_project_readiness`] for `--dry-run` paths
+/// (P2 #6): never creates `<state_dir>/runs-ledger.db` if absent (evaluates 0 runs directly) and
+/// opens an existing ledger with `SQLITE_OPEN_READ_ONLY` + zero schema migrations.
+pub fn evaluate_enrolled_project_readiness_read_only(
+    state_dir: &Path,
+    project_id: &str,
+) -> Result<ProjectReadinessReport, ProjectCliError> {
+    evaluate_enrolled_project_readiness_inner(state_dir, project_id, true)
+}
+
+fn evaluate_enrolled_project_readiness_inner(
+    state_dir: &Path,
+    project_id: &str,
+    read_only: bool,
 ) -> Result<ProjectReadinessReport, ProjectCliError> {
     let projects_path = state_dir.join("projects.toml");
     if !projects_path.exists() {
@@ -54,7 +73,41 @@ pub fn evaluate_enrolled_project_readiness(
         })?;
 
     let mirror_store = BareMirrorStore::in_state_dir(state_dir);
-    let ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))
+    let ledger_path = state_dir.join("runs-ledger.db");
+    if read_only {
+        if !ledger_path.exists() {
+            let (has_non_empty_checks, adversarial_stage1_enabled, adversarial_stage2_enabled) =
+                inspect_project_repo_readiness_flags(Some(&mirror_store), project)?;
+            let metrics = ProjectReadinessMetrics {
+                project_id: project.project_id.clone(),
+                has_non_empty_checks,
+                adversarial_stage1_enabled,
+                adversarial_stage2_enabled,
+                merged_delivery_prs: 0,
+                post_merge_base_branch_breaks: 0,
+                trailing_20_post_merge_breaks: 0,
+                human_reverts: 0,
+                trailing_20_human_reverts: 0,
+                total_runs: 0,
+                ci_refused_or_runner_fault_runs: 0,
+                consecutive_triaged_scheduled_tickets: 0,
+                accepted_triaged_scheduled_tickets: 0,
+                duplicate_escapes: 0,
+                trailing_ready_for_review_prs: 0,
+                clean_human_merge_accepted_prs: 0,
+                total_check_evaluations: 0,
+                flaky_rerun_sightings: 0,
+                trailing_adversarial_pass_streak: 0,
+            };
+            return Ok(evaluate_project_readiness(&metrics));
+        }
+        let ledger = RunsLedger::open_read_only(&ledger_path).map_err(|e| {
+            ProjectCliError::Serialize(format!("failed to open runs-ledger.db read-only: {e}"))
+        })?;
+        return evaluate_project_readiness_with_ledger(&ledger, Some(&mirror_store), project);
+    }
+
+    let ledger = RunsLedger::open(&ledger_path)
         .map_err(|e| ProjectCliError::Serialize(format!("failed to open runs-ledger.db: {e}")))?;
     evaluate_project_readiness_with_ledger(&ledger, Some(&mirror_store), project)
 }

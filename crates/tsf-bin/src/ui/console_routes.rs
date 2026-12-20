@@ -2786,14 +2786,29 @@ impl OnboardingDryRunCheckVerifier for HostOnboardingDryRunCheckVerifier {
                 path.display()
             )
         })?;
-        if let Some(current_generation) = read_dry_run_generation_if_exists_locked(&gen_path)?
-            && receipt.attempt_generation != current_generation
-        {
-            return Err(format!(
-                "stale or invalidated disposable Runner dry-run receipt at {}: attempt_generation {} does not match current generation {current_generation}",
-                path.display(),
-                receipt.attempt_generation
-            ));
+        match read_dry_run_generation_if_exists_locked(&gen_path)? {
+            Some(current_generation) => {
+                if receipt.attempt_generation != current_generation {
+                    return Err(format!(
+                        "stale or invalidated disposable Runner dry-run receipt at {}: attempt_generation {} does not match current generation {current_generation}",
+                        path.display(),
+                        receipt.attempt_generation
+                    ));
+                }
+            }
+            None => {
+                // P2 #7: Only allow a missing `.gen` sidecar for legacy unstamped receipts
+                // (`attempt_generation == 0`). Stamped receipts (`attempt_generation > 0`) MUST
+                // fail closed if their `.gen` token is missing.
+                if receipt.attempt_generation > 0 {
+                    return Err(format!(
+                        "disposable Runner dry-run receipt at {} has attempt_generation {} but generation token '{}' is missing",
+                        path.display(),
+                        receipt.attempt_generation,
+                        gen_path.display()
+                    ));
+                }
+            }
         }
         let expected_repo = format!("{owner}/{repo}");
         if !receipt.repo.eq_ignore_ascii_case(&expected_repo) {
@@ -3949,13 +3964,40 @@ impl LiveGhOnboardingRepoHeadVerifier {
             .ok_or_else(|| format!("GitHub repo '{owner}/{repo}' response missing default_branch"))?
             .to_string();
 
-        let head_endpoint = format!("repos/{owner}/{repo}/commits/{default_branch}");
-        let head_json_raw = self.run_gh_api(&["api", &head_endpoint])?;
-        let head_json: serde_json::Value = serde_json::from_str(&head_json_raw).map_err(|e| {
-            format!("invalid GitHub commit JSON for '{owner}/{repo}@{default_branch}': {e}")
+        let encoded_branch = tsf_adapters::mcp_session::percent_encode_git_ref_path(&default_branch);
+        let ref_endpoint = format!("repos/{owner}/{repo}/git/ref/heads/{encoded_branch}");
+        let ref_json_raw = self.run_gh_api(&["api", &ref_endpoint])?;
+        let ref_json: serde_json::Value = serde_json::from_str(&ref_json_raw).map_err(|e| {
+            format!("invalid GitHub ref JSON for '{owner}/{repo}@{default_branch}': {e}")
         })?;
-        let live_head_sha = head_json
-            .get("sha")
+        let expected_full_ref = format!("refs/heads/{default_branch}");
+        let actual_ref = ref_json
+            .as_object()
+            .and_then(|obj| obj.get("ref"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "GitHub ref response for '{owner}/{repo}@{default_branch}' is not a single ref object matching '{expected_full_ref}'"
+                )
+            })?;
+        if actual_ref != expected_full_ref {
+            return Err(format!(
+                "GitHub ref mismatch for '{owner}/{repo}': expected '{expected_full_ref}', got '{actual_ref}'"
+            ));
+        }
+        if let Some(obj_type) = ref_json
+            .get("object")
+            .and_then(|o| o.get("type"))
+            .and_then(|v| v.as_str())
+            && obj_type != "commit"
+        {
+            return Err(format!(
+                "GitHub default branch ref '{expected_full_ref}' for '{owner}/{repo}' has unexpected object.type '{obj_type}'"
+            ));
+        }
+        let live_head_sha = ref_json
+            .get("object")
+            .and_then(|o| o.get("sha"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| is_valid_40_hex_sha(s))
@@ -5601,6 +5643,33 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 ));
                             }
                             companion_evidence.sort();
+                            // P1 #3: Acquire and hold shared `DryRunReceiptFlockGuard` (strictly
+                            // AFTER `RegistryFlockGuard` so lock ordering is always
+                            // `RegistryFlockGuard` -> `DryRunReceiptFlockGuard` and deadlock is
+                            // impossible) BEFORE verifying the dry-run receipt and keep it held
+                            // across live GitHub reconciliation, post-reconciliation rechecks, and
+                            // `projects.toml` commit so a concurrent rerun cannot invalidate the
+                            // receipt mid-enrollment.
+                            let _dry_run_receipt_lock =
+                                if state_dir.join("onboarding-dry-run").exists() {
+                                    Some(
+                                        DryRunReceiptFlockGuard::acquire_shared(
+                                            &state_dir,
+                                            &primary_owner,
+                                            &primary_name,
+                                            &expected_base_sha,
+                                        )
+                                        .map_err(|reason| ProjectsMutationError::PreCommit {
+                                            status: StatusCode::CONFLICT,
+                                            message: format!(
+                                                "failed to lock disposable Runner dry-run check receipt for '{}': {reason}",
+                                                entry.project_id
+                                            ),
+                                        })?,
+                                    )
+                                } else {
+                                    None
+                                };
                             let dry_run_checks_sha = dry_run_check_verifier
                                 .verify_dry_run_checks(
                                     &state_dir,
@@ -5789,6 +5858,33 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 }
                             }
 
+                            // P1 #3: Re-verify the disposable Runner dry-run receipt immediately
+                            // before committing `projects.toml` while STILL holding both
+                            // `RegistryFlockGuard` and shared `DryRunReceiptFlockGuard`.
+                            let rechecked_dry_run_checks_sha = dry_run_check_verifier
+                                .verify_dry_run_checks(
+                                    &state_dir,
+                                    &primary_owner,
+                                    &primary_name,
+                                    &expected_base_sha,
+                                    &verified_head.tsf_toml_sha256,
+                                    &parsed_repo_cfg,
+                                )
+                                .map_err(|reason| ProjectsMutationError::PostCommitUncertain {
+                                    message: format!(
+                                        "post-reconciliation disposable Runner dry-run check receipt verification failed after reconciling {:?}: {reason}",
+                                        reconciled_repos
+                                    ),
+                                })?;
+                            if rechecked_dry_run_checks_sha != dry_run_checks_sha {
+                                return Err(ProjectsMutationError::PostCommitUncertain {
+                                    message: format!(
+                                        "disposable Runner dry-run check receipt changed during GitHub rulesets reconciliation (expected '{dry_run_checks_sha}', observed '{rechecked_dry_run_checks_sha}'; reconciled {:?}, projects.toml not modified)",
+                                        reconciled_repos
+                                    ),
+                                });
+                            }
+
                             let new_rev = format!("sha256:{dry_run_registry_sha}");
                             write_projects_toml_rendered_unlocked(&state_dir, &after_toml, &lock)
                                 .map_err(|e| ProjectsMutationError::PostCommitUncertain {
@@ -5797,6 +5893,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                         reconciled_repos
                                     ),
                                 })?;
+                            drop(_dry_run_receipt_lock);
 
                             // POST-COMMIT BOUNDARY: `projects.toml` is committed; any subsequent
                             // error MUST be classified as Uncertain (never terminal Failed).
@@ -9025,5 +9122,146 @@ mod session_dispatch_tests {
             .filter(|e| e.kind == SessionEventKind::TurnFailed)
             .count();
         assert_eq!(failed_events, 2, "expected 2 turn.failed events for the 2 failed dispatches");
+    }
+
+    #[test]
+    fn codex_p1_4_live_repo_head_verifier_percent_encodes_default_branch_and_verifies_exact_ref() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sha = "abcdef1234567890abcdef1234567890abcdef12";
+        let valid_tsf = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#;
+        let tsf_path = tmp.path().join("tsf.toml");
+        fs::write(&tsf_path, valid_tsf).unwrap();
+
+        // 1. Branch `"release#2"` MUST be percent-encoded to `"release%232"` (never raw `#`)
+        //    and exact `"ref": "refs/heads/release#2"` succeeds.
+        let gh_ok = tmp.path().join("gh-ok.sh");
+        fs::write(
+            &gh_ok,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/demo" ]; then
+    echo '{{"default_branch":"release#2"}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/demo/git/ref/heads/release%232" ]; then
+    echo '{{"ref":"refs/heads/release#2","object":{{"sha":"{sha}","type":"commit"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "-H" ] && [ "$4" = "repos/mikeacjones/demo/contents/.tsf.toml?ref={sha}" ]; then
+    cat '{tsf}'
+    exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+                sha = sha,
+                tsf = tsf_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let verifier = LiveGhOnboardingRepoHeadVerifier::new(&gh_ok);
+        let head = verifier
+            .verify_repo_head_blocking("mikeacjones", "demo", Some(sha))
+            .expect("percent-encoded release#2 with exact refs/heads/release#2 MUST succeed");
+        assert_eq!(head.default_branch, "release#2");
+        assert_eq!(head.head_sha, sha);
+
+        // 2. Mismatched `"ref": "refs/heads/release"` MUST be rejected!
+        let gh_mismatch = tmp.path().join("gh-mismatch.sh");
+        fs::write(
+            &gh_mismatch,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/demo" ]; then
+    echo '{{"default_branch":"release#2"}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/demo/git/ref/heads/release%232" ]; then
+    echo '{{"ref":"refs/heads/release","object":{{"sha":"{sha}","type":"commit"}}}}'
+    exit 0
+fi
+exit 1
+"#,
+                sha = sha
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh_mismatch, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = LiveGhOnboardingRepoHeadVerifier::new(&gh_mismatch)
+            .verify_repo_head_blocking("mikeacjones", "demo", Some(sha))
+            .expect_err("mismatched ref refs/heads/release MUST be rejected");
+        assert!(
+            err.contains("GitHub ref mismatch") && err.contains("refs/heads/release#2"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn codex_p2_7_console_verifier_rejects_missing_gen_when_attempt_generation_positive() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sha = "2222222222222222222222222222222222222222";
+        let valid_tsf = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#;
+        let repo_cfg = RepoConfig::from_toml_str(valid_tsf).unwrap();
+        let toml_sha = sha256_hex(valid_tsf.as_bytes());
+
+        // Stamped receipt (`attempt_generation: 2`) WITHOUT `.gen` sidecar -> MUST fail closed!
+        let stamped = OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/demo".into(),
+            base_sha: sha.into(),
+            repo_toml_sha256: toml_sha.clone(),
+            runner_isolation: "disposable_runner".into(),
+            pool: "linux-standard".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["unit".into()],
+            completed_at_ms: 1_750_000_000_000,
+            attempt_generation: 2,
+        };
+        write_onboarding_dry_run_check_receipt(tmp.path(), &stamped).unwrap();
+
+        let err = HostOnboardingDryRunCheckVerifier
+            .verify_dry_run_checks(tmp.path(), "mikeacjones", "demo", sha, &toml_sha, &repo_cfg)
+            .expect_err("P2 #7: receipt with attempt_generation=2 and missing .gen MUST be rejected");
+        assert!(
+            err.contains("attempt_generation 2") && err.contains("missing"),
+            "expected missing generation token error, got: {err}"
+        );
+
+        // Legacy unstamped receipt (`attempt_generation: 0`) WITHOUT `.gen` -> still accepted.
+        let legacy = OnboardingDryRunCheckReceipt {
+            attempt_generation: 0,
+            ..stamped
+        };
+        write_onboarding_dry_run_check_receipt(tmp.path(), &legacy).unwrap();
+        HostOnboardingDryRunCheckVerifier
+            .verify_dry_run_checks(tmp.path(), "mikeacjones", "demo", sha, &toml_sha, &repo_cfg)
+            .expect("legacy unstamped receipt (attempt_generation=0) without .gen must remain valid");
     }
 }

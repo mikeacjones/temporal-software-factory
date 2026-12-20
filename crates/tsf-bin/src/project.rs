@@ -830,10 +830,12 @@ pub fn onboard_project(
         ));
     }
 
-    // P1 #2: Pre-GitHub-mutation registry CAS check under `RegistryFlockGuard` so an emergency
-    // demotion or concurrent registry edit aborts BEFORE any live GitHub Rulesets/Release write!
-    if !args.dry_run {
-        let _lock = RegistryFlockGuard::acquire(state_dir)
+    // P1 #1 & #2: Acquire `RegistryFlockGuard` BEFORE any live GitHub Rulesets/Release write,
+    // verify `live_rev == initial_registry_revision` inside the lock, and keep that SAME
+    // `RegistryFlockGuard` held continuously across Phase 2 GitHub mutations, Phase 3 pinned HEAD
+    // re-verification, and atomic `projects.toml` commit so no concurrent writer can interleave!
+    let registry_lock = if !args.dry_run {
+        let lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
         let (_, live_rev) = read_projects_config_with_revision(state_dir)?;
         if live_rev != initial_registry_revision {
@@ -842,9 +844,12 @@ pub fn onboard_project(
                 actual: live_rev,
             });
         }
-    }
+        Some(lock)
+    } else {
+        None
+    };
 
-    // Phase 2: Reconcile GitHub protections (read-only in `--dry-run`, live otherwise).
+    // Phase 2: Reconcile GitHub protections (read-only in `--dry-run`, live under `registry_lock` otherwise).
     let mut repo_reports = Vec::with_capacity(prepared_repos.len());
     let mut pinned_rechecks = Vec::with_capacity(prepared_repos.len());
     for (repo, remote_url, auth_for_recheck, pinned_head, mirror_report, repo_config) in
@@ -882,11 +887,11 @@ pub fn onboard_project(
         });
     }
 
-    // Phase 3: Re-verify every remote default branch still resolves to its validated `pinned_sha`
-    // (P1 #4), then acquire `RegistryFlockGuard`, enforce CAS against `initial_registry_revision`
-    // (P1 #2), re-apply upsert, and atomically persist `projects.toml` unless `--dry-run`.
+    // Phase 3: Still holding the SAME `RegistryFlockGuard` from before Phase 2, re-verify every
+    // remote default branch still resolves to its validated `pinned_sha`, confirm CAS against
+    // `initial_registry_revision`, re-apply upsert, and atomically persist `projects.toml`.
     let registry_path = state_dir.join("projects.toml");
-    if !args.dry_run {
+    if let Some(lock) = registry_lock.as_ref() {
         for (slug, remote_url, auth, expected_sha) in &pinned_rechecks {
             let live_sha = resolve_remote_default_head(remote_url, auth).map_err(|source| {
                 ProjectCliError::Mirror {
@@ -903,8 +908,6 @@ pub fn onboard_project(
             }
         }
 
-        let lock = RegistryFlockGuard::acquire(state_dir)
-            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
         let (mut live_cfg, live_rev) = read_projects_config_with_revision(state_dir)?;
         if live_rev != initial_registry_revision {
             return Err(ProjectCliError::RegistryConflict {
@@ -914,9 +917,10 @@ pub fn onboard_project(
         }
         upsert_outcome = live_cfg.upsert_project(entry.clone())?;
         live_cfg.validate()?;
-        write_projects_toml_unlocked(state_dir, &live_cfg, &lock)
+        write_projects_toml_unlocked(state_dir, &live_cfg, lock)
             .map_err(ProjectCliError::Serialize)?;
     }
+    drop(registry_lock);
 
     let registry_action = match upsert_outcome {
         ProjectUpsertOutcome::Registered => "registered",

@@ -609,3 +609,216 @@ probe = "always"
         1
     );
 }
+
+#[test]
+fn codex_p1_2_set_autonomy_holds_registry_flock_across_github_mutations_and_commit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use tsf_adapters::github_inception::RegistryFlockGuard;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let projects_toml = r#"version = 1
+
+[[projects]]
+project_id = "locked-auto"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "locked-auto"
+role = "primary"
+"#;
+    fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
+
+    let (inner_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+    let gh_entered = tmp.path().join("auto-gh-entered.marker");
+    let gh_release = tmp.path().join("auto-gh-release.marker");
+    let gating_gh = tmp.path().join("gating-auto-gh.sh");
+    fs::write(
+        &gating_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{entered}' ]; then
+    touch '{entered}'
+    while [ ! -f '{release}' ]; do
+        sleep 0.02
+    done
+fi
+exec '{inner}' "$@"
+"#,
+            entered = gh_entered.display(),
+            release = gh_release.display(),
+            inner = inner_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gating_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let child = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "locked-auto",
+            "human_merge",
+            "--gh-bin",
+            gating_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn set-autonomy");
+
+    let start = Instant::now();
+    while !gh_entered.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for set-autonomy to enter GitHub protection reconciliation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let acquired = Arc::new(AtomicBool::new(false));
+    let saw_demoted_mode = Arc::new(AtomicBool::new(false));
+    let acquired_bg = Arc::clone(&acquired);
+    let saw_bg = Arc::clone(&saw_demoted_mode);
+    let state_dir_bg = state_dir.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let _guard = RegistryFlockGuard::acquire(&state_dir_bg).unwrap();
+        acquired_bg.store(true, Ordering::SeqCst);
+        let raw = fs::read_to_string(state_dir_bg.join("projects.toml")).unwrap_or_default();
+        if raw.contains("autonomy_mode = \"human_merge\"") {
+            saw_bg.store(true, Ordering::SeqCst);
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !acquired.load(Ordering::SeqCst),
+        "P1 #2: concurrent RegistryFlockGuard writer MUST NOT acquire lock during set-autonomy GitHub mutations!"
+    );
+
+    fs::write(&gh_release, "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "set-autonomy failed after releasing gh gate: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    writer_thread.join().unwrap();
+    assert!(acquired.load(Ordering::SeqCst));
+    assert!(
+        saw_demoted_mode.load(Ordering::SeqCst),
+        "P1 #2: RegistryFlockGuard MUST stay held until AFTER set-autonomy commits projects.toml!"
+    );
+}
+
+#[test]
+fn codex_p2_6_set_autonomy_dry_run_autonomous_squash_never_creates_runs_ledger_db() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("fresh-state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let projects_toml = r#"version = 1
+
+[[projects]]
+project_id = "fresh-demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "fresh-demo"
+role = "primary"
+"#;
+    fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
+    let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+
+    // 1. Fresh state_dir without `runs-ledger.db`: `set-autonomy --dry-run fresh-demo autonomous_squash`
+    //    MUST evaluate readiness as 0 runs (refusing graduation) AND create ZERO `runs-ledger.db`!
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "fresh-demo",
+            "autonomous_squash",
+            "--dry-run",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("spawn set-autonomy --dry-run");
+    assert!(
+        !out.status.success(),
+        "0-run project must fail Rung-3 readiness gate, stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Rung 3 SQL readiness failed"),
+        "expected Rung-3 readiness failure diagnostic, got: {stderr}"
+    );
+    assert!(
+        !state_dir.join("runs-ledger.db").exists(),
+        "P2 #6: set-autonomy --dry-run MUST NOT create runs-ledger.db on a fresh state_dir!"
+    );
+    assert!(!state_dir.join("runs-ledger.db-wal").exists());
+    assert!(!state_dir.join("runs-ledger.db-shm").exists());
+
+    // 2. Existing `runs-ledger.db` set strictly read-only (`0o444`) inside a writable dir:
+    //    `set-autonomy --dry-run` MUST open it via `SQLITE_OPEN_READ_ONLY` with zero schema writes!
+    let ledger_path = state_dir.join("runs-ledger.db");
+    {
+        let _ledger = RunsLedger::open(&ledger_path).unwrap();
+    }
+    fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o444)).unwrap();
+    let out_ro = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "fresh-demo",
+            "autonomous_squash",
+            "--dry-run",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("spawn set-autonomy --dry-run on read-only db");
+    let stderr_ro = String::from_utf8_lossy(&out_ro.stderr);
+    assert!(
+        stderr_ro.contains("Rung 3 SQL readiness failed") && !stderr_ro.contains("readonly database"),
+        "P2 #6: set-autonomy --dry-run MUST read existing 0444 runs-ledger.db without write/migration errors, got: {stderr_ro}"
+    );
+    // Restore write bit for TempDir cleanup.
+    let _ = fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600));
+}

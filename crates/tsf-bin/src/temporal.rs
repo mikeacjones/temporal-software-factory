@@ -1,6 +1,6 @@
 //! Temporal client connection helpers (`--address` / `--namespace` or `envconfig` profile).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use temporalio_client::envconfig::{DataSource, LoadClientConfigProfileOptions};
 use temporalio_client::{Client, ClientOptions, ConnectionOptions, Url};
@@ -57,29 +57,23 @@ pub fn resolve_temporal_connection_options(
         let client = ClientOptions::new(trimmed_ns.unwrap_or("factory")).build();
         Ok((conn, client))
     } else {
-        // Explicit `--temporal-config-path` wins over environment/default fallback so
-        // `--write-temporal-profile`, `--install-launch-agents`, and `--reconcile-temporal`
-        // all target the exact same profile and config file (P2 #10).
-        // Otherwise, on macOS `temporalio_client::envconfig` defaults to `dirs::config_dir()`
-        // (`~/Library/Application Support/temporalio/temporal.toml`), whereas Spec §1.4 & §3.2
-        // place `[profile.factory]` in `~/.config/temporalio/temporal.toml`. Honor
-        // `TEMPORAL_CONFIG_FILE` first, then fall back to `~/.config/temporalio/temporal.toml`
-        // when present so LaunchAgents and CLI commands resolve profiles consistently.
-        let config_source = if let Some(path) = config_path {
-            Some(DataSource::Path(path.display().to_string()))
-        } else if std::env::var_os("TEMPORAL_CONFIG_FILE").is_none() {
-            std::env::var_os("HOME").and_then(|home| {
-                let xdg_path = PathBuf::from(home)
-                    .join(".config")
-                    .join("temporalio")
-                    .join("temporal.toml");
-                xdg_path
-                    .is_file()
-                    .then(|| DataSource::Path(xdg_path.display().to_string()))
-            })
-        } else {
-            None
-        };
+        // P2 #8: Always resolve the effective Temporal config path via the single unified
+        // `resolve_temporal_config_file_path` helper (`--temporal-config-path` >
+        // `TEMPORAL_CONFIG_FILE` > `$HOME/.config/temporalio/temporal.toml`) so
+        // `--write-temporal-profile`, LaunchAgents, `tsf doctor`, and `--reconcile-temporal`
+        // agree 100% on the target config file.
+        let has_explicit_or_env = config_path.is_some()
+            || std::env::var_os("TEMPORAL_CONFIG_FILE").is_some_and(|v| !v.is_empty());
+        let config_source =
+            tsf_adapters::host_checks::resolve_temporal_config_file_path(config_path).and_then(
+                |path| {
+                    if has_explicit_or_env || path.is_file() {
+                        Some(DataSource::Path(path.display().to_string()))
+                    } else {
+                        None
+                    }
+                },
+            );
         let load_opts = LoadClientConfigProfileOptions::builder()
             .config_file_profile(resolved_profile.to_string())
             .maybe_config_source(config_source)

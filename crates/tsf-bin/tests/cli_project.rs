@@ -1229,3 +1229,121 @@ exec '{inner}' "$@"
         "P1 #3: concurrent enrollment of app-b MUST NOT be overwritten by stale set-autonomy!"
     );
 }
+
+#[test]
+fn codex_p1_1_onboard_holds_registry_flock_across_github_mutations_head_recheck_and_commit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use tsf_adapters::github_inception::RegistryFlockGuard;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let remotes_dir = tmp.path().join("remotes");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&remotes_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    let repo_dir = create_bare_repo_with_files(
+        &remotes_dir,
+        &work_dir,
+        "locked-onboard-app",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+
+    let (inner_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+    let gh_entered = tmp.path().join("gh-entered.marker");
+    let gh_release = tmp.path().join("gh-release.marker");
+    let gating_gh = tmp.path().join("gating-onboard-gh.sh");
+    fs::write(
+        &gating_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{entered}' ]; then
+    touch '{entered}'
+    while [ ! -f '{release}' ]; do
+        sleep 0.02
+    done
+fi
+exec '{inner}' "$@"
+"#,
+            entered = gh_entered.display(),
+            release = gh_release.display(),
+            inner = inner_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gating_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let child = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gating_gh.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/locked-onboard-app",
+            "--repo-url",
+            &format!("mikeacjones/locked-onboard-app={}", repo_dir.display()),
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn onboard");
+
+    // Wait until `onboard_project` enters Phase 2 GitHub protection reconciliation.
+    let start = Instant::now();
+    while !gh_entered.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for onboard to enter GitHub reconciliation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Attempt to acquire `RegistryFlockGuard` on a background thread while Phase 2 is in flight.
+    // Because `onboard_project` MUST hold `RegistryFlockGuard` continuously from BEFORE Phase 2
+    // through Phase 3 HEAD recheck and `projects.toml` commit, the concurrent writer MUST block!
+    let acquired = Arc::new(AtomicBool::new(false));
+    let saw_committed_project = Arc::new(AtomicBool::new(false));
+    let acquired_bg = Arc::clone(&acquired);
+    let saw_bg = Arc::clone(&saw_committed_project);
+    let state_dir_bg = state_dir.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let _guard = RegistryFlockGuard::acquire(&state_dir_bg).unwrap();
+        acquired_bg.store(true, Ordering::SeqCst);
+        let raw = fs::read_to_string(state_dir_bg.join("projects.toml")).unwrap_or_default();
+        if raw.contains("locked-onboard-app") {
+            saw_bg.store(true, Ordering::SeqCst);
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !acquired.load(Ordering::SeqCst),
+        "P1 #1: concurrent RegistryFlockGuard writer MUST NOT acquire lock during onboard GitHub mutations!"
+    );
+
+    // Release GitHub reconciliation and verify onboard finishes cleanly BEFORE the concurrent
+    // writer acquires `RegistryFlockGuard` and observes the committed project.
+    fs::write(&gh_release, "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "onboard failed after releasing gh gate: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    writer_thread.join().unwrap();
+    assert!(acquired.load(Ordering::SeqCst));
+    assert!(
+        saw_committed_project.load(Ordering::SeqCst),
+        "P1 #1: RegistryFlockGuard MUST stay held until AFTER projects.toml is atomically committed!"
+    );
+}

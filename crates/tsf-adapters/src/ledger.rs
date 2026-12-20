@@ -416,6 +416,26 @@ impl RunsLedger {
         Self::initialize(conn)
     }
 
+    /// Open an existing file-backed `runs-ledger.db` strictly read-only
+    /// (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`) with zero file creation and zero
+    /// schema migration writes (P2 #6).
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
+        let conn = Connection::open_with_flags(
+            path.as_ref(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        Ok(Self {
+            conn,
+            ui_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            ui_in_proc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            session_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
     /// Open an isolated in-memory `RunsLedger` with identical schema migrations (for tests).
     pub fn open_in_memory() -> Result<Self, LedgerError> {
         let conn = Connection::open_in_memory()?;

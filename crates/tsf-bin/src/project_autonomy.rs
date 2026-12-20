@@ -21,7 +21,9 @@ use tsf_policy::readiness::{ProjectReadinessReport, RungReadinessVerdict};
 use crate::project::{
     ProjectCliError, load_optional_host_app_ids, read_projects_config_with_revision,
 };
-use crate::project_readiness::evaluate_enrolled_project_readiness;
+use crate::project_readiness::{
+    evaluate_enrolled_project_readiness, evaluate_enrolled_project_readiness_read_only,
+};
 
 #[derive(Debug, Clone, Args)]
 pub struct ProjectSetAutonomyArgs {
@@ -117,7 +119,13 @@ pub fn set_project_autonomy(
         })?;
 
     let readiness = if target_mode == AutonomyMode::AutonomousSquash {
-        let report = evaluate_enrolled_project_readiness(state_dir, &args.project_id)?;
+        // P2 #6: In `--dry-run`, evaluate readiness strictly read-only without ever creating
+        // `runs-ledger.db` or running schema migration writes.
+        let report = if args.dry_run {
+            evaluate_enrolled_project_readiness_read_only(state_dir, &args.project_id)?
+        } else {
+            evaluate_enrolled_project_readiness(state_dir, &args.project_id)?
+        };
         if !report.rung3.passed {
             let failed =
                 collect_failed_rung_criteria(&[&report.rung1, &report.rung2, &report.rung3]);
@@ -140,10 +148,12 @@ pub fn set_project_autonomy(
     let previous_autonomy_mode = cfg.projects[proj_idx].autonomy_mode;
     let repos_snapshot = cfg.projects[proj_idx].repos.clone();
 
-    // P1 #3: Re-verify `live_rev == initial_rev` under `RegistryFlockGuard` BEFORE mutating live
-    // GitHub protections so concurrent registry edits abort before touching GitHub.
-    if !args.dry_run {
-        let _lock = RegistryFlockGuard::acquire(state_dir)
+    // P1 #1 & #2: Acquire `RegistryFlockGuard` BEFORE mutating live GitHub protections, verify
+    // `live_rev == initial_rev` inside the lock, and keep that SAME `RegistryFlockGuard` held
+    // continuously across GitHub protection mutations AND the final `projects.toml` atomic commit
+    // so concurrent enrollments/demotions can NEVER interleave!
+    let registry_lock = if !args.dry_run {
+        let lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
         let (_, live_rev) = read_projects_config_with_revision(state_dir)?;
         if live_rev != initial_rev {
@@ -152,7 +162,10 @@ pub fn set_project_autonomy(
                 actual: live_rev,
             });
         }
-    }
+        Some(lock)
+    } else {
+        None
+    };
 
     let mut repo_reports = Vec::with_capacity(repos_snapshot.len());
 
@@ -181,12 +194,9 @@ pub fn set_project_autonomy(
         });
     }
 
-    // P1 #3: Acquire `RegistryFlockGuard` across final read + `live_rev == initial_rev` CAS check
-    // + `autonomy_mode` update + atomic write so concurrent enrollments/demotions are NEVER
-    // silently overwritten.
-    if !args.dry_run {
-        let lock = RegistryFlockGuard::acquire(state_dir)
-            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+    // Still holding the SAME `RegistryFlockGuard` from before GitHub protection mutations, confirm
+    // `live_rev == initial_rev` CAS check, apply `autonomy_mode`, and atomically persist `projects.toml`.
+    if let Some(lock) = registry_lock.as_ref() {
         let (mut live_cfg, live_rev) = read_projects_config_with_revision(state_dir)?;
         if live_rev != initial_rev {
             return Err(ProjectCliError::RegistryConflict {
@@ -206,9 +216,10 @@ pub fn set_project_autonomy(
             })?;
         live_cfg.projects[live_idx].autonomy_mode = target_mode;
         live_cfg.validate()?;
-        write_projects_toml_unlocked(state_dir, &live_cfg, &lock)
+        write_projects_toml_unlocked(state_dir, &live_cfg, lock)
             .map_err(ProjectCliError::Serialize)?;
     }
+    drop(registry_lock);
 
     Ok(SetProjectAutonomyReport {
         project_id: args.project_id,

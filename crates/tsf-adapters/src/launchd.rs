@@ -91,20 +91,15 @@ fn default_daemon_env(temporal_config_file: Option<&Path>) -> BTreeMap<String, S
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = PathBuf::from(home);
         path_parts.push(home_path.join(".local/bin").display().to_string());
-        if temporal_config_file.is_none() {
-            env.insert(
-                "TEMPORAL_CONFIG_FILE".to_string(),
-                home_path
-                    .join(".config/temporalio/temporal.toml")
-                    .display()
-                    .to_string(),
-            );
-        }
     }
-    if let Some(explicit_cfg) = temporal_config_file {
+    // P2 #8: Honor single unified precedence (`explicit_override` > `TEMPORAL_CONFIG_FILE` >
+    // `$HOME/.config/temporalio/temporal.toml`) via `resolve_temporal_config_file_path`.
+    if let Some(resolved_cfg) =
+        crate::host_checks::resolve_temporal_config_file_path(temporal_config_file)
+    {
         env.insert(
             "TEMPORAL_CONFIG_FILE".to_string(),
-            explicit_cfg.display().to_string(),
+            resolved_cfg.display().to_string(),
         );
     }
     path_parts.extend([
