@@ -91,7 +91,9 @@ use tsf_bin::ui::helper_uds::{send_http1_over_uds, spawn_console_helper_uds_serv
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
 use tsf_policy::adversarial::{RedOnBaseFailureKind, Stage2UiRuntimeToolGrant};
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::{AutonomyMode, CheckTier, ProjectsConfig, RepoRole, RunnerPool};
+use tsf_policy::config::{
+    AutonomyMode, CheckTier, PerfDirection, PerfGuardMode, ProjectsConfig, RepoRole, RunnerPool,
+};
 use tsf_policy::console_contracts::{
     CallerAuthority, CheckpointPackageDto, ConsoleDevicePlatform, ConsoleFeatureInvolvement,
     ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus,
@@ -122,12 +124,13 @@ use tsf_policy::readiness::{
     AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge,
 };
 use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::perf_guard::{PerfGuardVerdict, compute_perf_fingerprint};
 use tsf_policy::triage::BaseCheckResult;
 use tsf_policy::webhook::CidrAllowlist;
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, AutonomousMergeDisposition,
-    BrokerContextSnapshot, DecomposeEffectKind, EnsureFeatureParentIssueInput,
+    BrokerContextSnapshot, CheckStepResult, DecomposeEffectKind, EnsureFeatureParentIssueInput,
     EnsureFeatureParentIssueOutput, ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output,
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteAutonomousMergeInput,
     ExecuteAutonomousMergeOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
@@ -135,12 +138,13 @@ use tsf_workflows::activities::{
     FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchReviewContextInput,
     FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
     FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
-    LookupBaseCheckCacheInput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishDecomposeEffectsInput,
-    PublishDecomposeEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, ReconcileFeatureFrontierInput,
-    ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput, SyncFeatureLedgerStateOutput,
-    VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
+    LookupBaseCheckCacheInput, PerfEvidenceSnapshot, PerfGuardResult,
+    PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput,
+    SyncFeatureLedgerStateInput, SyncFeatureLedgerStateOutput, VerifyHumanBlockerInput,
+    VerifyHumanBlockerOutput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -449,6 +453,7 @@ fn sample_contract(cmd: &str) -> VerificationContract {
 }
 
 type ObservedAdv1Contracts = Vec<(Option<VerificationContract>, Option<String>)>;
+type ReworkSyncGate = (Arc<AtomicBool>, Arc<Notify>, Arc<Notify>);
 
 #[derive(Default)]
 struct P3hActivityState {
@@ -462,7 +467,6 @@ struct P3hActivityState {
     reconcile_calls: Vec<ReconcileFeatureFrontierInput>,
     verified_merged_prs: BTreeSet<u64>,
     merged_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
-    promoted_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
     /// Per-parent child DAG `(child_issue_number, blocked_by_issue_numbers)` created by `Decompose`.
     children_by_parent: BTreeMap<u64, Vec<(u64, Vec<u64>)>>,
     /// Exact `(WorkItemWorkflowInput, WorkItemSignal)` kickoffs emitted by production
@@ -479,9 +483,14 @@ struct P3hActivityState {
     child_node_slugs: BTreeMap<(String, u64), String>,
     /// Mapping from real PR number published by `PublishImplementEffects` to `(repo, issue_number)`.
     pr_to_issue: BTreeMap<u64, (String, u64)>,
+    /// Monotonic push sequence per `(repo, issue_number)` so `Rework` pushes distinct `head_sha`s.
+    issue_push_seq: BTreeMap<(String, u64), u32>,
     // Real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) activity state keyed by `workitem_id`:
     delivery_fail_check_workitems: BTreeSet<String>,
+    delivery_fail_perf_guard_workitems: BTreeSet<String>,
+    delivery_rework_gates: BTreeMap<String, ReworkSyncGate>,
     delivery_check_runs: BTreeMap<String, u32>,
+    delivery_check_outputs: BTreeMap<String, Vec<ExecuteCheckRunOutput>>,
     delivery_check_contracts: BTreeMap<String, Vec<Option<VerificationContract>>>,
     delivery_adversarial_stage1_runs: BTreeMap<String, u32>,
     delivery_adversarial_stage1_contracts: BTreeMap<String, ObservedAdv1Contracts>,
@@ -727,40 +736,56 @@ impl AgentRunExecutor for P3hAgentExecutor {
                     started_at_ms: 100,
                     finished_at_ms: 110,
                 }),
-                AgentTaskRole::Implement | AgentTaskRole::Rework => Ok(ExecuteAgentRunOutput {
-                    run_id: input.run_id,
-                    succeeded: true,
-                    harness: Some(HarnessKind::Agy),
-                    model: Some("gemini-4-neon-high".into()),
-                    observed_model_family: Some(ModelFamily::Gemini),
-                    rebind_cli_slot: None,
-                    proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
-                        pr_title: "feat: implement child delivery slice".into(),
-                        summary_md: "Implemented child ticket slice with verification tests.".into(),
-                        evidence_md: "All hermetic verification checks executed.".into(),
-                        merge_danger_md: "Low risk scoped to slice module.".into(),
-                        change_kind: ChangeKind::NewFeature,
-                        review_replies: vec![],
-                    })),
-                    failure_bucket: None,
-                    fault_code: None,
-                    error_detail: None,
-                    quota_exhausted_reset_ms: None,
-                    runner_failure: None,
-                    disk_floor_refused: None,
-                    bundle_path: Some("/tmp/p3h-bundle".into()),
-                    proposal_path: Some("/tmp/p3h-proposal.json".into()),
-                    transcript_path: None,
-                    hooks_path: None,
-                    manifest_path: None,
-                    staged_artifact_ids: vec![],
-                    discoveries_recorded: 0,
-                    num_turns: 2,
-                    usage: UsageStats::default(),
-                    duration_ms: 15,
-                    started_at_ms: 100,
-                    finished_at_ms: 115,
-                }),
+                AgentTaskRole::Implement | AgentTaskRole::Rework => {
+                    if input.role == AgentTaskRole::Rework {
+                        let gate = {
+                            let st = self.state.lock().unwrap();
+                            let key = input.workitem_id.clone().unwrap_or_default();
+                            st.delivery_rework_gates.get(&key).cloned()
+                        };
+                        if let Some((armed, entered, release)) = gate
+                            && armed.swap(false, Ordering::SeqCst)
+                        {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                    }
+                    Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: true,
+                        harness: Some(HarnessKind::Agy),
+                        model: Some("gemini-4-neon-high".into()),
+                        observed_model_family: Some(ModelFamily::Gemini),
+                        rebind_cli_slot: None,
+                        proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
+                            pr_title: "feat: implement child delivery slice".into(),
+                            summary_md: "Implemented child ticket slice with verification tests."
+                                .into(),
+                            evidence_md: "All hermetic verification checks executed.".into(),
+                            merge_danger_md: "Low risk scoped to slice module.".into(),
+                            change_kind: ChangeKind::NewFeature,
+                            review_replies: vec![],
+                        })),
+                        failure_bucket: None,
+                        fault_code: None,
+                        error_detail: None,
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: Some("/tmp/p3h-bundle".into()),
+                        proposal_path: Some("/tmp/p3h-proposal.json".into()),
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 2,
+                        usage: UsageStats::default(),
+                        duration_ms: 15,
+                        started_at_ms: 100,
+                        finished_at_ms: 115,
+                    })
+                }
                 AgentTaskRole::AdversarialVerify => {
                     let key = input.workitem_id.clone().unwrap_or_default();
                     *self
@@ -898,44 +923,200 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
     {
         Box::pin(async move {
             let wf_key = input.workitem_id.clone().unwrap_or_default();
-            let should_fail = {
+            let (fail_unit, fail_perf_guard) = {
                 let mut st = self.state.lock().unwrap();
                 *st.delivery_check_runs.entry(wf_key.clone()).or_insert(0) += 1;
                 st.delivery_check_contracts
                     .entry(wf_key.clone())
                     .or_default()
                     .push(input.verification_contract.clone());
-                st.delivery_fail_check_workitems.contains(&wf_key)
+                (
+                    st.delivery_fail_check_workitems.contains(&wf_key),
+                    st.delivery_fail_perf_guard_workitems.contains(&wf_key),
+                )
             };
-            Ok(ExecuteCheckRunOutput {
-                run_id: input.run_id,
-                passed: !should_fail,
-                check_config_sha: "cfg-p3h-delivery".into(),
-                flaky_reruns_allowed: 0,
-                failing_step: should_fail.then(|| "unit".to_string()),
-                exit_code: Some(if should_fail { 1 } else { 0 }),
-                raw_excerpt: if should_fail {
-                    "synthetic failing check brake for P3H acceptance".into()
-                } else {
-                    "all check brakes green".into()
-                },
-                preflight_failure: None,
-                runner_failure: None,
-                disk_floor_refused: None,
-                duration_ms: 10,
-                step_results: vec![],
-                archive_path: None,
-                started_at_ms: 100,
-                finished_at_ms: 110,
-                adversarial_enabled: true,
-                force_human_merge: false,
-                policy_floor_relaxations: vec![],
-                forbidden_path_failure: None,
-                climb_measurement: None,
-                executed_tests: Some(5),
-                perf_guard_results: vec![],
-                perf_evidence: None,
-            })
+            let base_sha = input
+                .base_sha
+                .clone()
+                .unwrap_or_else(|| "base000000000000".into());
+            let perf_config_sha = "perf-cfg-p3h".to_string();
+            let harness_tree_sha = "perf-harness-p3h".to_string();
+            let perf_fp = compute_perf_fingerprint(&base_sha, &perf_config_sha, &harness_tree_sha);
+
+            let out = if fail_unit {
+                ExecuteCheckRunOutput {
+                    run_id: input.run_id,
+                    passed: false,
+                    check_config_sha: "cfg-p3h-delivery".into(),
+                    flaky_reruns_allowed: 0,
+                    failing_step: Some("unit".into()),
+                    exit_code: Some(1),
+                    raw_excerpt: "synthetic failing unit check brake for P3H acceptance".into(),
+                    preflight_failure: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    duration_ms: 10,
+                    step_results: vec![CheckStepResult {
+                        name: "unit".into(),
+                        passed: false,
+                        exit_code: Some(1),
+                        duration_ms: 10,
+                    }],
+                    archive_path: None,
+                    started_at_ms: 100,
+                    finished_at_ms: 110,
+                    adversarial_enabled: true,
+                    force_human_merge: false,
+                    policy_floor_relaxations: vec![],
+                    forbidden_path_failure: None,
+                    climb_measurement: None,
+                    executed_tests: Some(5),
+                    perf_guard_results: vec![],
+                    perf_evidence: None,
+                }
+            } else if fail_perf_guard {
+                let perf_res = PerfGuardResult {
+                    name: "p3h_latency_ms".into(),
+                    direction: PerfDirection::LowerIsBetter,
+                    mode: PerfGuardMode::Blocking,
+                    baseline_median: 10.0,
+                    candidate_median: 15.0,
+                    delta: 5.0,
+                    rel_delta: 0.50,
+                    tolerance: 0.10,
+                    unit: "ms".into(),
+                    verdict: PerfGuardVerdict::BlockingRegression,
+                    paired: true,
+                    baseline_samples: vec![10.0],
+                    candidate_samples: vec![15.0],
+                    optimize_eligible: false,
+                };
+                let perf_evidence = PerfEvidenceSnapshot {
+                    base_sha,
+                    head_sha: input.head_sha.clone(),
+                    perf_config_sha,
+                    harness_tree_sha,
+                    perf_fingerprint: Some(perf_fp),
+                    results: vec![perf_res.clone()],
+                    optimize_enabled: false,
+                    eligible_optimize_guards: vec![],
+                    optimize_min_gain_rel: None,
+                };
+                ExecuteCheckRunOutput {
+                    run_id: input.run_id,
+                    passed: false,
+                    check_config_sha: "cfg-p3h-delivery".into(),
+                    flaky_reruns_allowed: 0,
+                    failing_step: Some("perf:p3h_latency_ms".into()),
+                    exit_code: Some(1),
+                    raw_excerpt:
+                        "synthetic failing performance guard brake (p3h_latency_ms +50% > 10% threshold)"
+                            .into(),
+                    preflight_failure: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    duration_ms: 10,
+                    step_results: vec![
+                        CheckStepResult {
+                            name: "unit".into(),
+                            passed: true,
+                            exit_code: Some(0),
+                            duration_ms: 5,
+                        },
+                        CheckStepResult {
+                            name: "perf:p3h_latency_ms".into(),
+                            passed: false,
+                            exit_code: Some(1),
+                            duration_ms: 5,
+                        },
+                    ],
+                    archive_path: None,
+                    started_at_ms: 100,
+                    finished_at_ms: 110,
+                    adversarial_enabled: true,
+                    force_human_merge: false,
+                    policy_floor_relaxations: vec![],
+                    forbidden_path_failure: None,
+                    climb_measurement: None,
+                    executed_tests: Some(5),
+                    perf_guard_results: vec![perf_res],
+                    perf_evidence: Some(perf_evidence),
+                }
+            } else {
+                let perf_res = PerfGuardResult {
+                    name: "p3h_latency_ms".into(),
+                    direction: PerfDirection::LowerIsBetter,
+                    mode: PerfGuardMode::Blocking,
+                    baseline_median: 10.0,
+                    candidate_median: 10.2,
+                    delta: 0.2,
+                    rel_delta: 0.02,
+                    tolerance: 0.10,
+                    unit: "ms".into(),
+                    verdict: PerfGuardVerdict::Pass,
+                    paired: true,
+                    baseline_samples: vec![10.0],
+                    candidate_samples: vec![10.2],
+                    optimize_eligible: false,
+                };
+                let perf_evidence = PerfEvidenceSnapshot {
+                    base_sha,
+                    head_sha: input.head_sha.clone(),
+                    perf_config_sha,
+                    harness_tree_sha,
+                    perf_fingerprint: Some(perf_fp),
+                    results: vec![perf_res.clone()],
+                    optimize_enabled: false,
+                    eligible_optimize_guards: vec![],
+                    optimize_min_gain_rel: None,
+                };
+                ExecuteCheckRunOutput {
+                    run_id: input.run_id,
+                    passed: true,
+                    check_config_sha: "cfg-p3h-delivery".into(),
+                    flaky_reruns_allowed: 0,
+                    failing_step: None,
+                    exit_code: Some(0),
+                    raw_excerpt: "all check & performance guard brakes green".into(),
+                    preflight_failure: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    duration_ms: 10,
+                    step_results: vec![
+                        CheckStepResult {
+                            name: "unit".into(),
+                            passed: true,
+                            exit_code: Some(0),
+                            duration_ms: 5,
+                        },
+                        CheckStepResult {
+                            name: "perf:p3h_latency_ms".into(),
+                            passed: true,
+                            exit_code: Some(0),
+                            duration_ms: 5,
+                        },
+                    ],
+                    archive_path: None,
+                    started_at_ms: 100,
+                    finished_at_ms: 110,
+                    adversarial_enabled: true,
+                    force_human_merge: false,
+                    policy_floor_relaxations: vec![],
+                    forbidden_path_failure: None,
+                    climb_measurement: None,
+                    executed_tests: Some(5),
+                    perf_guard_results: vec![perf_res],
+                    perf_evidence: Some(perf_evidence),
+                }
+            };
+            self.state
+                .lock()
+                .unwrap()
+                .delivery_check_outputs
+                .entry(wf_key)
+                .or_default()
+                .push(out.clone());
+            Ok(out)
         })
     }
 }
@@ -1067,55 +1248,85 @@ impl ImplementEffectsPublisher for P3hDeliveryExecutor {
         Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let pr_num = {
-                let mut st = self.state.lock().unwrap();
-                if st.next_pr_number == 0 {
-                    st.next_pr_number = 10_000;
-                }
-                st.next_pr_number += 1;
-                let assigned = st.next_pr_number;
-                st.pr_to_issue
-                    .insert(assigned, (input.repo.clone(), input.issue_number));
-                assigned
-            };
             match &input.effect {
                 ImplementEffectKind::CodeChange {
                     base_sha,
                     branch_name,
+                    pr_number_hint,
                     ..
-                } => Ok(PublishImplementEffectsOutput {
-                    run_id: input.run_id,
-                    published_pr: true,
-                    pr_number: Some(pr_num),
-                    pr_url: Some(format!(
-                        "https://github.com/{}/{}/pull/{pr_num}",
-                        input.owner, input.repo
-                    )),
-                    head_sha: Some(format!("head-sha-{}", input.issue_number)),
-                    base_sha: Some(base_sha.clone()),
-                    branch_name: Some(branch_name.clone()),
-                    pinned_comment_id: Some(8800 + input.issue_number),
-                    fault_code: None,
-                    fault_detail: None,
-                    observed_remote_head_sha: None,
-                    published_repos: vec![],
-                    force_human_merge: false,
-                }),
-                _ => Ok(PublishImplementEffectsOutput {
-                    run_id: input.run_id,
-                    published_pr: false,
-                    pr_number: Some(pr_num),
-                    pr_url: None,
-                    head_sha: None,
-                    base_sha: None,
-                    branch_name: None,
-                    pinned_comment_id: Some(8800 + input.issue_number),
-                    fault_code: None,
-                    fault_detail: None,
-                    observed_remote_head_sha: None,
-                    published_repos: vec![],
-                    force_human_merge: false,
-                }),
+                } => {
+                    let (pr_num, head_sha) = {
+                        let mut st = self.state.lock().unwrap();
+                        let assigned = if let Some(existing_pr) = *pr_number_hint {
+                            existing_pr
+                        } else {
+                            if st.next_pr_number == 0 {
+                                st.next_pr_number = 10_000;
+                            }
+                            st.next_pr_number += 1;
+                            st.next_pr_number
+                        };
+                        st.pr_to_issue
+                            .insert(assigned, (input.repo.clone(), input.issue_number));
+                        let seq = st
+                            .issue_push_seq
+                            .entry((input.repo.clone(), input.issue_number))
+                            .or_insert(0);
+                        *seq += 1;
+                        let sha = if *seq == 1 {
+                            format!("head-sha-{}", input.issue_number)
+                        } else {
+                            format!("head-sha-{}-r{}", input.issue_number, *seq)
+                        };
+                        (assigned, sha)
+                    };
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: true,
+                        pr_number: Some(pr_num),
+                        pr_url: Some(format!(
+                            "https://github.com/{}/{}/pull/{pr_num}",
+                            input.owner, input.repo
+                        )),
+                        head_sha: Some(head_sha),
+                        base_sha: Some(base_sha.clone()),
+                        branch_name: Some(branch_name.clone()),
+                        pinned_comment_id: Some(8800 + input.issue_number),
+                        fault_code: None,
+                        fault_detail: None,
+                        observed_remote_head_sha: None,
+                        published_repos: vec![],
+                        force_human_merge: false,
+                    })
+                }
+                _ => {
+                    let pr_num = {
+                        let mut st = self.state.lock().unwrap();
+                        if st.next_pr_number == 0 {
+                            st.next_pr_number = 10_000;
+                        }
+                        st.next_pr_number += 1;
+                        let assigned = st.next_pr_number;
+                        st.pr_to_issue
+                            .insert(assigned, (input.repo.clone(), input.issue_number));
+                        assigned
+                    };
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: Some(pr_num),
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(8800 + input.issue_number),
+                        fault_code: None,
+                        fault_detail: None,
+                        observed_remote_head_sha: None,
+                        published_repos: vec![],
+                        force_human_merge: false,
+                    })
+                }
             }
         })
     }
@@ -1406,11 +1617,13 @@ async fn observe_parent_started_child_delivery_workflow(
             .iter()
             .filter(|(wf_input, _)| wf_input.workitem_id == wf_id)
             .collect();
-        assert!(
-            !matching_kickoffs.is_empty(),
-            "parent PromoteReadyTickets activity MUST have directly started child '{wf_id}' via kickoff_frontier_children_with_trigger"
+        assert_eq!(
+            matching_kickoffs.len(),
+            1,
+            "parent PromoteReadyTickets/ReconcileFeatureFrontier activity MUST start child '{wf_id}' EXACTLY ONCE via kickoff_frontier_children_with_trigger (got {})",
+            matching_kickoffs.len()
         );
-        let (wf_input, wf_sig) = matching_kickoffs.last().unwrap();
+        let (wf_input, wf_sig) = matching_kickoffs[0];
         assert_eq!(wf_input.workitem_id, wf_id);
         assert_eq!(wf_input.project_id, project_id);
         assert_eq!(wf_input.owner, "mikeacjones");
@@ -1473,8 +1686,7 @@ async fn observe_parent_started_child_delivery_workflow(
     });
 
     {
-        let mut st = act_state.lock().unwrap();
-        st.delivery_fail_check_workitems.remove(&wf_id);
+        let st = act_state.lock().unwrap();
         let check_runs = st.delivery_check_runs.get(&wf_id).copied().unwrap_or(0);
         let adv1_runs = st
             .delivery_adversarial_stage1_runs
@@ -1529,6 +1741,36 @@ async fn observe_parent_started_child_delivery_workflow(
             assert!(adv1_runs >= 1, "child '{wf_id}' MUST run Stage-1 Adversarial Brake");
             assert!(adv2_runs >= 1, "child '{wf_id}' MUST run Stage-2 Adversarial Brake");
             assert!(review_runs >= 1, "child '{wf_id}' MUST run AutomatedReview Brake");
+            let latest_check = st
+                .delivery_check_outputs
+                .get(&wf_id)
+                .and_then(|outs| outs.last())
+                .unwrap_or_else(|| {
+                    panic!("green child '{wf_id}' MUST record ExecuteCheckRunOutput")
+                });
+            assert!(
+                !latest_check.perf_guard_results.is_empty(),
+                "green child '{wf_id}' MUST record non-empty Performance Guard results"
+            );
+            assert!(
+                latest_check
+                    .perf_guard_results
+                    .iter()
+                    .all(|r| r.verdict == PerfGuardVerdict::Pass),
+                "green child '{wf_id}' MUST have all passing Performance Guard verdicts (got {:?})",
+                latest_check.perf_guard_results
+            );
+            let perf_ev = latest_check.perf_evidence.as_ref().unwrap_or_else(|| {
+                panic!("green child '{wf_id}' MUST emit passing PerfEvidenceSnapshot")
+            });
+            assert!(
+                !perf_ev.results.is_empty()
+                    && perf_ev
+                        .results
+                        .iter()
+                        .all(|r| r.verdict == PerfGuardVerdict::Pass),
+                "green child '{wf_id}' PerfEvidenceSnapshot must contain passing verdicts"
+            );
 
             let observed_adv1_contracts = st
                 .delivery_adversarial_stage1_contracts
@@ -1582,6 +1824,11 @@ async fn observe_parent_started_child_delivery_workflow(
         .get_result(WorkflowGetResultOptions::default())
         .await
         .expect("join closed child delivery workflow");
+    act_state
+        .lock()
+        .unwrap()
+        .delivery_fail_check_workitems
+        .remove(&wf_id);
     snap
 }
 
@@ -1748,13 +1995,6 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                                 &input.repo,
                                 &ready,
                             );
-                            let promoted = st
-                                .promoted_children_by_parent
-                                .entry(input.parent_issue_number)
-                                .or_default();
-                            for &issue_num in &ready {
-                                promoted.insert(issue_num);
-                            }
                             kickoff_job = Some(PublishKickoffJob {
                                 delivery_prefix: format!("decompose-auto-{}", input.run_id),
                                 project_id: input.project_id.clone(),
@@ -1868,13 +2108,6 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                 }
                 let frontier =
                     Self::build_promoted_frontier_children(&st, &input.repo, &ready_to_launch);
-                let promoted_set = st
-                    .promoted_children_by_parent
-                    .entry(parent_issue_number)
-                    .or_default();
-                for &num in &ready_to_launch {
-                    promoted_set.insert(num);
-                }
                 (promoted_all, blocked, frontier)
             };
 
@@ -1980,26 +2213,33 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                         PlanAuthorization::AwaitingOperator => BTreeSet::new(),
                     };
 
+                    let already_dispatched: BTreeSet<u64> = input
+                        .already_dispatched_issue_numbers
+                        .iter()
+                        .copied()
+                        .collect();
                     let mut newly_started = Vec::new();
                     let mut blocked = Vec::new();
-                    {
-                        let promoted_set = st
-                            .promoted_children_by_parent
-                            .entry(input.parent_issue_number)
-                            .or_default();
-                        for (num, deps) in &dag {
-                            if !approved.contains(num) || merged_set.contains(num) {
-                                continue;
-                            }
-                            let deps_merged = deps.iter().all(|d| merged_set.contains(d));
-                            if deps_merged && !parked.contains(num) {
-                                if promoted_set.insert(*num) {
-                                    newly_started.push(*num);
-                                }
-                            } else if !deps.is_empty() || parked.contains(num) {
-                                blocked.push(*num);
-                            }
+                    for (num, deps) in &dag {
+                        if !approved.contains(num) || merged_set.contains(num) {
+                            continue;
                         }
+                        let deps_merged = deps.iter().all(|d| merged_set.contains(d));
+                        if deps_merged && !parked.contains(num) {
+                            if !already_dispatched.contains(num) {
+                                newly_started.push(*num);
+                            }
+                        } else if !deps.is_empty() || parked.contains(num) {
+                            blocked.push(*num);
+                        }
+                    }
+                    if let Some(cap) = input.max_parallel_tickets {
+                        let active_in_flight = already_dispatched
+                            .iter()
+                            .filter(|n| !merged_set.contains(n))
+                            .count();
+                        let remaining_slots = (cap as usize).saturating_sub(active_in_flight);
+                        newly_started.truncate(remaining_slots);
                     }
                     let frontier = Self::build_promoted_frontier_children(
                         &st,
@@ -3636,6 +3876,30 @@ max_replans = 2
                 .clone()
                 .expect("merged child #6061 must have a real merged_commit_sha from ExecuteAutonomousMerge");
 
+            // Pre-arm a failing Performance Guard Brake (regression above threshold) + Rework sync
+            // gate on #6062 BEFORE signaling #6061 merged: unit/build checks, Stage 1/2 Adversarial,
+            // and AutomatedReview are all green EXCEPT the Performance Guard Brake fails -> assert
+            // `ExecuteAutonomousMerge` is strictly BLOCKED (`0` merge calls)! Then disarm the
+            // regression so `Rework` re-checks with passing `perf_guard_results` & `perf_evidence`
+            // -> assert `ExecuteAutonomousMerge` executes cleanly (`1` merge call)!
+            let wf_6062_id = workitem_issue_workflow_id("mikeacjones", "demo-auto-squash", 6062);
+            let perf_rework_armed = Arc::new(AtomicBool::new(true));
+            let perf_rework_entered = Arc::new(Notify::new());
+            let perf_rework_release = Arc::new(Notify::new());
+            {
+                let mut st = act_state.lock().unwrap();
+                st.delivery_fail_perf_guard_workitems
+                    .insert(wf_6062_id.clone());
+                st.delivery_rework_gates.insert(
+                    wf_6062_id.clone(),
+                    (
+                        Arc::clone(&perf_rework_armed),
+                        Arc::clone(&perf_rework_entered),
+                        Arc::clone(&perf_rework_release),
+                    ),
+                );
+            }
+
             // Verify native DAG ordering: real autonomous merge of #6061 causes parent's
             // `reconcile_feature_frontier` to directly launch #6062 via production kickoff!
             let wf6_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf6_id);
@@ -3657,7 +3921,75 @@ max_replans = 2
             })
             .await;
 
-            // Observe parent-launched #6062 under `autonomous_squash` -> real `ExecuteAutonomousMerge`!
+            // Wait until #6062 completes Check #1 (unit green, perf guard BlockingRegression) and
+            // pauses inside automated `Rework` -> assert `ExecuteAutonomousMerge` is strictly BLOCKED!
+            tokio::time::timeout(Duration::from_secs(20), perf_rework_entered.notified())
+                .await
+                .expect("child #6062 must hit failing Performance Guard Brake and enter Rework");
+            let wf_6062_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf_6062_id);
+            let snap_6062_perf_blocked = wf_6062_handle
+                .query(
+                    WorkItemWorkflow::snapshot,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query #6062 snapshot while blocked by Performance Guard Brake");
+            assert_eq!(snap_6062_perf_blocked.completed_check_runs, 1);
+            assert_eq!(
+                snap_6062_perf_blocked.last_check_conclusion,
+                Some(CheckRunConclusion::Failure),
+                "failing Performance Guard Brake MUST fail check conclusion on #6062"
+            );
+            assert!(
+                snap_6062_perf_blocked.merged_commit_sha.is_none(),
+                "failing Performance Guard Brake MUST prevent merge on #6062"
+            );
+            assert_eq!(
+                snap_6062_perf_blocked.phase_label, "running_rework",
+                "failing Performance Guard Brake MUST route #6062 to Rework instead of merging"
+            );
+            {
+                let mut st = act_state.lock().unwrap();
+                let merge_calls_blocked = st
+                    .delivery_automerge_calls
+                    .get(&wf_6062_id)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                assert_eq!(
+                    merge_calls_blocked, 0,
+                    "failing Performance Guard Brake MUST strictly block ExecuteAutonomousMerge (0 merge calls)"
+                );
+                let check_outs = st
+                    .delivery_check_outputs
+                    .get(&wf_6062_id)
+                    .expect("recorded ExecuteCheckRunOutput for #6062");
+                assert_eq!(check_outs.len(), 1);
+                let first_out = &check_outs[0];
+                assert!(!first_out.passed);
+                assert_eq!(first_out.failing_step.as_deref(), Some("perf:p3h_latency_ms"));
+                assert!(
+                    first_out
+                        .step_results
+                        .iter()
+                        .any(|s| s.name == "unit" && s.passed),
+                    "unit/build step MUST be green while Performance Guard Brake fails"
+                );
+                assert!(
+                    first_out
+                        .perf_guard_results
+                        .iter()
+                        .any(|r| r.verdict == PerfGuardVerdict::BlockingRegression),
+                    "ExecuteCheckRunOutput MUST record BlockingRegression perf_guard_results"
+                );
+                // Now fix the regression so Rework -> Check #2 passes the Performance Guard Brake!
+                st.delivery_fail_perf_guard_workitems.remove(&wf_6062_id);
+                st.delivery_rework_gates.remove(&wf_6062_id);
+            }
+            perf_rework_release.notify_one();
+
+            // Observe parent-launched #6062 finish Rework -> Check #2 (passing perf_guard_results
+            // & perf_evidence) -> Stage 1/2 Adversarial -> AutomatedReview -> ExecuteAutonomousMerge!
             let snap_cell6_b = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
@@ -3670,6 +4002,103 @@ max_replans = 2
             )
             .await;
             assert_eq!(snap_cell6_b.phase_label, "merged");
+            {
+                let st = act_state.lock().unwrap();
+                assert_eq!(
+                    st.delivery_check_runs.get(&wf_6062_id).copied(),
+                    Some(2),
+                    "#6062 MUST run Check #1 (perf guard failed) and Check #2 (perf guard passed)"
+                );
+                let check_outs = st.delivery_check_outputs.get(&wf_6062_id).unwrap();
+                assert_eq!(check_outs.len(), 2);
+                assert!(check_outs[1].passed);
+                assert!(
+                    !check_outs[1].perf_guard_results.is_empty()
+                        && check_outs[1]
+                            .perf_guard_results
+                            .iter()
+                            .all(|r| r.verdict == PerfGuardVerdict::Pass),
+                    "Check #2 MUST emit non-empty passing perf_guard_results before merge"
+                );
+            }
+            let pr_cell6_b = snap_cell6_b
+                .pr_number
+                .expect("merged child #6062 must have a real PR number");
+            let merged_sha_cell6_b = snap_cell6_b
+                .merged_commit_sha
+                .clone()
+                .expect("merged child #6062 must have a real merged_commit_sha");
+
+            // P2 #3 regression: trigger repeated frontier reconciliation passes on active Cell 6
+            // (while #6063 is still dispatched/unmerged) and verify already-dispatched children
+            // are strictly filtered via parent `already_dispatched_issue_numbers` and NEVER kicked
+            // off a second time (total kickoffs per child strictly == 1)!
+            for _ in 0..2 {
+                wf6_handle
+                    .signal(
+                        WorkItemWorkflow::notify_child_merged,
+                        NotifyChildMergedSignal {
+                            child_issue_number: 6062,
+                            pr_number: pr_cell6_b,
+                            merged_commit_sha: Some(merged_sha_cell6_b.clone()),
+                            target_branch: Some("main".into()),
+                        },
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await
+                    .expect("trigger repeated frontier reconciliation pass on cell 6");
+            }
+            poll_feature_status(&client, &wf6_id, Duration::from_secs(15), |s| {
+                s.merged_child_issues.contains(&6062)
+            })
+            .await;
+            let reconcile_deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < reconcile_deadline {
+                let cell6_reconciles = act_state
+                    .lock()
+                    .unwrap()
+                    .reconcile_calls
+                    .iter()
+                    .filter(|c| c.parent_issue_number == 606)
+                    .count();
+                if cell6_reconciles >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            {
+                let st = act_state.lock().unwrap();
+                let cell6_reconciles: Vec<&ReconcileFeatureFrontierInput> = st
+                    .reconcile_calls
+                    .iter()
+                    .filter(|c| c.parent_issue_number == 606)
+                    .collect();
+                assert!(
+                    cell6_reconciles.len() >= 3,
+                    "Cell 6 MUST execute repeated frontier reconciliation passes (got {})",
+                    cell6_reconciles.len()
+                );
+                let last_reconcile = cell6_reconciles.last().unwrap();
+                for child_num in [6061_u64, 6062, 6063] {
+                    assert!(
+                        last_reconcile
+                            .already_dispatched_issue_numbers
+                            .contains(&child_num),
+                        "parent MUST supply already_dispatched_issue_numbers containing #{child_num}"
+                    );
+                    let child_wf_id =
+                        workitem_issue_workflow_id("mikeacjones", "demo-auto-squash", child_num);
+                    let kickoff_count = st
+                        .captured_kickoffs
+                        .iter()
+                        .filter(|(wf_in, _)| wf_in.workitem_id == child_wf_id)
+                        .count();
+                    assert_eq!(
+                        kickoff_count, 1,
+                        "repeated frontier reconciliation MUST NEVER re-dispatch child #{child_num} (got {kickoff_count} kickoffs)"
+                    );
+                }
+            }
 
             // Live emergency demotion immediately revokes merge authority back to human_merge!
             let (st_demote, body_demote) = api_json_request(

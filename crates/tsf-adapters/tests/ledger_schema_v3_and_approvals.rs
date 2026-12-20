@@ -4229,3 +4229,618 @@ fn legacy_a5a560d_rotated_claim_stranded_blocker_reconciles_on_migration() {
         Err(SessionLedgerError::PlanConflict(_))
     ));
 }
+
+#[test]
+fn legacy_f359c04_genuine_null_claim_and_claimed_at_open_and_verifying_blockers_restore_on_worker_resolution()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-f359c04-genuine-null.db");
+    let t0 = 1_797_797_000_000_i64;
+    let sha_rev1 = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
+
+    // Build a genuine `f359c04`-era DB where `finalize_feature_checkpoint_revision` cleared BOTH
+    // `claim_id = NULL` AND `claimed_at_ms = NULL` on `status = 'revision_requested'`, with an
+    // active `open` blocker on `feat_f359_open` and an active `verifying` blocker on `feat_f359_verifying`.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE feature_requests (
+                 feature_id               TEXT PRIMARY KEY,
+                 project_id               TEXT NOT NULL,
+                 repo                     TEXT NOT NULL,
+                 parent_issue_number      INTEGER NOT NULL,
+                 workitem_id              TEXT NOT NULL UNIQUE,
+                 involvement              TEXT NOT NULL,
+                 request_body_sha256      TEXT NOT NULL,
+                 planning_revision        INTEGER NOT NULL DEFAULT 1,
+                 policy_revision          TEXT NOT NULL,
+                 plan_authorization_state TEXT NOT NULL,
+                 authorized_plan_sha256   TEXT,
+                 limits_json              TEXT NOT NULL,
+                 created_by_principal     TEXT NOT NULL,
+                 created_at_ms            INTEGER NOT NULL,
+                 updated_at_ms            INTEGER NOT NULL
+             );
+             CREATE TABLE feature_checkpoints (
+                 feature_id        TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 planning_revision INTEGER NOT NULL,
+                 plan_sha256       TEXT NOT NULL,
+                 checkpoint_json   TEXT NOT NULL,
+                 status            TEXT NOT NULL DEFAULT 'pending',
+                 revision_feedback TEXT,
+                 claim_id          TEXT,
+                 claimed_at_ms     INTEGER,
+                 created_at_ms     INTEGER NOT NULL,
+                 updated_at_ms     INTEGER NOT NULL
+             );
+             CREATE TABLE human_only_blockers (
+                 blocker_id            TEXT PRIMARY KEY,
+                 feature_id            TEXT NOT NULL REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 workitem_id           TEXT NOT NULL,
+                 kind                  TEXT NOT NULL,
+                 summary               TEXT NOT NULL,
+                 required_action       TEXT NOT NULL,
+                 verification_json     TEXT NOT NULL,
+                 planning_revision     INTEGER NOT NULL,
+                 status                TEXT NOT NULL,
+                 resolved_by_principal TEXT,
+                 created_at_ms         INTEGER NOT NULL,
+                 resolved_at_ms        INTEGER
+             );",
+        )
+        .unwrap();
+
+        let limits_json = serde_json::to_string(&ConsoleFeaturePlanningLimits::default()).unwrap();
+        let ver_json = serde_json::to_string(&VerificationRequirement::OperatorConfirmation {
+            confirmation_key: "cap_override:genuine_f359c04".into(),
+        })
+        .unwrap();
+
+        for (fid, parent_num, blk_id, blk_status) in [
+            ("feat_f359_open", 941_i64, "blk_f359_open", "open"),
+            (
+                "feat_f359_verifying",
+                942_i64,
+                "blk_f359_verifying",
+                "verifying",
+            ),
+        ] {
+            let wf_id = format!("workitem/mikeacjones/legacy-f359/issue-{parent_num}");
+            raw.execute(
+                "INSERT INTO feature_requests (
+                    feature_id, project_id, repo, parent_issue_number, workitem_id, involvement,
+                    request_body_sha256, planning_revision, policy_revision, plan_authorization_state,
+                    authorized_plan_sha256, limits_json, created_by_principal, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 'legacy-f359', 'mikeacjones/legacy-f359', ?2, ?3, 'checkpoint',
+                           'reqsha', 1, 'pol_f359', 'awaiting_operator', NULL, ?4, 'device:legacy', ?5, ?5)",
+                params![fid, parent_num, wf_id, limits_json, t0],
+            )
+            .unwrap();
+
+            let cp_json = serde_json::to_string(&CheckpointPackageDto {
+                feature_id: fid.into(),
+                planning_revision: 1,
+                plan_sha256: sha_rev1.into(),
+                spec_summary_md: "## Genuine f359c04 Spec".into(),
+                accepted_decisions: vec![],
+                child_issue_numbers: vec![101, 102],
+                prerequisites: vec![],
+                assumptions_and_risks: vec![],
+                limits: ConsoleFeaturePlanningLimits::default(),
+            })
+            .unwrap();
+            // Genuine `f359c04` finalized row: BOTH `claim_id` AND `claimed_at_ms` are NULL!
+            raw.execute(
+                "INSERT INTO feature_checkpoints (
+                    feature_id, planning_revision, plan_sha256, checkpoint_json,
+                    status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 1, ?2, ?3, 'revision_requested', 'genuine f359c04 feedback', NULL, NULL, ?4, ?4)",
+                params![fid, sha_rev1, cp_json, t0],
+            )
+            .unwrap();
+
+            raw.execute(
+                "INSERT INTO human_only_blockers (
+                    blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                    verification_json, planning_revision, status, resolved_by_principal,
+                    created_at_ms, resolved_at_ms
+                 ) VALUES (?1, ?2, ?3, 'replan_cap_exceeded', 'genuine f359c04 cap', 'confirm',
+                           ?4, 1, ?5, NULL, ?6, NULL)",
+                params![blk_id, fid, wf_id, ver_json, blk_status, t0 + 10],
+            )
+            .unwrap();
+        }
+    }
+
+    let ledger = RunsLedger::open(&db_path).expect("RunsLedger::open migrates genuine f359c04 DB");
+
+    for (fid, blk_id) in [
+        ("feat_f359_open", "blk_f359_open"),
+        ("feat_f359_verifying", "blk_f359_verifying"),
+    ] {
+        let expected_dec_id = format!("legacy-{fid}-r1");
+        // Checkpoint MUST remain locked while blocker is still open/verifying (strictly resolved-only)!
+        let st = ledger.get_feature_checkpoint_state(fid).unwrap().unwrap();
+        assert_eq!(st.status, "revision_requested");
+        assert_eq!(st.decision_id.as_deref(), Some(expected_dec_id.as_str()));
+        assert!(
+            ledger
+                .get_pending_feature_checkpoint(fid)
+                .unwrap()
+                .is_none(),
+            "checkpoint on '{fid}' MUST remain locked while blocker '{blk_id}' is active"
+        );
+
+        // Migration v2 MUST have bound the active blocker to `decision_id` even with `claimed_at_ms = NULL`!
+        let raw = Connection::open(&db_path).unwrap();
+        let (bound_claim, restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored
+                 FROM human_only_blockers WHERE blocker_id = ?1",
+                params![blk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound_claim.as_deref(), Some(expected_dec_id.as_str()));
+        assert_eq!(restored, 0);
+
+        // Authoritative worker resolution MUST now match `decision_id` and restore checkpoint to `pending`!
+        ledger
+            .resolve_human_only_blocker(
+                fid,
+                blk_id,
+                "device:dev_local",
+                "cap_override:genuine_f359c04",
+                t0 + 200,
+            )
+            .unwrap();
+        let st_after = ledger.get_feature_checkpoint_state(fid).unwrap().unwrap();
+        assert_eq!(st_after.status, "pending");
+        assert_eq!(st_after.decision_id, None);
+        assert!(
+            ledger
+                .get_pending_feature_checkpoint(fid)
+                .unwrap()
+                .is_some(),
+            "resolving '{blk_id}' MUST restore genuine f359c04 checkpoint '{fid}' to pending"
+        );
+    }
+}
+
+#[test]
+fn legacy_a5a560d_rotated_claim_open_and_verifying_blockers_rebind_and_restore_after_upgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-a5a560d-rotated-active.db");
+    let sha_rev1 = "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2";
+
+    // Build an `a5a560d`-era DB where retry B finalized `claim_id = 'claim-B'` while A's blocker
+    // (`triggered_checkpoint_claim_id = 'claim-A'`) is still `open` or `verifying` during upgrade!
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE feature_requests (
+                 feature_id               TEXT PRIMARY KEY,
+                 project_id               TEXT NOT NULL,
+                 repo                     TEXT NOT NULL,
+                 parent_issue_number      INTEGER NOT NULL,
+                 workitem_id              TEXT NOT NULL UNIQUE,
+                 involvement              TEXT NOT NULL,
+                 request_body_sha256      TEXT NOT NULL,
+                 planning_revision        INTEGER NOT NULL DEFAULT 1,
+                 policy_revision          TEXT NOT NULL,
+                 plan_authorization_state TEXT NOT NULL,
+                 authorized_plan_sha256   TEXT,
+                 limits_json              TEXT NOT NULL,
+                 created_by_principal     TEXT NOT NULL,
+                 created_at_ms            INTEGER NOT NULL,
+                 updated_at_ms            INTEGER NOT NULL
+             );
+             CREATE TABLE feature_checkpoints (
+                 feature_id                     TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 planning_revision              INTEGER NOT NULL,
+                 plan_sha256                    TEXT NOT NULL,
+                 checkpoint_json                TEXT NOT NULL,
+                 status                         TEXT NOT NULL DEFAULT 'pending',
+                 revision_feedback              TEXT,
+                 claimed_approved_children_json TEXT,
+                 claim_id                       TEXT,
+                 claimed_at_ms                  INTEGER,
+                 created_at_ms                  INTEGER NOT NULL,
+                 updated_at_ms                  INTEGER NOT NULL
+             );
+             CREATE TABLE human_only_blockers (
+                 blocker_id                    TEXT PRIMARY KEY,
+                 feature_id                    TEXT NOT NULL REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 workitem_id                   TEXT NOT NULL,
+                 kind                          TEXT NOT NULL,
+                 summary                       TEXT NOT NULL,
+                 required_action               TEXT NOT NULL,
+                 verification_json             TEXT NOT NULL,
+                 planning_revision             INTEGER NOT NULL,
+                 status                        TEXT NOT NULL,
+                 resolved_by_principal         TEXT,
+                 created_at_ms                 INTEGER NOT NULL,
+                 resolved_at_ms                INTEGER,
+                 triggered_checkpoint_claim_id TEXT,
+                 checkpoint_restored           INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+
+        let limits_json = serde_json::to_string(&ConsoleFeaturePlanningLimits::default()).unwrap();
+        let ver_json = serde_json::to_string(&VerificationRequirement::OperatorConfirmation {
+            confirmation_key: "cap_override:rotated_active".into(),
+        })
+        .unwrap();
+
+        for (fid, parent_num, blk_id, blk_status) in [
+            ("feat_rot_open", 951_i64, "blk_rot_open", "open"),
+            (
+                "feat_rot_verifying",
+                952_i64,
+                "blk_rot_verifying",
+                "verifying",
+            ),
+        ] {
+            let wf_id = format!("workitem/mikeacjones/legacy-rot-act/issue-{parent_num}");
+            raw.execute(
+                "INSERT INTO feature_requests (
+                    feature_id, project_id, repo, parent_issue_number, workitem_id, involvement,
+                    request_body_sha256, planning_revision, policy_revision, plan_authorization_state,
+                    authorized_plan_sha256, limits_json, created_by_principal, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 'legacy-rot-act', 'mikeacjones/legacy-rot-act', ?2, ?3, 'checkpoint',
+                           'reqsha', 1, 'pol_rot', 'awaiting_operator', NULL, ?4, 'device:legacy', 500, 2000)",
+                params![fid, parent_num, wf_id, limits_json],
+            )
+            .unwrap();
+
+            let cp_json = serde_json::to_string(&CheckpointPackageDto {
+                feature_id: fid.into(),
+                planning_revision: 1,
+                plan_sha256: sha_rev1.into(),
+                spec_summary_md: "## Rotated Active Spec".into(),
+                accepted_decisions: vec![],
+                child_issue_numbers: vec![101, 102],
+                prerequisites: vec![],
+                assumptions_and_risks: vec![],
+                limits: ConsoleFeaturePlanningLimits::default(),
+            })
+            .unwrap();
+            raw.execute(
+                "INSERT INTO feature_checkpoints (
+                    feature_id, planning_revision, plan_sha256, checkpoint_json,
+                    status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 1, ?2, ?3, 'revision_requested', 'retry B feedback', 'claim-B', 2000, 500, 2000)",
+                params![fid, sha_rev1, cp_json],
+            )
+            .unwrap();
+
+            raw.execute(
+                "INSERT INTO human_only_blockers (
+                    blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                    verification_json, planning_revision, status, resolved_by_principal,
+                    created_at_ms, resolved_at_ms, triggered_checkpoint_claim_id, checkpoint_restored
+                 ) VALUES (?1, ?2, ?3, 'replan_cap_exceeded', 'rotated active cap', 'confirm',
+                           ?4, 1, ?5, NULL, 1500, NULL, 'claim-A', 0)",
+                params![blk_id, fid, wf_id, ver_json, blk_status],
+            )
+            .unwrap();
+        }
+    }
+
+    let ledger = RunsLedger::open(&db_path).expect("RunsLedger::open migrates rotated active DB");
+
+    for (fid, blk_id) in [
+        ("feat_rot_open", "blk_rot_open"),
+        ("feat_rot_verifying", "blk_rot_verifying"),
+    ] {
+        // Still locked while open/verifying:
+        let st = ledger.get_feature_checkpoint_state(fid).unwrap().unwrap();
+        assert_eq!(st.status, "revision_requested");
+        assert_eq!(st.decision_id.as_deref(), Some("claim-B"));
+
+        // Rebound from `claim-A` to `claim-B` by `checkpoint_blocker_backfill_v2`:
+        let raw = Connection::open(&db_path).unwrap();
+        let (bound_claim, restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored
+                 FROM human_only_blockers WHERE blocker_id = ?1",
+                params![blk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound_claim.as_deref(), Some("claim-B"));
+        assert_eq!(restored, 0);
+
+        // Subsequent authoritative worker resolution restores checkpoint cleanly to `pending`!
+        ledger
+            .resolve_human_only_blocker(
+                fid,
+                blk_id,
+                "device:dev_local",
+                "cap_override:rotated_active",
+                3_000,
+            )
+            .unwrap();
+        let st_after = ledger.get_feature_checkpoint_state(fid).unwrap().unwrap();
+        assert_eq!(st_after.status, "pending");
+        assert_eq!(st_after.decision_id, None);
+        assert!(
+            ledger
+                .get_pending_feature_checkpoint(fid)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn db_previously_migrated_by_v1_backfill_repairs_rotated_resolved_and_open_blockers_via_v2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("prev-migrated-218064d.db");
+    let sha_rev1 = "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3";
+
+    // Simulate a database previously opened by `218064d`:
+    // - `ledger_meta` ALREADY has `('checkpoint_blocker_backfill_v1', 'applied')` (NOT `v2`!).
+    // - `feature_checkpoints` ALREADY has the `decision_id` column (`added_decision_id_col == false`).
+    // Contains:
+    // 1. `feat_v1_rot_resolved`: rotated-claim RESOLVED blocker (`claim-A` vs `decision_id = 'claim-B'`,
+    //    `claimed_at_ms = 2000`, `resolved_at_ms = 3000 >= 2000`, `checkpoint_restored = 0`) -> MUST reconcile!
+    // 2. `feat_v1_open_null`: genuine `f359c04` finalized `revision_requested` (`claim_id = NULL`,
+    //    `claimed_at_ms = NULL`, `decision_id = 'legacy-feat_v1_open_null-r1'`) + unbound OPEN blocker
+    //    -> MUST rebind while keeping locked, then restore on authoritative worker resolution!
+    // 3. `feat_v1_rot_hist`: historical rotated-claim RESOLVED blocker (`resolved_at_ms = 1000 < 2000`)
+    //    -> MUST NOT reopen `claim-B`!
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE ledger_meta (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             INSERT INTO ledger_meta (key, value) VALUES ('checkpoint_blocker_backfill_v1', 'applied');
+             CREATE TABLE feature_requests (
+                 feature_id               TEXT PRIMARY KEY,
+                 project_id               TEXT NOT NULL,
+                 repo                     TEXT NOT NULL,
+                 parent_issue_number      INTEGER NOT NULL,
+                 workitem_id              TEXT NOT NULL UNIQUE,
+                 involvement              TEXT NOT NULL,
+                 request_body_sha256      TEXT NOT NULL,
+                 planning_revision        INTEGER NOT NULL DEFAULT 1,
+                 policy_revision          TEXT NOT NULL,
+                 plan_authorization_state TEXT NOT NULL,
+                 authorized_plan_sha256   TEXT,
+                 limits_json              TEXT NOT NULL,
+                 created_by_principal     TEXT NOT NULL,
+                 created_at_ms            INTEGER NOT NULL,
+                 updated_at_ms            INTEGER NOT NULL
+             );
+             CREATE TABLE feature_checkpoints (
+                 feature_id                     TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 planning_revision              INTEGER NOT NULL,
+                 plan_sha256                    TEXT NOT NULL,
+                 checkpoint_json                TEXT NOT NULL,
+                 status                         TEXT NOT NULL DEFAULT 'pending',
+                 revision_feedback              TEXT,
+                 claimed_approved_children_json TEXT,
+                 decision_id                    TEXT,
+                 claim_id                       TEXT,
+                 claimed_at_ms                  INTEGER,
+                 claimed_by_pid                 INTEGER,
+                 created_at_ms                  INTEGER NOT NULL,
+                 updated_at_ms                  INTEGER NOT NULL
+             );
+             CREATE TABLE human_only_blockers (
+                 blocker_id                    TEXT PRIMARY KEY,
+                 feature_id                    TEXT NOT NULL REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 workitem_id                   TEXT NOT NULL,
+                 kind                          TEXT NOT NULL,
+                 summary                       TEXT NOT NULL,
+                 required_action               TEXT NOT NULL,
+                 verification_json             TEXT NOT NULL,
+                 planning_revision             INTEGER NOT NULL,
+                 status                        TEXT NOT NULL,
+                 resolved_by_principal         TEXT,
+                 created_at_ms                 INTEGER NOT NULL,
+                 resolved_at_ms                INTEGER,
+                 triggered_checkpoint_claim_id TEXT,
+                 checkpoint_restored           INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+
+        let limits_json = serde_json::to_string(&ConsoleFeaturePlanningLimits::default()).unwrap();
+        let ver_json = serde_json::to_string(&VerificationRequirement::OperatorConfirmation {
+            confirmation_key: "cap_override:v2_repair".into(),
+        })
+        .unwrap();
+
+        let insert_row = |fid: &str,
+                          parent_num: i64,
+                          dec_id: &str,
+                          claim_id: Option<&str>,
+                          claimed_at_ms: Option<i64>,
+                          blk_id: &str,
+                          blk_status: &str,
+                          blk_created: i64,
+                          blk_resolved: Option<i64>,
+                          blk_claim: Option<&str>| {
+            let wf_id = format!("workitem/mikeacjones/v2-repair/issue-{parent_num}");
+            raw.execute(
+                "INSERT INTO feature_requests (
+                    feature_id, project_id, repo, parent_issue_number, workitem_id, involvement,
+                    request_body_sha256, planning_revision, policy_revision, plan_authorization_state,
+                    authorized_plan_sha256, limits_json, created_by_principal, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 'v2-repair', 'mikeacjones/v2-repair', ?2, ?3, 'checkpoint',
+                           'reqsha', 1, 'pol_v2', 'awaiting_operator', NULL, ?4, 'device:legacy', 500, 2000)",
+                params![fid, parent_num, wf_id, limits_json],
+            )
+            .unwrap();
+            let cp_json = serde_json::to_string(&CheckpointPackageDto {
+                feature_id: fid.into(),
+                planning_revision: 1,
+                plan_sha256: sha_rev1.into(),
+                spec_summary_md: "## v2 Repair Spec".into(),
+                accepted_decisions: vec![],
+                child_issue_numbers: vec![101, 102],
+                prerequisites: vec![],
+                assumptions_and_risks: vec![],
+                limits: ConsoleFeaturePlanningLimits::default(),
+            })
+            .unwrap();
+            raw.execute(
+                "INSERT INTO feature_checkpoints (
+                    feature_id, planning_revision, plan_sha256, checkpoint_json,
+                    status, revision_feedback, decision_id, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 1, ?2, ?3, 'revision_requested', 'v1-era feedback', ?4, ?5, ?6, 500, 2000)",
+                params![fid, sha_rev1, cp_json, dec_id, claim_id, claimed_at_ms],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO human_only_blockers (
+                    blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                    verification_json, planning_revision, status, resolved_by_principal,
+                    created_at_ms, resolved_at_ms, triggered_checkpoint_claim_id, checkpoint_restored
+                 ) VALUES (?1, ?2, ?3, 'replan_cap_exceeded', 'v2 repair cap', 'confirm',
+                           ?4, 1, ?5, CASE WHEN ?5 = 'resolved' THEN 'device:legacy' ELSE NULL END,
+                           ?6, ?7, ?8, 0)",
+                params![blk_id, fid, wf_id, ver_json, blk_status, blk_created, blk_resolved, blk_claim],
+            )
+            .unwrap();
+        };
+
+        insert_row(
+            "feat_v1_rot_resolved",
+            961,
+            "claim-B",
+            Some("claim-B"),
+            Some(2_000),
+            "blk_v1_rot_resolved",
+            "resolved",
+            1_500,
+            Some(3_000),
+            Some("claim-A"),
+        );
+        insert_row(
+            "feat_v1_open_null",
+            962,
+            "legacy-feat_v1_open_null-r1",
+            None,
+            None,
+            "blk_v1_open_null",
+            "open",
+            1_500,
+            None,
+            None,
+        );
+        insert_row(
+            "feat_v1_rot_hist",
+            963,
+            "claim-B",
+            Some("claim-B"),
+            Some(2_000),
+            "blk_v1_rot_hist",
+            "resolved",
+            900,
+            Some(1_000),
+            Some("claim-A"),
+        );
+    }
+
+    // Open through `RunsLedger::open`: `v1` is already applied, so `v2` MUST run and repair both!
+    let ledger = RunsLedger::open(&db_path).expect("RunsLedger::open runs checkpoint_blocker_backfill_v2");
+
+    // Verify `checkpoint_blocker_backfill_v2` was recorded in `ledger_meta`:
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let v2_val: String = raw
+            .query_row(
+                "SELECT value FROM ledger_meta WHERE key = 'checkpoint_blocker_backfill_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v2_val, "applied");
+    }
+
+    // 1. `feat_v1_rot_resolved`: reconciled to `pending`, blocker rebound to `claim-B` & `checkpoint_restored = 1`!
+    let st_rot = ledger
+        .get_feature_checkpoint_state("feat_v1_rot_resolved")
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_rot.status, "pending");
+    assert_eq!(st_rot.decision_id, None);
+    assert_eq!(st_rot.claim_id, None);
+    assert_eq!(st_rot.claimed_at_ms, None);
+    assert_eq!(st_rot.claimed_by_pid, None);
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (bound_claim, restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored
+                 FROM human_only_blockers WHERE blocker_id = 'blk_v1_rot_resolved'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound_claim.as_deref(), Some("claim-B"));
+        assert_eq!(restored, 1);
+    }
+
+    // 2. `feat_v1_open_null`: bound to `legacy-feat_v1_open_null-r1`, still locked while open,
+    //    and restored cleanly on authoritative worker resolution!
+    let st_open = ledger
+        .get_feature_checkpoint_state("feat_v1_open_null")
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_open.status, "revision_requested");
+    assert_eq!(
+        st_open.decision_id.as_deref(),
+        Some("legacy-feat_v1_open_null-r1")
+    );
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (bound_claim, restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored
+                 FROM human_only_blockers WHERE blocker_id = 'blk_v1_open_null'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            bound_claim.as_deref(),
+            Some("legacy-feat_v1_open_null-r1")
+        );
+        assert_eq!(restored, 0);
+    }
+    ledger
+        .resolve_human_only_blocker(
+            "feat_v1_open_null",
+            "blk_v1_open_null",
+            "device:dev_local",
+            "cap_override:v2_repair",
+            4_000,
+        )
+        .unwrap();
+    assert_eq!(
+        ledger
+            .get_feature_checkpoint_state("feat_v1_open_null")
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+
+    // 3. `feat_v1_rot_hist`: historical override (`resolved_at_ms = 1000 < 2000`) MUST remain locked!
+    let st_hist = ledger
+        .get_feature_checkpoint_state("feat_v1_rot_hist")
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_hist.status, "revision_requested");
+    assert_eq!(st_hist.decision_id.as_deref(), Some("claim-B"));
+}
