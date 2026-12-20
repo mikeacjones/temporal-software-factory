@@ -3140,11 +3140,8 @@ mod p4a_publish_recovery_fixture {
     }
 
     #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-    pub async fn ensure_p4a_publish_recovery_history_file(filename: &str) {
+    pub async fn capture_p4a_publish_recovery_history_file(filename: &str) {
         let path = super::p4a_golden_history_path(filename);
-        if path.exists() {
-            return;
-        }
 
         let env = WorkflowEnvironment::start_local(
             LocalWorkflowEnvironmentOptions::builder()
@@ -3333,8 +3330,23 @@ async fn p4a_workitem_pr_check_cancel_pre_phase4_history_replays_cleanly() {
 #[tokio::test]
 async fn p4a_workitem_publish_recovery_pre_phase4_history_replays_cleanly() {
     let filename = "p4a-workitem-publish-recovery-pre-phase4.json";
-    p4a_publish_recovery_fixture::ensure_p4a_publish_recovery_history_file(filename).await;
+    let path = p4a_golden_history_path(filename);
+    assert!(
+        path.exists(),
+        "committed P4A golden history '{}' is missing — refusing silent regeneration (run ignored capture test intentionally if updating baselines)",
+        path.display()
+    );
     let history_for_meta = load_p4a_golden_history(filename);
     p4a_publish_recovery_fixture::assert_publish_recovery_history_metadata(history_for_meta).await;
     replay_golden_history_file(filename).await;
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+#[ignore = "explicit one-time baseline capture only; never run during normal replay verification"]
+async fn capture_p4a_publish_recovery_golden_history() {
+    p4a_publish_recovery_fixture::capture_p4a_publish_recovery_history_file(
+        "p4a-workitem-publish-recovery-pre-phase4.json",
+    )
+    .await;
 }

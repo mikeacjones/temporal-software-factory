@@ -102,8 +102,15 @@ pub struct CiCoverageEntry {
     pub verification_target: VerificationTarget,
     #[serde(default)]
     pub verification_target_operator_acknowledged: bool,
+    /// Structured workflow triggers proven covered by the target TSF Check group.
+    #[serde(default)]
+    pub covered_triggers: BTreeSet<TriggerSelector>,
     #[serde(default)]
     pub trigger_parity_notes: Vec<String>,
+    /// Structured diagnostic artifact paths/steps proven covered by `artifacts_on_failure`
+    /// or TSF evidence capture.
+    #[serde(default)]
+    pub covered_artifacts: BTreeSet<String>,
     #[serde(default)]
     pub artifact_parity_notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,7 +257,7 @@ pub enum CiMigrationValidationError {
     },
 
     #[error(
-        "RetireJob edits for '{path}' would remove all jobs; use an explicit RetireWorkflow edit instead"
+        "edits for '{path}' would remove all jobs or all triggers; use an explicit RetireWorkflow edit instead"
     )]
     ImplicitWorkflowRetirement { path: String },
 
@@ -381,7 +388,12 @@ pub fn validate_ci_migration_plan(plan: &CiMigrationPlan) -> Result<(), CiMigrat
                         reason: "missing CI coverage entry".into(),
                     });
                 };
-                validate_migrated_coverage(inv, cov)?;
+                let required_triggers: Vec<&TriggerSelector> = inv
+                    .triggers
+                    .iter()
+                    .filter(|t| !matches!(t, TriggerSelector::WorkflowDispatch))
+                    .collect();
+                validate_migrated_coverage(inv, cov, &required_triggers)?;
                 let inserted = retired_jobs_by_path
                     .entry(path)
                     .or_default()
@@ -412,7 +424,17 @@ pub fn validate_ci_migration_plan(plan: &CiMigrationPlan) -> Result<(), CiMigrat
                         },
                     );
                 }
-                validate_all_workflow_jobs_migrated(path, inv, &coverage_by_key)?;
+                let required_triggers: Vec<&TriggerSelector> = inv
+                    .triggers
+                    .iter()
+                    .filter(|t| !matches!(t, TriggerSelector::WorkflowDispatch))
+                    .collect();
+                validate_all_workflow_jobs_migrated(
+                    path,
+                    inv,
+                    &coverage_by_key,
+                    &required_triggers,
+                )?;
                 if !retired_workflows.insert(path) {
                     return Err(CiMigrationValidationError::ConflictingEdits {
                         path: path.to_string(),
@@ -437,7 +459,7 @@ pub fn validate_ci_migration_plan(plan: &CiMigrationPlan) -> Result<(), CiMigrat
                         reason: format!("duplicate RemoveTrigger edit for {trigger:?}"),
                     });
                 }
-                validate_all_workflow_jobs_migrated(path, inv, &coverage_by_key)?;
+                validate_all_workflow_jobs_migrated(path, inv, &coverage_by_key, &[trigger])?;
             }
         }
     }
@@ -454,6 +476,18 @@ pub fn validate_ci_migration_plan(plan: &CiMigrationPlan) -> Result<(), CiMigrat
                 path: (*path).to_string(),
                 reason: "cannot combine RetireWorkflow with RemoveTrigger on the same workflow"
                     .into(),
+            });
+        }
+    }
+
+    // Removing every trigger from a workflow is an implicit full-workflow retirement
+    // and MUST use explicit RetireWorkflow authorization instead (Spec §4.2).
+    for (path, removed_triggers) in &removed_triggers_by_path {
+        let inv = inventory_by_path[path];
+        let all_inv_triggers: BTreeSet<&TriggerSelector> = inv.triggers.iter().collect();
+        if !all_inv_triggers.is_empty() && all_inv_triggers.is_subset(removed_triggers) {
+            return Err(CiMigrationValidationError::ImplicitWorkflowRetirement {
+                path: (*path).to_string(),
             });
         }
     }
@@ -494,6 +528,7 @@ fn validate_all_workflow_jobs_migrated(
     path: &str,
     inv: &WorkflowInventoryEntry,
     coverage_by_key: &BTreeMap<(&str, &str), &CiCoverageEntry>,
+    required_triggers: &[&TriggerSelector],
 ) -> Result<(), CiMigrationValidationError> {
     if inv.jobs.is_empty() {
         return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
@@ -517,7 +552,7 @@ fn validate_all_workflow_jobs_migrated(
                 disposition: cov.disposition,
             });
         }
-        validate_migrated_coverage(inv, cov)?;
+        validate_migrated_coverage(inv, cov, required_triggers)?;
     }
     Ok(())
 }
@@ -525,6 +560,7 @@ fn validate_all_workflow_jobs_migrated(
 fn validate_migrated_coverage(
     inv: &WorkflowInventoryEntry,
     cov: &CiCoverageEntry,
+    required_triggers: &[&TriggerSelector],
 ) -> Result<(), CiMigrationValidationError> {
     if cov.disposition != CiDisposition::Migrated {
         return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
@@ -582,18 +618,40 @@ fn validate_migrated_coverage(
             ),
         });
     }
-    if let Some(&inv_target) = inv.checkout_target.get(&cov.job_id)
-        && inv_target != cov.verification_target
-        && !cov.verification_target_operator_acknowledged
-    {
-        return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
-            path: cov.workflow_path.clone(),
-            job_id: cov.job_id.clone(),
-            reason: format!(
-                "verification_target {:?} does not match inventoried checkout_target {:?} without verification_target_operator_acknowledged",
-                cov.verification_target, inv_target
-            ),
-        });
+    match inv.checkout_target.get(&cov.job_id) {
+        Some(&inv_target) => {
+            if inv_target != cov.verification_target && !cov.verification_target_operator_acknowledged
+            {
+                return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
+                    path: cov.workflow_path.clone(),
+                    job_id: cov.job_id.clone(),
+                    reason: format!(
+                        "verification_target {:?} does not match inventoried checkout_target {:?} without verification_target_operator_acknowledged",
+                        cov.verification_target, inv_target
+                    ),
+                });
+            }
+        }
+        None => {
+            if !cov.verification_target_operator_acknowledged {
+                return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
+                    path: cov.workflow_path.clone(),
+                    job_id: cov.job_id.clone(),
+                    reason: "missing inventoried checkout_target for migrated job without verification_target_operator_acknowledged".into(),
+                });
+            }
+        }
+    }
+    for req_trigger in required_triggers {
+        if !cov.covered_triggers.contains(*req_trigger) {
+            return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
+                path: cov.workflow_path.clone(),
+                job_id: cov.job_id.clone(),
+                reason: format!(
+                    "covered_triggers does not include required workflow trigger {req_trigger:?}"
+                ),
+            });
+        }
     }
     if !cov
         .trigger_parity_notes
@@ -606,21 +664,32 @@ fn validate_migrated_coverage(
             reason: "migrated job requires non-empty trigger_parity_notes".into(),
         });
     }
-    if inv
-        .artifact_steps
-        .get(&cov.job_id)
-        .is_some_and(|steps| !steps.is_empty())
-        && !cov
+    if let Some(steps) = inv.artifact_steps.get(&cov.job_id)
+        && !steps.is_empty()
+    {
+        for step in steps {
+            if !cov.covered_artifacts.contains(step) {
+                return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
+                    path: cov.workflow_path.clone(),
+                    job_id: cov.job_id.clone(),
+                    reason: format!(
+                        "covered_artifacts does not include inventoried artifact step '{step}'"
+                    ),
+                });
+            }
+        }
+        if !cov
             .artifact_parity_notes
             .iter()
             .any(|note| !note.trim().is_empty())
-    {
-        return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
-            path: cov.workflow_path.clone(),
-            job_id: cov.job_id.clone(),
-            reason: "job declares artifact_steps in inventory and requires non-empty artifact_parity_notes"
-                .into(),
-        });
+        {
+            return Err(CiMigrationValidationError::UnprovenOrNonMigratedJob {
+                path: cov.workflow_path.clone(),
+                job_id: cov.job_id.clone(),
+                reason: "job declares artifact_steps in inventory and requires non-empty artifact_parity_notes"
+                    .into(),
+            });
+        }
     }
     Ok(())
 }
@@ -673,6 +742,9 @@ pub enum OnboardingDryRunReceiptV2Error {
         expected: String,
         actual: String,
     },
+
+    #[error("onboarding dry-run receipt failed enrollment gate: {reason}")]
+    EnrollmentEvidenceIncomplete { reason: String },
 }
 
 /// Platform-aware onboarding dry-run check receipt preserving all P3F v1 bindings while
@@ -767,6 +839,69 @@ impl OnboardingDryRunCheckReceiptV2 {
         Ok(())
     }
 
+    /// Fail-closed enrollment gate verifying that this receipt passed preflight & checks,
+    /// has non-empty `passed_checks`, binds to `expected_plan.coverage_matrix_sha256`, and
+    /// executed every `Migrated` coverage entry's target Check group (Spec §4.2).
+    pub fn validate_for_enrollment(
+        &self,
+        expected_plan: &CiMigrationPlan,
+    ) -> Result<(), OnboardingDryRunReceiptV2Error> {
+        self.validate()?;
+        if !self.preflight_passed {
+            return Err(OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete {
+                reason: "preflight_passed is false".into(),
+            });
+        }
+        if !self.checks_passed {
+            return Err(OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete {
+                reason: "checks_passed is false".into(),
+            });
+        }
+        if self.passed_checks.is_empty()
+            || self.passed_checks.iter().any(|c| c.trim().is_empty())
+        {
+            return Err(OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete {
+                reason: "passed_checks must be non-empty and contain no blank entries".into(),
+            });
+        }
+        if self.coverage_matrix_sha256.trim().is_empty()
+            || !self
+                .coverage_matrix_sha256
+                .eq_ignore_ascii_case(&expected_plan.coverage_matrix_sha256)
+        {
+            return Err(OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete {
+                reason: format!(
+                    "coverage_matrix_sha256 '{}' does not match plan '{}'",
+                    self.coverage_matrix_sha256, expected_plan.coverage_matrix_sha256
+                ),
+            });
+        }
+        for cov in &expected_plan.coverage_entries {
+            if cov.disposition == CiDisposition::Migrated {
+                let Some(group) = cov
+                    .target_check_group
+                    .as_deref()
+                    .filter(|g| !g.trim().is_empty())
+                else {
+                    return Err(OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete {
+                        reason: format!(
+                            "migrated job '{}:{}' has no target_check_group",
+                            cov.workflow_path, cov.job_id
+                        ),
+                    });
+                };
+                if !self.group_executions.contains_key(group) {
+                    return Err(OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete {
+                        reason: format!(
+                            "missing dry-run execution evidence for migrated check group '{group}'"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Deterministic canonical SHA-256 digest of this v2 onboarding dry-run receipt.
     pub fn canonical_sha256(&self) -> Result<String, serde_json::Error> {
         let mut normalized = self.clone();
@@ -822,10 +957,11 @@ mod tests {
                     ("playwright-e2e".into(), "x86_64".into()),
                     ("container".into(), "x86_64".into()),
                 ]),
-                checkout_target: BTreeMap::from([(
-                    "rust-and-openapi".into(),
-                    VerificationTarget::ProposedMerge,
-                )]),
+                checkout_target: BTreeMap::from([
+                    ("rust-and-openapi".into(), VerificationTarget::ProposedMerge),
+                    ("playwright-e2e".into(), VerificationTarget::ProposedMerge),
+                    ("container".into(), VerificationTarget::ProposedMerge),
+                ]),
                 artifact_steps: BTreeMap::from([(
                     "playwright-e2e".into(),
                     vec!["web/playwright-report/**".into()],
@@ -867,7 +1003,17 @@ mod tests {
             },
             verification_target: VerificationTarget::ProposedMerge,
             verification_target_operator_acknowledged: false,
+            covered_triggers: BTreeSet::from([
+                TriggerSelector::PullRequest {
+                    branches: BTreeSet::new(),
+                },
+                TriggerSelector::Push {
+                    branches: BTreeSet::from(["main".into()]),
+                    tags: BTreeSet::new(),
+                },
+            ]),
             trigger_parity_notes: vec!["pull_request + push:main covered".into()],
+            covered_artifacts: BTreeSet::new(),
             artifact_parity_notes: Vec::new(),
             blocking_reason: (disposition == CiDisposition::Blocked)
                 .then(|| "awaits TartLinuxRunner".into()),
@@ -888,7 +1034,9 @@ mod tests {
             },
             verification_target: VerificationTarget::BaseBranch,
             verification_target_operator_acknowledged: false,
+            covered_triggers: BTreeSet::new(),
             trigger_parity_notes: Vec::new(),
+            covered_artifacts: BTreeSet::new(),
             artifact_parity_notes: Vec::new(),
             blocking_reason: None,
         }
@@ -908,6 +1056,7 @@ mod tests {
 
     fn all_migrated_ci_coverage() -> Vec<CiCoverageEntry> {
         let mut pw = cov("playwright-e2e", CiDisposition::Migrated, Some("playwright-e2e"));
+        pw.covered_artifacts = BTreeSet::from(["web/playwright-report/**".into()]);
         pw.artifact_parity_notes = vec!["playwright report uploaded via artifacts_on_failure".into()];
         vec![
             cov("rust-and-openapi", CiDisposition::Migrated, Some("rust-and-web")),
@@ -945,11 +1094,12 @@ mod tests {
         assert!(matches!(
             validate_ci_migration_plan(&empty_artifact_parity).unwrap_err(),
             CiMigrationValidationError::UnprovenOrNonMigratedJob { ref reason, .. }
-                if reason.contains("artifact_parity_notes")
+                if reason.contains("covered_artifacts")
         ));
 
         let mut pw_with_artifacts =
             cov("playwright-e2e", CiDisposition::Migrated, Some("playwright-e2e"));
+        pw_with_artifacts.covered_artifacts = BTreeSet::from(["web/playwright-report/**".into()]);
         pw_with_artifacts.artifact_parity_notes =
             vec!["web/playwright-report/** captured via artifacts_on_failure".into()];
         let coverage = vec![
@@ -1260,8 +1410,8 @@ mod tests {
         ));
 
         let good_trigger_plan = CiMigrationPlan {
-            inventory,
-            coverage_entries: valid_cov,
+            inventory: inventory.clone(),
+            coverage_entries: valid_cov.clone(),
             proposed_edits: vec![CiWorkflowEdit::RemoveTrigger {
                 path: ".github/workflows/ci.yml".into(),
                 expected_blob_sha256: "ci_blob_sha".into(),
@@ -1270,9 +1420,85 @@ mod tests {
                 },
             }],
             advisories: vec![release_advisory()],
-            coverage_matrix_sha256: valid_sha,
+            coverage_matrix_sha256: valid_sha.clone(),
         };
         assert!(validate_ci_migration_plan(&good_trigger_plan).is_ok());
+
+        // 5. Removing EVERY trigger via RemoveTrigger is an implicit workflow retirement and MUST fail!
+        let remove_all_triggers = CiMigrationPlan {
+            inventory: inventory.clone(),
+            coverage_entries: valid_cov.clone(),
+            proposed_edits: vec![
+                CiWorkflowEdit::RemoveTrigger {
+                    path: ".github/workflows/ci.yml".into(),
+                    expected_blob_sha256: "ci_blob_sha".into(),
+                    trigger: TriggerSelector::PullRequest {
+                        branches: BTreeSet::new(),
+                    },
+                },
+                CiWorkflowEdit::RemoveTrigger {
+                    path: ".github/workflows/ci.yml".into(),
+                    expected_blob_sha256: "ci_blob_sha".into(),
+                    trigger: TriggerSelector::Push {
+                        branches: BTreeSet::from(["main".into()]),
+                        tags: BTreeSet::new(),
+                    },
+                },
+            ],
+            advisories: vec![release_advisory()],
+            coverage_matrix_sha256: valid_sha.clone(),
+        };
+        assert!(matches!(
+            validate_ci_migration_plan(&remove_all_triggers).unwrap_err(),
+            CiMigrationValidationError::ImplicitWorkflowRetirement { .. }
+        ));
+
+        // 6. Missing inventoried checkout_target MUST fail unless operator explicitly acknowledges it!
+        let mut missing_checkout_inv = inventory.clone();
+        missing_checkout_inv[0].checkout_target.remove("playwright-e2e");
+        let missing_checkout_plan = CiMigrationPlan {
+            inventory: missing_checkout_inv,
+            coverage_entries: valid_cov.clone(),
+            proposed_edits: vec![CiWorkflowEdit::RetireJob {
+                path: ".github/workflows/ci.yml".into(),
+                expected_blob_sha256: "ci_blob_sha".into(),
+                job_id: "playwright-e2e".into(),
+            }],
+            advisories: vec![release_advisory()],
+            coverage_matrix_sha256: valid_sha,
+        };
+        assert!(matches!(
+            validate_ci_migration_plan(&missing_checkout_plan).unwrap_err(),
+            CiMigrationValidationError::UnprovenOrNonMigratedJob { ref reason, .. }
+                if reason.contains("checkout_target")
+        ));
+
+        // 7. Removing push:main when covered_triggers only covers pull_request MUST fail!
+        let mut pr_only_cov = valid_cov;
+        for entry in &mut pr_only_cov {
+            entry.covered_triggers = BTreeSet::from([TriggerSelector::PullRequest {
+                branches: BTreeSet::new(),
+            }]);
+        }
+        let pr_only_plan = CiMigrationPlan {
+            inventory,
+            coverage_entries: pr_only_cov.clone(),
+            proposed_edits: vec![CiWorkflowEdit::RemoveTrigger {
+                path: ".github/workflows/ci.yml".into(),
+                expected_blob_sha256: "ci_blob_sha".into(),
+                trigger: TriggerSelector::Push {
+                    branches: BTreeSet::from(["main".into()]),
+                    tags: BTreeSet::new(),
+                },
+            }],
+            advisories: vec![release_advisory()],
+            coverage_matrix_sha256: compute_coverage_matrix_sha256(&pr_only_cov).unwrap(),
+        };
+        assert!(matches!(
+            validate_ci_migration_plan(&pr_only_plan).unwrap_err(),
+            CiMigrationValidationError::UnprovenOrNonMigratedJob { ref reason, .. }
+                if reason.contains("covered_triggers")
+        ));
     }
 
     #[test]
@@ -1355,7 +1581,7 @@ mod tests {
             }
         ));
 
-        let mut drifted_image = receipt;
+        let mut drifted_image = receipt.clone();
         drifted_image
             .group_executions
             .get_mut("rust-and-web")
@@ -1367,6 +1593,50 @@ mod tests {
                 field: "image_revision",
                 ..
             }
+        ));
+
+        // validate_for_enrollment enforces preflight_passed, checks_passed, non-empty passed_checks,
+        // matching coverage_matrix_sha256, and every migrated check group present.
+        let plan_cov = vec![
+            cov("rust-and-openapi", CiDisposition::Migrated, Some("rust-and-web")),
+            cov("container", CiDisposition::Blocked, None),
+        ];
+        let plan = CiMigrationPlan {
+            inventory: shelfarr_inventory(),
+            coverage_entries: plan_cov.clone(),
+            proposed_edits: Vec::new(),
+            advisories: vec![release_advisory()],
+            coverage_matrix_sha256: compute_coverage_matrix_sha256(&plan_cov).unwrap(),
+        };
+        let mut enroll_receipt = receipt;
+        enroll_receipt.coverage_matrix_sha256 = plan.coverage_matrix_sha256.clone();
+        assert!(enroll_receipt.validate_for_enrollment(&plan).is_ok());
+
+        let mut failed_checks = enroll_receipt.clone();
+        failed_checks.checks_passed = false;
+        assert!(matches!(
+            failed_checks.validate_for_enrollment(&plan).unwrap_err(),
+            OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete { .. }
+        ));
+
+        let mut empty_passed = enroll_receipt.clone();
+        empty_passed.passed_checks.clear();
+        assert!(matches!(
+            empty_passed.validate_for_enrollment(&plan).unwrap_err(),
+            OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete { .. }
+        ));
+
+        let mut missing_group_plan = plan;
+        missing_group_plan.coverage_entries = all_migrated_ci_coverage();
+        missing_group_plan.coverage_matrix_sha256 =
+            compute_coverage_matrix_sha256(&missing_group_plan.coverage_entries).unwrap();
+        enroll_receipt.coverage_matrix_sha256 = missing_group_plan.coverage_matrix_sha256.clone();
+        assert!(matches!(
+            enroll_receipt
+                .validate_for_enrollment(&missing_group_plan)
+                .unwrap_err(),
+            OnboardingDryRunReceiptV2Error::EnrollmentEvidenceIncomplete { ref reason }
+                if reason.contains("playwright-e2e")
         ));
     }
 }
