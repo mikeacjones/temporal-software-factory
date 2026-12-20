@@ -2434,9 +2434,87 @@ fn feature_checkpoint_fast_restart_and_transactional_stale_claim_recovery() {
         feat
     };
 
-    // 1. Fast restart (10 seconds after crash while `dispatching_approve` / `dispatching_revision`):
-    //    `recover_in_flight_checkpoint_decision_claims_on_startup` MUST transition ALL leftover
-    //    `dispatching_*` claims immediately to `uncertain_*` without a 60s age gate!
+    let spawn_and_reap_dead_pid = || -> i64 {
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true for guaranteed dead PID");
+        let pid = i64::from(child.id());
+        let status = child.wait().expect("wait /usr/bin/true");
+        assert!(status.success());
+        assert!(
+            tsf_adapters::ledger_sessions::is_pid_demonstrably_dead(Some(pid)),
+            "reaped /usr/bin/true pid {pid} must be demonstrably dead"
+        );
+        pid
+    };
+
+    // 1a. Live sibling PID (`std::process::id()`) with fresh `< 60s` `dispatching_approve`:
+    //     startup recovery MUST leave it untouched in `dispatching_approve` so overlapping
+    //     `tsf-ingress` + `tsf console helper` processes NEVER preempt a live claim!
+    let sha_live = "0000000000000000000000000000000000000000000000000000000000000001";
+    let feat_live = seed_feature("live-sibling", 810, sha_live);
+    let c_live = ledger
+        .claim_feature_checkpoint_approval(
+            &feat_live.feature_id,
+            1,
+            sha_live,
+            &[101, 102],
+            "clm_live_sibling",
+            t0 + 20,
+        )
+        .unwrap();
+    assert_eq!(
+        ledger
+            .get_feature_checkpoint_state(&feat_live.feature_id)
+            .unwrap()
+            .unwrap()
+            .claimed_by_pid,
+        Some(i64::from(std::process::id()))
+    );
+    assert_eq!(
+        ledger
+            .recover_in_flight_checkpoint_decision_claims_on_startup(t0 + 20 + 10_000)
+            .unwrap(),
+        0,
+        "startup recovery MUST NOT invalidate a fresh (< 60s) claim held by a live sibling PID"
+    );
+    assert_eq!(
+        ledger
+            .get_feature_checkpoint_state(&feat_live.feature_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "dispatching_approve"
+    );
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_revision(
+            &feat_live.feature_id,
+            1,
+            sha_live,
+            "Competing revision while sibling live",
+            "clm_live_comp",
+            t0 + 20 + 10_050,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionInFlight(_))
+    ));
+    let (live_approved, _) = ledger
+        .finalize_feature_checkpoint_approval(
+            &feat_live.feature_id,
+            1,
+            sha_live,
+            &[101, 102],
+            &c_live.claim_id,
+            t0 + 20 + 10_100,
+        )
+        .unwrap();
+    assert_eq!(
+        live_approved.plan_authorization_state,
+        ConsolePlanAuthorizationState::OperatorApproved
+    );
+
+    // 1b. Demonstrably dead PID (spawn + wait `/usr/bin/true`) with fresh 10s `dispatching_approve`
+    //     and `dispatching_revision`: startup recovery MUST immediately transition BOTH to
+    //     `uncertain_*` without waiting 60s!
     let sha_a = "1111111111111111111111111111111111111111111111111111111111111111";
     let sha_b = "2222222222222222222222222222222222222222222222222222222222222222";
     let feat_a = seed_feature("fast-app", 811, sha_a);
@@ -2449,20 +2527,22 @@ fn feature_checkpoint_fast_restart_and_transactional_stale_claim_recovery() {
         .claim_feature_checkpoint_revision(&feat_b.feature_id, 1, sha_b, "Split slice 2", "clm_fast_b1", t0 + 20)
         .unwrap();
 
-    // Only 10 seconds later (`< 60s`), periodic stale recovery skips them, whereas startup recovery
-    // immediately transitions BOTH to `uncertain_*`!
-    assert_eq!(
-        ledger
-            .recover_stale_checkpoint_decision_claims(t0 + 20 + 10_000)
-            .unwrap(),
-        0
-    );
+    let dead_pid = spawn_and_reap_dead_pid();
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE feature_checkpoints SET claimed_by_pid = ?1 WHERE feature_id IN (?2, ?3)",
+            params![dead_pid, feat_a.feature_id, feat_b.feature_id],
+        )
+        .unwrap();
+    }
+
     assert_eq!(
         ledger
             .recover_in_flight_checkpoint_decision_claims_on_startup(t0 + 20 + 10_000)
             .unwrap(),
         2,
-        "startup recovery MUST transition all leftover dispatching_* claims immediately (10s after crash)"
+        "startup recovery MUST immediately transition fresh dispatching_* claims owned by a dead PID"
     );
     let st_a = ledger
         .get_feature_checkpoint_state(&feat_a.feature_id)
@@ -2857,11 +2937,11 @@ fn feature_checkpoint_stable_decision_id_and_early_replan_cap_reconciliation() {
         assert_eq!(restored, 1);
     }
 
-    // Case 3: Same-intent retry attribution across `claim_id` rotation:
-    //         `request-changes` hits 503 (`uncertain_revision`, `decision_id = D1`) ->
-    //         blocker created bound to `D1` -> exact same-intent retry rotates `claim_id`
-    //         (`C1 -> C2`) while `decision_id` STAYS `D1` -> blocker resolution restores
-    //         checkpoint cleanly to `pending`!
+    // Case 3: Same-intent retry attribution across `claim_id` rotation (before cap blocker exists):
+    //         `request-changes` hits 503 (`uncertain_revision`, `decision_id = D1`) -> exact
+    //         same-intent retry rotates `claim_id` (`C1 -> C2`) while `decision_id` STAYS `D1` ->
+    //         Temporal parks on `ReplanCapExceeded` (`blk3` bound to `D1`) -> blocker resolution
+    //         restores checkpoint cleanly to `pending`!
     let sha_3 = "9999999999999999999999999999999999999999999999999999999999999999";
     let feat_3 = seed_feature("retry-attr", 823, sha_3);
     let c3_first = ledger
@@ -2884,21 +2964,6 @@ fn feature_checkpoint_stable_decision_id_and_early_replan_cap_reconciliation() {
             )
             .unwrap()
     );
-    let blk3 = ledger
-        .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
-            feature_id: feat_3.feature_id.clone(),
-            workitem_id: feat_3.workitem_id.clone(),
-            kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
-            summary: "max_replans reached during uncertain revision".into(),
-            required_action: "Confirm cap override".into(),
-            verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
-                confirmation_key: "cap_override:retry_attr".into(),
-            })
-            .unwrap(),
-            planning_revision: 1,
-            now_ms: t0 + 50,
-        })
-        .unwrap();
     // Exact same-intent retry rotates `claim_id` (`C1 -> C2`) while keeping `decision_id == D1`!
     let c3_retry = ledger
         .claim_feature_checkpoint_revision(
@@ -2907,7 +2972,7 @@ fn feature_checkpoint_stable_decision_id_and_early_replan_cap_reconciliation() {
             sha_3,
             "Tighten module seams",
             "clm_retry_c2",
-            t0 + 55,
+            t0 + 50,
         )
         .unwrap();
     assert_ne!(c3_retry.claim_id, c3_first.claim_id);
@@ -2923,10 +2988,25 @@ fn feature_checkpoint_stable_decision_id_and_early_replan_cap_reconciliation() {
                 sha_3,
                 &c3_retry.scrubbed_feedback,
                 &c3_retry.claim_id,
-                t0 + 60,
+                t0 + 55,
             )
             .unwrap()
     );
+    let blk3 = ledger
+        .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+            feature_id: feat_3.feature_id.clone(),
+            workitem_id: feat_3.workitem_id.clone(),
+            kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+            summary: "max_replans reached after retry".into(),
+            required_action: "Confirm cap override".into(),
+            verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:retry_attr".into(),
+            })
+            .unwrap(),
+            planning_revision: 1,
+            now_ms: t0 + 60,
+        })
+        .unwrap();
     // Resolving `blk3` MUST match stable `decision_id` (`D1`) and restore checkpoint to `pending`!
     ledger
         .resolve_human_only_blocker(
@@ -2949,6 +3029,131 @@ fn feature_checkpoint_stable_decision_id_and_early_replan_cap_reconciliation() {
             .get_pending_feature_checkpoint(&feat_3.feature_id)
             .unwrap()
             .is_some()
+    );
+
+    // Case 4 (Fix 3): When Dispatch A already reached Temporal and recorded `ReplanCapExceeded`
+    //                 bound to `D1` before returning 503 (`uncertain_revision`, `D1`):
+    //   (a) If `blk` is OPEN, retry B MUST be rejected with `ReplanCapExceeded` (409) and
+    //       atomically finalize `uncertain_revision -> revision_requested` (preserving `D1`).
+    //   (b) If `blk` is RESOLVED unconsumed (`checkpoint_restored = 0`) while `uncertain_revision`,
+    //       retry B MUST atomically mark `checkpoint_restored = 1` and mint a BRAND NEW
+    //       `decision_id = D2 != D1`!
+    let sha_4 = "abababababababababababababababababababababababababababababababab";
+    let feat_4 = seed_feature("retry-cap-guard", 824, sha_4);
+    let c4_a = ledger
+        .claim_feature_checkpoint_revision(
+            &feat_4.feature_id,
+            1,
+            sha_4,
+            "Split DAG further",
+            "clm_cap4_a",
+            t0 + 70,
+        )
+        .unwrap();
+    let blk4 = ledger
+        .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+            feature_id: feat_4.feature_id.clone(),
+            workitem_id: feat_4.workitem_id.clone(),
+            kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+            summary: "max_replans reached by Dispatch A".into(),
+            required_action: "Confirm cap override".into(),
+            verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:guard4".into(),
+            })
+            .unwrap(),
+            planning_revision: 1,
+            now_ms: t0 + 72,
+        })
+        .unwrap();
+    assert!(
+        ledger
+            .mark_feature_checkpoint_claim_uncertain(
+                &feat_4.feature_id,
+                1,
+                &c4_a.claim_id,
+                t0 + 75,
+            )
+            .unwrap()
+    );
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_revision(
+            &feat_4.feature_id,
+            1,
+            sha_4,
+            "Split DAG further",
+            "clm_cap4_b_blocked",
+            t0 + 80,
+        ),
+        Err(SessionLedgerError::ReplanCapExceeded(_))
+    ));
+    let st_4_after_open = ledger
+        .get_feature_checkpoint_state(&feat_4.feature_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_4_after_open.status, "revision_requested");
+    assert_eq!(
+        st_4_after_open.decision_id.as_deref(),
+        Some(c4_a.decision_id.as_str())
+    );
+
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE feature_checkpoints SET status = 'uncertain_revision' WHERE feature_id = ?1",
+            params![feat_4.feature_id],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE human_only_blockers SET status = 'resolved', resolved_at_ms = ?2, checkpoint_restored = 0 WHERE blocker_id = ?1",
+            params![blk4.blocker_id, t0 + 82],
+        )
+        .unwrap();
+    }
+    let c4_b = ledger
+        .claim_feature_checkpoint_revision(
+            &feat_4.feature_id,
+            1,
+            sha_4,
+            "Split DAG further",
+            "clm_cap4_b_fresh",
+            t0 + 85,
+        )
+        .unwrap();
+    assert_ne!(
+        c4_b.decision_id, c4_a.decision_id,
+        "retry after resolved ReplanCapExceeded override MUST mint a brand-new decision_id (D2 != D1)"
+    );
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let restored: i64 = raw
+            .query_row(
+                "SELECT checkpoint_restored FROM human_only_blockers WHERE blocker_id = ?1",
+                params![blk4.blocker_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored, 1, "resolved D1 blocker must be marked consumed");
+    }
+    assert!(
+        ledger
+            .finalize_feature_checkpoint_revision(
+                &feat_4.feature_id,
+                1,
+                sha_4,
+                &c4_b.scrubbed_feedback,
+                &c4_b.claim_id,
+                t0 + 90,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        ledger
+            .get_feature_checkpoint_state(&feat_4.feature_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "revision_requested",
+        "D2 finalization must NOT be undone by D1's historical resolved blocker"
     );
 }
 
@@ -3100,14 +3305,22 @@ fn legacy_f359c04_migration_backfills_decision_id_blocker_and_allows_retry_and_r
         .unwrap();
     }
 
-    // Open through `RunsLedger::open` (runs migration + backfill) and run startup recovery (10s later):
+    // Open through `RunsLedger::open` (runs one-time migration + backfill):
     let ledger = RunsLedger::open(&db_path).expect("RunsLedger::open must migrate legacy f359c04 DB cleanly");
+    let stale_ms = tsf_adapters::ledger_sessions::CHECKPOINT_DECISION_CLAIM_STALE_MS;
     assert_eq!(
         ledger
             .recover_in_flight_checkpoint_decision_claims_on_startup(t0 + 10_000)
             .unwrap(),
+        0,
+        "legacy dispatching_approve without claimed_by_pid must NOT be preempted before 60s"
+    );
+    assert_eq!(
+        ledger
+            .recover_in_flight_checkpoint_decision_claims_on_startup(t0 + stale_ms)
+            .unwrap(),
         1,
-        "startup recovery must promote legacy dispatching_approve -> uncertain_approve"
+        "startup recovery must promote legacy dispatching_approve -> uncertain_approve once stale (>= 60s)"
     );
 
     // Verify backfilled `decision_id` on all three legacy checkpoints:
@@ -3208,4 +3421,359 @@ fn legacy_f359c04_migration_backfills_decision_id_blocker_and_allows_retry_and_r
             .is_some(),
         "legacy ReplanCapExceeded blocker (non-null claim_id) MUST restore checkpoint to pending"
     );
+}
+
+#[test]
+fn legacy_f359c04_consumed_historical_override_never_reopens_future_revision_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-f359c04-historical.db");
+    let t0 = 1_797_795_000_000_i64;
+    let sha_rev1 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    // Build an `f359c04`-era DB where rev 1 ALREADY had a resolved `ReplanCapExceeded` blocker
+    // AND the checkpoint was ALREADY back at `pending`.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE feature_requests (
+                 feature_id               TEXT PRIMARY KEY,
+                 project_id               TEXT NOT NULL,
+                 repo                     TEXT NOT NULL,
+                 parent_issue_number      INTEGER NOT NULL,
+                 workitem_id              TEXT NOT NULL UNIQUE,
+                 involvement              TEXT NOT NULL,
+                 request_body_sha256      TEXT NOT NULL,
+                 planning_revision        INTEGER NOT NULL DEFAULT 1,
+                 policy_revision          TEXT NOT NULL,
+                 plan_authorization_state TEXT NOT NULL,
+                 authorized_plan_sha256   TEXT,
+                 limits_json              TEXT NOT NULL,
+                 created_by_principal     TEXT NOT NULL,
+                 created_at_ms            INTEGER NOT NULL,
+                 updated_at_ms            INTEGER NOT NULL
+             );
+             CREATE TABLE feature_checkpoints (
+                 feature_id        TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 planning_revision INTEGER NOT NULL,
+                 plan_sha256       TEXT NOT NULL,
+                 checkpoint_json   TEXT NOT NULL,
+                 status            TEXT NOT NULL DEFAULT 'pending',
+                 revision_feedback TEXT,
+                 claim_id          TEXT,
+                 claimed_at_ms     INTEGER,
+                 created_at_ms     INTEGER NOT NULL,
+                 updated_at_ms     INTEGER NOT NULL
+             );
+             CREATE TABLE human_only_blockers (
+                 blocker_id            TEXT PRIMARY KEY,
+                 feature_id            TEXT NOT NULL REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 workitem_id           TEXT NOT NULL,
+                 kind                  TEXT NOT NULL,
+                 summary               TEXT NOT NULL,
+                 required_action       TEXT NOT NULL,
+                 verification_json     TEXT NOT NULL,
+                 planning_revision     INTEGER NOT NULL,
+                 status                TEXT NOT NULL,
+                 resolved_by_principal TEXT,
+                 created_at_ms         INTEGER NOT NULL,
+                 resolved_at_ms        INTEGER
+             );",
+        )
+        .unwrap();
+
+        let limits_json = serde_json::to_string(&ConsoleFeaturePlanningLimits::default()).unwrap();
+        raw.execute(
+            "INSERT INTO feature_requests (
+                feature_id, project_id, repo, parent_issue_number, workitem_id, involvement,
+                request_body_sha256, planning_revision, policy_revision, plan_authorization_state,
+                authorized_plan_sha256, limits_json, created_by_principal, created_at_ms, updated_at_ms
+             ) VALUES ('feat_hist_override', 'legacy-hist', 'mikeacjones/legacy-hist', 911,
+                       'workitem/mikeacjones/legacy-hist/issue-911', 'checkpoint',
+                       'reqsha', 1, 'pol_hist', 'awaiting_operator', NULL, ?1, 'device:legacy', ?2, ?2)",
+            params![limits_json, t0],
+        )
+        .unwrap();
+
+        let cp_json = serde_json::to_string(&CheckpointPackageDto {
+            feature_id: "feat_hist_override".into(),
+            planning_revision: 1,
+            plan_sha256: sha_rev1.into(),
+            spec_summary_md: "## Historical Spec".into(),
+            accepted_decisions: vec![],
+            child_issue_numbers: vec![101, 102],
+            prerequisites: vec![],
+            assumptions_and_risks: vec![],
+            limits: ConsoleFeaturePlanningLimits::default(),
+        })
+        .unwrap();
+        raw.execute(
+            "INSERT INTO feature_checkpoints (
+                feature_id, planning_revision, plan_sha256, checkpoint_json,
+                status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+             ) VALUES ('feat_hist_override', 1, ?1, ?2, 'pending', NULL, NULL, NULL, ?3, ?3)",
+            params![sha_rev1, cp_json, t0],
+        )
+        .unwrap();
+
+        let ver_json = serde_json::to_string(&VerificationRequirement::OperatorConfirmation {
+            confirmation_key: "cap_override:hist".into(),
+        })
+        .unwrap();
+        raw.execute(
+            "INSERT INTO human_only_blockers (
+                blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                verification_json, planning_revision, status, resolved_by_principal,
+                created_at_ms, resolved_at_ms
+             ) VALUES ('blk_hist_resolved', 'feat_hist_override',
+                       'workitem/mikeacjones/legacy-hist/issue-911',
+                       'replan_cap_exceeded', 'historical cap', 'confirm', ?1, 1,
+                       'resolved', 'device:legacy', ?2, ?3)",
+            params![ver_json, t0 + 1, t0 + 2],
+        )
+        .unwrap();
+    }
+
+    // Open through `RunsLedger::open` -> runs one-time migration guard `'checkpoint_blocker_backfill_v1'`
+    // and immediately marks `blk_hist_resolved` as `checkpoint_restored = 1`!
+    let ledger = RunsLedger::open(&db_path).expect("RunsLedger::open migrates historical DB");
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (bound_claim, restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored FROM human_only_blockers WHERE blocker_id = 'blk_hist_resolved'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound_claim, None);
+        assert_eq!(
+            restored, 1,
+            "consumed historical f359c04 resolved blocker MUST be marked checkpoint_restored = 1 on migration"
+        );
+    }
+
+    // Submit a NEW `request-changes` after migration -> gets a fresh `decision_id`, finalizes to
+    // `revision_requested`, is NOT undone by the historical blocker, and competing `approve` fails!
+    let claimed = ledger
+        .claim_feature_checkpoint_revision(
+            "feat_hist_override",
+            1,
+            sha_rev1,
+            "Fresh revision request after upgrade",
+            "clm_fresh_post_mig",
+            t0 + 100,
+        )
+        .unwrap();
+    assert!(claimed.decision_id.starts_with("cpdec_"));
+    assert!(
+        ledger
+            .finalize_feature_checkpoint_revision(
+                "feat_hist_override",
+                1,
+                sha_rev1,
+                &claimed.scrubbed_feedback,
+                &claimed.claim_id,
+                t0 + 110,
+            )
+            .unwrap()
+    );
+    let st = ledger
+        .get_feature_checkpoint_state("feat_hist_override")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        st.status, "revision_requested",
+        "historical f359c04 resolved blocker MUST NEVER reopen a fresh post-migration revision decision"
+    );
+    assert_eq!(st.decision_id.as_deref(), Some(claimed.decision_id.as_str()));
+
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_approval(
+            "feat_hist_override",
+            1,
+            sha_rev1,
+            &[101, 102],
+            "clm_competing_app",
+            t0 + 120,
+        ),
+        Err(SessionLedgerError::PlanConflict(_))
+    ));
+}
+
+#[test]
+fn legacy_f359c04_stranded_revision_checkpoint_reconciles_to_pending_once_on_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-f359c04-stranded.db");
+    let t0 = 1_797_796_000_000_i64;
+    let sha_stranded = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // Build an `f359c04`-era DB where rev 1 is STUCK in `revision_requested` AND already has a
+    // resolved legacy `ReplanCapExceeded` blocker (plus an older superseded resolved blocker).
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE feature_requests (
+                 feature_id               TEXT PRIMARY KEY,
+                 project_id               TEXT NOT NULL,
+                 repo                     TEXT NOT NULL,
+                 parent_issue_number      INTEGER NOT NULL,
+                 workitem_id              TEXT NOT NULL UNIQUE,
+                 involvement              TEXT NOT NULL,
+                 request_body_sha256      TEXT NOT NULL,
+                 planning_revision        INTEGER NOT NULL DEFAULT 1,
+                 policy_revision          TEXT NOT NULL,
+                 plan_authorization_state TEXT NOT NULL,
+                 authorized_plan_sha256   TEXT,
+                 limits_json              TEXT NOT NULL,
+                 created_by_principal     TEXT NOT NULL,
+                 created_at_ms            INTEGER NOT NULL,
+                 updated_at_ms            INTEGER NOT NULL
+             );
+             CREATE TABLE feature_checkpoints (
+                 feature_id        TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 planning_revision INTEGER NOT NULL,
+                 plan_sha256       TEXT NOT NULL,
+                 checkpoint_json   TEXT NOT NULL,
+                 status            TEXT NOT NULL DEFAULT 'pending',
+                 revision_feedback TEXT,
+                 claim_id          TEXT,
+                 claimed_at_ms     INTEGER,
+                 created_at_ms     INTEGER NOT NULL,
+                 updated_at_ms     INTEGER NOT NULL
+             );
+             CREATE TABLE human_only_blockers (
+                 blocker_id            TEXT PRIMARY KEY,
+                 feature_id            TEXT NOT NULL REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 workitem_id           TEXT NOT NULL,
+                 kind                  TEXT NOT NULL,
+                 summary               TEXT NOT NULL,
+                 required_action       TEXT NOT NULL,
+                 verification_json     TEXT NOT NULL,
+                 planning_revision     INTEGER NOT NULL,
+                 status                TEXT NOT NULL,
+                 resolved_by_principal TEXT,
+                 created_at_ms         INTEGER NOT NULL,
+                 resolved_at_ms        INTEGER
+             );",
+        )
+        .unwrap();
+
+        let limits_json = serde_json::to_string(&ConsoleFeaturePlanningLimits::default()).unwrap();
+        raw.execute(
+            "INSERT INTO feature_requests (
+                feature_id, project_id, repo, parent_issue_number, workitem_id, involvement,
+                request_body_sha256, planning_revision, policy_revision, plan_authorization_state,
+                authorized_plan_sha256, limits_json, created_by_principal, created_at_ms, updated_at_ms
+             ) VALUES ('feat_stranded', 'legacy-stranded', 'mikeacjones/legacy-stranded', 912,
+                       'workitem/mikeacjones/legacy-stranded/issue-912', 'checkpoint',
+                       'reqsha', 1, 'pol_stranded', 'awaiting_operator', NULL, ?1, 'device:legacy', ?2, ?2)",
+            params![limits_json, t0],
+        )
+        .unwrap();
+
+        let cp_json = serde_json::to_string(&CheckpointPackageDto {
+            feature_id: "feat_stranded".into(),
+            planning_revision: 1,
+            plan_sha256: sha_stranded.into(),
+            spec_summary_md: "## Stranded Spec".into(),
+            accepted_decisions: vec![],
+            child_issue_numbers: vec![101, 102],
+            prerequisites: vec![],
+            assumptions_and_risks: vec![],
+            limits: ConsoleFeaturePlanningLimits::default(),
+        })
+        .unwrap();
+        raw.execute(
+            "INSERT INTO feature_checkpoints (
+                feature_id, planning_revision, plan_sha256, checkpoint_json,
+                status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+             ) VALUES ('feat_stranded', 1, ?1, ?2, 'revision_requested', 'stuck feedback', 'clm_stuck_1', ?3, ?3, ?3)",
+            params![sha_stranded, cp_json, t0],
+        )
+        .unwrap();
+
+        let ver_json = serde_json::to_string(&VerificationRequirement::OperatorConfirmation {
+            confirmation_key: "cap_override:stranded".into(),
+        })
+        .unwrap();
+        // Older superseded resolved blocker:
+        raw.execute(
+            "INSERT INTO human_only_blockers (
+                blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                verification_json, planning_revision, status, resolved_by_principal,
+                created_at_ms, resolved_at_ms
+             ) VALUES ('blk_stranded_old', 'feat_stranded',
+                       'workitem/mikeacjones/legacy-stranded/issue-912',
+                       'replan_cap_exceeded', 'older cap', 'confirm', ?1, 1,
+                       'resolved', 'device:legacy', ?2, ?3)",
+            params![ver_json, t0 + 1, t0 + 2],
+        )
+        .unwrap();
+        // Most recent resolved blocker for the stranded checkpoint:
+        raw.execute(
+            "INSERT INTO human_only_blockers (
+                blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                verification_json, planning_revision, status, resolved_by_principal,
+                created_at_ms, resolved_at_ms
+             ) VALUES ('blk_stranded_latest', 'feat_stranded',
+                       'workitem/mikeacjones/legacy-stranded/issue-912',
+                       'replan_cap_exceeded', 'latest cap', 'confirm', ?1, 1,
+                       'resolved', 'device:legacy', ?2, ?3)",
+            params![ver_json, t0 + 5, t0 + 6],
+        )
+        .unwrap();
+    }
+
+    // Open through `RunsLedger::open` -> migration immediately reconciles rev 1 back to `pending`
+    // and marks `checkpoint_restored = 1` on both blockers!
+    let ledger = RunsLedger::open(&db_path).expect("RunsLedger::open reconciles stranded checkpoint");
+    let st = ledger
+        .get_feature_checkpoint_state("feat_stranded")
+        .unwrap()
+        .unwrap();
+    assert_eq!(st.status, "pending");
+    assert_eq!(st.decision_id, None);
+    assert_eq!(st.claim_id, None);
+    assert_eq!(st.claimed_at_ms, None);
+    assert_eq!(st.claimed_by_pid, None);
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint("feat_stranded")
+            .unwrap()
+            .is_some()
+    );
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (old_bound, old_restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored FROM human_only_blockers WHERE blocker_id = 'blk_stranded_old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old_bound, None);
+        assert_eq!(old_restored, 1);
+
+        let (latest_bound, latest_restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored FROM human_only_blockers WHERE blocker_id = 'blk_stranded_latest'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(latest_bound.as_deref(), Some("clm_stuck_1"));
+        assert_eq!(latest_restored, 1);
+    }
+
+    // A brand-new `approve` now succeeds cleanly on the reconciled checkpoint!
+    let (approved, children) = ledger
+        .approve_feature_plan("feat_stranded", 1, sha_stranded, &[101, 102], t0 + 100)
+        .unwrap();
+    assert_eq!(
+        approved.plan_authorization_state,
+        ConsolePlanAuthorizationState::OperatorApproved
+    );
+    assert_eq!(children, vec![101, 102]);
 }

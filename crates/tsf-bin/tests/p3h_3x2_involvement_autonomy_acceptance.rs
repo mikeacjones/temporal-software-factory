@@ -61,7 +61,8 @@ use tsf_activities::agent::AgentRunExecutor;
 use tsf_activities::automerge::{AutonomousMergeExecutor, RulesetProtectionReconciler};
 use tsf_activities::check::{CheckEffectsPublisher, CheckRunExecutor};
 use tsf_activities::decompose::{
-    DecomposeExecutor, HumanBlockerVerifier, sync_feature_ledger_state_with_ledger,
+    DecomposeExecutor, HumanBlockerVerifier, kickoff_frontier_children_with_trigger,
+    sync_feature_ledger_state_with_ledger,
 };
 use tsf_activities::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use tsf_activities::review::{ReviewContextFetcher, ReviewEffectsPublisher};
@@ -102,8 +103,8 @@ use tsf_policy::contract::{
     ContractCheck, VerificationContract, compute_contract_sha256, parse_verification_contract,
 };
 use tsf_policy::decompose::{
-    ReconciledDecomposeNodeSummary, initial_decompose_child_label_with_plan_auth,
-    render_decomposed_child_issue_body,
+    PromotedFrontierChild, ReconciledDecomposeNodeSummary,
+    initial_decompose_child_label_with_plan_auth, render_decomposed_child_issue_body,
 };
 use tsf_policy::feature::{
     DecisionArbiterOutcome, DecisionObjection, DecisionVerdict, DecisionVerdictProposal,
@@ -1395,56 +1396,103 @@ async fn verify_real_child_delivery_workflow(
     );
     let issue_body_sha256 = compute_issue_body_sha256(&rendered_issue_body);
 
-    let wf_input = WorkItemWorkflowInput {
-        workitem_id: wf_id.clone(),
-        project_id: project_id.to_string(),
-        owner: "mikeacjones".into(),
-        repo: repo.to_string(),
-        kind: WorkItemKind::Delivery,
-        timing: WorkflowTimingConfig::fast_test(),
-        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
-        enable_check_execution: true,
-        enable_implement_execution: true,
-        enable_rework_execution: !inject_failing_check_brake,
-        autonomy_mode,
-        default_pool: RunnerPool::LinuxStandard,
-        max_project_workitems: 4,
-        operator_login: "mikeacjones".into(),
-        base_branch: "main".into(),
-        branch_prefix: "tsf/".into(),
-        continue_as_new_event_threshold: None,
-        carried_state: None,
-        inception: None,
-        // Match production `decompose.rs::kickoff_frontier_children`: `enable_explore_execution: true`
-        // proves the serialized+parsed VerificationContract satisfies delivery directly without
-        // falling back to pre-code Explore synthesis.
-        enable_explore_execution: true,
-        explore_auto_ready: false,
-    };
-    let ready_sig = WorkItemSignal {
-        delivery_id: format!("del-p3h-{repo}-{issue_number}-{prev_check_runs}"),
-        event_type: "issues".into(),
-        action: Some("labeled".into()),
-        sender: Some("tsf-factory[bot]".into()),
-        payload_summary: format!("decompose frontier kickoff for #{issue_number} ({node_slug})"),
-        issue_number: Some(issue_number),
-        by_human: Some(false),
-        label: Some("tsf:ready".into()),
-        has_tsf_ready_label: Some(true),
-        issue_body_sha256: Some(issue_body_sha256),
-        ..Default::default()
-    };
+    // Invoke the ACTUAL production `tsf_activities::decompose::kickoff_frontier_children_with_trigger`
+    // code path via a forwarding `WebhookTriggerClient` test double that starts the real child
+    // `WorkItemWorkflow` on the local Temporal test server with the exact `WorkItemWorkflowInput`
+    // and `WorkItemSignal` constructed by production `kickoff_frontier_children`!
+    struct TemporalChildKickoffTrigger {
+        client: Client,
+        captured: Arc<Mutex<Vec<(WorkItemWorkflowInput, WorkItemSignal)>>>,
+    }
 
-    let handle = client
-        .signal_with_start_workflow(
-            WorkItemWorkflow::run,
-            wf_input,
-            WorkItemWorkflow::on_trigger,
-            ready_sig,
-            WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
-        )
-        .await
-        .expect("start real child delivery WorkItemWorkflow");
+    impl WebhookTriggerClient for TemporalChildKickoffTrigger {
+        fn signal_with_start_workitem<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+            signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let client = self.client.clone();
+            let captured = Arc::clone(&self.captured);
+            Box::pin(async move {
+                captured.lock().unwrap().push((input.clone(), signal.clone()));
+                let wf_id = input.workitem_id.clone();
+                client
+                    .signal_with_start_workflow(
+                        WorkItemWorkflow::run,
+                        input,
+                        WorkItemWorkflow::on_trigger,
+                        signal,
+                        WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| format!("signal_with_start_workflow failed: {err}"))
+            })
+        }
+    }
+
+    let captured_kickoffs = Arc::new(Mutex::new(Vec::new()));
+    let kickoff_trigger = TemporalChildKickoffTrigger {
+        client: client.clone(),
+        captured: Arc::clone(&captured_kickoffs),
+    };
+    let delivery_prefix = format!("del-p3h-{repo}-{issue_number}-{prev_check_runs}");
+    let frontier = vec![PromotedFrontierChild {
+        issue_number,
+        node_slug: Some(node_slug.clone()),
+        issue_body_sha256: issue_body_sha256.clone(),
+    }];
+    let started_issues = kickoff_frontier_children_with_trigger(
+        &kickoff_trigger,
+        &delivery_prefix,
+        project_id,
+        "mikeacjones",
+        repo,
+        autonomy_mode,
+        RunnerPool::LinuxStandard,
+        4,
+        "mikeacjones",
+        "main",
+        "tsf/",
+        &frontier,
+    )
+    .await
+    .expect("production kickoff_frontier_children_with_trigger must start real child WorkItemWorkflow");
+    assert_eq!(started_issues, vec![issue_number]);
+
+    {
+        let recorded = captured_kickoffs.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "production kickoff_frontier_children_with_trigger must emit exactly one child kickoff"
+        );
+        let (wf_input, wf_sig) = &recorded[0];
+        assert_eq!(wf_input.workitem_id, wf_id);
+        assert_eq!(wf_input.project_id, project_id);
+        assert_eq!(wf_input.owner, "mikeacjones");
+        assert_eq!(wf_input.repo, repo);
+        assert_eq!(wf_input.kind, WorkItemKind::Delivery);
+        assert_eq!(wf_input.autonomy_mode, autonomy_mode);
+        assert_eq!(wf_input.base_branch, "main");
+        assert_eq!(wf_input.branch_prefix, "tsf/");
+        assert!(wf_input.enable_check_execution);
+        assert!(wf_input.enable_implement_execution);
+        assert!(wf_input.enable_rework_execution);
+        assert!(wf_input.enable_explore_execution);
+        assert_eq!(wf_sig.event_type, "issues");
+        assert_eq!(wf_sig.action.as_deref(), Some("labeled"));
+        assert_eq!(wf_sig.sender.as_deref(), Some("tsf-factory[bot]"));
+        assert_eq!(wf_sig.issue_number, Some(issue_number));
+        assert_eq!(wf_sig.label.as_deref(), Some("tsf:ready"));
+        assert_eq!(wf_sig.has_tsf_ready_label, Some(true));
+        assert_eq!(
+            wf_sig.issue_body_sha256.as_deref(),
+            Some(issue_body_sha256.as_str())
+        );
+    }
+
+    let handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf_id);
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut final_snap = None;
@@ -5578,9 +5626,14 @@ role = "primary"
             .to_string()
     };
 
-    // Part A (P1 #1): Seed BOTH a fresh (10s old, < 60s) crashed `dispatching_approve` claim AND
-    // a fresh (10s old, < 60s) crashed `dispatching_revision` claim BEFORE startup to prove fast
-    // restarts recover ALL leftover in-flight claims immediately without a 60s age gate!
+    // Part A (Fix 1): Process-safe startup recovery!
+    //   1. Live sibling PID (`std::process::id()`) with fresh `< 60s` `dispatching_approve`:
+    //      `UiConsoleState::with_state_dir` MUST leave it untouched in `dispatching_approve`
+    //      (competing request gets `409 checkpoint_decision_in_flight`, finalization succeeds!).
+    //   2. Demonstrably dead PID (spawn + wait `/usr/bin/true`) with fresh 10s `dispatching_approve`
+    //      and `dispatching_revision`: `UiConsoleState::with_state_dir` MUST immediately transition
+    //      BOTH to `uncertain_approve` / `uncertain_revision`!
+    let sha_live = "1212121212121212121212121212121212121212121212121212121212121212";
     let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let sha_a_rev = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let now_wall_ms = std::time::SystemTime::now()
@@ -5588,8 +5641,60 @@ role = "primary"
         .unwrap_or_default()
         .as_millis() as i64;
     let fast_crash_ts = now_wall_ms.saturating_sub(10_000);
-    let (feat_a_id, feat_a_rev_id) = {
+    let dead_pid = {
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true for guaranteed dead PID");
+        let pid = i64::from(child.id());
+        assert!(child.wait().expect("wait /usr/bin/true").success());
+        assert!(tsf_adapters::ledger_sessions::is_pid_demonstrably_dead(Some(
+            pid
+        )));
+        pid
+    };
+    let (feat_live_id, live_claim_id, feat_a_id, feat_a_rev_id) = {
         let guard = ledger.lock().unwrap();
+        let feat_live = guard
+            .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
+                project_id: "temporal-sdk-zig".into(),
+                repo: "mikeacjones/temporal-sdk-zig".into(),
+                parent_issue_number: 740,
+                workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue-740".into(),
+                involvement: ConsoleFeatureInvolvement::Checkpoint,
+                request_body: "Live sibling PID fresh dispatching_approve protection".into(),
+                policy_revision: "pol_live_1".into(),
+                limits: ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_live".into(),
+                now_ms: fast_crash_ts - 20,
+            })
+            .unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat_live.feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha_live.into(),
+                    spec_summary_md: "## Spec Live Sibling".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                fast_crash_ts - 10,
+            )
+            .unwrap();
+        let live_claim = guard
+            .claim_feature_checkpoint_approval(
+                &feat_live.feature_id,
+                1,
+                sha_live,
+                &[101, 102],
+                "clm_live_sibling_app",
+                fast_crash_ts,
+            )
+            .unwrap();
+
         let feat_a = guard
             .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
                 project_id: "temporal-sdk-zig".into(),
@@ -5597,7 +5702,7 @@ role = "primary"
                 parent_issue_number: 741,
                 workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue-741".into(),
                 involvement: ConsoleFeatureInvolvement::Checkpoint,
-                request_body: "Fast-restart dispatching_approve crash recovery".into(),
+                request_body: "Dead-PID fast-restart dispatching_approve crash recovery".into(),
                 policy_revision: "pol_crash_1".into(),
                 limits: ConsoleFeaturePlanningLimits::default(),
                 created_by_principal: "device:dev_crash".into(),
@@ -5638,7 +5743,7 @@ role = "primary"
                 parent_issue_number: 743,
                 workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue-743".into(),
                 involvement: ConsoleFeatureInvolvement::Checkpoint,
-                request_body: "Fast-restart dispatching_revision crash recovery".into(),
+                request_body: "Dead-PID fast-restart dispatching_revision crash recovery".into(),
                 policy_revision: "pol_crash_2".into(),
                 limits: ConsoleFeaturePlanningLimits::default(),
                 created_by_principal: "device:dev_crash".into(),
@@ -5671,8 +5776,23 @@ role = "primary"
                 fast_crash_ts,
             )
             .unwrap();
-        (feat_a.feature_id, feat_a_rev.feature_id)
+        (
+            feat_live.feature_id,
+            live_claim.claim_id,
+            feat_a.feature_id,
+            feat_a_rev.feature_id,
+        )
     };
+    // Mark `feat_a` and `feat_a_rev` as owned by the dead PID while leaving `feat_live` owned by
+    // the LIVE current process PID!
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE feature_checkpoints SET claimed_by_pid = ?1 WHERE feature_id IN (?2, ?3)",
+            rusqlite::params![dead_pid, feat_a_id, feat_a_rev_id],
+        )
+        .unwrap();
+    }
 
     let approve_calls = Arc::new(Mutex::new(Vec::new()));
     let change_calls = Arc::new(Mutex::new(Vec::new()));
@@ -5704,9 +5824,20 @@ role = "primary"
         Some(console),
     );
 
-    // Assert BOTH 10-second-old `dispatching_*` claims transitioned immediately to `uncertain_*`!
+    // Assert live-PID claim remained untouched in `dispatching_approve` while BOTH dead-PID
+    // 10-second-old `dispatching_*` claims transitioned immediately to `uncertain_*`!
     {
         let guard = ledger.lock().unwrap();
+        let st_live = guard
+            .get_feature_checkpoint_state(&feat_live_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            st_live.status, "dispatching_approve",
+            "startup recovery MUST leave fresh (< 60s) live-PID sibling claim untouched"
+        );
+        assert_eq!(st_live.claim_id.as_deref(), Some(live_claim_id.as_str()));
+
         let st = guard
             .get_feature_checkpoint_state(&feat_a_id)
             .unwrap()
@@ -5722,6 +5853,40 @@ role = "primary"
         assert_eq!(st_rev.status, "uncertain_revision");
         assert_eq!(st_rev.claim_id.as_deref(), Some("clm_crashed_rev"));
         assert!(guard.get_pending_feature_checkpoint(&feat_a_rev_id).unwrap().is_none());
+    }
+
+    // Competing request against the untouched live-PID claim gets `409 checkpoint_decision_in_flight`
+    // and live sibling finalization succeeds cleanly!
+    let (st_live_comp, body_live_comp) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_live_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_live,
+            "feedback": "Competing revision against live sibling"
+        })),
+    )
+    .await;
+    assert_eq!(st_live_comp, StatusCode::CONFLICT, "{body_live_comp}");
+    assert_eq!(body_live_comp["code"], "checkpoint_decision_in_flight");
+    {
+        let guard = ledger.lock().unwrap();
+        let (finalized_live, _) = guard
+            .finalize_feature_checkpoint_approval(
+                &feat_live_id,
+                1,
+                sha_live,
+                &[101, 102],
+                &live_claim_id,
+                now_wall_ms,
+            )
+            .expect("untouched live sibling claim must finalize cleanly");
+        assert_eq!(
+            finalized_live.plan_authorization_state,
+            ConsolePlanAuthorizationState::OperatorApproved
+        );
     }
 
     // Competing `request-changes` after crash recovery MUST return 409 and NEVER signal Temporal!
@@ -5968,5 +6133,431 @@ role = "primary"
         approve_calls.lock().unwrap().len(),
         approve_count_before,
         "rejected competing approve MUST NEVER signal Temporal"
+    );
+}
+
+#[tokio::test]
+async fn p3h_same_intent_retry_cannot_cross_verified_replan_cap_override() {
+    // Live regression test covering Codex's exact Spec P1 #4 5-step sequence:
+    // 1. Dispatch A reaches Temporal (recording `ReplanCapExceeded` blocker `blk-A` bound to `D1`)
+    //    and returns ambiguous 503 (`uncertain_revision`, `D1`).
+    // 2. Attempting retry B while `blk-A` is OPEN is rejected fail-closed (`409 replan_cap_exceeded`)
+    //    without redundant Temporal dispatch, finalizing `uncertain_revision -> revision_requested`.
+    // 3. Resolving `blk-A` while another revision is actively `dispatching_revision` is rejected
+    //    fail-closed (`409 checkpoint_decision_in_flight`) without signaling Temporal!
+    // 4. Once `blk-A` is resolved while `uncertain_revision` (or `revision_requested`), retry B
+    //    gets a FRESH `decision_id = D2 != D1` (with `blk-A.checkpoint_restored == 1`), reaches
+    //    Temporal cleanly, finalizes `revision_requested` (`D2`), and a competing `approve` is
+    //    strictly rejected with `409`!
+    struct FailFirstAndRecordBlockerOrchestrator {
+        ledger: Arc<Mutex<RunsLedger>>,
+        feature_id: String,
+        workitem_id: String,
+        fail_first_change: AtomicBool,
+        change_calls: Arc<Mutex<Vec<(String, RequestFeaturePlanChangesSignal)>>>,
+        approve_calls: Arc<Mutex<Vec<(String, ApproveFeaturePlanSignal)>>>,
+        blocker_resolve_calls: Arc<Mutex<Vec<(String, ResolveHumanBlockerSignal)>>>,
+        created_blocker_id: Arc<Mutex<Option<String>>>,
+    }
+
+    impl UiOrchestratorClient for FailFirstAndRecordBlockerOrchestrator {
+        fn start_inception_workflow<'a>(
+            &'a self,
+            _input: WorkItemWorkflowInput,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async { Ok("wf".into()) })
+        }
+
+        fn pick_inception_slug<'a>(
+            &'a self,
+            _workflow_id: String,
+            _choice: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_approve_feature_plan<'a>(
+            &'a self,
+            workitem_id: String,
+            signal: ApproveFeaturePlanSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let calls = Arc::clone(&self.approve_calls);
+            Box::pin(async move {
+                calls.lock().unwrap().push((workitem_id, signal));
+                Ok(())
+            })
+        }
+
+        fn signal_request_feature_plan_changes<'a>(
+            &'a self,
+            workitem_id: String,
+            signal: RequestFeaturePlanChangesSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let calls = Arc::clone(&self.change_calls);
+            let ledger = Arc::clone(&self.ledger);
+            let feature_id = self.feature_id.clone();
+            let wf_id = self.workitem_id.clone();
+            let created_blk = Arc::clone(&self.created_blocker_id);
+            let should_fail = self.fail_first_change.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                calls.lock().unwrap().push((workitem_id, signal));
+                if should_fail {
+                    // Dispatch A ACTUALLY reached Temporal and parked on `ReplanCapExceeded`
+                    // bound to `D1` before the HTTP/gRPC reply was lost (503)!
+                    let blk = ledger
+                        .lock()
+                        .unwrap()
+                        .create_human_only_blocker(
+                            &tsf_adapters::ledger_sessions::CreateHumanOnlyBlockerParams {
+                                feature_id,
+                                workitem_id: wf_id,
+                                kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+                                summary: "max_replans reached on Dispatch A".into(),
+                                required_action: "Confirm cap override".into(),
+                                verification: serde_json::to_value(
+                                    VerificationRequirement::OperatorConfirmation {
+                                        confirmation_key: "cap_override:p1_4".into(),
+                                    },
+                                )
+                                .unwrap(),
+                                planning_revision: 1,
+                                now_ms: 1_797_750_000_200,
+                            },
+                        )
+                        .unwrap();
+                    *created_blk.lock().unwrap() = Some(blk.blocker_id);
+                    return Err("simulated 503 after Temporal recorded ReplanCapExceeded".into());
+                }
+                Ok(())
+            })
+        }
+
+        fn signal_resolve_human_blocker<'a>(
+            &'a self,
+            workitem_id: String,
+            signal: ResolveHumanBlockerSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let calls = Arc::clone(&self.blocker_resolve_calls);
+            Box::pin(async move {
+                calls.lock().unwrap().push((workitem_id, signal));
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cidrs = vec!["127.0.0.0/8".to_string(), "192.168.1.0/24".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let db_path = state_dir.join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&db_path).unwrap()));
+    let projects = Arc::new(StaticProjectsProvider::new(
+        ProjectsConfig::from_toml_str(
+            r#"version = 1
+[[projects]]
+project_id = "temporal-sdk-zig"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "temporal-sdk-zig"
+role = "primary"
+"#,
+        )
+        .unwrap(),
+    ));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Retry Cap Guard Device",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_750_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    let sha_rev1 = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
+    let (feature_id, workitem_id) = {
+        let guard = ledger.lock().unwrap();
+        let feat = guard
+            .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
+                project_id: "temporal-sdk-zig".into(),
+                repo: "mikeacjones/temporal-sdk-zig".into(),
+                parent_issue_number: 755,
+                workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue-755".into(),
+                involvement: ConsoleFeatureInvolvement::Checkpoint,
+                request_body: "Spec P1 #4 retry vs replan cap override sequence".into(),
+                policy_revision: "pol_p1_4".into(),
+                limits: ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_p1_4".into(),
+                now_ms: 1_797_750_000_050,
+            })
+            .unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat.feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha_rev1.into(),
+                    spec_summary_md: "## Spec P1 #4 rev 1".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                1_797_750_000_100,
+            )
+            .unwrap();
+        (feat.feature_id, feat.workitem_id)
+    };
+
+    let change_calls = Arc::new(Mutex::new(Vec::new()));
+    let approve_calls = Arc::new(Mutex::new(Vec::new()));
+    let blocker_resolve_calls = Arc::new(Mutex::new(Vec::new()));
+    let created_blocker_id = Arc::new(Mutex::new(None));
+    let orch = Arc::new(FailFirstAndRecordBlockerOrchestrator {
+        ledger: Arc::clone(&ledger),
+        feature_id: feature_id.clone(),
+        workitem_id: workitem_id.clone(),
+        fail_first_change: AtomicBool::new(true),
+        change_calls: Arc::clone(&change_calls),
+        approve_calls: Arc::clone(&approve_calls),
+        blocker_resolve_calls: Arc::clone(&blocker_resolve_calls),
+        created_blocker_id: Arc::clone(&created_blocker_id),
+    });
+
+    let console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects,
+            secret_store: secrets,
+            ui_allowed_cidrs: allowlist.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_state_dir(state_dir)
+        .with_orchestrator(orch),
+    );
+    let router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: allowlist,
+        }),
+        Some(console),
+    );
+
+    // Step 1: Dispatch A reaches Temporal (recording `blk-A` bound to `D1`) and returns ambiguous
+    //         503 -> checkpoint transitions to `uncertain_revision` with `decision_id = D1`!
+    let (st_a, body_a) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_rev1,
+            "feedback": "Split slice into smaller DAG nodes"
+        })),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::SERVICE_UNAVAILABLE, "{body_a}");
+    assert_eq!(change_calls.lock().unwrap().len(), 1);
+    let blk_a_id = created_blocker_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Dispatch A must have created ReplanCapExceeded blocker blk-A");
+    let d1 = {
+        let guard = ledger.lock().unwrap();
+        let st = guard
+            .get_feature_checkpoint_state(&feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, "uncertain_revision");
+        st.decision_id.expect("D1 must be persisted")
+    };
+
+    // Step 2: Attempting retry B while `blk-A` is OPEN MUST be rejected fail-closed with
+    //         `409 replan_cap_exceeded` WITHOUT redundant Temporal dispatch, and atomically
+    //         finalize `uncertain_revision -> revision_requested` (preserving `D1`)!
+    let (st_b_blocked, body_b_blocked) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_rev1,
+            "feedback": "Split slice into smaller DAG nodes"
+        })),
+    )
+    .await;
+    assert_eq!(st_b_blocked, StatusCode::CONFLICT, "{body_b_blocked}");
+    assert_eq!(body_b_blocked["code"], "replan_cap_exceeded");
+    assert_eq!(
+        change_calls.lock().unwrap().len(),
+        1,
+        "rejected retry B while blk-A is open MUST NOT send a duplicate signal to Temporal"
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        let st = guard
+            .get_feature_checkpoint_state(&feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, "revision_requested");
+        assert_eq!(st.decision_id.as_deref(), Some(d1.as_str()));
+    }
+
+    // Step 3: Resolving `blk-A` while a live revision is actively `dispatching_revision` MUST be
+    //         rejected fail-closed with `409 checkpoint_decision_in_flight` BEFORE signaling Temporal!
+    let now_live_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE feature_checkpoints
+             SET status = 'dispatching_revision',
+                 claimed_at_ms = ?2,
+                 claimed_by_pid = ?3
+             WHERE feature_id = ?1",
+            rusqlite::params![feature_id, now_live_ms, i64::from(std::process::id())],
+        )
+        .unwrap();
+    }
+    let (st_res_inflight, body_res_inflight) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/blockers/{blk_a_id}/resolve"),
+        Some(json!({ "verification_note": "cap_override:p1_4" })),
+    )
+    .await;
+    assert_eq!(
+        st_res_inflight,
+        StatusCode::CONFLICT,
+        "resolving ReplanCapExceeded while dispatching_revision is live MUST fail closed: {body_res_inflight}"
+    );
+    assert_eq!(body_res_inflight["code"], "checkpoint_decision_in_flight");
+    assert_eq!(
+        blocker_resolve_calls.lock().unwrap().len(),
+        0,
+        "rejected blocker resolution MUST NEVER signal Temporal"
+    );
+
+    // Step 4: Return checkpoint to `uncertain_revision` (`D1`), resolve `blk-A` cleanly via HTTP,
+    //         and verify `blk-A.checkpoint_restored == 1` and checkpoint restored to `pending`.
+    //         Then retry B gets a FRESH `decision_id = D2 != D1`, reaches Temporal cleanly,
+    //         finalizes `revision_requested` (`D2`), and competing `approve` is strictly rejected 409!
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE feature_checkpoints SET status = 'uncertain_revision' WHERE feature_id = ?1",
+            rusqlite::params![feature_id],
+        )
+        .unwrap();
+    }
+    let (st_res_ok, body_res_ok) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/blockers/{blk_a_id}/resolve"),
+        Some(json!({ "verification_note": "cap_override:p1_4" })),
+    )
+    .await;
+    assert_eq!(st_res_ok, StatusCode::OK, "{body_res_ok}");
+    assert_eq!(blocker_resolve_calls.lock().unwrap().len(), 1);
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let restored: i64 = raw
+            .query_row(
+                "SELECT checkpoint_restored FROM human_only_blockers WHERE blocker_id = ?1",
+                rusqlite::params![blk_a_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored, 1, "blk-A must be marked checkpoint_restored = 1");
+    }
+
+    let (st_b_ok, body_b_ok) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_rev1,
+            "feedback": "Split slice into smaller DAG nodes"
+        })),
+    )
+    .await;
+    assert_eq!(st_b_ok, StatusCode::OK, "{body_b_ok}");
+    assert_eq!(change_calls.lock().unwrap().len(), 2);
+    let d2 = {
+        let guard = ledger.lock().unwrap();
+        let st = guard
+            .get_feature_checkpoint_state(&feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, "revision_requested");
+        st.decision_id.expect("D2 must be persisted")
+    };
+    assert_ne!(
+        d2, d1,
+        "retry B after verified cap override MUST mint a brand-new decision_id (D2 != D1)"
+    );
+
+    // Worker-side final resolution of `blk-A` MUST NOT reopen `D2`, and competing `approve` MUST 409!
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .resolve_human_only_blocker(
+                &feature_id,
+                &blk_a_id,
+                "device:dev_p1_4",
+                "cap_override:p1_4",
+                1_797_750_000_400,
+            )
+            .unwrap();
+        let st = guard
+            .get_feature_checkpoint_state(&feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, "revision_requested");
+        assert_eq!(st.decision_id.as_deref(), Some(d2.as_str()));
+    }
+    let (st_comp_app, body_comp_app) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_rev1,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_comp_app, StatusCode::CONFLICT, "{body_comp_app}");
+    assert_eq!(
+        approve_calls.lock().unwrap().len(),
+        0,
+        "competing approve against D2 revision_requested MUST NEVER signal Temporal"
     );
 }

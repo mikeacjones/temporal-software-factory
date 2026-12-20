@@ -238,6 +238,9 @@ pub(crate) fn map_session_ledger_err(err: SessionLedgerError) -> Response {
         SessionLedgerError::CheckpointDecisionUncertain(msg) => {
             conflict_response(msg, "checkpoint_decision_uncertain", None, None, None)
         }
+        SessionLedgerError::ReplanCapExceeded(msg) => {
+            conflict_response(msg, "replan_cap_exceeded", None, None, None)
+        }
         SessionLedgerError::BlockerVerificationFailed(msg) => {
             conflict_response(msg, "blocker_verification_failed", None, None, None)
         }
@@ -1519,6 +1522,9 @@ fn map_checkpoint_claim_err(err: SessionLedgerError) -> Response {
         SessionLedgerError::CheckpointDecisionUncertain(msg) => {
             conflict_response(msg, "checkpoint_decision_uncertain", None, None, None)
         }
+        SessionLedgerError::ReplanCapExceeded(msg) => {
+            conflict_response(msg, "replan_cap_exceeded", None, None, None)
+        }
         SessionLedgerError::PlanConflict(msg) => {
             let code = if msg.contains("no pending server-generated checkpoint") {
                 "checkpoint_missing"
@@ -2009,7 +2015,7 @@ pub async fn handle_resolve_feature_blocker(
     let now_ms = current_unix_ms();
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.resolve_human_only_blocker(
+        guard.resolve_human_only_blocker_for_console_http(
             &feature_id,
             &blocker_id,
             &caller.principal(),

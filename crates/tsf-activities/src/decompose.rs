@@ -1252,6 +1252,90 @@ pub struct LiveDecomposeConfig {
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
+/// Production frontier child kickoff helper shared between [`LiveDecomposeExecutor`] and
+/// end-to-end acceptance tests.
+///
+/// Builds the canonical [`WorkItemWorkflowInput`] (`WorkItemKind::Delivery`,
+/// `enable_implement_execution: true`, `enable_explore_execution: true`, `autonomy_mode`,
+/// `base_branch`, `branch_prefix`, ...) and [`WorkItemSignal`] (`tsf-factory[bot]`,
+/// `tsf:ready`, `issue_body_sha256`) for each promoted frontier child and dispatches it via
+/// [`WebhookTriggerClient::signal_with_start_workitem`].
+#[allow(clippy::too_many_arguments)]
+pub async fn kickoff_frontier_children_with_trigger(
+    trigger: &dyn WebhookTriggerClient,
+    delivery_prefix: &str,
+    project_id: &str,
+    owner: &str,
+    repo: &str,
+    autonomy_mode: AutonomyMode,
+    default_pool: RunnerPool,
+    max_project_workitems: u32,
+    operator_login: &str,
+    base_branch: &str,
+    branch_prefix: &str,
+    frontier: &[PromotedFrontierChild],
+) -> Result<Vec<u64>, ActivityError> {
+    let mut started = Vec::with_capacity(frontier.len());
+    for child in frontier {
+        let child_wf_id = workitem_issue_workflow_id(owner, repo, child.issue_number);
+        let child_input = WorkItemWorkflowInput {
+            workitem_id: child_wf_id.clone(),
+            project_id: project_id.to_string(),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            kind: WorkItemKind::Delivery,
+            timing: WorkflowTimingConfig::default(),
+            coordinator_workflow_id: None,
+            enable_check_execution: true,
+            enable_implement_execution: true,
+            enable_rework_execution: true,
+            autonomy_mode,
+            default_pool,
+            max_project_workitems,
+            operator_login: operator_login.to_string(),
+            base_branch: base_branch.to_string(),
+            branch_prefix: branch_prefix.to_string(),
+            continue_as_new_event_threshold: None,
+            carried_state: None,
+            inception: None,
+            enable_explore_execution: true,
+            explore_auto_ready: false,
+        };
+        let child_sig = WorkItemSignal {
+            delivery_id: format!("{delivery_prefix}:child-{}", child.issue_number),
+            event_type: "issues".into(),
+            action: Some("labeled".into()),
+            sender: Some("tsf-factory[bot]".into()),
+            payload_summary: format!(
+                "decompose frontier kickoff for #{} ({})",
+                child.issue_number,
+                child.node_slug.as_deref().unwrap_or("child")
+            ),
+            issue_number: Some(child.issue_number),
+            by_human: Some(false),
+            label: Some("tsf:ready".into()),
+            has_tsf_ready_label: Some(true),
+            issue_body_sha256: Some(child.issue_body_sha256.clone()),
+            ..Default::default()
+        };
+        trigger
+            .signal_with_start_workitem(child_input, child_sig)
+            .await
+            .map_err(|msg| {
+                ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!(
+                        "failed to dispatch frontier WorkItemWorkflow '{child_wf_id}': {msg}"
+                    ))
+                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                    .build(),
+                ))
+            })?;
+        started.push(child.issue_number);
+    }
+
+    Ok(started)
+}
+
 /// Production `Decompose`, `/tsf approve-plan`, `ReconcileFeatureFrontier`, and
 /// `VerifyHumanBlocker` executor implementing `<!-- tsf-decompose -->` marker reconciliation,
 /// native GitHub Sub-issues (`issue.id`), native `blocked_by` edges (`issue.id`), secondary
@@ -2471,66 +2555,21 @@ impl LiveDecomposeExecutor {
         let Some(trigger) = &self.cfg.trigger_client else {
             return Ok(frontier.iter().map(|c| c.issue_number).collect());
         };
-
-        let mut started = Vec::with_capacity(frontier.len());
-        for child in frontier {
-            let child_wf_id = workitem_issue_workflow_id(owner, repo, child.issue_number);
-            let child_input = WorkItemWorkflowInput {
-                workitem_id: child_wf_id.clone(),
-                project_id: project_id.to_string(),
-                owner: owner.to_string(),
-                repo: repo.to_string(),
-                kind: WorkItemKind::Delivery,
-                timing: WorkflowTimingConfig::default(),
-                coordinator_workflow_id: None,
-                enable_check_execution: true,
-                enable_implement_execution: true,
-                enable_rework_execution: true,
-                autonomy_mode,
-                default_pool,
-                max_project_workitems,
-                operator_login: operator_login.to_string(),
-                base_branch: base_branch.to_string(),
-                branch_prefix: branch_prefix.to_string(),
-                continue_as_new_event_threshold: None,
-                carried_state: None,
-                inception: None,
-                enable_explore_execution: true,
-                explore_auto_ready: false,
-            };
-            let child_sig = WorkItemSignal {
-                delivery_id: format!("{delivery_prefix}:child-{}", child.issue_number),
-                event_type: "issues".into(),
-                action: Some("labeled".into()),
-                sender: Some("tsf-factory[bot]".into()),
-                payload_summary: format!(
-                    "decompose frontier kickoff for #{} ({})",
-                    child.issue_number,
-                    child.node_slug.as_deref().unwrap_or("child")
-                ),
-                issue_number: Some(child.issue_number),
-                by_human: Some(false),
-                label: Some("tsf:ready".into()),
-                has_tsf_ready_label: Some(true),
-                issue_body_sha256: Some(child.issue_body_sha256.clone()),
-                ..Default::default()
-            };
-            trigger
-                .signal_with_start_workitem(child_input, child_sig)
-                .await
-                .map_err(|msg| {
-                    ActivityError::Application(Box::new(
-                        ApplicationFailure::builder(format!(
-                            "failed to dispatch frontier WorkItemWorkflow '{child_wf_id}': {msg}"
-                        ))
-                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                        .build(),
-                    ))
-                })?;
-            started.push(child.issue_number);
-        }
-
-        Ok(started)
+        kickoff_frontier_children_with_trigger(
+            trigger.as_ref(),
+            delivery_prefix,
+            project_id,
+            owner,
+            repo,
+            autonomy_mode,
+            default_pool,
+            max_project_workitems,
+            operator_login,
+            base_branch,
+            branch_prefix,
+            frontier,
+        )
+        .await
     }
 
     async fn collect_parent_sub_issues(
