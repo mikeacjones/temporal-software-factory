@@ -15,6 +15,7 @@ fn sample_config(dir: &TempDir) -> LaunchAgentConfig {
         state_dir: dir.path().join("Application Support/tsf & dev"),
         logs_dir: dir.path().join("Logs/tsf"),
         include_state_dir_arg: true,
+        temporal_config_file: None,
     }
 }
 
@@ -123,4 +124,28 @@ fn install_launch_agents_writes_valid_plists_into_target_dir() {
             );
         }
     }
+}
+
+#[test]
+fn explicit_temporal_config_file_propagates_to_worker_and_ingress_launch_agents() {
+    let dir = TempDir::new().unwrap();
+    let custom_cfg = dir.path().join("custom-temporal/factory-temporal.toml");
+    let mut cfg = sample_config(&dir);
+    cfg.temporal_config_file = Some(custom_cfg.clone());
+
+    let worker = LaunchAgentSpec::worker(&cfg);
+    let ingress = LaunchAgentSpec::ingress(&cfg);
+    assert_eq!(
+        worker.environment_variables.get("TEMPORAL_CONFIG_FILE").map(String::as_str),
+        Some(custom_cfg.to_str().unwrap())
+    );
+    assert_eq!(
+        ingress.environment_variables.get("TEMPORAL_CONFIG_FILE").map(String::as_str),
+        Some(custom_cfg.to_str().unwrap())
+    );
+
+    let worker_xml = render_plist_xml(&worker);
+    let ingress_xml = render_plist_xml(&ingress);
+    assert!(worker_xml.contains(&format!("<string>{}</string>", custom_cfg.display())));
+    assert!(ingress_xml.contains(&format!("<string>{}</string>", custom_cfg.display())));
 }

@@ -1577,7 +1577,10 @@ async fn host_onboarding_agent_turn_approval_shares_executor_and_reconciles_on_s
                 canonical_payload: payload,
                 validation_evidence_sha256: None,
                 registry_revision: None,
-                policy_revision: None,
+                policy_revision: Some(
+                    tsf_adapters::host_checks::compute_bootstrap_policy_revision(Some(tmp.path()))
+                        .unwrap(),
+                ),
                 summary: "Agent-proposed ingress config".into(),
                 authorized_principal: caller.principal(),
                 required_authority: RequiredAuthority::LocalUds,
@@ -2085,7 +2088,10 @@ async fn p3g_finding_8_shredding_rejects_symlinks_and_unapproved_p12_paths() {
                 canonical_payload: payload,
                 validation_evidence_sha256: None,
                 registry_revision: None,
-                policy_revision: None,
+                policy_revision: Some(
+                    tsf_adapters::host_checks::compute_bootstrap_policy_revision(Some(tmp.path()))
+                        .unwrap(),
+                ),
                 summary: "Sneaky signing verify".into(),
                 authorized_principal: caller.principal(),
                 required_authority: RequiredAuthority::LocalUds,
@@ -2857,7 +2863,10 @@ async fn p3g_finding_17_testflight_requires_registry_revision_cas_and_rejects_co
                 canonical_payload: serde_json::to_string(&tf_payload).unwrap(),
                 validation_evidence_sha256: None,
                 registry_revision: None,
-                policy_revision: None,
+                policy_revision: Some(
+                    tsf_adapters::host_checks::compute_bootstrap_policy_revision(Some(tmp.path()))
+                        .unwrap(),
+                ),
                 summary: "Missing CAS token".into(),
                 authorized_principal: caller.principal(),
                 required_authority: RequiredAuthority::LocalUds,
@@ -3105,7 +3114,10 @@ async fn p3g_round2_finding_4_shred_rejects_prefix_match_and_swapped_file_identi
                 canonical_payload: payload,
                 validation_evidence_sha256: None,
                 registry_revision: None,
-                policy_revision: None,
+                policy_revision: Some(
+                    tsf_adapters::host_checks::compute_bootstrap_policy_revision(Some(tmp.path()))
+                        .unwrap(),
+                ),
                 summary: "Prefix trick".into(),
                 authorized_principal: caller.principal(),
                 required_authority: RequiredAuthority::LocalUds,
@@ -5567,8 +5579,15 @@ async fn round6_p2_6_7_8_clean_host_signing_script_atomic_b2_b3_skip_and_host_to
     assert!(script.contains("set-keychain-settings"));
     assert!(script.contains("sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX"));
     assert!(!script.contains(".XXXXXX.p12"));
-    assert!(script.contains("sudo chown root:\"$SIGNER_GRP\" \"$STAGED_P12\""));
-    assert!(script.contains("sudo chmod 0440 \"$STAGED_P12\""));
+    assert!(script.contains("sudo /usr/sbin/chown root:wheel \"$STAGED_DIR\""));
+    assert!(script.contains("sudo /bin/chmod 0700 \"$STAGED_DIR\""));
+    assert!(script.contains("sudo /usr/sbin/chown root:wheel \"$STAGED_P12\""));
+    assert!(script.contains("sudo /bin/chmod 0400 \"$STAGED_P12\""));
+    assert!(script.contains("sudo /bin/chmod +a \"user:tsf-signer allow read\" \"$STAGED_P12\""));
+    assert!(script.contains("sudo /bin/chmod +a \"user:tsf-signer allow search\" \"$STAGED_DIR\""));
+    assert!(!script.contains("0440"));
+    assert!(!script.contains("0711"));
+    assert!(!script.contains("SIGNER_GRP"));
     assert!(script.contains("/bin/dd if=/dev/zero of=\"$STAGED_P12\""));
     assert!(script.contains("trap shred_staged_p12 EXIT INT TERM"));
 
@@ -5940,22 +5959,28 @@ fn round7_p1_4_p2_5_zero_toctou_staged_p12_subshell_trap_and_macos_mktemp() {
     assert!(script.contains("sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX"));
     assert!(!script.contains(".XXXXXX.p12"));
 
-    // 3. Zero-TOCTOU & immutable staging ordering:
-    //    root:wheel 0711 dir -> cp source -> chown root:$SIGNER_GRP + chmod 0440 ->
+    // 3. Zero-TOCTOU & immutable staging ordering (Round-9 P1 #2 macOS ACLs):
+    //    root:wheel 0700 dir -> cp source -> chown root:wheel + chmod 0400 + ACLs ->
     //    root shasum on "$STAGED_P12" -> security import "$STAGED_P12" ->
     //    root openssl pkcs12 -in "$STAGED_P12" -> shred_staged_p12 -> receipt write!
     let dir_chmod_pos = script
-        .find("sudo chmod 0711 \"$STAGED_DIR\"")
-        .expect("0711 STAGED_DIR present");
+        .find("sudo /bin/chmod 0700 \"$STAGED_DIR\"")
+        .expect("0700 STAGED_DIR present");
     let cp_pos = script
-        .find(&format!("sudo cp '{p12_src}' \"$STAGED_P12\""))
+        .find(&format!("sudo /bin/cp '{p12_src}' \"$STAGED_P12\""))
         .expect("cp source to STAGED_P12 present");
     let chown_pos = script
-        .find("sudo chown root:\"$SIGNER_GRP\" \"$STAGED_P12\"")
-        .expect("chown root:$SIGNER_GRP STAGED_P12 present");
+        .find("sudo /usr/sbin/chown root:wheel \"$STAGED_P12\"")
+        .expect("chown root:wheel STAGED_P12 present");
     let chmod_pos = script
-        .find("sudo chmod 0440 \"$STAGED_P12\"")
-        .expect("chmod 0440 STAGED_P12 present");
+        .find("sudo /bin/chmod 0400 \"$STAGED_P12\"")
+        .expect("chmod 0400 STAGED_P12 present");
+    let acl_file_pos = script
+        .find("sudo /bin/chmod +a \"user:tsf-signer allow read\" \"$STAGED_P12\"")
+        .expect("ACL allow read on STAGED_P12 present");
+    let acl_dir_pos = script
+        .find("sudo /bin/chmod +a \"user:tsf-signer allow search\" \"$STAGED_DIR\"")
+        .expect("ACL allow search on STAGED_DIR present");
     let sha_pos = script
         .find("sudo /usr/bin/shasum -a 256 \"$STAGED_P12\"")
         .expect("root shasum on STAGED_P12 present");
@@ -5975,7 +6000,9 @@ fn round7_p1_4_p2_5_zero_toctou_staged_p12_subshell_trap_and_macos_mktemp() {
         dir_chmod_pos < cp_pos
             && cp_pos < chown_pos
             && chown_pos < chmod_pos
-            && chmod_pos < sha_pos
+            && chmod_pos < acl_file_pos
+            && acl_file_pos < acl_dir_pos
+            && acl_dir_pos < sha_pos
             && sha_pos < import_pos
             && import_pos < openssl_pos
             && openssl_pos < shred_call_pos
@@ -6314,8 +6341,10 @@ fn round8_p1_2_p2_4_immutable_root_p12_staging_and_fail_closed_shred_before_rece
     let stage_root = tmp.path().join("mock-tmp");
     fs::create_dir_all(&stage_root).unwrap();
 
-    // Mock `sudo`: strips `-u <user>`, ignores `chown`, intercepts failure modes via env var
-    // `MOCK_FAIL_CMD` (`dd`, `rm`, `test`), and runs everything else locally without root!
+    // Mock `sudo`: strips `-u <user>`, ignores `chown` & macOS `+a`/`-N` ACL calls (since the
+    // unprivileged test user cannot chown to root or reference non-existent OpenDirectory users),
+    // intercepts failure modes via env var `MOCK_FAIL_CMD` (`dd`, `rm`, `test`), and runs
+    // everything else locally!
     let mock_sudo = mock_bin.join("sudo");
     fs::write(
         &mock_sudo,
@@ -6325,8 +6354,14 @@ if [ "${1:-}" = "-u" ]; then
 fi
 cmd="${1:-}"
 case "$cmd" in
-    chown)
+    /usr/sbin/chown|chown)
         exit 0
+        ;;
+    /bin/chmod|chmod)
+        if [ "${2:-}" = "+a" ] || [ "${2:-}" = "-N" ]; then
+            exit 0
+        fi
+        exec "$@"
         ;;
     /bin/dd|dd)
         if [ "${MOCK_FAIL_CMD:-}" = "dd" ]; then
@@ -6650,4 +6685,279 @@ async fn round8_p2_7_doctor_host_and_mcp_readiness_agree_on_temporal_precedence(
     assert_eq!(mcp_temp.status, CheckStatus::Pass, "{mcp_temp:?}");
     assert!(doc_temp.detail.contains(&live_addr.to_string()));
     assert!(mcp_temp.detail.contains(&live_addr.to_string()));
+}
+
+#[test]
+fn round9_p1_2_staged_p12_uses_macos_acls_0700_0400_and_never_group_readable() {
+    let tmp = TempDir::new().unwrap();
+    let req = SetupSigningKeychainPayload {
+        project_id: "acme-ios".into(),
+        signing_user: "tsf-signer".into(),
+        signing_keychain_path: "/Users/tsf-signer/Library/Keychains/tsf-signing.keychain-db".into(),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        temp_p12_path: Some("/tmp/operator-export.p12".into()),
+        profiles: BTreeMap::from([("com.acme.App".into(), "Acme AppStore".into())]),
+    };
+
+    let script = format_signer_sudo_instructions(
+        &req,
+        Some(tmp.path()),
+        Some("op-r9-p1-2"),
+        Some(&"a".repeat(64)),
+        Some(&"b".repeat(64)),
+    )
+    .expect("format_signer_sudo_instructions must succeed");
+
+    // Exact macOS ACL hardening: 0700 dir + allow search, 0400 file + allow read, ZERO group/world access!
+    assert!(script.contains("sudo /usr/sbin/chown root:wheel \"$STAGED_DIR\""));
+    assert!(script.contains("sudo /bin/chmod 0700 \"$STAGED_DIR\""));
+    assert!(script.contains("sudo /bin/chmod +a \"user:tsf-signer allow search\" \"$STAGED_DIR\""));
+    assert!(script.contains("sudo /usr/sbin/chown root:wheel \"$STAGED_P12\""));
+    assert!(script.contains("sudo /bin/chmod 0400 \"$STAGED_P12\""));
+    assert!(script.contains("sudo /bin/chmod +a \"user:tsf-signer allow read\" \"$STAGED_P12\""));
+    for forbidden in ["0440", "0711", "SIGNER_GRP"] {
+        assert!(
+            !script.contains(forbidden),
+            "P1 #2 violation: script must NOT contain '{forbidden}': {script}"
+        );
+    }
+
+    // Both `/bin/sh -n` and `/bin/zsh -n` MUST accept the generated command cleanly.
+    for shell in ["/bin/sh", "/bin/zsh"] {
+        if Path::new(shell).exists() {
+            let out = std::process::Command::new(shell)
+                .args(["-n", "-c", &script])
+                .output()
+                .expect("run shell -n syntax check");
+            assert!(
+                out.status.success(),
+                "{shell} -n failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn round9_p2_3_configure_ingress_network_reconcile_verifies_all_host_toml_fields() {
+    use tsf_adapters::host_checks::{
+        ConfigureIngressNetworkPayload, build_candidate_ingress_host_config,
+    };
+    use tsf_bin::ui::bootstrap_ops::reconcile_bootstrap_operation_blocking;
+    use tsf_bin::ui::console_routes::ApprovalReconciliationOutcome;
+
+    let tmp = TempDir::new().unwrap();
+    let payload = ConfigureIngressNetworkPayload {
+        bind_host: "127.0.0.1".into(),
+        bind_port: 7334,
+        webhook_port: 7335,
+        lan_ip: "192.0.2.50".into(),
+        allowed_cidrs: vec!["127.0.0.0/8".into(), "192.0.2.0/24".into()],
+        webhook_url: None,
+        mirror_nas_host: None,
+        trusted_webhook_proxies: None,
+        ops_repo: Some("acme-org/tsf-ops".into()),
+        committer_name: Some("Acme Factory Bot".into()),
+        committer_email: Some("bot@acme.example".into()),
+    };
+    let canonical_payload = serde_json::to_string(&payload).unwrap();
+    let payload_sha = sha256_hex(canonical_payload.as_bytes());
+    let manifest = ApprovalManifest {
+        approval_id: "apr_r9_p2_3".into(),
+        proposal_id: "prop_r9_p2_3".into(),
+        session_id: "sess_r9_p2_3".into(),
+        operation: "host.configure_ingress_network".into(),
+        target: "host:host.toml".into(),
+        nonce: "nonce_r9_p2_3".into(),
+        base_sha: None,
+        diff_sha256: "0".repeat(64),
+        payload_sha256: payload_sha,
+        validation_evidence_sha256: None,
+        registry_revision: None,
+        policy_revision: None,
+        authorized_principal: "device:dev_local_uds".into(),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: 9_999_999_999_999,
+        status: tsf_policy::console_contracts::ApprovalStatus::ApprovedExecuting,
+    };
+
+    // 1. Write `host.toml` with MATCHING `ingress`, but OLD `committer_name` / `ops_repo`!
+    let mut partial_cfg = build_candidate_ingress_host_config(&payload, None).unwrap();
+    partial_cfg.signing.committer_name = "Old Committer".into();
+    partial_cfg.observability.ops_repo = "old-org/old-ops".into();
+    fs::write(
+        tmp.path().join("host.toml"),
+        toml::to_string_pretty(&partial_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let rec_partial = reconcile_bootstrap_operation_blocking(
+        "op_r9_p2_3",
+        &manifest,
+        &canonical_payload,
+        tmp.path(),
+    );
+    assert!(
+        matches!(rec_partial, ApprovalReconciliationOutcome::StillUncertain { .. }),
+        "P2 #3: matching ingress with mismatched committer/ops_repo MUST stay StillUncertain, got: {rec_partial:?}"
+    );
+
+    // 2. Write `host.toml` matching ALL approved fields (ingress + signing + observability) -> Executed!
+    let full_cfg = build_candidate_ingress_host_config(&payload, Some(tmp.path())).unwrap();
+    fs::write(
+        tmp.path().join("host.toml"),
+        toml::to_string_pretty(&full_cfg).unwrap(),
+    )
+    .unwrap();
+    let rec_full = reconcile_bootstrap_operation_blocking(
+        "op_r9_p2_3",
+        &manifest,
+        &canonical_payload,
+        tmp.path(),
+    );
+    assert!(
+        matches!(rec_full, ApprovalReconciliationOutcome::Executed { .. }),
+        "P2 #3: full matching host.toml MUST reconcile to Executed, got: {rec_full:?}"
+    );
+}
+
+#[tokio::test]
+async fn round9_p2_4_bootstrap_probe_honors_explicit_temporal_config_path() {
+    use tsf_bin::ui::bootstrap_ops::{
+        BootstrapHostOpBackend, BootstrapProbeRequest, LiveHostOpBackend,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = listener.local_addr().unwrap();
+
+    let custom_temporal_cfg = tmp.path().join("b5-explicit-temporal.toml");
+    fs::write(
+        &custom_temporal_cfg,
+        format!("[profile.factory]\naddress = \"{live_addr}\"\nnamespace = \"factory\"\n"),
+    )
+    .unwrap();
+
+    let snapshot = LiveHostOpBackend
+        .probe_status(
+            Some(tmp.path()),
+            &BootstrapProbeRequest {
+                ssd_floor_gib: Some(1),
+                tart_base_image: None,
+                bootstrap_image: None,
+                temporal_config_path: Some(custom_temporal_cfg.display().to_string()),
+            },
+        )
+        .await
+        .expect("probe_status succeeds");
+
+    let temporal_check = snapshot
+        .doctor_checks
+        .iter()
+        .find(|c| c.name == "temporal_grpc_endpoint")
+        .expect("temporal_grpc_endpoint check present");
+    assert_eq!(temporal_check.status, CheckStatus::Pass, "{temporal_check:?}");
+    assert!(
+        temporal_check.detail.contains(&live_addr.to_string()),
+        "P2 #4: probe_status MUST probe the explicit temporal_config_path address '{live_addr}', got: {temporal_check:?}"
+    );
+}
+
+#[tokio::test]
+async fn round9_p2_10_wizard_bootstrap_policy_revision_derived_and_enforced_at_execution() {
+    use tsf_adapters::host_checks::compute_bootstrap_policy_revision;
+
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBootstrapBackend::new(MockHostState::default());
+    let (state, _ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+
+    let expected_policy_rev = compute_bootstrap_policy_revision(Some(tmp.path())).unwrap();
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.probe_prerequisites".into(),
+            target: None,
+            summary: None,
+            session_id: None,
+            canonical_payload: json!({ "ssd_floor_gib": 80 }),
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+    assert_eq!(
+        prop.approval_manifest.policy_revision.as_deref(),
+        Some(expected_policy_rev.as_str()),
+        "P2 #10: wizard proposal MUST derive server-side policy_revision"
+    );
+
+    // Mutate `host.toml` between proposal creation and execution -> execution MUST fail closed!
+    fs::write(tmp.path().join("host.toml"), "# drifted host policy\n").unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", HeaderValue::from_static("idemp-r9-p2-10-drift"));
+    let resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        headers,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body = read_body_json(resp).await;
+    assert_eq!(
+        body["status"], "failed",
+        "P2 #10: drifted host.toml between proposal & execution MUST fail closed: {body}"
+    );
+    assert!(
+        body["execution_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("policy_revision mismatch"),
+        "expected policy_revision mismatch error, got: {body}"
+    );
+
+    // Re-proposing after the host.toml change derives the new policy_revision and executes cleanly!
+    let prop2_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.probe_prerequisites".into(),
+            target: None,
+            summary: None,
+            session_id: Some(prop.session_id.clone()),
+            canonical_payload: json!({ "ssd_floor_gib": 80 }),
+        }),
+    )
+    .await;
+    assert_eq!(prop2_resp.status(), StatusCode::CREATED);
+    let prop2: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop2_resp).await).unwrap();
+    assert_ne!(
+        prop2.approval_manifest.policy_revision, prop.approval_manifest.policy_revision,
+        "policy_revision MUST change when host.toml changes"
+    );
+    let mut headers2 = HeaderMap::new();
+    headers2.insert("idempotency-key", HeaderValue::from_static("idemp-r9-p2-10-ok"));
+    let resp2 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        headers2,
+        AxumPath(prop2.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop2.approval_manifest,
+            prop2.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body2 = read_body_json(resp2).await;
+    assert_eq!(body2["status"], "executed", "fresh policy_revision MUST execute cleanly: {body2}");
 }

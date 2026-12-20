@@ -62,9 +62,10 @@ use crate::git_mirror::BareMirrorStore;
 use crate::host_checks::{
     ConfigureIngressNetworkPayload, DEFAULT_SOFTNET_PATH, HostCheckResult,
     build_candidate_ingress_host_config, collect_sync_host_readiness_checks,
-    evaluate_host_readiness_summary, is_agent_provider_check_name,
-    preview_ingress_host_config_diff, shell_single_quote, validate_allowlisted_softnet_path,
-    validate_isolated_signing_account_and_keychain, validate_isolated_signing_user,
+    compute_bootstrap_policy_revision, evaluate_host_readiness_summary,
+    is_agent_provider_check_name, preview_ingress_host_config_diff, shell_single_quote,
+    validate_allowlisted_softnet_path, validate_isolated_signing_account_and_keychain,
+    validate_isolated_signing_user,
 };
 use crate::skills_pack::embedded_skills_pack;
 use crate::ledger::{ImmediateTx, RunsLedger};
@@ -1061,6 +1062,21 @@ pub fn persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
             env.proposal_kind,
             operation,
         );
+        // P2 #10: Always derive `policy_revision` server-side from live host state (NEVER trust
+        // caller/agent-supplied `env.policy_revision`!).
+        let server_policy_revision = match compute_bootstrap_policy_revision(state_dir) {
+            Ok(rev) => rev,
+            Err(reason) => {
+                tracing::warn!(
+                    session_id,
+                    turn_id,
+                    operation,
+                    reason,
+                    "rejecting bootstrap proposal: failed to compute server policy_revision"
+                );
+                continue;
+            }
+        };
         let pair = ledger.create_proposal_with_approval(&CreateProposalAndApprovalParams {
             session_id: session_id.to_string(),
             turn_id: Some(turn_id.to_string()),
@@ -1073,10 +1089,7 @@ pub fn persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
             canonical_payload,
             validation_evidence_sha256: Some(validation_evidence_sha256),
             registry_revision: env.registry_revision.clone(),
-            policy_revision: env
-                .policy_revision
-                .clone()
-                .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"))),
+            policy_revision: Some(server_policy_revision),
             summary: scrub_secrets(&env.summary),
             authorized_principal: authorized_principal.to_string(),
             required_authority,
@@ -1815,6 +1828,15 @@ impl BootstrapHostMcpBridgeCore {
             );
         }
 
+        if let Err(reason) = compute_bootstrap_policy_revision(self.state_dir.as_deref()) {
+            return Self::jsonrpc_error(
+                id,
+                -32603,
+                format!("failed to compute server policy_revision: {reason}"),
+                Some(json!({ "code": "policy_revision_unavailable" })),
+            );
+        }
+
         let envelope = BootstrapProposalEnvelope {
             proposal_kind,
             operation: operation.to_string(),
@@ -1829,16 +1851,11 @@ impl BootstrapHostMcpBridgeCore {
                 .map(str::to_string),
             diff_text: None, // NEVER trust agent-supplied diff_text; always server-canonicalized!
             registry_revision,
-            policy_revision: obj
-                .get("policy_revision")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            policy_revision: None, // P2 #10: NEVER trust caller/agent-supplied policy_revision!
         };
         let now_ms = current_unix_ms();
         enum PersistAttempt {
-            Created(Box<SessionProposalDto>),
+            Created(Box<SessionProposalDto>, Box<ApprovalManifest>),
             Rejected,
             Fenced(&'static str, String),
             LedgerErr(SessionLedgerError),
@@ -1858,7 +1875,7 @@ impl BootstrapHostMcpBridgeCore {
             if let Err((code, msg)) = self.ensure_active_turn_and_not_shut_down(&guard) {
                 PersistAttempt::Fenced(code, msg)
             } else {
-                // Round-6 P2 #12: Return the EXACT newly created proposal ID & diff directly
+                // Round-6 P2 #12: Return the EXACT newly created proposal ID & manifest directly
                 // from `persist_bootstrap_proposals_to_ledger_detailed` (never `.last()` on a
                 // `created_at_ms DESC` list!).
                 match persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
@@ -1871,7 +1888,9 @@ impl BootstrapHostMcpBridgeCore {
                     now_ms,
                 ) {
                     Ok(mut created) => match created.pop() {
-                        Some((proposal, _manifest)) => PersistAttempt::Created(Box::new(proposal)),
+                        Some((proposal, manifest)) => {
+                            PersistAttempt::Created(Box::new(proposal), Box::new(manifest))
+                        }
                         None => PersistAttempt::Rejected,
                     },
                     Err(err) => PersistAttempt::LedgerErr(err),
@@ -1880,20 +1899,24 @@ impl BootstrapHostMcpBridgeCore {
         };
 
         match persisted_res {
-            PersistAttempt::Created(created_proposal) => {
+            PersistAttempt::Created(created_proposal, created_manifest) => {
                 if !self.is_shut_down()
                     && let Some(ref sig) = self.yield_signal
                 {
                     sig.trigger(TurnYieldReason::ApprovalRequested);
                 }
+                // P1 #1: Keep full canonical unified `diff_text` strictly on the local Approval
+                // card in `RunsLedger` for the human operator; return ONLY a sanitized summary
+                // (ZERO raw `diff_text` / unchanged `host.toml` lines) to the model!
                 let result_payload = scrub_json_value(&json!({
                     "executed": false,
-                    "status": "pending_approval",
+                    "status": "pending_operator_approval",
                     "operation": operation,
                     "target": target,
                     "required_authority": "local_uds",
                     "proposal_id": created_proposal.proposal_id,
-                    "diff_text": created_proposal.diff_text,
+                    "approval_id": created_manifest.approval_id,
+                    "diff_sha256": created_manifest.diff_sha256,
                     "validation_evidence_sha256": created_proposal.validation_evidence_sha256,
                 }));
                 let text =
@@ -2763,6 +2786,10 @@ fn is_safe_bootstrap_abs_path(raw: &str) -> bool {
 
 fn validate_bootstrap_proposal_paths(operation: &str, payload: &Value) -> Result<(), String> {
     let path_fields: &[&str] = match operation {
+        "host.probe_prerequisites" | "bootstrap.probe_prerequisites" => &["temporal_config_path"],
+        "host.install_and_start_services" | "bootstrap.install_and_start_services" => {
+            &["launch_agents_dir", "logs_dir", "temporal_config_path"]
+        }
         "host.verify_softnet_and_temporal_pin"
         | "bootstrap.verify_softnet_and_temporal_pin"
         | "host.install_softnet_helper" => &["softnet_path"],
@@ -2873,7 +2900,12 @@ pub fn validate_bootstrap_proposal_payload(
 
     match operation.trim() {
         "host.probe_prerequisites" | "bootstrap.probe_prerequisites" => {
-            reject_unknown_fields(&["ssd_floor_gib", "tart_base_image", "bootstrap_image"])?;
+            reject_unknown_fields(&[
+                "ssd_floor_gib",
+                "tart_base_image",
+                "bootstrap_image",
+                "temporal_config_path",
+            ])?;
             if let Some(v) = obj.get("ssd_floor_gib")
                 && !v.is_null()
                 && v.as_u64().is_none_or(|n| n == 0)
@@ -2881,6 +2913,7 @@ pub fn validate_bootstrap_proposal_payload(
                 return Err(format!("{operation} field 'ssd_floor_gib' must be a positive integer"));
             }
             opt_non_empty_str("tart_base_image")?;
+            opt_non_empty_str("temporal_config_path")?;
             if let Some(img) = opt_non_empty_str("bootstrap_image")?
                 && !is_digest_pinned_image(img)
             {

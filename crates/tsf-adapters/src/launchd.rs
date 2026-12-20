@@ -46,6 +46,9 @@ pub struct LaunchAgentConfig {
     pub logs_dir: PathBuf,
     /// When `true`, passes `--state-dir <state_dir>` to `tsf worker` and `tsf ingress`.
     pub include_state_dir_arg: bool,
+    /// Explicit Temporal CLI config file propagated into `TEMPORAL_CONFIG_FILE` for `tsf worker`
+    /// and `tsf ingress` LaunchAgents (defaults to `~/.config/temporalio/temporal.toml`).
+    pub temporal_config_file: Option<PathBuf>,
 }
 
 impl LaunchAgentConfig {
@@ -79,18 +82,26 @@ pub struct LaunchAgentSpec {
     pub environment_variables: BTreeMap<String, String>,
 }
 
-fn default_daemon_env() -> BTreeMap<String, String> {
+fn default_daemon_env(temporal_config_file: Option<&Path>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut path_parts = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = PathBuf::from(home);
         path_parts.push(home_path.join(".local/bin").display().to_string());
+        if temporal_config_file.is_none() {
+            env.insert(
+                "TEMPORAL_CONFIG_FILE".to_string(),
+                home_path
+                    .join(".config/temporalio/temporal.toml")
+                    .display()
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(explicit_cfg) = temporal_config_file {
         env.insert(
             "TEMPORAL_CONFIG_FILE".to_string(),
-            home_path
-                .join(".config/temporalio/temporal.toml")
-                .display()
-                .to_string(),
+            explicit_cfg.display().to_string(),
         );
     }
     path_parts.extend([
@@ -167,7 +178,7 @@ impl LaunchAgentSpec {
             abandon_process_group: Some(false),
             standard_out_path: cfg.logs_dir.join("worker.out.log"),
             standard_error_path: cfg.logs_dir.join("worker.err.log"),
-            environment_variables: default_daemon_env(),
+            environment_variables: default_daemon_env(cfg.temporal_config_file.as_deref()),
         }
     }
 
@@ -190,7 +201,7 @@ impl LaunchAgentSpec {
             abandon_process_group: None,
             standard_out_path: cfg.logs_dir.join("ingress.out.log"),
             standard_error_path: cfg.logs_dir.join("ingress.err.log"),
-            environment_variables: default_daemon_env(),
+            environment_variables: default_daemon_env(cfg.temporal_config_file.as_deref()),
         }
     }
 

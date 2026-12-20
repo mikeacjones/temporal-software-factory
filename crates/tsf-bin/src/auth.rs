@@ -522,8 +522,8 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
     }
 
     if args.write_temporal_profile {
-        let cfg_path = match args.temporal_config_path {
-            Some(p) => p,
+        let cfg_path = match &args.temporal_config_path {
+            Some(p) => p.clone(),
             None => default_temporal_config_path()?,
         };
         write_temporal_factory_profile(&cfg_path)?;
@@ -545,6 +545,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             state_dir: state_dir.clone(),
             logs_dir,
             include_state_dir_arg: true,
+            temporal_config_file: args.temporal_config_path.clone(),
         };
         let specs = all_factory_launch_agents(&cfg);
         let installed = install_launch_agents(&agents_dir, &specs)?;

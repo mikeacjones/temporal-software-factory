@@ -44,10 +44,11 @@ use tsf_adapters::host_checks::{
     SigningReceiptExpectation, build_candidate_ingress_host_config, check_agy_credentials,
     check_codex_credentials, check_free_ssd_floor, check_orbstack_runtime,
     check_release_staging_signing_with_expectation, check_softnet_suid, check_temporal_endpoint,
-    evaluate_host_readiness_summary, load_and_verify_signing_keychain_receipt_with_expectation,
-    load_or_parameterized_host_config, render_ingress_host_config_diff,
-    resolve_temporal_config_file_path, signing_keychain_receipt_path,
-    validate_allowlisted_softnet_path, validate_isolated_signing_account_and_keychain,
+    compute_bootstrap_policy_revision, evaluate_host_readiness_summary,
+    load_and_verify_signing_keychain_receipt_with_expectation, load_or_parameterized_host_config,
+    render_ingress_host_config_diff, resolve_temporal_config_file_path,
+    signing_keychain_receipt_path, validate_allowlisted_softnet_path,
+    validate_isolated_signing_account_and_keychain,
     validate_isolated_signing_keychain_path_with_test_dir, validate_isolated_signing_user,
 };
 pub use tsf_adapters::host_checks::{
@@ -339,6 +340,8 @@ pub struct BootstrapProbeRequest {
     pub tart_base_image: Option<String>,
     #[serde(default)]
     pub bootstrap_image: Option<String>,
+    #[serde(default)]
+    pub temporal_config_path: Option<String>,
 }
 
 /// Snapshot returned by [`BootstrapHostOpBackend::probe_status`].
@@ -1057,7 +1060,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 tart_base_image: opts.tart_base_image.clone(),
                 ssd_floor_gib: Some(ssd_floor_gib),
                 temporal_address: None,
-                temporal_config_path: None,
+                temporal_config_path: opts.temporal_config_path.as_deref().map(PathBuf::from),
                 verify_live: false,
                 github_api_base_url: None,
                 swag_webhook_url: configured_webhook_url,
@@ -1808,6 +1811,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 state_dir: state_dir.to_path_buf(),
                 logs_dir,
                 include_state_dir_arg: true,
+                temporal_config_file: Some(temporal_cfg_path.clone()),
             };
             let specs = all_factory_launch_agents(&la_cfg);
             let installed = install_launch_agents(&agents_dir, &specs)
@@ -1870,9 +1874,14 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .await
                 .map_err(|e| format!("register Temporal search attributes: {e}"))?;
 
-            // 6. Verify infrastructure_ready independently of agent_providers_ready
+            // 6. Verify infrastructure_ready independently of agent_providers_ready,
+            //    propagating the exact resolved `temporal_cfg_path` written above (P2 #4).
+            let probe_req = BootstrapProbeRequest {
+                temporal_config_path: Some(temporal_cfg_path.display().to_string()),
+                ..BootstrapProbeRequest::default()
+            };
             let probe = self
-                .probe_status(Some(state_dir), &BootstrapProbeRequest::default())
+                .probe_status(Some(state_dir), &probe_req)
                 .await?;
             if !probe.infrastructure_ready {
                 return Err(
@@ -2285,6 +2294,19 @@ pub async fn handle_create_bootstrap_proposal(
         .map(str::to_string)
         .unwrap_or_else(|| op_kind.default_summary().to_string());
 
+    let policy_revision = match compute_bootstrap_policy_revision(state.state_dir.as_deref()) {
+        Ok(rev) => rev,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "error": err,
+                    "code": "policy_revision_unavailable",
+                }),
+            );
+        }
+    };
+
     let create_res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         ensure_deterministic_wizard_session_and_create_proposal(
@@ -2295,6 +2317,7 @@ pub async fn handle_create_bootstrap_proposal(
             &target,
             &summary,
             &prepared,
+            &policy_revision,
             now_ms,
         )
     };
@@ -2813,6 +2836,7 @@ fn ensure_deterministic_wizard_session_and_create_proposal(
     target: &str,
     summary: &str,
     prepared: &PreparedBootstrapProposal,
+    policy_revision: &str,
     now_ms: i64,
 ) -> Result<(String, i64, SessionProposalDto, ApprovalManifest), tsf_adapters::ledger_sessions::SessionLedgerError> {
     let session_id = if let Some(sid) = explicit_session_id.map(str::trim).filter(|s| !s.is_empty())
@@ -2871,7 +2895,7 @@ fn ensure_deterministic_wizard_session_and_create_proposal(
         canonical_payload: prepared.canonical_payload.clone(),
         validation_evidence_sha256: Some(prepared.validation_evidence_sha256.clone()),
         registry_revision: prepared.registry_revision.clone(),
-        policy_revision: None,
+        policy_revision: Some(policy_revision.to_string()),
         summary: summary.to_string(),
         authorized_principal: caller.principal(),
         required_authority: RequiredAuthority::LocalUds,
@@ -2912,6 +2936,57 @@ pub async fn execute_bootstrap_host_operation(
             reason: format!(
                 "op={}: approval payload_sha256 mismatch (expected '{}', got '{actual_sha}')",
                 ctx.operation_id, ctx.manifest.payload_sha256
+            ),
+        };
+    }
+
+    // P2 #10: Verify live server-derived `policy_revision` matches `manifest.policy_revision`
+    // before executing ANY host bootstrap mutation (rejecting missing or drifted policy tokens).
+    let live_policy_revision = match compute_bootstrap_policy_revision(ctx.state.state_dir.as_deref()) {
+        Ok(rev) => rev,
+        Err(err) => {
+            return ApprovalExecutionOutcome::Failed {
+                reason: format!("op={}: failed to compute live bootstrap policy_revision: {err}", ctx.operation_id),
+            };
+        }
+    };
+    let Some(expected_policy_revision) = ctx
+        .manifest
+        .policy_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ApprovalExecutionOutcome::Failed {
+            reason: format!(
+                "op={}: bootstrap host operation '{}' requires server-derived manifest.policy_revision",
+                ctx.operation_id, ctx.manifest.operation
+            ),
+        };
+    };
+    if expected_policy_revision != live_policy_revision {
+        if op_kind == BootstrapHostOpKind::ConfigureProjectTestFlight
+            && let Some(sd) = ctx.state.state_dir.as_deref()
+            && let Some(expected_reg_rev) = ctx
+                .manifest
+                .registry_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Ok((_cfg, _raw, live_reg_rev)) = read_projects_toml_raw_and_rev(sd)
+            && live_reg_rev != expected_reg_rev
+        {
+            return ApprovalExecutionOutcome::Failed {
+                reason: format!(
+                    "op={}: projects.toml registry_revision mismatch (expected '{expected_reg_rev}', live '{live_reg_rev}'); bootstrap policy_revision also drifted ('{expected_policy_revision}' vs '{live_policy_revision}')",
+                    ctx.operation_id
+                ),
+            };
+        }
+        return ApprovalExecutionOutcome::Failed {
+            reason: format!(
+                "op={}: bootstrap policy_revision mismatch: manifest expects '{expected_policy_revision}', live host policy is '{live_policy_revision}'",
+                ctx.operation_id
             ),
         };
     }
@@ -4686,12 +4761,12 @@ pub fn reconcile_bootstrap_operation_blocking(
                         build_candidate_ingress_host_config(&req, Some(state_dir))
                     && let Ok(raw) = fs::read_to_string(state_dir.join("host.toml"))
                     && let Ok(live) = HostConfig::from_toml_str(&raw)
-                    && live.ingress == expected.ingress
+                    && live == expected
                 {
                     return ApprovalReconciliationOutcome::Executed {
                         summary: format!(
-                            "reconciled from live host.toml ingress state: op={operation_id} (ui_bind={})",
-                            live.ingress.ui_bind
+                            "reconciled from live host.toml state: op={operation_id} (ui_bind={}, ops_repo={})",
+                            live.ingress.ui_bind, live.observability.ops_repo
                         ),
                     };
                 }
@@ -5399,15 +5474,18 @@ fn format_signer_sudo_instructions_with_test_dir(
             .to_ascii_lowercase();
         let q_expected_p12_sha = shell_single_quote(&expected_p12_sha)?;
         let q_p12 = shell_single_quote(p12)?;
-        // Spec #6 & #8 (Round-5), Round-6 P2 #6, Round-7 P1 #4 & P2 #5, Round-8 P1 #2 & P2 #4:
-        // 1. Wrap entire signing command in a subshell `( set -eu; ... )` so
+        // Spec #6 & #8 (Round-5), Round-6 P2 #6, Round-7 P1 #4 & P2 #5, Round-8 P1 #2 & P2 #4,
+        // Round-9 P1 #2:
+        // 1. Wrap entire signing command in a subshell `( set -eu; umask 077; ... )` so
         //    `trap shred_staged_p12 EXIT INT TERM` fires IMMEDIATELY on ANY intermediate failure.
-        // 2. Create a `root:wheel` `0711` staging directory via macOS-safe
-        //    `sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX` and copy the `.p12` to
-        //    `STAGED_P12="$STAGED_DIR/cert.p12"`, then lock it `root:"$SIGNER_GRP"` `0440` so ONLY
-        //    `root` can write, replace, rename, or unlink `$STAGED_P12` or `$STAGED_DIR` while
-        //    `<signer>` has strictly read-only `0440` access!
-        // 3. AFTER locking `root:"$SIGNER_GRP"` `0440`: hash `$STAGED_P12` as root, verify exact
+        // 2. Create a `root:wheel` `0700` staging directory via macOS-safe
+        //    `sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX`, copy the `.p12` to
+        //    `STAGED_P12="$STAGED_DIR/cert.p12"`, lock it `root:wheel` `0400`, and grant macOS
+        //    per-user ACLs (`chmod +a "user:<signer> allow read"` on `$STAGED_P12` and
+        //    `chmod +a "user:<signer> allow search"` on `$STAGED_DIR`) — ZERO group/world access
+        //    so ONLY `root` and the exact `<signer>` user (never other `staff` users!) can access
+        //    the staged `.p12`, and `<signer>` is strictly read-only!
+        // 3. AFTER locking `root:wheel` `0400` + ACL: hash `$STAGED_P12` as root, verify exact
         //    match against `expected_p12_sha`, run `sudo -u <signer> /usr/bin/security import`,
         //    extract `CERT_SHA1` from `$STAGED_P12` via `sudo /usr/bin/openssl pkcs12 -in`, and
         //    verify `$CERT_SHA1` appears directly in `security find-identity -v -p codesigning`.
@@ -5416,7 +5494,7 @@ fn format_signer_sudo_instructions_with_test_dir(
         //    fails (NEVER ignoring cleanup failure or emitting a receipt with an unshredded .p12!),
         //    while keeping `trap shred_staged_p12 EXIT INT TERM` as defense-in-depth!
         steps.push(format!(
-            "STAGED_DIR=$(sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX) && STAGED_P12=\"$STAGED_DIR/cert.p12\" && shred_staged_p12() {{ if [ -n \"${{STAGED_DIR:-}}\" ]; then if [ -n \"${{STAGED_P12:-}}\" ] && sudo /bin/test -f \"$STAGED_P12\"; then P12_SIZE=$(sudo /usr/bin/stat -f%z \"$STAGED_P12\") || return 1; if [ \"$P12_SIZE\" -gt 0 ]; then sudo /bin/chmod 0600 \"$STAGED_P12\" || return 1; sudo /bin/dd if=/dev/zero of=\"$STAGED_P12\" bs=1 count=\"$P12_SIZE\" conv=notrunc status=none || return 1; fi; elif [ -n \"${{STAGED_P12:-}}\" ]; then sudo /bin/test ! -e \"$STAGED_P12\" || return 1; fi; sudo /bin/rm -rf \"$STAGED_DIR\" || return 1; sudo /bin/test ! -e \"$STAGED_DIR\" || return 1; STAGED_DIR=\"\"; STAGED_P12=\"\"; fi; }} && trap shred_staged_p12 EXIT INT TERM && sudo chown root:wheel \"$STAGED_DIR\" && sudo chmod 0711 \"$STAGED_DIR\" && sudo cp {q_p12} \"$STAGED_P12\" && SIGNER_GRP=$(/usr/bin/id -gn {q_user}) && sudo chown root:\"$SIGNER_GRP\" \"$STAGED_P12\" && sudo chmod 0440 \"$STAGED_P12\""
+            "STAGED_DIR=$(sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX) && STAGED_P12=\"$STAGED_DIR/cert.p12\" && shred_staged_p12() {{ if [ -n \"${{STAGED_DIR:-}}\" ]; then if [ -n \"${{STAGED_P12:-}}\" ] && sudo /bin/test -f \"$STAGED_P12\"; then P12_SIZE=$(sudo /usr/bin/stat -f%z \"$STAGED_P12\") || return 1; if [ \"$P12_SIZE\" -gt 0 ]; then sudo /bin/chmod -N \"$STAGED_P12\" 2>/dev/null || true; sudo /bin/chmod 0600 \"$STAGED_P12\" || return 1; sudo /bin/dd if=/dev/zero of=\"$STAGED_P12\" bs=1 count=\"$P12_SIZE\" conv=notrunc status=none || return 1; fi; elif [ -n \"${{STAGED_P12:-}}\" ]; then sudo /bin/test ! -e \"$STAGED_P12\" || return 1; fi; sudo /bin/rm -rf \"$STAGED_DIR\" || return 1; sudo /bin/test ! -e \"$STAGED_DIR\" || return 1; STAGED_DIR=\"\"; STAGED_P12=\"\"; fi; }} && trap shred_staged_p12 EXIT INT TERM && sudo /usr/sbin/chown root:wheel \"$STAGED_DIR\" && sudo /bin/chmod 0700 \"$STAGED_DIR\" && sudo /bin/cp {q_p12} \"$STAGED_P12\" && sudo /usr/sbin/chown root:wheel \"$STAGED_P12\" && sudo /bin/chmod 0400 \"$STAGED_P12\" && sudo /bin/chmod +a \"user:{user} allow read\" \"$STAGED_P12\" && sudo /bin/chmod +a \"user:{user} allow search\" \"$STAGED_DIR\""
         ));
         steps.push(format!(
             "P12_SHA=$(sudo /usr/bin/shasum -a 256 \"$STAGED_P12\" | awk '{{print $1}}' | tr '[:upper:]' '[:lower:]') && {{ [ \"$P12_SHA\" = {q_expected_p12_sha} ] || {{ echo \"ERROR: .p12 SHA-256 mismatch\"; exit 1; }}; }}"
@@ -5440,7 +5518,7 @@ fn format_signer_sudo_instructions_with_test_dir(
             "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print toupper($2); exit}}') && test \"${{#FP}}\" -eq 40 && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":null,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$FP\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
         ));
     }
-    Ok(format!("( set -eu; {} )", steps.join(" && ")))
+    Ok(format!("( set -eu; umask 077; {} )", steps.join(" && ")))
 }
 
 /// Strict host path validator shared across BOTH wizard HTTP endpoints and agent-originated

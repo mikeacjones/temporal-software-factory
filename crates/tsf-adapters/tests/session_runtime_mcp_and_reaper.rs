@@ -1044,6 +1044,56 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         .mark_turn_running(&sid, &tid, "agy", None, "stream_json", None, false, None, 1_750_000_000_000)
         .unwrap();
 
+    // Seed pinned `.tsf.toml` + passing disposable Runner dry-run receipt for `onboarding.enroll` (P2 #9).
+    let demo_base_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    let demo_tsf_toml = r#"version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 15
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+cmd = "cargo test"
+tier = "hermetic"
+"#;
+    fs::write(workspace.join(".tsf.toml"), demo_tsf_toml).unwrap();
+    let demo_tsf_sha = tsf_adapters::crypto::sha256_hex(demo_tsf_toml.as_bytes());
+    let dry_run_dir = tmp.path().join("onboarding-dry-run");
+    fs::create_dir_all(&dry_run_dir).unwrap();
+    fs::write(
+        dry_run_dir.join(format!("owner__demo__{demo_base_sha}.json")),
+        serde_json::to_vec_pretty(&json!({
+            "repo": "owner/demo",
+            "base_sha": demo_base_sha,
+            "repo_toml_sha256": demo_tsf_sha,
+            "pool": "linux-standard",
+            "runner_isolation": "disposable_runner",
+            "preflight_passed": true,
+            "checks_passed": true,
+            "passed_checks": ["unit"],
+            "completed_at_ms": 1_750_000_000_000i64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let demo_project_entry = json!({
+        "project_id": "demo-proj",
+        "enabled": true,
+        "autonomy_mode": "human_merge",
+        "max_timeout_minutes": 30,
+        "max_concurrent_workitems": 2,
+        "explore_auto_ready": false,
+        "schedules_enabled": false,
+        "max_scheduled_runs_per_day": 4,
+        "scheduled_ticket_policy": "intake",
+        "repos": [{ "owner": "owner", "name": "demo", "role": "primary" }]
+    });
+
     let resps = run_stdio_exchange(
         &server,
         &[
@@ -1066,8 +1116,8 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"host_operation","operation":"host.restart_worker","target":"host","summary":"bad","canonical_payload":{}}}}),
             // Unstructured config PR payload (`{"file":".tsf.toml"}`) MUST fail closed (Round-8 P2 #9)!
             json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.open_config_pr","target":"owner/demo:.tsf.toml","summary":"Unstructured config PR must fail closed","canonical_payload":{"file":".tsf.toml"},"diff_text":"+version = 1\n","validation_evidence_sha256":"spoofed_agent_hash_must_be_ignored"}}}),
-            // Proposal with allowlisted config_change creates durable proposal + approval without mutating host
-            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"owner/demo:projects.toml","summary":"Enroll project with Bearer secret_abc_999","canonical_payload":{"project_id":"demo-proj","repo":"owner/demo"},"diff_text":"+version = 1\n","validation_evidence_sha256":"spoofed_agent_hash_must_be_ignored"}}}),
+            // Proposal with allowlisted config_change creates durable proposal + approval with synthesized evidence without mutating host
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"owner/demo:projects.toml","base_sha":demo_base_sha,"summary":"Enroll project with Bearer secret_abc_999","canonical_payload":demo_project_entry,"diff_text":"+spoofed\n","validation_evidence_sha256":"spoofed_agent_hash_must_be_ignored"}}}),
             // Question request appends question.requested event
             json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":TOOL_SESSION_REQUEST_QUESTION,"arguments":{"title":"Confirm runner pool","instructions_md":"Should we use linux-standard?","input_kind":"choice","options":["linux-standard","macos-xcode"]}}}),
         ],
@@ -1128,9 +1178,22 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].origin, ProposalOrigin::AgentTurn);
         assert_eq!(proposals[0].turn_id.as_deref(), Some(tid.as_str()));
-        assert_eq!(
-            proposals[0].validation_evidence_sha256, None,
+        let synthesized_ev = proposals[0]
+            .validation_evidence_sha256
+            .as_deref()
+            .expect("onboarding.enroll MUST synthesize real server validation_evidence_sha256 (P2 #9)");
+        assert_ne!(
+            synthesized_ev, "spoofed_agent_hash_must_be_ignored",
             "agent-supplied validation_evidence_sha256 MUST NEVER be trusted"
+        );
+        assert_eq!(synthesized_ev.len(), 64);
+        assert!(
+            proposals[0]
+                .diff_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("--- a/projects.toml\n+++ b/projects.toml\n"),
+            "canonical projects.toml diff must replace spoofed diff_text"
         );
         assert!(!proposals[0].summary.contains("secret_abc_999"));
         assert!(proposals[0].summary.contains("[REDACTED_TOKEN]"));
@@ -1138,7 +1201,14 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         let approvals = guard.list_session_approvals(&sid, true).unwrap();
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0].required_authority, RequiredAuthority::LocalUds);
-        assert_eq!(approvals[0].validation_evidence_sha256, None);
+        assert_eq!(
+            approvals[0].validation_evidence_sha256.as_deref(),
+            Some(synthesized_ev)
+        );
+        assert_eq!(
+            approvals[0].registry_revision.as_deref(),
+            Some(format!("sha256:{}", tsf_adapters::crypto::sha256_hex(b"")).as_str())
+        );
 
         // 12: question.requested persisted & session moved to waiting_input
         assert_eq!(
@@ -7349,15 +7419,41 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
     let body_second: Value =
         serde_json::from_str(resp_second["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let second_id = body_second["proposal_id"].as_str().unwrap().to_string();
-    let second_diff = body_second["diff_text"].as_str().unwrap_or("");
+    let first_diff_sha = body_first["diff_sha256"].as_str().unwrap_or("");
+    let second_diff_sha = body_second["diff_sha256"].as_str().unwrap_or("");
+    assert_eq!(
+        body_second["status"],
+        json!("pending_operator_approval"),
+        "propose_host_operation must return sanitized status=pending_operator_approval: {body_second}"
+    );
+    assert!(
+        body_second.get("diff_text").is_none(),
+        "P1 #1: propose_host_operation MUST NEVER return raw diff_text to the model: {body_second}"
+    );
     assert_ne!(
         first_id, second_id,
         "second propose_host_operation MUST return the NEWEST proposal_id, not the oldest (#12)!"
     );
-    assert!(
-        second_diff.contains("skip CLI provider auth"),
-        "second propose_host_operation MUST return the NEWEST diff_text (#12), got: {second_diff}"
+    assert_ne!(
+        first_diff_sha, second_diff_sha,
+        "second propose_host_operation MUST return the NEWEST diff_sha256 (#12)!"
     );
+    {
+        let guard = ledger.lock().unwrap();
+        let props = guard.list_session_proposals(&sid).unwrap();
+        let second_prop = props
+            .iter()
+            .find(|p| p.proposal_id == second_id)
+            .expect("second proposal persisted in ledger");
+        assert!(
+            second_prop
+                .diff_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("skip CLI provider auth"),
+            "ledger proposal MUST hold the full canonical diff_text for the local operator"
+        );
+    }
 
     // 4. P2 #13: Closing the session MUST fence further proposal/question calls (never reviving
     //    a closed session to `waiting_approval`), and `mux.shutdown()` immediately fences all calls!
@@ -8171,14 +8267,18 @@ async fn round8_p1_1_3_p2_5_6_8_mcp_ingress_diff_evidence_signing_isolation_type
     assert_eq!(ok_resp["result"]["isError"], json!(false), "{ok_resp}");
     let created_body: Value =
         serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(created_body["diff_text"].as_str(), Some(expected_diff.as_str()));
+    // P1 #1: MCP response returns ONLY sanitized summary (NO raw `diff_text`), while ledger
+    // Approval card holds the full canonical unified `host.toml` diff and matching `diff_sha256`!
+    assert_eq!(created_body["status"], json!("pending_operator_approval"));
     assert!(
-        created_body["diff_text"]
-            .as_str()
-            .unwrap()
-            .contains("--- a/host.toml\n+++ b/host.toml\n"),
-        "expected canonical host.toml unified diff: {created_body}"
+        created_body.get("diff_text").is_none(),
+        "MCP response MUST NOT include raw diff_text (P1 #1): {created_body}"
     );
+    assert_eq!(
+        created_body["diff_sha256"].as_str(),
+        Some(tsf_adapters::crypto::sha256_hex(expected_diff.as_bytes()).as_str())
+    );
+    assert!(created_body["approval_id"].as_str().is_some_and(|s| !s.is_empty()));
     let ev_sha = created_body["validation_evidence_sha256"]
         .as_str()
         .expect("MCP bootstrap proposal MUST populate non-empty validation_evidence_sha256");
@@ -8187,8 +8287,19 @@ async fn round8_p1_1_3_p2_5_6_8_mcp_ingress_diff_evidence_signing_isolation_type
 
     {
         let guard = ledger.lock().unwrap();
+        let proposals = guard.list_session_proposals(&sid).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(
+            proposals[0].diff_text.as_deref(),
+            Some(expected_diff.as_str()),
+            "ledger proposal MUST hold the exact canonical host.toml unified diff for local review"
+        );
         let approvals = guard.list_session_approvals(&sid, true).unwrap();
         assert_eq!(approvals.len(), 1);
+        assert_eq!(
+            created_body["approval_id"].as_str(),
+            Some(approvals[0].approval_id.as_str())
+        );
         assert_eq!(
             approvals[0].validation_evidence_sha256.as_deref(),
             Some(ev_sha)
@@ -8442,4 +8553,356 @@ cmd = "echo ok"
         "fresh meta branch 'release' MUST pass default-branch check and reach dry-run gate: {}",
         resps2[1]
     );
+}
+
+#[test]
+fn round9_p1_1_and_p2_10_mcp_propose_host_op_redacts_host_toml_diff_and_ignores_caller_policy_revision() {
+    use tsf_adapters::host_checks::{
+        ConfigureIngressNetworkPayload, compute_bootstrap_policy_revision,
+        preview_ingress_host_config_diff,
+    };
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION, BootstrapHostMcpBridgeCore,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    // Pre-populate host.toml with sensitive/unrelated existing fields (signing, keychain, committer,
+    // github app) that MUST NEVER leak back to the model via `propose_host_operation`!
+    let existing_host_toml = r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+
+[signing]
+committer_name = "Private Host Committer Sentinel"
+committer_email = "private-sentinel@internal.corp"
+ssh_signing_keychain_account = "secret-keychain-acct-sentinel-99"
+codesign_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+
+[github.apps.private-org]
+app_slug = "private-sentinel-app"
+app_id = 987654
+installation_id = 123456
+private_key_keychain_account = "github-app-private-org-sentinel"
+webhook_secret_keychain_account = "github-app-webhook-sentinel"
+
+[observability]
+ops_repo = "private-org/ops-sentinel"
+desktop_notifications = true
+"#;
+    fs::write(tmp.path().join("host.toml"), existing_host_toml).unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Update ingress allowlist",
+        "r9-p1-1",
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(
+            &sid,
+            &tid,
+            "codex",
+            None,
+            "bootstrap_container",
+            None,
+            false,
+            None,
+            1_750_000_000_000,
+        )
+        .unwrap();
+
+    let bridge = BootstrapHostMcpBridgeCore::new(
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&ledger),
+        sid.clone(),
+        tid.clone(),
+        "device:dev_local_uds",
+        None,
+    );
+
+    let ingress_payload = json!({
+        "bind_host": "127.0.0.1",
+        "bind_port": 7334,
+        "webhook_port": 7335,
+        "lan_ip": "192.0.2.55",
+        "allowed_cidrs": ["127.0.0.0/8", "192.0.2.0/24"],
+    });
+    let expected_diff = preview_ingress_host_config_diff(
+        Some(tmp.path()),
+        &serde_json::from_value::<ConfigureIngressNetworkPayload>(ingress_payload.clone()).unwrap(),
+    )
+    .unwrap();
+    let expected_diff_sha = tsf_adapters::crypto::sha256_hex(expected_diff.as_bytes());
+    let expected_policy_rev = compute_bootstrap_policy_revision(Some(tmp.path())).unwrap();
+
+    let resp = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "tools/call",
+            "params": {
+                "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.configure_ingress_network",
+                    "target": "host:host.toml",
+                    "summary": "Add LAN CIDR to ingress",
+                    "canonical_payload": ingress_payload,
+                    "policy_revision": "spoofed_caller_policy_revision_must_be_ignored"
+                }
+            }
+        }))
+        .unwrap();
+
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+    let raw_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    // P1 #1: ZERO raw `diff_text` and ZERO unchanged `host.toml` content in the MCP tool response!
+    for forbidden in [
+        "diff_text",
+        "Private Host Committer Sentinel",
+        "private-sentinel@internal.corp",
+        "secret-keychain-acct-sentinel-99",
+        "0123456789abcdef0123456789abcdef01234567",
+        "private-sentinel-app",
+        "github-app-private-org-sentinel",
+        "private-org/ops-sentinel",
+    ] {
+        assert!(
+            !raw_text.contains(forbidden),
+            "P1 #1 violation: MCP response leaked '{forbidden}': {raw_text}"
+        );
+    }
+
+    let body: Value = serde_json::from_str(raw_text).unwrap();
+    assert_eq!(body["status"], json!("pending_operator_approval"));
+    assert_eq!(body["operation"], json!("host.configure_ingress_network"));
+    assert_eq!(body["target"], json!("host:host.toml"));
+    assert_eq!(body["diff_sha256"], json!(expected_diff_sha));
+    assert!(body["proposal_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["approval_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["validation_evidence_sha256"].as_str().is_some_and(|s| s.len() == 64));
+
+    // Meanwhile, the local Approval card in RunsLedger holds the full canonical unified diff,
+    // exact `diff_sha256`, AND server-derived `policy_revision` (ignoring caller's spoofed value)!
+    let guard = ledger.lock().unwrap();
+    let props = guard.list_session_proposals(&sid).unwrap();
+    assert_eq!(props.len(), 1);
+    assert_eq!(props[0].diff_text.as_deref(), Some(expected_diff.as_str()));
+    assert!(
+        props[0]
+            .diff_text
+            .as_deref()
+            .unwrap()
+            .contains("Private Host Committer Sentinel"),
+        "local operator Approval card MUST retain full canonical unified diff"
+    );
+    let approvals = guard.list_session_approvals(&sid, true).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].approval_id, body["approval_id"].as_str().unwrap());
+    assert_eq!(approvals[0].diff_sha256, expected_diff_sha);
+    assert_eq!(
+        approvals[0].policy_revision.as_deref(),
+        Some(expected_policy_rev.as_str()),
+        "P2 #10: MCP bootstrap proposal MUST use server-derived policy_revision and ignore caller-supplied value"
+    );
+}
+
+#[tokio::test]
+async fn round9_p2_9_mcp_onboarding_enroll_synthesizes_real_evidence_and_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let base_sha = "1234567890abcdef1234567890abcdef12345678";
+    let valid_tsf_toml = r#"version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 15
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+cmd = "cargo test"
+tier = "hermetic"
+"#;
+    fs::write(workspace.join(".tsf.toml"), valid_tsf_toml).unwrap();
+    let tsf_sha = tsf_adapters::crypto::sha256_hex(valid_tsf_toml.as_bytes());
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let (sid, tid) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("acme/demo".into()),
+                workitem_id: None,
+                pinned_sha: Some(base_sha.into()),
+                harness: Some("agy".into()),
+                adapter_mode: "stream_json".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Enroll acme/demo".into(),
+                created_by_device: "dev_local_1".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("ses-r9-p2-9".into()),
+                now_ms: 1_750_000_000_000,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "trn-r9-p2-9".into(),
+                prompt: "Enroll acme/demo".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms: 1_750_000_000_000,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &sess.session_id,
+                &turn.turn_id,
+                "agy",
+                None,
+                "stream_json",
+                None,
+                false,
+                None,
+                1_750_000_000_000,
+            )
+            .unwrap();
+        (sess.session_id, turn.turn_id)
+    };
+
+    let ctx = McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_1")
+        .with_turn_id(&tid)
+        .with_repo("acme/demo")
+        .with_workspace_root(&workspace)
+        .with_state_dir(tmp.path());
+    let server = McpSessionServer::new(ctx, Arc::clone(&ledger));
+
+    let valid_entry = json!({
+        "project_id": "acme-demo",
+        "enabled": true,
+        "autonomy_mode": "human_merge",
+        "max_timeout_minutes": 30,
+        "max_concurrent_workitems": 2,
+        "explore_auto_ready": false,
+        "schedules_enabled": false,
+        "max_scheduled_runs_per_day": 4,
+        "scheduled_ticket_policy": "intake",
+        "repos": [{ "owner": "acme", "name": "demo", "role": "primary" }]
+    });
+    let bad_tf_entry = json!({
+        "project_id": "acme-demo",
+        "enabled": true,
+        "autonomy_mode": "human_merge",
+        "max_timeout_minutes": 30,
+        "max_concurrent_workitems": 2,
+        "explore_auto_ready": false,
+        "schedules_enabled": false,
+        "max_scheduled_runs_per_day": 4,
+        "scheduled_ticket_policy": "intake",
+        "repos": [{ "owner": "acme", "name": "demo", "role": "primary" }],
+        "testflight": {
+            "enabled": true,
+            "signing_user": "root",
+            "team_id": "TEAM123456",
+            "asc_app_id": "1234567890",
+            "bundle_id": "com.acme.Demo",
+            "scheme": "Demo",
+            "internal_group_ids": ["grp-1"],
+            "profiles": { "com.acme.Demo": "Demo_AppStore" }
+        }
+    });
+
+    // 1. Fail closed on unstructured payload, invalid TestFlight (`signing_user = "root"`),
+    //    and missing passing dry-run receipt!
+    let bad_resps = run_stdio_exchange(
+        &server,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"acme-demo:acme/demo","base_sha":base_sha,"summary":"unstructured","canonical_payload":{"project_id":"acme-demo","repo":"acme/demo"}}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"acme-demo:acme/demo","base_sha":base_sha,"summary":"bad tf","canonical_payload":bad_tf_entry}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"acme-demo:acme/demo","base_sha":base_sha,"summary":"no dry run","canonical_payload":valid_entry}}}),
+        ],
+    )
+    .await;
+    assert_eq!(bad_resps[0]["error"]["data"]["code"], "invalid_enroll_payload");
+    assert_eq!(bad_resps[1]["error"]["data"]["code"], "invalid_testflight_config");
+    assert_eq!(bad_resps[2]["error"]["data"]["code"], "dry_run_receipt_required");
+
+    // 2. Write verified passing dry-run receipt -> proposal succeeds with real evidence, live
+    //    registry_revision, canonical projects.toml diff_sha256, and policy_revision!
+    let dry_run_dir = tmp.path().join("onboarding-dry-run");
+    fs::create_dir_all(&dry_run_dir).unwrap();
+    fs::write(
+        dry_run_dir.join(format!("acme__demo__{base_sha}.json")),
+        serde_json::to_vec_pretty(&json!({
+            "repo": "acme/demo",
+            "base_sha": base_sha,
+            "repo_toml_sha256": tsf_sha,
+            "pool": "linux-standard",
+            "runner_isolation": "disposable_runner",
+            "preflight_passed": true,
+            "checks_passed": true,
+            "passed_checks": ["unit"],
+            "completed_at_ms": 1_750_000_000_000i64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let ok_resps = run_stdio_exchange(
+        &server,
+        &[json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"acme/demo:projects.toml","base_sha":base_sha,"summary":"Enroll acme-demo","canonical_payload":valid_entry,"validation_evidence_sha256":"spoofed"}}})],
+    )
+    .await;
+    assert_eq!(ok_resps[0]["result"]["structuredContent"]["status"], "pending_approval");
+
+    let guard = ledger.lock().unwrap();
+    let approvals = guard.list_session_approvals(&sid, true).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].target, "acme-demo:acme/demo");
+    assert_eq!(approvals[0].base_sha.as_deref(), Some(base_sha));
+    assert_eq!(
+        approvals[0].registry_revision.as_deref(),
+        Some(format!("sha256:{}", tsf_adapters::crypto::sha256_hex(b"")).as_str())
+    );
+    assert!(approvals[0].validation_evidence_sha256.as_deref().is_some_and(|s| s.len() == 64 && s != "spoofed"));
+    assert!(approvals[0].policy_revision.as_deref().is_some_and(|s| s.starts_with("sha256:")));
 }

@@ -19,8 +19,10 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tsf_policy::config::{
     CapacityHostConfig, GitHubHostConfig, HostConfig, IngressHostConfig, ObservabilityHostConfig,
-    ProjectTestFlightConfig, ProjectsConfig, SigningHostConfig, TemporalHostConfig,
+    ProjectEntry, ProjectTestFlightConfig, ProjectsConfig, RepoConfig, SigningHostConfig,
+    TemporalHostConfig,
 };
+use tsf_policy::console_contracts::ACTIVE_ROUTING_POLICY_VERSION;
 use tsf_policy::webhook::CidrAllowlist;
 
 use crate::app_store_connect::{
@@ -3014,4 +3016,123 @@ pub fn preview_ingress_host_config_diff(
 ) -> Result<String, String> {
     let cfg = build_candidate_ingress_host_config(req, state_dir)?;
     render_ingress_host_config_diff(state_dir, &cfg)
+}
+
+/// Strictly validate any `[projects.testflight]` block on a [`ProjectEntry`] during repository
+/// enrollment (`onboarding.enroll` / `projects.enroll`) at BOTH proposal creation and execution
+/// time (ADR-0015 & Spec §5.6):
+/// 1. Full `ProjectsConfig::validate()` (enforcing `validate_project_testflight_config`, non-empty
+///    profiles/fields when enabled, timeout/floor bounds, export_method, etc.).
+/// 2. Reverse-DNS `CFBundleIdentifier` keys on `[projects.testflight.profiles]` and `bundle_id`
+///    (rejecting legacy Xcode target names like `"SpokenShelf"`).
+/// 3. ADR-0015 isolated signing account & Keychain validation (rejecting `root`, system accounts,
+///    the current operator user, `login.keychain*`, `System.keychain*`, and paths outside
+///    `/Users/<signing_user>/Library/Keychains/<name>.keychain-db`).
+pub fn validate_project_entry_testflight(entry: &ProjectEntry) -> Result<(), String> {
+    let Some(tf) = entry.testflight.as_ref() else {
+        return Ok(());
+    };
+    let project_id = entry.project_id.trim();
+    tf.validate_profile_bundle_ids(project_id)
+        .map_err(|e| e.to_string())?;
+    if tf.enabled
+        && !ProjectTestFlightConfig::is_valid_reverse_dns_bundle_id(tf.bundle_id.trim())
+    {
+        return Err(format!(
+            "project '{project_id}' testflight.bundle_id '{}' must be a valid reverse-DNS CFBundleIdentifier",
+            tf.bundle_id
+        ));
+    }
+    validate_isolated_signing_user(&tf.signing_user)?;
+    if let Some(ref kc_path) = tf.signing_keychain_path {
+        validate_isolated_signing_account_and_keychain(&tf.signing_user, kc_path)?;
+    }
+    let wrapper = ProjectsConfig {
+        version: 1,
+        projects: vec![entry.clone()],
+    };
+    wrapper.validate().map_err(|e| e.to_string())
+}
+
+/// Compute a deterministic, server-authoritative `policy_revision` for host bootstrap proposals
+/// and execution-time drift checks, binding `ACTIVE_ROUTING_POLICY_VERSION`
+/// (`RoutingPolicyVersion::NeonAstraHighV2`) plus the live SHA-256 digests of `<state_dir>/host.toml`
+/// and `<state_dir>/projects.toml` when present.
+pub fn compute_bootstrap_policy_revision(state_dir: Option<&Path>) -> Result<String, String> {
+    let hash_optional_file = |dir: &Path, filename: &str| -> Result<Option<String>, String> {
+        let path = dir.join(filename);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(sha256_hex(&bytes))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!(
+                "failed to read '{}' while computing bootstrap policy_revision: {err}",
+                path.display()
+            )),
+        }
+    };
+
+    let (host_toml_sha256, projects_toml_sha256) = match state_dir {
+        Some(dir) => (
+            hash_optional_file(dir, "host.toml")?,
+            hash_optional_file(dir, "projects.toml")?,
+        ),
+        None => (None, None),
+    };
+
+    let material = serde_json::json!({
+        "version": "tsf-bootstrap-policy-v1",
+        "routing_policy": ACTIVE_ROUTING_POLICY_VERSION.to_string(),
+        "host_toml_sha256": host_toml_sha256,
+        "projects_toml_sha256": projects_toml_sha256,
+    });
+    let bytes = serde_json::to_vec(&material)
+        .map_err(|e| format!("failed to serialize bootstrap policy_revision: {e}"))?;
+    Ok(format!("sha256:{}", sha256_hex(&bytes)))
+}
+
+/// Compute the deterministic MCP-synthesized `onboarding.enroll` `validation_evidence_sha256`
+/// binding `.tsf.toml`, validated `ProjectEntry`, disposable dry-run `projects.toml` merge digest,
+/// and verified passing disposable Runner `[preflight]`+`[[checks]]` receipt digest.
+///
+/// Shared identically between `tsf-mcp-session` (`mcp_session.rs`) and `DefaultApprovalOperationExecutor`
+/// (`console_routes.rs`) so agent-originated `onboarding.enroll` proposals carry real verifiable
+/// evidence that executes cleanly under `RegistryFlockGuard` after live rulesets preview.
+pub fn compute_mcp_enrollment_validation_evidence(
+    repo_toml: &str,
+    project_entry: &ProjectEntry,
+    dry_run_registry_sha256: &str,
+    dry_run_checks_sha256: &str,
+) -> Result<String, String> {
+    let repo_cfg = RepoConfig::from_toml_str(repo_toml)
+        .map_err(|e| format!(".tsf.toml validation error: {e}"))?;
+    validate_project_entry_testflight(project_entry)?;
+    let wrapper = ProjectsConfig {
+        version: 1,
+        projects: vec![project_entry.clone()],
+    };
+    let canonical_project_toml = wrapper
+        .to_toml_string()
+        .map_err(|e| format!("project entry validation error: {e}"))?;
+    repo_cfg
+        .validate_against_project(project_entry)
+        .map_err(|e| {
+            format!(
+                "cross-config validation error (.tsf.toml vs project '{}'): {e}",
+                project_entry.project_id
+            )
+        })?;
+    let reg_sha = dry_run_registry_sha256.trim();
+    if reg_sha.is_empty() {
+        return Err("onboarding enrollment requires disposable dry-run projects.toml merge digest".into());
+    }
+    let checks_sha = dry_run_checks_sha256.trim();
+    if checks_sha.is_empty() {
+        return Err("onboarding enrollment requires verified disposable Runner [preflight]+[[checks]] receipt digest".into());
+    }
+    let material = format!(
+        "tsf-mcp-enrollment-evidence-v2\nrepo_toml_sha256={}\nproject_entry_sha256={}\ndry_run_registry_sha256={reg_sha}\ndry_run_checks_sha256={checks_sha}\n",
+        sha256_hex(repo_toml.as_bytes()),
+        sha256_hex(canonical_project_toml.as_bytes()),
+    );
+    Ok(sha256_hex(material.as_bytes()))
 }

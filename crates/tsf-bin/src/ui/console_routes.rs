@@ -33,8 +33,9 @@ use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult, evaluate_host_readiness_summary,
-    is_agent_provider_check_name,
+    CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult,
+    compute_mcp_enrollment_validation_evidence, evaluate_host_readiness_summary,
+    is_agent_provider_check_name, validate_project_entry_testflight,
 };
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
@@ -63,7 +64,8 @@ use tsf_policy::console_contracts::{
     ERROR_CODE_LOCAL_UDS_REQUIRED, ERROR_CODE_STALE_WRITER_REVISION, FeaturesListResponse,
     ForbiddenErrorResponse, InterruptSessionRequest,
     InterruptSessionResponse, OnboardingValidateRequest, OnboardingValidateResponse,
-    OpsStatusResponse, PairExchangeRequest, PairExchangeResponse, ReleaseActionResponse,
+    OpsStatusResponse, PairExchangeRequest, PairExchangeResponse, ProposalOrigin,
+    ReleaseActionResponse,
     ReleaseCandidateDto, ReleasesResponse, RequiredAuthority, ResolveBlockerRequest,
     ResolveBlockerResponse,
     RestageReleaseRequest, RevokeDeviceRequest, SSE_CATCHUP_POLL_INTERVAL_MS,
@@ -2417,6 +2419,53 @@ pub fn write_onboarding_dry_run_check_receipt(
     Ok(digest)
 }
 
+/// Remove any previously persisted passing disposable Runner dry-run receipt for the exact
+/// `(owner/repo, base_sha, expected_tsf_toml_sha256)` tuple (or corrupt receipt file at that
+/// path) when a subsequent dry-run rerun fails, preventing stale passing evidence from surviving
+/// a failed rerun (P2 #8).
+pub fn invalidate_onboarding_dry_run_check_receipt(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    expected_tsf_toml_sha256: &str,
+) -> Result<bool, String> {
+    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect existing dry-run receipt '{}': {err}",
+                path.display()
+            ));
+        }
+    };
+    let expected_repo = format!("{owner}/{repo}");
+    let should_remove = match serde_json::from_str::<OnboardingDryRunCheckReceipt>(&raw) {
+        Ok(receipt) => {
+            receipt.repo.eq_ignore_ascii_case(&expected_repo)
+                && receipt.base_sha.eq_ignore_ascii_case(base_sha)
+                && receipt
+                    .repo_toml_sha256
+                    .eq_ignore_ascii_case(expected_tsf_toml_sha256)
+        }
+        // Corrupt receipt JSON should never survive either.
+        Err(_) => true,
+    };
+    if !should_remove {
+        return Ok(false);
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to remove stale dry-run receipt '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
 /// Injectable verifier confirming isolated disposable Runner `[preflight]` + `[[checks]]` passed
 /// on the exact pinned commit SHA and `.tsf.toml` before `onboarding.enroll` touches GitHub or
 /// `projects.toml` (Spec §6.2).
@@ -2660,6 +2709,9 @@ pub async fn build_onboarding_enroll_approval_params(
         if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
             return Err("graduation into autonomous_squash is CLI-only".into());
         }
+        // P1 #5: Enforce ADR-0015 signing-account/Keychain & reverse-DNS TestFlight validation
+        // at proposal creation time whenever `project_entry.testflight` is present.
+        validate_project_entry_testflight(entry)?;
 
         let verified_head = state
             .repo_head_verifier
@@ -4910,6 +4962,29 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         };
                     }
+                    // P1 #5: Enforce ADR-0015 signing-account/Keychain & reverse-DNS TestFlight
+                    // validation fail-closed at execution time as well as proposal creation.
+                    if let Err(reason) = validate_project_entry_testflight(&entry) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: onboarding.enroll testflight validation failed: {reason}",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
+
+                    let proposal_origin = {
+                        let guard = ctx.state.ledger.lock().expect("runs-ledger mutex");
+                        guard
+                            .list_session_proposals(&ctx.manifest.session_id)
+                            .ok()
+                            .and_then(|props| {
+                                props
+                                    .into_iter()
+                                    .find(|p| p.proposal_id == ctx.manifest.proposal_id)
+                            })
+                            .map(|p| p.origin)
+                    };
 
                     let Some(expected_policy_revision) = ctx
                         .manifest
@@ -5156,7 +5231,23 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     errs.join("; ")
                                 ),
                             })?;
-                            if actual_validation_sha != expected_validation_sha {
+                            let mcp_validation_sha = if proposal_origin
+                                == Some(ProposalOrigin::AgentTurn)
+                            {
+                                compute_mcp_enrollment_validation_evidence(
+                                    &verified_head.tsf_toml_raw,
+                                    &entry,
+                                    &dry_run_registry_sha,
+                                    &dry_run_checks_sha,
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            let evidence_matches = actual_validation_sha == expected_validation_sha
+                                || mcp_validation_sha.as_deref()
+                                    == Some(expected_validation_sha.as_str());
+                            if !evidence_matches {
                                 return Err(ProjectsMutationError::PreCommit {
                                     status: StatusCode::CONFLICT,
                                     message: format!(

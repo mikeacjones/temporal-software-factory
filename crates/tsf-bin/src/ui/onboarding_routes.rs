@@ -34,7 +34,10 @@ use serde_json::json;
 use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::git_mirror::GitAuth;
-use tsf_adapters::host_checks::{CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, check_softnet_suid};
+use tsf_adapters::host_checks::{
+    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, check_softnet_suid,
+    validate_project_entry_testflight,
+};
 use tsf_adapters::keychain::random_hex;
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, CreateProposalAndApprovalParams, CreateSessionParams, SessionLedgerError,
@@ -53,13 +56,16 @@ use tsf_policy::console_contracts::{
     check_operation_authority,
 };
 
+use tsf_policy::macos::verify_zero_codesign_identities;
+
 use crate::project::resolve_onboard_git_auth;
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::console_routes::{
     OnboardingDryRunCheckReceipt, OnboardingEnrollProposalRequest,
     build_onboarding_enroll_approval_params, compute_enrollment_policy_revision,
-    dry_run_onboarding_registry_merge, handle_resolve_approval, list_config_pr_evidences,
+    dry_run_onboarding_registry_merge, handle_resolve_approval,
+    invalidate_onboarding_dry_run_check_receipt, list_config_pr_evidences,
     preview_onboarding_rulesets, read_config_pr_evidence, validate_onboarding_configs,
     write_onboarding_dry_run_check_receipt,
 };
@@ -2941,28 +2947,110 @@ fn prepare_pinned_scratch_checkout(
     Ok((scratch, workspace))
 }
 
-fn build_preflight_script(cfg: &RepoConfig) -> Option<String> {
-    let preflight = cfg.preflight.as_ref()?;
-    let mut lines = Vec::new();
+/// Build independent `[preflight]` step invocations (`(step_name, shell_command)`).
+///
+/// P1 #7: Each `[preflight].require_bins` probe and each `[preflight].commands` entry MUST
+/// execute in its own dedicated shell invocation (`sh -eu -c <cmd>`) — NEVER concatenated into
+/// a single shell where an early `exit 0` could skip subsequent commands!
+fn build_preflight_steps(cfg: &RepoConfig) -> Vec<(String, String)> {
+    let Some(preflight) = cfg.preflight.as_ref() else {
+        return Vec::new();
+    };
+    let mut steps = Vec::new();
     for bin in &preflight.require_bins {
         let trimmed = bin.trim();
         if !trimmed.is_empty() {
             // Quote safely using single quotes.
             let escaped = trimmed.replace('\'', "'\\''");
-            lines.push(format!("command -v '{escaped}' >/dev/null 2>&1"));
+            steps.push((
+                format!("preflight:bin:{trimmed}"),
+                format!("command -v '{escaped}' >/dev/null 2>&1"),
+            ));
         }
     }
-    for cmd in &preflight.commands {
+    for (idx, cmd) in preflight.commands.iter().enumerate() {
         let trimmed = cmd.trim();
         if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
+            steps.push((format!("preflight:cmd:{}", idx + 1), trimmed.to_string()));
         }
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
+    steps
+}
+
+/// Execute the disposable `macos-xcode` Tart dry-run sequence inside a booted VM via `run_in_vm`:
+/// 1. **Gate-0 (P1 #6)**: Execute `security find-identity -v -p codesigning` and verify ZERO Apple
+///    Developer / Distribution signing certificates exist BEFORE running ANY untrusted repository
+///    `[preflight]` or `[[checks]]` command (failing closed immediately if any identity is found!).
+/// 2. **Independent `[preflight]` steps (P1 #7)**: Execute each `[preflight].require_bins` and
+///    `[preflight].commands` entry in its own dedicated shell invocation.
+/// 3. **`[[checks]]` steps**: Execute each declared check independently.
+pub fn run_macos_tart_dry_run_steps<F>(
+    repo_cfg: &RepoConfig,
+    mut run_in_vm: F,
+) -> Result<OnboardingDryRunExecutionOutput, String>
+where
+    F: FnMut(&str) -> Result<(i32, String, u64), String>,
+{
+    // Gate-0 (P1 #6): Verify zero Apple signing identities BEFORE any untrusted repo command!
+    let (cert_code, cert_out, _cert_duration_ms) =
+        run_in_vm("security find-identity -v -p codesigning")?;
+    if cert_code != 0 {
+        return Err(format!(
+            "refusing macos-xcode dry-run: Gate-0 `security find-identity -v -p codesigning` exited {cert_code}: {}",
+            truncate_and_scrub(&cert_out, 512)
+        ));
     }
+    if let Err(detail) = verify_zero_codesign_identities(&cert_out) {
+        return Err(format!(
+            "refusing macos-xcode dry-run: Gate-0 zero-Apple-certs check failed ({detail})"
+        ));
+    }
+
+    let mut results = Vec::new();
+    for (step_name, step_script) in build_preflight_steps(repo_cfg) {
+        let (code, output, duration_ms) = run_in_vm(&step_script)?;
+        let passed = code == 0;
+        results.push(OnboardingDryRunCheckResult {
+            name: step_name,
+            kind: "preflight".to_string(),
+            passed,
+            exit_code: code,
+            duration_ms,
+            output,
+        });
+        if !passed {
+            return Ok(OnboardingDryRunExecutionOutput {
+                runner_isolation: "disposable_runner".to_string(),
+                preflight_passed: false,
+                checks_passed: false,
+                check_results: results,
+            });
+        }
+    }
+
+    let mut checks_passed = true;
+    for check in &repo_cfg.checks {
+        let (code, output, duration_ms) = run_in_vm(&check.cmd)?;
+        let passed = code == 0;
+        if !passed {
+            checks_passed = false;
+        }
+        results.push(OnboardingDryRunCheckResult {
+            name: check.name.clone(),
+            kind: "check".to_string(),
+            passed,
+            exit_code: code,
+            duration_ms,
+            output,
+        });
+    }
+
+    Ok(OnboardingDryRunExecutionOutput {
+        runner_isolation: "disposable_runner".to_string(),
+        preflight_passed: true,
+        checks_passed,
+        check_results: results,
+    })
 }
 
 impl LiveDisposableOnboardingDryRunExecutor {
@@ -3014,15 +3102,14 @@ impl LiveDisposableOnboardingDryRunExecutor {
         deadline: Instant,
     ) -> Result<OnboardingDryRunExecutionOutput, String> {
         let mut results = Vec::new();
-        let mut preflight_passed = true;
 
-        if let Some(preflight_script) = build_preflight_script(&input.repo_cfg) {
+        // P1 #7: Execute every `[preflight]` step in its own independent disposable shell!
+        for (step_name, step_script) in build_preflight_steps(&input.repo_cfg) {
             let (code, output, duration_ms, _timed_out, _container_name) =
-                self.run_disposable_docker_step(workspace, input.pool, &preflight_script, deadline)?;
+                self.run_disposable_docker_step(workspace, input.pool, &step_script, deadline)?;
             let passed = code == 0;
-            preflight_passed = passed;
             results.push(OnboardingDryRunCheckResult {
-                name: "preflight".to_string(),
+                name: step_name,
                 kind: "preflight".to_string(),
                 passed,
                 exit_code: code,
@@ -3059,7 +3146,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
 
         Ok(OnboardingDryRunExecutionOutput {
             runner_isolation: "disposable_runner".to_string(),
-            preflight_passed,
+            preflight_passed: true,
             checks_passed,
             check_results: results,
         })
@@ -3100,7 +3187,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let ws_str = workspace
             .to_str()
             .ok_or_else(|| "non-UTF-8 workspace path for Tart mount".to_string())?;
-        let mut vm_proc = Command::new(&self.tart_bin)
+        let vm_proc = Command::new(&self.tart_bin)
             .args([
                 "run",
                 "--no-graphics",
@@ -3114,6 +3201,15 @@ impl LiveDisposableOnboardingDryRunExecutor {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("failed to start disposable Tart VM over softnet: {e}"))?;
+
+        struct TartVmProcGuard(std::process::Child);
+        impl Drop for TartVmProcGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _vm_proc_guard = TartVmProcGuard(vm_proc);
 
         let run_in_vm = |script: &str| -> Result<(i32, String, u64), String> {
             let mut cmd = Command::new(&self.tart_bin);
@@ -3133,8 +3229,6 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let ready_deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if Instant::now() >= deadline || Instant::now() >= ready_deadline {
-                let _ = vm_proc.kill();
-                let _ = vm_proc.wait();
                 return Err(format!(
                     "disposable Tart VM '{vm_name}' did not become exec-ready within 30s"
                 ));
@@ -3145,57 +3239,9 @@ impl LiveDisposableOnboardingDryRunExecutor {
             std::thread::sleep(Duration::from_millis(500));
         }
 
-        let mut results = Vec::new();
-        let mut preflight_passed = true;
-        if let Some(preflight_script) = build_preflight_script(&input.repo_cfg) {
-            let (code, output, duration_ms) = run_in_vm(&preflight_script)?;
-            let passed = code == 0;
-            preflight_passed = passed;
-            results.push(OnboardingDryRunCheckResult {
-                name: "preflight".to_string(),
-                kind: "preflight".to_string(),
-                passed,
-                exit_code: code,
-                duration_ms,
-                output,
-            });
-            if !passed {
-                let _ = vm_proc.kill();
-                let _ = vm_proc.wait();
-                return Ok(OnboardingDryRunExecutionOutput {
-                    runner_isolation: "disposable_runner".to_string(),
-                    preflight_passed: false,
-                    checks_passed: false,
-                    check_results: results,
-                });
-            }
-        }
-
-        let mut checks_passed = true;
-        for check in &input.repo_cfg.checks {
-            let (code, output, duration_ms) = run_in_vm(&check.cmd)?;
-            let passed = code == 0;
-            if !passed {
-                checks_passed = false;
-            }
-            results.push(OnboardingDryRunCheckResult {
-                name: check.name.clone(),
-                kind: "check".to_string(),
-                passed,
-                exit_code: code,
-                duration_ms,
-                output,
-            });
-        }
-
-        let _ = vm_proc.kill();
-        let _ = vm_proc.wait();
-        Ok(OnboardingDryRunExecutionOutput {
-            runner_isolation: "disposable_runner".to_string(),
-            preflight_passed,
-            checks_passed,
-            check_results: results,
-        })
+        // P1 #6 & P1 #7: Enforce Gate-0 zero-Apple-certs check BEFORE any repo command, then
+        // execute each `[preflight]` command and `[[checks]]` entry independently!
+        run_macos_tart_dry_run_steps(&input.repo_cfg, run_in_vm)
     }
 }
 
@@ -3409,6 +3455,23 @@ pub async fn handle_onboarding_dry_run(
     {
         Ok(out) => out,
         Err(err) => {
+            // P2 #8: Invalidate any previously persisted passing receipt for this exact
+            // `(repo, base_sha, tsf_toml_sha256)` tuple when a rerun fails!
+            let state_dir_for_inv = state_dir.clone();
+            let owner_inv = parsed_repo.owner.clone();
+            let repo_inv = parsed_repo.name.clone();
+            let sha_inv = base_sha.clone();
+            let toml_sha_inv = tsf_toml_sha256.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                invalidate_onboarding_dry_run_check_receipt(
+                    &state_dir_for_inv,
+                    &owner_inv,
+                    &repo_inv,
+                    &sha_inv,
+                    &toml_sha_inv,
+                )
+            })
+            .await;
             return json_no_store(
                 StatusCode::BAD_GATEWAY,
                 &json!({
@@ -3438,9 +3501,14 @@ pub async fn handle_onboarding_dry_run(
         .checks
         .iter()
         .all(|c| passed_check_names.iter().any(|n| n == &c.name));
+    let all_preflight_results_passed = scrubbed_results
+        .iter()
+        .filter(|r| r.kind == "preflight")
+        .all(|r| r.passed);
     let isolated = exec_out.runner_isolation == "disposable_runner";
+    let preflight_passed = exec_out.preflight_passed && all_preflight_results_passed;
     let checks_passed = exec_out.checks_passed && all_declared_checks_passed;
-    let passed = isolated && exec_out.preflight_passed && checks_passed;
+    let passed = isolated && preflight_passed && checks_passed;
 
     let (receipt_written, dry_run_checks_sha256) = if passed {
         let receipt = OnboardingDryRunCheckReceipt {
@@ -3481,7 +3549,45 @@ pub async fn handle_onboarding_dry_run(
             }
         }
     } else {
-        (false, None)
+        // P2 #8: When a dry-run rerun FAILS, delete any previously written passing receipt for
+        // this exact `(repo, base_sha, tsf_toml_sha256)` so stale passing evidence can NEVER be
+        // reused by subsequent approvals!
+        let state_dir_for_inv = state_dir.clone();
+        let owner_inv = parsed_repo.owner.clone();
+        let repo_inv = parsed_repo.name.clone();
+        let sha_inv = base_sha.clone();
+        let toml_sha_inv = tsf_toml_sha256.clone();
+        match tokio::task::spawn_blocking(move || {
+            invalidate_onboarding_dry_run_check_receipt(
+                &state_dir_for_inv,
+                &owner_inv,
+                &repo_inv,
+                &sha_inv,
+                &toml_sha_inv,
+            )
+        })
+        .await
+        {
+            Ok(Ok(_)) => (false, None),
+            Ok(Err(err)) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({
+                        "error": format!("dry-run failed and failed to invalidate stale passing receipt: {err}"),
+                        "code": "receipt_invalidation_failed",
+                    }),
+                );
+            }
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({
+                        "error": format!("dry-run receipt invalidation task failed: {err}"),
+                        "code": "receipt_invalidation_failed",
+                    }),
+                );
+            }
+        }
     };
 
     json_no_store(
@@ -3493,7 +3599,7 @@ pub async fn handle_onboarding_dry_run(
             pool: effective_pool.as_str().to_string(),
             tsf_toml_sha256,
             dry_run_checks_sha256,
-            preflight_passed: exec_out.preflight_passed,
+            preflight_passed,
             checks_passed,
             check_results: scrubbed_results,
             receipt_written,
@@ -4153,6 +4259,7 @@ pub fn probe_config_pr_for_reconciliation(
     })?;
     let marker = format!("Operation-Id: {}", probe.operation_id);
     let mut rejection_reasons: Vec<String> = Vec::new();
+    let mut closed_prs: Vec<String> = Vec::new();
     for item in items {
         let state = item
             .get("state")
@@ -4160,9 +4267,6 @@ pub fn probe_config_pr_for_reconciliation(
             .unwrap_or("")
             .trim()
             .to_ascii_uppercase();
-        if !matches!(state.as_str(), "OPEN" | "MERGED") {
-            continue;
-        }
         let head_ref = item
             .get("headRefName")
             .and_then(serde_json::Value::as_str)
@@ -4190,6 +4294,22 @@ pub fn probe_config_pr_for_reconciliation(
             .unwrap_or("")
             .trim()
             .to_string();
+        if head_ref != probe.expected_branch {
+            continue;
+        }
+        // P2 #11: Surface closed PRs explicitly instead of silently skipping them!
+        if state == "CLOSED" {
+            let url_part = if pr_url.is_empty() {
+                String::new()
+            } else {
+                format!(" ({pr_url})")
+            };
+            closed_prs.push(format!("PR #{pr_number}{url_part} [state=CLOSED]"));
+            continue;
+        }
+        if !matches!(state.as_str(), "OPEN" | "MERGED") {
+            continue;
+        }
         let head_sha = item
             .get("headRefOid")
             .and_then(serde_json::Value::as_str)
@@ -4197,10 +4317,6 @@ pub fn probe_config_pr_for_reconciliation(
             .map(str::to_ascii_lowercase)
             .filter(|s| is_valid_40_hex_sha(s))
             .unwrap_or_default();
-
-        if head_ref != probe.expected_branch {
-            continue;
-        }
         if base_ref != probe.expected_default_branch {
             rejection_reasons.push(format!(
                 "PR #{pr_number} targets baseRefName '{base_ref}' instead of expected default branch '{}'",
@@ -4256,6 +4372,49 @@ pub fn probe_config_pr_for_reconciliation(
             probe.expected_branch,
             rejection_reasons.join("; ")
         ));
+    }
+    if !closed_prs.is_empty() {
+        return Err(format!(
+            "closed PR found on branch '{}' for op={} ({}) — inspect closed PR before opening a new PR or deleting branch",
+            probe.expected_branch,
+            probe.operation_id,
+            closed_prs.join(", ")
+        ));
+    }
+    // P2 #11: Crash between `git push` and `gh pr create` leaves `refs/heads/<expected_branch>`
+    // on the remote without any PR. Probe GitHub's git ref API and surface an explicit actionable
+    // diagnostic instead of silently returning `Ok(None)`!
+    let ref_endpoint = format!(
+        "repos/{full_repo}/git/ref/heads/{}",
+        probe.expected_branch
+    );
+    if let Ok(ref_out) = Command::new(&bin)
+        .args(["api", &ref_endpoint])
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        && ref_out.status.success()
+        && let Ok(ref_val) = serde_json::from_slice::<serde_json::Value>(&ref_out.stdout)
+    {
+        let expected_full_ref = format!("refs/heads/{}", probe.expected_branch);
+        let ref_matches = ref_val
+            .get("ref")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| r == expected_full_ref);
+        let head_sha = ref_val
+            .get("object")
+            .and_then(|o| o.get("sha"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if ref_matches || head_sha.is_some() {
+            let sha_note = head_sha
+                .map(|s| format!(" (head {s})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "branch '{}' exists on remote without an open PR{sha_note} — safe to open PR or delete branch",
+                probe.expected_branch
+            ));
+        }
     }
     Ok(None)
 }
@@ -5928,6 +6087,15 @@ pub async fn handle_onboarding_enroll(
         );
     }
 
+    // P1 #5: Enforce ADR-0015 signing-account/Keychain & reverse-DNS TestFlight validation
+    // at proposal creation time whenever `project_entry.testflight` is present!
+    if let Err(err) = validate_project_entry_testflight(&req.project_entry) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": err, "code": "onboarding_validation_failed" }),
+        );
+    }
+
     let now_ms = current_unix_ms();
     let (session_id, writer_revision) = match resolve_or_ensure_onboarding_session(
         &state,
@@ -5979,7 +6147,15 @@ pub async fn handle_onboarding_enroll(
             if err.contains("autonomous_squash") {
                 return forbidden_response(err, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY);
             }
-            if err.contains("valid 40-hex") || err.contains("parse/validation failed") || err.contains("cross-config") {
+            if err.contains("valid 40-hex")
+                || err.contains("parse/validation failed")
+                || err.contains("cross-config")
+                || err.contains("testflight")
+                || err.contains("signing_user")
+                || err.contains("signing_keychain_path")
+                || err.contains("CFBundleIdentifier")
+                || err.contains("ADR-0015")
+            {
                 return json_no_store(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": err, "code": "onboarding_validation_failed" }),

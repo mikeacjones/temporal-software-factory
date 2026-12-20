@@ -39,6 +39,10 @@ use tsf_policy::console_contracts::{
 };
 
 use crate::crypto::sha256_hex;
+use crate::host_checks::{
+    compute_mcp_enrollment_validation_evidence, render_toml_unified_diff,
+    validate_project_entry_testflight,
+};
 use crate::keychain::random_hex;
 use crate::ledger::RunsLedger;
 use crate::ledger_sessions::{
@@ -1530,6 +1534,7 @@ impl McpSessionServer {
         let mut effective_base_sha = parsed.base_sha;
         let mut effective_diff_text = parsed.diff_text;
         let mut effective_validation_evidence_sha256: Option<String> = None;
+        let mut effective_registry_revision = parsed.registry_revision;
         let mut effective_policy_revision = parsed
             .policy_revision
             .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}")));
@@ -1543,6 +1548,7 @@ impl McpSessionServer {
             operation.as_str(),
             "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr"
         );
+        let is_enroll_op = matches!(operation.as_str(), "onboarding.enroll" | "projects.enroll");
         if is_config_pr_op
             && let Some(candidate_slug) = self
                 .ctx
@@ -1557,7 +1563,7 @@ impl McpSessionServer {
         }
 
         let mut effective_target = target;
-        if is_config_pr_op {
+        if is_config_pr_op || is_enroll_op {
             let session_pinned_sha: Option<String> = {
                 let guard = self.ledger.lock().map_err(|_| {
                     ToolCallFailure::new(
@@ -1577,21 +1583,46 @@ impl McpSessionServer {
                     })?
                     .and_then(|s| s.pinned_sha)
             };
-            let synthesized = synthesize_config_pr_proposal_metadata(
-                self.ctx.profile,
-                &operation,
-                &effective_target,
-                &mut scrubbed_payload_val,
-                effective_base_sha.as_deref(),
-                session_pinned_sha.as_deref(),
-                self.ctx.state_dir.as_deref(),
-                self.ctx.workspace_root.as_deref(),
-            )?;
-            effective_target = synthesized.canonical_target;
-            effective_base_sha = Some(synthesized.base_sha);
-            effective_diff_text = Some(synthesized.diff_text);
-            effective_validation_evidence_sha256 = Some(synthesized.validation_evidence_sha256);
-            effective_policy_revision = Some(synthesized.policy_revision);
+            if is_config_pr_op {
+                let synthesized = synthesize_config_pr_proposal_metadata(
+                    self.ctx.profile,
+                    &operation,
+                    &effective_target,
+                    &mut scrubbed_payload_val,
+                    effective_base_sha.as_deref(),
+                    session_pinned_sha.as_deref(),
+                    self.ctx.state_dir.as_deref(),
+                    self.ctx.workspace_root.as_deref(),
+                )?;
+                effective_target = synthesized.canonical_target;
+                effective_base_sha = Some(synthesized.base_sha);
+                effective_diff_text = Some(synthesized.diff_text);
+                effective_validation_evidence_sha256 =
+                    Some(synthesized.validation_evidence_sha256);
+                effective_policy_revision = Some(synthesized.policy_revision);
+            } else {
+                // P2 #9: Synthesize real `validation_evidence_sha256`, live `registry_revision`,
+                // canonical `projects.toml` unified diff, and `policy_revision` for
+                // `onboarding.enroll` / `projects.enroll` (failing closed if no passing dry-run
+                // receipt exists or if `ProjectEntry` / TestFlight validation fails!).
+                let synthesized = synthesize_enroll_proposal_metadata(
+                    &operation,
+                    &effective_target,
+                    &mut scrubbed_payload_val,
+                    effective_base_sha.as_deref(),
+                    session_pinned_sha.as_deref(),
+                    effective_registry_revision.as_deref(),
+                    self.ctx.state_dir.as_deref(),
+                    self.ctx.workspace_root.as_deref(),
+                )?;
+                effective_target = synthesized.canonical_target;
+                effective_base_sha = Some(synthesized.base_sha);
+                effective_diff_text = Some(synthesized.diff_text);
+                effective_validation_evidence_sha256 =
+                    Some(synthesized.validation_evidence_sha256);
+                effective_registry_revision = Some(synthesized.registry_revision);
+                effective_policy_revision = Some(synthesized.policy_revision);
+            }
         }
 
         let canonical_payload =
@@ -1633,7 +1664,7 @@ impl McpSessionServer {
                     diff_text: effective_diff_text,
                     canonical_payload,
                     validation_evidence_sha256: effective_validation_evidence_sha256,
-                    registry_revision: parsed.registry_revision,
+                    registry_revision: effective_registry_revision,
                     policy_revision: effective_policy_revision,
                     summary: parsed.summary,
                     authorized_principal,
@@ -1926,6 +1957,16 @@ fn validate_proposal_target_and_payload_scope(
                                 && !branch.contains('\0')
                                 && !branch.chars().any(char::is_whitespace)
                         })
+                    || target
+                        .strip_suffix(b)
+                        .and_then(|prefix| prefix.strip_suffix(':'))
+                        .is_some_and(|proj| {
+                            !proj.is_empty()
+                                && !proj.contains('/')
+                                && !proj.contains("..")
+                                && !proj.contains('\0')
+                                && !proj.chars().any(char::is_whitespace)
+                        })
             };
             if !matches_bound(bound_project) && !matches_bound(bound_repo) {
                 return Err(ToolCallFailure::new(
@@ -1967,6 +2008,16 @@ fn validate_proposal_target_and_payload_scope(
                                 && !branch.contains("..")
                                 && !branch.contains('\0')
                                 && !branch.chars().any(char::is_whitespace)
+                        })
+                    || target
+                        .strip_suffix(b)
+                        .and_then(|prefix| prefix.strip_suffix(':'))
+                        .is_some_and(|proj| {
+                            !proj.is_empty()
+                                && !proj.contains('/')
+                                && !proj.contains("..")
+                                && !proj.contains('\0')
+                                && !proj.chars().any(char::is_whitespace)
                         })
             };
             if !matches_bound(Some(bound_proj)) && !matches_bound(bound_repo) {
@@ -3239,6 +3290,315 @@ fn synthesize_config_pr_proposal_metadata(
         base_sha,
         diff_text: canonical_diff,
         validation_evidence_sha256,
+        policy_revision,
+    })
+}
+
+struct SynthesizedEnrollMetadata {
+    canonical_target: String,
+    base_sha: String,
+    diff_text: String,
+    validation_evidence_sha256: String,
+    registry_revision: String,
+    policy_revision: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_enroll_proposal_metadata(
+    operation: &str,
+    target: &str,
+    payload_val: &mut Value,
+    arg_base_sha: Option<&str>,
+    session_pinned_sha: Option<&str>,
+    caller_registry_revision: Option<&str>,
+    state_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Result<SynthesizedEnrollMetadata, ToolCallFailure> {
+    let entry: ProjectEntry = serde_json::from_value(payload_val.clone()).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_enroll_payload",
+            format!("invalid {operation} ProjectEntry canonical_payload: {e}"),
+        )
+    })?;
+    if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PROFILE_DENIED,
+            "autonomy_graduation_cli_only",
+            "autonomy_mode = 'autonomous_squash' is strictly CLI-only and forbidden in session proposals",
+        ));
+    }
+    validate_project_entry_testflight(&entry).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_testflight_config",
+            format!("{operation} testflight validation failed: {e}"),
+        )
+    })?;
+    let primary_repo = entry
+        .repos
+        .iter()
+        .find(|r| r.role == RepoRole::Primary)
+        .ok_or_else(|| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_project_entry",
+                format!("{operation} ProjectEntry must include a primary repository"),
+            )
+        })?;
+    let full_slug = primary_repo.full_name();
+    ensure_repo_not_non_primary_in_projects_toml(state_dir, &full_slug)?;
+    if entry.repos.iter().any(|r| {
+        r.full_name().eq_ignore_ascii_case(&full_slug) && r.role != RepoRole::Primary
+    }) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PROFILE_DENIED,
+            "public_release_repo_forbidden",
+            format!(
+                "project_entry registers '{full_slug}' as a non-primary/public_release repository; ADR-0011 forbids onboarding enrollment there"
+            ),
+        ));
+    }
+
+    let t = target.trim();
+    let expected_canonical = format!("{}:{full_slug}", entry.project_id);
+    let target_ok = t.eq_ignore_ascii_case(&expected_canonical)
+        || t.eq_ignore_ascii_case(&full_slug)
+        || t.eq_ignore_ascii_case(&format!("{full_slug}:projects.toml"))
+        || t.eq_ignore_ascii_case("projects.toml");
+    if !target_ok {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "target_mismatch",
+            format!(
+                "proposal target '{target}' must match '{expected_canonical}', '{full_slug}', '{full_slug}:projects.toml', or 'projects.toml'"
+            ),
+        ));
+    }
+    let canonical_target = expected_canonical;
+
+    let arg_sha_norm = arg_base_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let pinned_sha_norm = session_pinned_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let (Some(arg_sha), Some(pinned)) = (arg_sha_norm.as_deref(), pinned_sha_norm.as_deref())
+        && !arg_sha.eq_ignore_ascii_case(pinned)
+    {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "base_sha_pin_drift",
+            format!("proposal base_sha '{arg_sha}' drifted from session pinned_sha '{pinned}'"),
+        ));
+    }
+    let base_sha = arg_sha_norm.or(pinned_sha_norm).ok_or_else(|| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_base_sha",
+            format!("{operation} requires a valid 40-hex base_sha"),
+        )
+    })?;
+    if !is_valid_40_hex_sha_mcp(&base_sha) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_base_sha",
+            format!("{operation} requires a valid 40-hex base_sha (got '{base_sha}')"),
+        ));
+    }
+
+    let sd = state_dir.ok_or_else(|| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "state_dir_required",
+            format!("{operation} requires host state_dir to verify dry-run receipt and projects.toml"),
+        )
+    })?;
+
+    // Load live `<state_dir>/projects.toml` fail-closed and compute CAS `registry_revision` + canonical diff.
+    let projects_path = sd.join("projects.toml");
+    let (mut cfg, current_raw, current_rev) = match fs::symlink_metadata(&projects_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            },
+            String::new(),
+            format!("sha256:{}", sha256_hex(b"")),
+        ),
+        Err(e) => {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INTERNAL,
+                "projects_registry_unavailable",
+                format!("failed to stat {}: {e}", projects_path.display()),
+            ));
+        }
+        Ok(_) => {
+            let raw = fs::read_to_string(&projects_path).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "projects_registry_unavailable",
+                    format!("failed to read {}: {e}", projects_path.display()),
+                )
+            })?;
+            let parsed_cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "projects_registry_unavailable",
+                    format!("failed to parse {}: {e}", projects_path.display()),
+                )
+            })?;
+            let rev = format!("sha256:{}", sha256_hex(raw.as_bytes()));
+            (parsed_cfg, raw, rev)
+        }
+    };
+    if let Some(caller_rev) = caller_registry_revision
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && caller_rev != current_rev
+    {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "registry_revision_mismatch",
+            format!(
+                "caller registry_revision '{caller_rev}' does not match live projects.toml revision '{current_rev}'"
+            ),
+        ));
+    }
+    if cfg
+        .projects
+        .iter()
+        .any(|p| p.project_id == entry.project_id)
+    {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "project_already_enrolled",
+            format!(
+                "project '{}' is already enrolled in projects.toml",
+                entry.project_id
+            ),
+        ));
+    }
+    cfg.projects.push(entry.clone());
+    let after_toml = cfg.to_toml_string().map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_project_entry",
+            format!("invalid projects.toml after adding '{}': {e}", entry.project_id),
+        )
+    })?;
+    let canonical_diff = render_toml_unified_diff("projects.toml", &current_raw, &after_toml);
+    if canonical_diff.is_empty() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "empty_enroll_diff",
+            format!("{operation} produced an empty canonical projects.toml diff"),
+        ));
+    }
+    let dry_run_registry_sha = sha256_hex(after_toml.as_bytes());
+
+    // Read pinned `.tsf.toml` from checked-out workspace or pinned onboarding snapshot at `base_sha`.
+    let effective_workspace: Option<PathBuf> = workspace_root
+        .filter(|ws| workspace_has_checked_out_repo(ws))
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let pinned = onboarding_pinned_workspace_dir(
+                sd,
+                &primary_repo.owner,
+                &primary_repo.name,
+                &base_sha,
+            )?;
+            if pinned.is_dir() {
+                touch_onboarding_snapshot_access(&pinned);
+                Some(pinned)
+            } else {
+                None
+            }
+        })
+        .or_else(|| workspace_root.map(Path::to_path_buf));
+
+    let tsf_toml_raw = match effective_workspace.as_deref() {
+        Some(ws) => read_confined_workspace_file(ws, ".tsf.toml")
+            .map_err(|err| {
+                ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
+            })?
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "missing_tsf_toml",
+                    format!(
+                        "{operation} requires pinned '.tsf.toml' in workspace for '{full_slug}@{base_sha}'"
+                    ),
+                )
+            })?,
+        None => {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "missing_tsf_toml",
+                format!(
+                    "{operation} requires a pinned workspace containing '.tsf.toml' for '{full_slug}@{base_sha}'"
+                ),
+            ));
+        }
+    };
+    let repo_cfg = RepoConfig::from_toml_str(&tsf_toml_raw).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_tsf_toml",
+            format!(".tsf.toml validation error: {e}"),
+        )
+    })?;
+    repo_cfg.validate_against_project(&entry).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_project_entry",
+            format!("cross-config validation error: {e}"),
+        )
+    })?;
+    let tsf_toml_sha256 = sha256_hex(tsf_toml_raw.as_bytes());
+
+    let dry_run_checks_sha = verify_mcp_dry_run_receipt(
+        sd,
+        &primary_repo.owner,
+        &primary_repo.name,
+        &base_sha,
+        &tsf_toml_sha256,
+        &repo_cfg,
+    )
+    .map_err(|err| ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "dry_run_receipt_required", err))?;
+
+    let validation_evidence_sha256 = compute_mcp_enrollment_validation_evidence(
+        &tsf_toml_raw,
+        &entry,
+        &dry_run_registry_sha,
+        &dry_run_checks_sha,
+    )
+    .map_err(|err| {
+        ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "invalid_project_entry", err)
+    })?;
+
+    let policy_revision =
+        compute_mcp_config_pr_policy_revision(Some(sd), &full_slug, "", Some(&entry)).map_err(
+            |err| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "policy_revision_error", err),
+        )?;
+
+    // Canonicalize `canonical_payload` to the exact serialized `ProjectEntry`.
+    *payload_val = serde_json::to_value(&entry).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INTERNAL,
+            "enroll_payload_serialize_failed",
+            format!("failed to serialize validated ProjectEntry: {e}"),
+        )
+    })?;
+
+    Ok(SynthesizedEnrollMetadata {
+        canonical_target,
+        base_sha,
+        diff_text: canonical_diff,
+        validation_evidence_sha256,
+        registry_revision: current_rev,
         policy_revision,
     })
 }
