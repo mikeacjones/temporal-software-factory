@@ -488,6 +488,7 @@ pub struct ClaimedCheckpointApproval {
     pub feature: FeatureSummaryDto,
     pub canonical_plan_sha256: String,
     pub approved_child_issue_numbers: Vec<u64>,
+    pub decision_id: String,
     pub claim_id: String,
 }
 
@@ -499,6 +500,7 @@ pub struct ClaimedCheckpointRevision {
     pub feature: FeatureSummaryDto,
     pub canonical_plan_sha256: String,
     pub scrubbed_feedback: String,
+    pub decision_id: String,
     pub claim_id: String,
 }
 
@@ -508,6 +510,7 @@ pub struct FeatureCheckpointState {
     pub planning_revision: u64,
     pub plan_sha256: String,
     pub status: String,
+    pub decision_id: Option<String>,
     pub claim_id: Option<String>,
     pub claimed_at_ms: Option<i64>,
     pub revision_feedback: Option<String>,
@@ -3370,8 +3373,8 @@ impl RunsLedger {
             "INSERT INTO feature_checkpoints (
                 feature_id, planning_revision, plan_sha256, checkpoint_json,
                 status, revision_feedback, claimed_approved_children_json,
-                claim_id, claimed_at_ms, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, NULL, ?5, ?5)
+                decision_id, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, NULL, NULL, ?5, ?5)
              ON CONFLICT(feature_id) DO UPDATE SET
                 planning_revision = excluded.planning_revision,
                 plan_sha256 = excluded.plan_sha256,
@@ -3379,6 +3382,7 @@ impl RunsLedger {
                 status = 'pending',
                 revision_feedback = NULL,
                 claimed_approved_children_json = NULL,
+                decision_id = NULL,
                 claim_id = NULL,
                 claimed_at_ms = NULL,
                 updated_at_ms = excluded.updated_at_ms",
@@ -3468,8 +3472,8 @@ impl RunsLedger {
         let state: Option<FeatureCheckpointState> = self
             .conn
             .query_row(
-                "SELECT planning_revision, plan_sha256, status, claim_id, claimed_at_ms,
-                        revision_feedback, claimed_approved_children_json
+                "SELECT planning_revision, plan_sha256, status, decision_id, claim_id,
+                        claimed_at_ms, revision_feedback, claimed_approved_children_json
                  FROM feature_checkpoints
                  WHERE feature_id = ?1",
                 params![feature_id],
@@ -3477,10 +3481,11 @@ impl RunsLedger {
                     let planning_revision: i64 = r.get(0)?;
                     let plan_sha256: String = r.get(1)?;
                     let status: String = r.get(2)?;
-                    let claim_id: Option<String> = r.get(3)?;
-                    let claimed_at_ms: Option<i64> = r.get(4)?;
-                    let revision_feedback: Option<String> = r.get(5)?;
-                    let claimed_approved_children_json: Option<String> = r.get(6)?;
+                    let decision_id: Option<String> = r.get(3)?;
+                    let claim_id: Option<String> = r.get(4)?;
+                    let claimed_at_ms: Option<i64> = r.get(5)?;
+                    let revision_feedback: Option<String> = r.get(6)?;
+                    let claimed_approved_children_json: Option<String> = r.get(7)?;
                     let claimed_approved_children = claimed_approved_children_json
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<Vec<u64>>(s).ok());
@@ -3488,6 +3493,7 @@ impl RunsLedger {
                         planning_revision: planning_revision.max(0) as u64,
                         plan_sha256,
                         status,
+                        decision_id,
                         claim_id,
                         claimed_at_ms,
                         revision_feedback,
@@ -3527,7 +3533,7 @@ impl RunsLedger {
         }
         let tx = ImmediateTx::begin(&self.conn)?;
         ensure_feature_checkpoints_table_conn(&self.conn)?;
-        let loaded = load_checkpoint_for_claim_in_tx(
+        let mut loaded = load_checkpoint_for_claim_in_tx(
             self,
             feature_id,
             expected_planning_revision,
@@ -3547,23 +3553,62 @@ impl RunsLedger {
             ));
         }
 
-        match loaded.status.as_str() {
-            "pending" => {}
+        // Before rejecting an existing `dispatching_*` row, transactionally promote expired
+        // (`>= CHECKPOINT_DECISION_CLAIM_STALE_MS`) claims to `uncertain_*` right here so
+        // same-intent retries succeed immediately without waiting for a restart while opposite
+        // intents still fail closed with `409 Conflict` (`CheckpointDecisionUncertain`).
+        let promoted_expired = promote_expired_dispatching_checkpoint_in_tx(
+            &self.conn,
+            feature_id,
+            expected_planning_revision,
+            &mut loaded,
+            now_ms,
+        )?;
+
+        let decision_id = match loaded.status.as_str() {
+            "pending" => mint_prefixed_id("cpdec")?,
             "uncertain_approve" => {
-                let locked_children = loaded
+                let locked_children = match loaded
                     .claimed_approved_children_json
                     .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Vec<u64>>(raw).ok())
-                    .map(|mut v| {
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => serde_json::from_str::<Vec<u64>>(raw).ok().map(|mut v| {
                         v.sort_unstable();
                         v.dedup();
                         v
-                    });
+                    }),
+                    None => {
+                        // Backwards-compatible fallback for legacy `f359c04`-era rows where
+                        // `claimed_approved_children_json` was not persisted: decode expected
+                        // child issue numbers from `checkpoint_json` (`expected_children`).
+                        Some(expected_children.clone())
+                    }
+                };
                 if locked_children.as_deref() != Some(supplied_children.as_slice()) {
+                    if promoted_expired {
+                        tx.commit()?;
+                        self.bump_ui_change();
+                    }
                     return Err(SessionLedgerError::CheckpointDecisionUncertain(format!(
                         "checkpoint for feature '{feature_id}' rev {expected_planning_revision} is locked in 'uncertain_approve' with a different approved_child_issue_numbers payload"
                     )));
                 }
+                loaded
+                    .decision_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        loaded
+                            .claim_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("legacy-{feature_id}-r{expected_planning_revision}"))
             }
             "dispatching_approve" | "dispatching_revision" => {
                 return Err(SessionLedgerError::CheckpointDecisionInFlight(format!(
@@ -3572,6 +3617,10 @@ impl RunsLedger {
                 )));
             }
             "uncertain_revision" => {
+                if promoted_expired {
+                    tx.commit()?;
+                    self.bump_ui_change();
+                }
                 return Err(SessionLedgerError::CheckpointDecisionUncertain(format!(
                     "checkpoint for feature '{feature_id}' rev {expected_planning_revision} is locked in 'uncertain_revision'; cannot switch to approve"
                 )));
@@ -3581,7 +3630,7 @@ impl RunsLedger {
                     "no pending server-generated checkpoint exists for feature '{feature_id}' (current status: {other})"
                 )));
             }
-        }
+        };
 
         let claimed_children_json = serde_json::to_string(&supplied_children)
             .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
@@ -3591,6 +3640,7 @@ impl RunsLedger {
              SET status = 'dispatching_approve',
                  revision_feedback = NULL,
                  claimed_approved_children_json = ?4,
+                 decision_id = ?7,
                  claim_id = ?2,
                  claimed_at_ms = ?3,
                  updated_at_ms = ?3
@@ -3604,6 +3654,7 @@ impl RunsLedger {
                 claimed_children_json,
                 expected_planning_revision as i64,
                 loaded.status,
+                decision_id,
             ],
         )?;
         if changed == 0 {
@@ -3617,6 +3668,7 @@ impl RunsLedger {
             feature: loaded.feature,
             canonical_plan_sha256: loaded.pending.plan_sha256,
             approved_child_issue_numbers: loaded.pending.child_issue_numbers,
+            decision_id,
             claim_id: trimmed_claim.to_string(),
         })
     }
@@ -3650,7 +3702,7 @@ impl RunsLedger {
         }
         let tx = ImmediateTx::begin(&self.conn)?;
         ensure_feature_checkpoints_table_conn(&self.conn)?;
-        let loaded = load_checkpoint_for_claim_in_tx(
+        let mut loaded = load_checkpoint_for_claim_in_tx(
             self,
             feature_id,
             expected_planning_revision,
@@ -3658,14 +3710,44 @@ impl RunsLedger {
         )?;
         let scrubbed_feedback = scrub_secrets(trimmed_feedback);
 
-        match loaded.status.as_str() {
-            "pending" => {}
+        // Before rejecting an existing `dispatching_*` row, transactionally promote expired
+        // (`>= CHECKPOINT_DECISION_CLAIM_STALE_MS`) claims to `uncertain_*` right here so
+        // same-intent retries succeed immediately without waiting for a restart while opposite
+        // intents still fail closed with `409 Conflict` (`CheckpointDecisionUncertain`).
+        let promoted_expired = promote_expired_dispatching_checkpoint_in_tx(
+            &self.conn,
+            feature_id,
+            expected_planning_revision,
+            &mut loaded,
+            now_ms,
+        )?;
+
+        let decision_id = match loaded.status.as_str() {
+            "pending" => mint_prefixed_id("cpdec")?,
             "uncertain_revision" => {
                 if loaded.revision_feedback.as_deref() != Some(scrubbed_feedback.as_str()) {
+                    if promoted_expired {
+                        tx.commit()?;
+                        self.bump_ui_change();
+                    }
                     return Err(SessionLedgerError::CheckpointDecisionUncertain(format!(
                         "checkpoint for feature '{feature_id}' rev {expected_planning_revision} is locked in 'uncertain_revision' with different revision feedback"
                     )));
                 }
+                loaded
+                    .decision_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        loaded
+                            .claim_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("legacy-{feature_id}-r{expected_planning_revision}"))
             }
             "dispatching_approve" | "dispatching_revision" => {
                 return Err(SessionLedgerError::CheckpointDecisionInFlight(format!(
@@ -3674,6 +3756,10 @@ impl RunsLedger {
                 )));
             }
             "uncertain_approve" => {
+                if promoted_expired {
+                    tx.commit()?;
+                    self.bump_ui_change();
+                }
                 return Err(SessionLedgerError::CheckpointDecisionUncertain(format!(
                     "checkpoint for feature '{feature_id}' rev {expected_planning_revision} is locked in 'uncertain_approve'; cannot switch to request-changes"
                 )));
@@ -3683,13 +3769,14 @@ impl RunsLedger {
                     "no pending server-generated checkpoint exists for feature '{feature_id}' (current status: {other})"
                 )));
             }
-        }
+        };
 
         let changed = self.conn.execute(
             "UPDATE feature_checkpoints
              SET status = 'dispatching_revision',
                  revision_feedback = ?2,
                  claimed_approved_children_json = NULL,
+                 decision_id = ?7,
                  claim_id = ?3,
                  claimed_at_ms = ?4,
                  updated_at_ms = ?4
@@ -3703,6 +3790,7 @@ impl RunsLedger {
                 now_ms,
                 expected_planning_revision as i64,
                 loaded.status,
+                decision_id,
             ],
         )?;
         if changed == 0 {
@@ -3716,6 +3804,7 @@ impl RunsLedger {
             feature: loaded.feature,
             canonical_plan_sha256: loaded.pending.plan_sha256,
             scrubbed_feedback,
+            decision_id,
             claim_id: trimmed_claim.to_string(),
         })
     }
@@ -3725,9 +3814,13 @@ impl RunsLedger {
     /// Temporal signal dispatch returns an ambiguous error (e.g. HTTP `503`), fenced strictly by
     /// `(feature_id, expected_planning_revision, claim_id)`.
     ///
-    /// Preserves `claim_id`, `claimed_at_ms`, `claimed_approved_children_json`, and
+    /// Preserves `decision_id`, `claim_id`, `claimed_at_ms`, `claimed_approved_children_json`, and
     /// `revision_feedback` so ONLY an exact same-intent retry can reclaim the checkpoint, while
     /// opposite or modified decisions fail closed with `409 Conflict`.
+    ///
+    /// If a `ReplanCapExceeded` blocker bound to this revision's `decision_id` was ALREADY
+    /// resolved before this uncertain transition ran, atomically reconciles the checkpoint
+    /// directly back to `pending` and marks `human_only_blockers.checkpoint_restored = 1`!
     pub fn mark_feature_checkpoint_claim_uncertain(
         &self,
         feature_id: &str,
@@ -3737,20 +3830,54 @@ impl RunsLedger {
     ) -> Result<bool, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
         ensure_feature_checkpoints_table_conn(&self.conn)?;
+        let matched: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT status, decision_id
+                 FROM feature_checkpoints
+                 WHERE feature_id = ?1
+                   AND planning_revision = ?2
+                   AND claim_id = ?3
+                   AND status IN ('dispatching_approve', 'dispatching_revision')",
+                params![feature_id, expected_planning_revision as i64, claim_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((prev_status, decision_id)) = matched else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let next_status = if prev_status == "dispatching_approve" {
+            "uncertain_approve"
+        } else {
+            "uncertain_revision"
+        };
         let changed = self.conn.execute(
             "UPDATE feature_checkpoints
-             SET status = CASE status
-                     WHEN 'dispatching_approve' THEN 'uncertain_approve'
-                     WHEN 'dispatching_revision' THEN 'uncertain_revision'
-                     ELSE status
-                 END,
-                 updated_at_ms = ?4
+             SET status = ?4,
+                 updated_at_ms = ?5
              WHERE feature_id = ?1
                AND planning_revision = ?2
                AND claim_id = ?3
-               AND status IN ('dispatching_approve', 'dispatching_revision')",
-            params![feature_id, expected_planning_revision as i64, claim_id, now_ms],
+               AND status = ?6",
+            params![
+                feature_id,
+                expected_planning_revision as i64,
+                claim_id,
+                next_status,
+                now_ms,
+                prev_status,
+            ],
         )?;
+        if changed > 0 && next_status == "uncertain_revision" {
+            reconcile_resolved_replan_cap_blocker_in_tx(
+                &self.conn,
+                feature_id,
+                expected_planning_revision,
+                decision_id.as_deref(),
+                now_ms,
+            )?;
+        }
         tx.commit()?;
         if changed > 0 {
             self.bump_ui_change();
@@ -3889,6 +4016,21 @@ impl RunsLedger {
             return Ok(false);
         }
 
+        let decision_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT decision_id
+                 FROM feature_checkpoints
+                 WHERE feature_id = ?1
+                   AND planning_revision = ?2
+                   AND claim_id = ?3
+                   AND status = 'dispatching_revision'",
+                params![feature_id, expected_planning_revision as i64, claim_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
         let scrubbed_feedback = scrub_secrets(trimmed_feedback);
         let changed = self.conn.execute(
             "UPDATE feature_checkpoints
@@ -3924,19 +4066,29 @@ impl RunsLedger {
                 "checkpoint revision claim '{claim_id}' for feature '{feature_id}' rev {expected_planning_revision} is no longer active"
             )));
         }
+        // If a `ReplanCapExceeded` blocker bound to this decision was ALREADY resolved while the
+        // dispatch was still in-flight, immediately reconcile the checkpoint back to `pending` and
+        // mark `human_only_blockers.checkpoint_restored = 1` atomically in the same transaction!
+        reconcile_resolved_replan_cap_blocker_in_tx(
+            &self.conn,
+            feature_id,
+            expected_planning_revision,
+            decision_id.as_deref(),
+            now_ms,
+        )?;
         tx.commit()?;
         self.bump_ui_change();
         Ok(true)
     }
 
-    /// Single-shot, claim-bound restoration of a `revision_requested` / `uncertain_revision`
+    /// Single-shot, decision-bound restoration of a `revision_requested` / `uncertain_revision`
     /// checkpoint on `(feature_id, planning_revision)` back to `pending` when a verified
     /// `ReplanCapExceeded` blocker is resolved.
     ///
     /// Strictly requires `blocker.kind == 'replan_cap_exceeded'`, `blocker.checkpoint_restored == 0`,
     /// `feature_checkpoints.status IN ('revision_requested', 'uncertain_revision')`, AND
-    /// `feature_checkpoints.claim_id == blocker.triggered_checkpoint_claim_id`.
-    /// Any stale replay or subsequent decision with a new `claim_id` is a guaranteed NO-OP.
+    /// `feature_checkpoints.decision_id == blocker.triggered_checkpoint_claim_id`.
+    /// Any stale replay or subsequent decision with a new `decision_id` is a guaranteed NO-OP.
     pub fn restore_feature_checkpoint_pending_for_blocker(
         &self,
         feature_id: &str,
@@ -3959,13 +4111,37 @@ impl RunsLedger {
         Ok(restored)
     }
 
-    /// Startup / periodic crash-recovery: transition any `dispatching_approve` or
+    /// Startup crash-recovery: since ingress is starting fresh with zero live HTTP handlers from
+    /// a prior process, transition ALL leftover `dispatching_approve` / `dispatching_revision`
+    /// checkpoint claims immediately (no 60s age gate) into intent-locked
+    /// `uncertain_approve` / `uncertain_revision` (and reconcile any already-resolved
+    /// `ReplanCapExceeded` blocker bound to a recovered revision decision).
+    pub fn recover_in_flight_checkpoint_decision_claims_on_startup(
+        &self,
+        now_ms: i64,
+    ) -> Result<usize, SessionLedgerError> {
+        self.recover_checkpoint_decision_claims_inner(now_ms, None)
+    }
+
+    /// Periodic crash-recovery: transition any `dispatching_approve` or
     /// `dispatching_revision` checkpoint claims older than [`CHECKPOINT_DECISION_CLAIM_STALE_MS`]
     /// into intent-locked `uncertain_approve` / `uncertain_revision` (NEVER back to `pending`
-    /// without authoritative Temporal query proof that the workflow did not receive the signal).
+    /// without authoritative Temporal query proof or an already-resolved bound `ReplanCapExceeded`
+    /// blocker).
     pub fn recover_stale_checkpoint_decision_claims(
         &self,
         now_ms: i64,
+    ) -> Result<usize, SessionLedgerError> {
+        self.recover_checkpoint_decision_claims_inner(
+            now_ms,
+            Some(CHECKPOINT_DECISION_CLAIM_STALE_MS),
+        )
+    }
+
+    fn recover_checkpoint_decision_claims_inner(
+        &self,
+        now_ms: i64,
+        min_age_ms: Option<i64>,
     ) -> Result<usize, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
         let table_exists: bool = self.conn.query_row(
@@ -3978,18 +4154,79 @@ impl RunsLedger {
             return Ok(0);
         }
         ensure_feature_checkpoints_table_conn(&self.conn)?;
-        let recovered = self.conn.execute(
-            "UPDATE feature_checkpoints
-             SET status = CASE status
-                     WHEN 'dispatching_approve' THEN 'uncertain_approve'
-                     WHEN 'dispatching_revision' THEN 'uncertain_revision'
-                     ELSE status
-                 END,
-                 updated_at_ms = ?1
-             WHERE status IN ('dispatching_approve', 'dispatching_revision')
-               AND (claimed_at_ms IS NULL OR (?1 - claimed_at_ms) >= ?2)",
-            params![now_ms, CHECKPOINT_DECISION_CLAIM_STALE_MS],
-        )?;
+
+        let mut revision_candidates: Vec<(String, u64, Option<String>)> = Vec::new();
+        {
+            fn map_rev_candidate(
+                r: &rusqlite::Row<'_>,
+            ) -> rusqlite::Result<(String, u64, Option<String>)> {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            }
+            if let Some(age) = min_age_ms {
+                let mut stmt = self.conn.prepare(
+                    "SELECT feature_id, planning_revision, decision_id
+                     FROM feature_checkpoints
+                     WHERE status = 'dispatching_revision'
+                       AND (claimed_at_ms IS NULL OR (?1 - claimed_at_ms) >= ?2)",
+                )?;
+                let rows = stmt.query_map(params![now_ms, age], map_rev_candidate)?;
+                for row in rows {
+                    revision_candidates.push(row?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT feature_id, planning_revision, decision_id
+                     FROM feature_checkpoints
+                     WHERE status = 'dispatching_revision'",
+                )?;
+                let rows = stmt.query_map([], map_rev_candidate)?;
+                for row in rows {
+                    revision_candidates.push(row?);
+                }
+            }
+        }
+
+        let recovered = if let Some(age) = min_age_ms {
+            self.conn.execute(
+                "UPDATE feature_checkpoints
+                 SET status = CASE status
+                         WHEN 'dispatching_approve' THEN 'uncertain_approve'
+                         WHEN 'dispatching_revision' THEN 'uncertain_revision'
+                         ELSE status
+                     END,
+                     updated_at_ms = ?1
+                 WHERE status IN ('dispatching_approve', 'dispatching_revision')
+                   AND (claimed_at_ms IS NULL OR (?1 - claimed_at_ms) >= ?2)",
+                params![now_ms, age],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE feature_checkpoints
+                 SET status = CASE status
+                         WHEN 'dispatching_approve' THEN 'uncertain_approve'
+                         WHEN 'dispatching_revision' THEN 'uncertain_revision'
+                         ELSE status
+                     END,
+                     updated_at_ms = ?1
+                 WHERE status IN ('dispatching_approve', 'dispatching_revision')",
+                params![now_ms],
+            )?
+        };
+
+        for (fid, rev, dec_id) in &revision_candidates {
+            reconcile_resolved_replan_cap_blocker_in_tx(
+                &self.conn,
+                fid,
+                *rev,
+                dec_id.as_deref(),
+                now_ms,
+            )?;
+        }
+
         tx.commit()?;
         if recovered > 0 {
             self.bump_ui_change();
@@ -4090,7 +4327,7 @@ impl RunsLedger {
                     ensure_feature_checkpoints_table_conn(&self.conn)?;
                     self.conn
                         .query_row(
-                            "SELECT claim_id
+                            "SELECT COALESCE(NULLIF(trim(decision_id), ''), NULLIF(trim(claim_id), ''))
                              FROM feature_checkpoints
                              WHERE feature_id = ?1
                                AND planning_revision = ?2
@@ -4697,7 +4934,17 @@ fn feature_checkpoints_has_status_col(conn: &Connection) -> Result<bool, Session
         .any(|c| c == "status"))
 }
 
-fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
+fn table_exists_conn(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )
+}
+
+fn ensure_feature_checkpoints_columns_and_backfill_conn(
+    conn: &Connection,
+) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS feature_checkpoints (
             feature_id                     TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
@@ -4707,13 +4954,20 @@ fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), Sessio
             status                         TEXT NOT NULL DEFAULT 'pending',
             revision_feedback              TEXT,
             claimed_approved_children_json TEXT,
+            decision_id                    TEXT,
             claim_id                       TEXT,
             claimed_at_ms                  INTEGER,
             created_at_ms                  INTEGER NOT NULL,
             updated_at_ms                  INTEGER NOT NULL
          );",
     )?;
-    let cols = feature_checkpoints_columns(conn)?;
+    let mut stmt = conn.prepare("PRAGMA table_info(feature_checkpoints)")?;
+    let cols_iter = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut cols = Vec::new();
+    for col in cols_iter {
+        cols.push(col?);
+    }
+    drop(stmt);
     if !cols.iter().any(|c| c == "status") {
         conn.execute(
             "ALTER TABLE feature_checkpoints ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
@@ -4732,6 +4986,12 @@ fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), Sessio
             [],
         )?;
     }
+    if !cols.iter().any(|c| c == "decision_id") {
+        conn.execute(
+            "ALTER TABLE feature_checkpoints ADD COLUMN decision_id TEXT",
+            [],
+        )?;
+    }
     if !cols.iter().any(|c| c == "claim_id") {
         conn.execute(
             "ALTER TABLE feature_checkpoints ADD COLUMN claim_id TEXT",
@@ -4744,10 +5004,24 @@ fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), Sessio
             [],
         )?;
     }
+    // Backfill stable `decision_id` for any pre-column legacy non-pending checkpoint rows.
+    conn.execute(
+        "UPDATE feature_checkpoints
+         SET decision_id = COALESCE(
+             NULLIF(trim(claim_id), ''),
+             'legacy-' || feature_id || '-r' || planning_revision
+         )
+         WHERE status != 'pending'
+           AND (decision_id IS NULL OR trim(decision_id) = '')",
+        [],
+    )?;
     Ok(())
 }
 
-fn ensure_human_only_blockers_columns_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
+fn ensure_human_only_blockers_columns_only_conn(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if !table_exists_conn(conn, "human_only_blockers")? {
+        return Ok(());
+    }
     let mut stmt = conn.prepare("PRAGMA table_info(human_only_blockers)")?;
     let cols_iter = stmt.query_map([], |r| r.get::<_, String>(1))?;
     let mut cols = Vec::new();
@@ -4768,6 +5042,139 @@ fn ensure_human_only_blockers_columns_conn(conn: &Connection) -> Result<(), Sess
         )?;
     }
     Ok(())
+}
+
+fn backfill_legacy_replan_cap_blockers_conn(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if !table_exists_conn(conn, "human_only_blockers")?
+        || !table_exists_conn(conn, "feature_checkpoints")?
+    {
+        return Ok(());
+    }
+    // Backfill `triggered_checkpoint_claim_id` on pre-column legacy `ReplanCapExceeded` blockers
+    // from the matching `(feature_id, planning_revision)` checkpoint's stable `decision_id`.
+    conn.execute(
+        "UPDATE human_only_blockers
+         SET triggered_checkpoint_claim_id = (
+             SELECT fc.decision_id
+             FROM feature_checkpoints fc
+             WHERE fc.feature_id = human_only_blockers.feature_id
+               AND fc.planning_revision = human_only_blockers.planning_revision
+               AND fc.status IN ('dispatching_revision', 'uncertain_revision', 'revision_requested')
+               AND fc.decision_id IS NOT NULL
+               AND trim(fc.decision_id) != ''
+         )
+         WHERE kind = 'replan_cap_exceeded'
+           AND (triggered_checkpoint_claim_id IS NULL OR trim(triggered_checkpoint_claim_id) = '')
+           AND checkpoint_restored = 0
+           AND EXISTS (
+               SELECT 1
+               FROM feature_checkpoints fc
+               WHERE fc.feature_id = human_only_blockers.feature_id
+                 AND fc.planning_revision = human_only_blockers.planning_revision
+                 AND fc.status IN ('dispatching_revision', 'uncertain_revision', 'revision_requested')
+                 AND fc.decision_id IS NOT NULL
+                 AND trim(fc.decision_id) != ''
+           )",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Called from `RunsLedger::migrate()` during `RunsLedger::open` to upgrade pre-column legacy
+/// `f359c04`-era `feature_checkpoints` and `human_only_blockers` tables in place and backfill
+/// `decision_id` + `triggered_checkpoint_claim_id` without eagerly creating `feature_checkpoints`
+/// on brand-new databases.
+pub(crate) fn migrate_checkpoint_and_blocker_schemas_if_present(
+    conn: &Connection,
+) -> Result<(), rusqlite::Error> {
+    ensure_human_only_blockers_columns_only_conn(conn)?;
+    if table_exists_conn(conn, "feature_checkpoints")? {
+        ensure_feature_checkpoints_columns_and_backfill_conn(conn)?;
+        backfill_legacy_replan_cap_blockers_conn(conn)?;
+    }
+    Ok(())
+}
+
+fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
+    ensure_feature_checkpoints_columns_and_backfill_conn(conn)?;
+    ensure_human_only_blockers_columns_only_conn(conn)?;
+    backfill_legacy_replan_cap_blockers_conn(conn)?;
+    Ok(())
+}
+
+fn ensure_human_only_blockers_columns_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
+    ensure_human_only_blockers_columns_only_conn(conn)?;
+    if table_exists_conn(conn, "feature_checkpoints")? {
+        ensure_feature_checkpoints_columns_and_backfill_conn(conn)?;
+        backfill_legacy_replan_cap_blockers_conn(conn)?;
+    }
+    Ok(())
+}
+
+fn reconcile_resolved_replan_cap_blocker_in_tx(
+    conn: &Connection,
+    feature_id: &str,
+    planning_revision: u64,
+    decision_id: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, SessionLedgerError> {
+    let Some(expected_decision_id) = decision_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    if !table_exists_conn(conn, "human_only_blockers")? {
+        return Ok(false);
+    }
+    ensure_human_only_blockers_columns_conn(conn)?;
+    let resolved_blocker_id: Option<String> = conn
+        .query_row(
+            "SELECT blocker_id
+             FROM human_only_blockers
+             WHERE feature_id = ?1
+               AND planning_revision = ?2
+               AND kind = 'replan_cap_exceeded'
+               AND status = 'resolved'
+               AND resolved_at_ms IS NOT NULL
+               AND checkpoint_restored = 0
+               AND triggered_checkpoint_claim_id = ?3
+             ORDER BY resolved_at_ms DESC, created_at_ms DESC
+             LIMIT 1",
+            params![feature_id, planning_revision as i64, expected_decision_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(blocker_id) = resolved_blocker_id else {
+        return Ok(false);
+    };
+    let changed = conn.execute(
+        "UPDATE feature_checkpoints
+         SET status = 'pending',
+             revision_feedback = NULL,
+             claimed_approved_children_json = NULL,
+             decision_id = NULL,
+             claim_id = NULL,
+             claimed_at_ms = NULL,
+             updated_at_ms = ?4
+         WHERE feature_id = ?1
+           AND planning_revision = ?2
+           AND decision_id = ?3
+           AND status IN ('revision_requested', 'uncertain_revision')",
+        params![
+            feature_id,
+            planning_revision as i64,
+            expected_decision_id,
+            now_ms,
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE human_only_blockers
+         SET checkpoint_restored = 1
+         WHERE blocker_id = ?1 AND feature_id = ?2 AND checkpoint_restored = 0",
+        params![blocker_id, feature_id],
+    )?;
+    Ok(true)
 }
 
 fn restore_checkpoint_pending_for_blocker_in_tx(
@@ -4797,7 +5204,7 @@ fn restore_checkpoint_pending_for_blocker_in_tx(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((kind, blocker_rev, triggered_claim_id, checkpoint_restored)) = blocker_row else {
+    let Some((kind, blocker_rev, triggered_decision_id, checkpoint_restored)) = blocker_row else {
         return Ok(false);
     };
     if kind != "replan_cap_exceeded"
@@ -4806,7 +5213,7 @@ fn restore_checkpoint_pending_for_blocker_in_tx(
     {
         return Ok(false);
     }
-    let Some(expected_claim_id) = triggered_claim_id.filter(|c| !c.trim().is_empty()) else {
+    let Some(expected_decision_id) = triggered_decision_id.filter(|c| !c.trim().is_empty()) else {
         return Ok(false);
     };
 
@@ -4815,17 +5222,18 @@ fn restore_checkpoint_pending_for_blocker_in_tx(
          SET status = 'pending',
              revision_feedback = NULL,
              claimed_approved_children_json = NULL,
+             decision_id = NULL,
              claim_id = NULL,
              claimed_at_ms = NULL,
              updated_at_ms = ?4
          WHERE feature_id = ?1
            AND planning_revision = ?2
-           AND claim_id = ?3
+           AND decision_id = ?3
            AND status IN ('revision_requested', 'uncertain_revision')",
         params![
             feature_id,
             planning_revision as i64,
-            expected_claim_id,
+            expected_decision_id,
             now_ms,
         ],
     )?;
@@ -4845,8 +5253,67 @@ struct LoadedCheckpointForClaim {
     feature: FeatureSummaryDto,
     pending: CheckpointPackageDto,
     status: String,
+    decision_id: Option<String>,
+    claim_id: Option<String>,
+    claimed_at_ms: Option<i64>,
     revision_feedback: Option<String>,
     claimed_approved_children_json: Option<String>,
+}
+
+fn promote_expired_dispatching_checkpoint_in_tx(
+    conn: &Connection,
+    feature_id: &str,
+    planning_revision: u64,
+    loaded: &mut LoadedCheckpointForClaim,
+    now_ms: i64,
+) -> Result<bool, SessionLedgerError> {
+    let next_status = match loaded.status.as_str() {
+        "dispatching_approve" => "uncertain_approve",
+        "dispatching_revision" => "uncertain_revision",
+        _ => return Ok(false),
+    };
+    let is_expired = loaded
+        .claimed_at_ms
+        .is_none_or(|ts| now_ms.saturating_sub(ts) >= CHECKPOINT_DECISION_CLAIM_STALE_MS);
+    if !is_expired {
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "UPDATE feature_checkpoints
+         SET status = ?3,
+             updated_at_ms = ?4
+         WHERE feature_id = ?1
+           AND planning_revision = ?2
+           AND status = ?5",
+        params![
+            feature_id,
+            planning_revision as i64,
+            next_status,
+            now_ms,
+            loaded.status,
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    loaded.status = next_status.to_string();
+    if next_status == "uncertain_revision"
+        && reconcile_resolved_replan_cap_blocker_in_tx(
+            conn,
+            feature_id,
+            planning_revision,
+            loaded.decision_id.as_deref(),
+            now_ms,
+        )?
+    {
+        loaded.status = "pending".to_string();
+        loaded.decision_id = None;
+        loaded.claim_id = None;
+        loaded.claimed_at_ms = None;
+        loaded.revision_feedback = None;
+        loaded.claimed_approved_children_json = None;
+    }
+    Ok(true)
 }
 
 fn load_checkpoint_for_claim_in_tx(
@@ -4881,6 +5348,9 @@ fn load_checkpoint_for_claim_in_tx(
         row_rev: i64,
         json_str: String,
         status: String,
+        decision_id: Option<String>,
+        claim_id: Option<String>,
+        claimed_at_ms: Option<i64>,
         revision_feedback: Option<String>,
         claimed_approved_children_json: Option<String>,
     }
@@ -4888,8 +5358,8 @@ fn load_checkpoint_for_claim_in_tx(
     let row: Option<CheckpointClaimRow> = ledger
         .conn
         .query_row(
-            "SELECT planning_revision, checkpoint_json, status, revision_feedback,
-                    claimed_approved_children_json
+            "SELECT planning_revision, checkpoint_json, status, decision_id, claim_id,
+                    claimed_at_ms, revision_feedback, claimed_approved_children_json
              FROM feature_checkpoints
              WHERE feature_id = ?1",
             params![feature_id],
@@ -4898,8 +5368,11 @@ fn load_checkpoint_for_claim_in_tx(
                     row_rev: r.get(0)?,
                     json_str: r.get(1)?,
                     status: r.get(2)?,
-                    revision_feedback: r.get(3)?,
-                    claimed_approved_children_json: r.get(4)?,
+                    decision_id: r.get(3)?,
+                    claim_id: r.get(4)?,
+                    claimed_at_ms: r.get(5)?,
+                    revision_feedback: r.get(6)?,
+                    claimed_approved_children_json: r.get(7)?,
                 })
             },
         )
@@ -4908,6 +5381,9 @@ fn load_checkpoint_for_claim_in_tx(
         row_rev,
         json_str,
         status,
+        decision_id,
+        claim_id,
+        claimed_at_ms,
         revision_feedback,
         claimed_approved_children_json,
     }) = row
@@ -4941,6 +5417,9 @@ fn load_checkpoint_for_claim_in_tx(
         feature: existing,
         pending,
         status,
+        decision_id,
+        claim_id,
+        claimed_at_ms,
         revision_feedback,
         claimed_approved_children_json,
     })

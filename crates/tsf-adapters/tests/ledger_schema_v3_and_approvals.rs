@@ -4,7 +4,7 @@
 //! 14-day delta compaction + `410 Gone` (`ResyncRequired`), writer-lease fencing, Feature Requests,
 //! all 11 `HumanOnlyBlockerKind` variants, per-device credentials, and ECDSA P-256 TLS SPKI pinning.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::TempDir;
 use tsf_adapters::console_auth::{
@@ -2389,5 +2389,823 @@ fn feature_checkpoint_uncertain_revision_claim_bound_cap_recovery_and_idempotent
             .unwrap()
             .plan_authorization_state,
         ConsolePlanAuthorizationState::OperatorApproved
+    );
+}
+
+#[test]
+fn feature_checkpoint_fast_restart_and_transactional_stale_claim_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("runs-ledger.db");
+    let ledger = RunsLedger::open(&db_path).unwrap();
+    let t0 = 1_797_770_000_000_i64;
+    let stale_ms = tsf_adapters::ledger_sessions::CHECKPOINT_DECISION_CLAIM_STALE_MS;
+
+    let seed_feature = |suffix: &str, parent_issue: u64, sha: &str| {
+        let feat = ledger
+            .create_feature_request(&CreateFeatureRequestParams {
+                project_id: format!("demo-rec-{suffix}"),
+                repo: format!("mikeacjones/demo-rec-{suffix}"),
+                parent_issue_number: parent_issue,
+                workitem_id: format!("workitem/mikeacjones/demo-rec-{suffix}/issue-{parent_issue}"),
+                involvement: ConsoleFeatureInvolvement::Checkpoint,
+                request_body: format!("Recovery test {suffix}"),
+                policy_revision: "pol_rec_1".into(),
+                limits: ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_local".into(),
+                now_ms: t0,
+            })
+            .unwrap();
+        ledger
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat.feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha.into(),
+                    spec_summary_md: "## Spec rev 1".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                t0 + 10,
+            )
+            .unwrap();
+        feat
+    };
+
+    // 1. Fast restart (10 seconds after crash while `dispatching_approve` / `dispatching_revision`):
+    //    `recover_in_flight_checkpoint_decision_claims_on_startup` MUST transition ALL leftover
+    //    `dispatching_*` claims immediately to `uncertain_*` without a 60s age gate!
+    let sha_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    let sha_b = "2222222222222222222222222222222222222222222222222222222222222222";
+    let feat_a = seed_feature("fast-app", 811, sha_a);
+    let feat_b = seed_feature("fast-rev", 812, sha_b);
+
+    let ca = ledger
+        .claim_feature_checkpoint_approval(&feat_a.feature_id, 1, sha_a, &[101, 102], "clm_fast_a1", t0 + 20)
+        .unwrap();
+    let cb = ledger
+        .claim_feature_checkpoint_revision(&feat_b.feature_id, 1, sha_b, "Split slice 2", "clm_fast_b1", t0 + 20)
+        .unwrap();
+
+    // Only 10 seconds later (`< 60s`), periodic stale recovery skips them, whereas startup recovery
+    // immediately transitions BOTH to `uncertain_*`!
+    assert_eq!(
+        ledger
+            .recover_stale_checkpoint_decision_claims(t0 + 20 + 10_000)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        ledger
+            .recover_in_flight_checkpoint_decision_claims_on_startup(t0 + 20 + 10_000)
+            .unwrap(),
+        2,
+        "startup recovery MUST transition all leftover dispatching_* claims immediately (10s after crash)"
+    );
+    let st_a = ledger
+        .get_feature_checkpoint_state(&feat_a.feature_id)
+        .unwrap()
+        .unwrap();
+    let st_b = ledger
+        .get_feature_checkpoint_state(&feat_b.feature_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_a.status, "uncertain_approve");
+    assert_eq!(st_a.decision_id.as_deref(), Some(ca.decision_id.as_str()));
+    assert_eq!(st_b.status, "uncertain_revision");
+    assert_eq!(st_b.decision_id.as_deref(), Some(cb.decision_id.as_str()));
+
+    // Opposite intents fail closed with `CheckpointDecisionUncertain` (HTTP 409):
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_revision(
+            &feat_a.feature_id,
+            1,
+            sha_a,
+            "Opposite rev on fast-recovered approve",
+            "clm_opp_a",
+            t0 + 20 + 10_100,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionUncertain(_))
+    ));
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_approval(
+            &feat_b.feature_id,
+            1,
+            sha_b,
+            &[101, 102],
+            "clm_opp_b",
+            t0 + 20 + 10_100,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionUncertain(_))
+    ));
+
+    // Exact same-intent retries succeed immediately while preserving `decision_id`!
+    let ca_retry = ledger
+        .claim_feature_checkpoint_approval(
+            &feat_a.feature_id,
+            1,
+            sha_a,
+            &[101, 102],
+            "clm_fast_a2",
+            t0 + 20 + 10_200,
+        )
+        .unwrap();
+    assert_eq!(ca_retry.decision_id, ca.decision_id);
+    assert_eq!(ca_retry.claim_id, "clm_fast_a2");
+    ledger
+        .finalize_feature_checkpoint_approval(
+            &feat_a.feature_id,
+            1,
+            sha_a,
+            &[101, 102],
+            &ca_retry.claim_id,
+            t0 + 20 + 10_250,
+        )
+        .unwrap();
+
+    let cb_retry = ledger
+        .claim_feature_checkpoint_revision(
+            &feat_b.feature_id,
+            1,
+            sha_b,
+            "Split slice 2",
+            "clm_fast_b2",
+            t0 + 20 + 10_200,
+        )
+        .unwrap();
+    assert_eq!(cb_retry.decision_id, cb.decision_id);
+    assert_eq!(cb_retry.claim_id, "clm_fast_b2");
+    assert!(
+        ledger
+            .finalize_feature_checkpoint_revision(
+                &feat_b.feature_id,
+                1,
+                sha_b,
+                &cb_retry.scrubbed_feedback,
+                &cb_retry.claim_id,
+                t0 + 20 + 10_250,
+            )
+            .unwrap()
+    );
+
+    // 2. WITHOUT restart or periodic sweep, expired (`>= 60s`) `dispatching_*` claims MUST be
+    //    promoted transactionally inside `claim_feature_checkpoint_*`!
+    let sha_c1 = "3333333333333333333333333333333333333333333333333333333333333333";
+    let sha_c2 = "4444444444444444444444444444444444444444444444444444444444444444";
+    let sha_d1 = "5555555555555555555555555555555555555555555555555555555555555555";
+    let sha_d2 = "6666666666666666666666666666666666666666666666666666666666666666";
+    let feat_c1 = seed_feature("stale-app-opp", 813, sha_c1);
+    let feat_c2 = seed_feature("stale-app-same", 814, sha_c2);
+    let feat_d1 = seed_feature("stale-rev-opp", 815, sha_d1);
+    let feat_d2 = seed_feature("stale-rev-same", 816, sha_d2);
+
+    let cc1 = ledger
+        .claim_feature_checkpoint_approval(&feat_c1.feature_id, 1, sha_c1, &[101, 102], "clm_c1", t0 + 100)
+        .unwrap();
+    let cc2 = ledger
+        .claim_feature_checkpoint_approval(&feat_c2.feature_id, 1, sha_c2, &[101, 102], "clm_c2", t0 + 100)
+        .unwrap();
+    let cd1 = ledger
+        .claim_feature_checkpoint_revision(&feat_d1.feature_id, 1, sha_d1, "Add retry test", "clm_d1", t0 + 100)
+        .unwrap();
+    let cd2 = ledger
+        .claim_feature_checkpoint_revision(&feat_d2.feature_id, 1, sha_d2, "Add retry test", "clm_d2", t0 + 100)
+        .unwrap();
+
+    // Still fresh at `stale_ms - 1` -> `CheckpointDecisionInFlight`:
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_approval(
+            &feat_c2.feature_id,
+            1,
+            sha_c2,
+            &[101, 102],
+            "clm_c2_early",
+            t0 + 100 + stale_ms - 1,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionInFlight(_))
+    ));
+
+    // At `>= stale_ms` WITHOUT calling any recovery method:
+    // (a) Opposite intent against expired `dispatching_approve` promotes to `uncertain_approve` and returns `CheckpointDecisionUncertain`!
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_revision(
+            &feat_c1.feature_id,
+            1,
+            sha_c1,
+            "Opposite after 60s expiry",
+            "clm_c1_opp",
+            t0 + 100 + stale_ms,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionUncertain(_))
+    ));
+    let st_c1 = ledger
+        .get_feature_checkpoint_state(&feat_c1.feature_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_c1.status, "uncertain_approve");
+    assert_eq!(st_c1.decision_id.as_deref(), Some(cc1.decision_id.as_str()));
+
+    // (b) Same intent against expired `dispatching_approve` promotes & reclaims in ONE transaction!
+    let cc2_retry = ledger
+        .claim_feature_checkpoint_approval(
+            &feat_c2.feature_id,
+            1,
+            sha_c2,
+            &[102, 101],
+            "clm_c2_reclaim",
+            t0 + 100 + stale_ms,
+        )
+        .unwrap();
+    assert_eq!(cc2_retry.decision_id, cc2.decision_id);
+    assert_eq!(cc2_retry.claim_id, "clm_c2_reclaim");
+    ledger
+        .finalize_feature_checkpoint_approval(
+            &feat_c2.feature_id,
+            1,
+            sha_c2,
+            &[101, 102],
+            &cc2_retry.claim_id,
+            t0 + 100 + stale_ms + 5,
+        )
+        .unwrap();
+
+    // (c) Opposite intent against expired `dispatching_revision` promotes to `uncertain_revision` and returns `CheckpointDecisionUncertain`!
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_approval(
+            &feat_d1.feature_id,
+            1,
+            sha_d1,
+            &[101, 102],
+            "clm_d1_opp",
+            t0 + 100 + stale_ms,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionUncertain(_))
+    ));
+    let st_d1 = ledger
+        .get_feature_checkpoint_state(&feat_d1.feature_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_d1.status, "uncertain_revision");
+    assert_eq!(st_d1.decision_id.as_deref(), Some(cd1.decision_id.as_str()));
+
+    // (d) Same intent against expired `dispatching_revision` promotes & reclaims in ONE transaction!
+    let cd2_retry = ledger
+        .claim_feature_checkpoint_revision(
+            &feat_d2.feature_id,
+            1,
+            sha_d2,
+            "Add retry test",
+            "clm_d2_reclaim",
+            t0 + 100 + stale_ms,
+        )
+        .unwrap();
+    assert_eq!(cd2_retry.decision_id, cd2.decision_id);
+    assert_eq!(cd2_retry.claim_id, "clm_d2_reclaim");
+    assert!(
+        ledger
+            .finalize_feature_checkpoint_revision(
+                &feat_d2.feature_id,
+                1,
+                sha_d2,
+                &cd2_retry.scrubbed_feedback,
+                &cd2_retry.claim_id,
+                t0 + 100 + stale_ms + 5,
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn feature_checkpoint_stable_decision_id_and_early_replan_cap_reconciliation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("runs-ledger.db");
+    let ledger = RunsLedger::open(&db_path).unwrap();
+    let t0 = 1_797_780_000_000_i64;
+
+    let seed_feature = |suffix: &str, parent_issue: u64, sha: &str| {
+        let feat = ledger
+            .create_feature_request(&CreateFeatureRequestParams {
+                project_id: format!("demo-cap-{suffix}"),
+                repo: format!("mikeacjones/demo-cap-{suffix}"),
+                parent_issue_number: parent_issue,
+                workitem_id: format!("workitem/mikeacjones/demo-cap-{suffix}/issue-{parent_issue}"),
+                involvement: ConsoleFeatureInvolvement::Checkpoint,
+                request_body: format!("Early cap & stable decision_id test {suffix}"),
+                policy_revision: "pol_cap_1".into(),
+                limits: ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_local".into(),
+                now_ms: t0,
+            })
+            .unwrap();
+        ledger
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat.feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha.into(),
+                    spec_summary_md: "## Spec rev 1".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                t0 + 10,
+            )
+            .unwrap();
+        feat
+    };
+
+    // Case 1: Early cap resolution BEFORE `finalize_feature_checkpoint_revision`:
+    //         blocker is created AND resolved while checkpoint is still `dispatching_revision` ->
+    //         finalization MUST atomically reconcile checkpoint directly to `pending` and set
+    //         `human_only_blockers.checkpoint_restored = 1`!
+    let sha_1 = "7777777777777777777777777777777777777777777777777777777777777777";
+    let feat_1 = seed_feature("early-fin", 821, sha_1);
+    let c1 = ledger
+        .claim_feature_checkpoint_revision(&feat_1.feature_id, 1, sha_1, "Replan A", "clm_fin_1", t0 + 20)
+        .unwrap();
+    let blk1 = ledger
+        .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+            feature_id: feat_1.feature_id.clone(),
+            workitem_id: feat_1.workitem_id.clone(),
+            kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+            summary: "max_replans reached while dispatching".into(),
+            required_action: "Confirm cap override".into(),
+            verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:early_fin".into(),
+            })
+            .unwrap(),
+            planning_revision: 1,
+            now_ms: t0 + 25,
+        })
+        .unwrap();
+    // Resolve blocker while checkpoint is still `dispatching_revision`:
+    ledger
+        .resolve_human_only_blocker(
+            &feat_1.feature_id,
+            &blk1.blocker_id,
+            "device:dev_local",
+            "cap_override:early_fin",
+            t0 + 30,
+        )
+        .unwrap();
+    assert_eq!(
+        ledger
+            .get_feature_checkpoint_state(&feat_1.feature_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "dispatching_revision",
+        "resolving blocker while dispatch is still in-flight must not prematurely mutate dispatching_revision"
+    );
+    // Finalization reconciles checkpoint straight to `pending` and marks `checkpoint_restored = 1`:
+    assert!(
+        ledger
+            .finalize_feature_checkpoint_revision(
+                &feat_1.feature_id,
+                1,
+                sha_1,
+                &c1.scrubbed_feedback,
+                &c1.claim_id,
+                t0 + 35,
+            )
+            .unwrap()
+    );
+    let st_1 = ledger
+        .get_feature_checkpoint_state(&feat_1.feature_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_1.status, "pending");
+    assert_eq!(st_1.decision_id, None);
+    assert_eq!(st_1.claim_id, None);
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint(&feat_1.feature_id)
+            .unwrap()
+            .is_some()
+    );
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let (bound_dec, restored): (Option<String>, i64) = raw
+            .query_row(
+                "SELECT triggered_checkpoint_claim_id, checkpoint_restored FROM human_only_blockers WHERE blocker_id = ?1",
+                params![blk1.blocker_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound_dec.as_deref(), Some(c1.decision_id.as_str()));
+        assert_eq!(restored, 1);
+    }
+
+    // Case 2: Early cap resolution BEFORE `mark_feature_checkpoint_claim_uncertain`:
+    //         blocker is created AND resolved while checkpoint is `dispatching_revision`, then
+    //         dispatch hits 503 -> `mark_feature_checkpoint_claim_uncertain` MUST reconcile
+    //         directly to `pending` and mark `checkpoint_restored = 1`!
+    let sha_2 = "8888888888888888888888888888888888888888888888888888888888888888";
+    let feat_2 = seed_feature("early-unc", 822, sha_2);
+    let c2 = ledger
+        .claim_feature_checkpoint_revision(&feat_2.feature_id, 1, sha_2, "Replan B", "clm_unc_1", t0 + 20)
+        .unwrap();
+    let blk2 = ledger
+        .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+            feature_id: feat_2.feature_id.clone(),
+            workitem_id: feat_2.workitem_id.clone(),
+            kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+            summary: "max_replans reached before 503".into(),
+            required_action: "Confirm cap override".into(),
+            verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:early_unc".into(),
+            })
+            .unwrap(),
+            planning_revision: 1,
+            now_ms: t0 + 25,
+        })
+        .unwrap();
+    ledger
+        .resolve_human_only_blocker(
+            &feat_2.feature_id,
+            &blk2.blocker_id,
+            "device:dev_local",
+            "cap_override:early_unc",
+            t0 + 30,
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .mark_feature_checkpoint_claim_uncertain(&feat_2.feature_id, 1, &c2.claim_id, t0 + 35)
+            .unwrap()
+    );
+    let st_2 = ledger
+        .get_feature_checkpoint_state(&feat_2.feature_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_2.status, "pending");
+    assert_eq!(st_2.decision_id, None);
+    assert_eq!(st_2.claim_id, None);
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let restored: i64 = raw
+            .query_row(
+                "SELECT checkpoint_restored FROM human_only_blockers WHERE blocker_id = ?1",
+                params![blk2.blocker_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored, 1);
+    }
+
+    // Case 3: Same-intent retry attribution across `claim_id` rotation:
+    //         `request-changes` hits 503 (`uncertain_revision`, `decision_id = D1`) ->
+    //         blocker created bound to `D1` -> exact same-intent retry rotates `claim_id`
+    //         (`C1 -> C2`) while `decision_id` STAYS `D1` -> blocker resolution restores
+    //         checkpoint cleanly to `pending`!
+    let sha_3 = "9999999999999999999999999999999999999999999999999999999999999999";
+    let feat_3 = seed_feature("retry-attr", 823, sha_3);
+    let c3_first = ledger
+        .claim_feature_checkpoint_revision(
+            &feat_3.feature_id,
+            1,
+            sha_3,
+            "Tighten module seams",
+            "clm_retry_c1",
+            t0 + 40,
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .mark_feature_checkpoint_claim_uncertain(
+                &feat_3.feature_id,
+                1,
+                &c3_first.claim_id,
+                t0 + 45,
+            )
+            .unwrap()
+    );
+    let blk3 = ledger
+        .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+            feature_id: feat_3.feature_id.clone(),
+            workitem_id: feat_3.workitem_id.clone(),
+            kind: ConsoleHumanOnlyBlockerKind::ReplanCapExceeded,
+            summary: "max_replans reached during uncertain revision".into(),
+            required_action: "Confirm cap override".into(),
+            verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:retry_attr".into(),
+            })
+            .unwrap(),
+            planning_revision: 1,
+            now_ms: t0 + 50,
+        })
+        .unwrap();
+    // Exact same-intent retry rotates `claim_id` (`C1 -> C2`) while keeping `decision_id == D1`!
+    let c3_retry = ledger
+        .claim_feature_checkpoint_revision(
+            &feat_3.feature_id,
+            1,
+            sha_3,
+            "Tighten module seams",
+            "clm_retry_c2",
+            t0 + 55,
+        )
+        .unwrap();
+    assert_ne!(c3_retry.claim_id, c3_first.claim_id);
+    assert_eq!(
+        c3_retry.decision_id, c3_first.decision_id,
+        "same-intent retry MUST preserve stable decision_id while rotating per-attempt claim_id"
+    );
+    assert!(
+        ledger
+            .finalize_feature_checkpoint_revision(
+                &feat_3.feature_id,
+                1,
+                sha_3,
+                &c3_retry.scrubbed_feedback,
+                &c3_retry.claim_id,
+                t0 + 60,
+            )
+            .unwrap()
+    );
+    // Resolving `blk3` MUST match stable `decision_id` (`D1`) and restore checkpoint to `pending`!
+    ledger
+        .resolve_human_only_blocker(
+            &feat_3.feature_id,
+            &blk3.blocker_id,
+            "device:dev_local",
+            "cap_override:retry_attr",
+            t0 + 65,
+        )
+        .unwrap();
+    let st_3 = ledger
+        .get_feature_checkpoint_state(&feat_3.feature_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_3.status, "pending");
+    assert_eq!(st_3.decision_id, None);
+    assert_eq!(st_3.claim_id, None);
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint(&feat_3.feature_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn legacy_f359c04_migration_backfills_decision_id_blocker_and_allows_retry_and_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-f359c04.db");
+    let t0 = 1_797_790_000_000_i64;
+    let sha_app = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sha_rev_null = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let sha_rev_claim = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    // Build an EXACT `f359c04`-era SQLite database BEFORE opening through `RunsLedger::open`:
+    // - `feature_checkpoints` WITHOUT `claimed_approved_children_json` or `decision_id`
+    // - `human_only_blockers` WITHOUT `triggered_checkpoint_claim_id` or `checkpoint_restored`
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE feature_requests (
+                 feature_id               TEXT PRIMARY KEY,
+                 project_id               TEXT NOT NULL,
+                 repo                     TEXT NOT NULL,
+                 parent_issue_number      INTEGER NOT NULL,
+                 workitem_id              TEXT NOT NULL UNIQUE,
+                 involvement              TEXT NOT NULL,
+                 request_body_sha256      TEXT NOT NULL,
+                 planning_revision        INTEGER NOT NULL DEFAULT 1,
+                 policy_revision          TEXT NOT NULL,
+                 plan_authorization_state TEXT NOT NULL,
+                 authorized_plan_sha256   TEXT,
+                 limits_json              TEXT NOT NULL,
+                 created_by_principal     TEXT NOT NULL,
+                 created_at_ms            INTEGER NOT NULL,
+                 updated_at_ms            INTEGER NOT NULL
+             );
+             CREATE TABLE feature_checkpoints (
+                 feature_id        TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 planning_revision INTEGER NOT NULL,
+                 plan_sha256       TEXT NOT NULL,
+                 checkpoint_json   TEXT NOT NULL,
+                 status            TEXT NOT NULL DEFAULT 'pending',
+                 revision_feedback TEXT,
+                 claim_id          TEXT,
+                 claimed_at_ms     INTEGER,
+                 created_at_ms     INTEGER NOT NULL,
+                 updated_at_ms     INTEGER NOT NULL
+             );
+             CREATE TABLE human_only_blockers (
+                 blocker_id            TEXT PRIMARY KEY,
+                 feature_id            TEXT NOT NULL REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+                 workitem_id           TEXT NOT NULL,
+                 kind                  TEXT NOT NULL,
+                 summary               TEXT NOT NULL,
+                 required_action       TEXT NOT NULL,
+                 verification_json     TEXT NOT NULL,
+                 planning_revision     INTEGER NOT NULL,
+                 status                TEXT NOT NULL,
+                 resolved_by_principal TEXT,
+                 created_at_ms         INTEGER NOT NULL,
+                 resolved_at_ms        INTEGER
+             );",
+        )
+        .unwrap();
+
+        let limits_json = serde_json::to_string(&ConsoleFeaturePlanningLimits::default()).unwrap();
+        let insert_feat = |fid: &str, parent_num: i64| {
+            raw.execute(
+                "INSERT INTO feature_requests (
+                    feature_id, project_id, repo, parent_issue_number, workitem_id, involvement,
+                    request_body_sha256, planning_revision, policy_revision, plan_authorization_state,
+                    authorized_plan_sha256, limits_json, created_by_principal, created_at_ms, updated_at_ms
+                 ) VALUES (?1, 'legacy-proj', 'mikeacjones/legacy-proj', ?2, ?3, 'checkpoint',
+                           'reqsha', 1, 'pol_legacy', 'awaiting_operator', NULL, ?4, 'device:legacy', ?5, ?5)",
+                params![fid, parent_num, format!("workitem/mikeacjones/legacy-proj/issue-{parent_num}"), limits_json, t0],
+            )
+            .unwrap();
+        };
+        let cp_json = |fid: &str, sha: &str| {
+            serde_json::to_string(&CheckpointPackageDto {
+                feature_id: fid.into(),
+                planning_revision: 1,
+                plan_sha256: sha.into(),
+                spec_summary_md: "## Legacy Spec".into(),
+                accepted_decisions: vec![],
+                child_issue_numbers: vec![101, 102],
+                prerequisites: vec![],
+                assumptions_and_risks: vec![],
+                limits: ConsoleFeaturePlanningLimits::default(),
+            })
+            .unwrap()
+        };
+
+        // Legacy feature 1: `dispatching_approve` missing `claimed_approved_children_json` & `decision_id`.
+        insert_feat("feat_legacy_app", 901);
+        raw.execute(
+            "INSERT INTO feature_checkpoints (
+                feature_id, planning_revision, plan_sha256, checkpoint_json,
+                status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+             ) VALUES ('feat_legacy_app', 1, ?1, ?2, 'dispatching_approve', NULL, 'clm_legacy_app', ?3, ?3, ?3)",
+            params![sha_app, cp_json("feat_legacy_app", sha_app), t0],
+        )
+        .unwrap();
+
+        // Legacy feature 2: `revision_requested` with NULL `claim_id` + legacy `ReplanCapExceeded` blocker.
+        insert_feat("feat_legacy_rev_null", 902);
+        raw.execute(
+            "INSERT INTO feature_checkpoints (
+                feature_id, planning_revision, plan_sha256, checkpoint_json,
+                status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+             ) VALUES ('feat_legacy_rev_null', 1, ?1, ?2, 'revision_requested', 'legacy feedback', NULL, ?3, ?3, ?3)",
+            params![sha_rev_null, cp_json("feat_legacy_rev_null", sha_rev_null), t0],
+        )
+        .unwrap();
+        let ver_json = serde_json::to_string(&VerificationRequirement::OperatorConfirmation {
+            confirmation_key: "cap_override:legacy".into(),
+        })
+        .unwrap();
+        raw.execute(
+            "INSERT INTO human_only_blockers (
+                blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                verification_json, planning_revision, status, resolved_by_principal,
+                created_at_ms, resolved_at_ms
+             ) VALUES ('blk_legacy_null', 'feat_legacy_rev_null', 'workitem/mikeacjones/legacy-proj/issue-902',
+                       'replan_cap_exceeded', 'legacy cap', 'confirm', ?1, 1, 'open', NULL, ?2, NULL)",
+            params![ver_json, t0 + 5],
+        )
+        .unwrap();
+
+        // Legacy feature 3: `revision_requested` with non-null `claim_id` + legacy `ReplanCapExceeded` blocker.
+        insert_feat("feat_legacy_rev_claim", 903);
+        raw.execute(
+            "INSERT INTO feature_checkpoints (
+                feature_id, planning_revision, plan_sha256, checkpoint_json,
+                status, revision_feedback, claim_id, claimed_at_ms, created_at_ms, updated_at_ms
+             ) VALUES ('feat_legacy_rev_claim', 1, ?1, ?2, 'revision_requested', 'legacy feedback 3', 'clm_legacy_rev_3', ?3, ?3, ?3)",
+            params![sha_rev_claim, cp_json("feat_legacy_rev_claim", sha_rev_claim), t0],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO human_only_blockers (
+                blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                verification_json, planning_revision, status, resolved_by_principal,
+                created_at_ms, resolved_at_ms
+             ) VALUES ('blk_legacy_claim', 'feat_legacy_rev_claim', 'workitem/mikeacjones/legacy-proj/issue-903',
+                       'replan_cap_exceeded', 'legacy cap 3', 'confirm', ?1, 1, 'open', NULL, ?2, NULL)",
+            params![ver_json, t0 + 5],
+        )
+        .unwrap();
+    }
+
+    // Open through `RunsLedger::open` (runs migration + backfill) and run startup recovery (10s later):
+    let ledger = RunsLedger::open(&db_path).expect("RunsLedger::open must migrate legacy f359c04 DB cleanly");
+    assert_eq!(
+        ledger
+            .recover_in_flight_checkpoint_decision_claims_on_startup(t0 + 10_000)
+            .unwrap(),
+        1,
+        "startup recovery must promote legacy dispatching_approve -> uncertain_approve"
+    );
+
+    // Verify backfilled `decision_id` on all three legacy checkpoints:
+    let st_app = ledger
+        .get_feature_checkpoint_state("feat_legacy_app")
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_app.status, "uncertain_approve");
+    assert_eq!(st_app.decision_id.as_deref(), Some("clm_legacy_app"));
+    assert_eq!(st_app.claimed_approved_children, None);
+
+    let st_rev_null = ledger
+        .get_feature_checkpoint_state("feat_legacy_rev_null")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        st_rev_null.decision_id.as_deref(),
+        Some("legacy-feat_legacy_rev_null-r1")
+    );
+    let st_rev_claim = ledger
+        .get_feature_checkpoint_state("feat_legacy_rev_claim")
+        .unwrap()
+        .unwrap();
+    assert_eq!(st_rev_claim.decision_id.as_deref(), Some("clm_legacy_rev_3"));
+
+    // 1. Legacy approval retry succeeds when exact DAG child list `[101, 102]` (decoded from
+    //    `checkpoint_json`) is supplied, while opposite `request-changes` still fails closed!
+    assert!(matches!(
+        ledger.claim_feature_checkpoint_revision(
+            "feat_legacy_app",
+            1,
+            sha_app,
+            "Opposite after upgrade",
+            "clm_opp_legacy",
+            t0 + 10_100,
+        ),
+        Err(SessionLedgerError::CheckpointDecisionUncertain(_))
+    ));
+    let reclaimed_legacy_app = ledger
+        .claim_feature_checkpoint_approval(
+            "feat_legacy_app",
+            1,
+            sha_app,
+            &[101, 102],
+            "clm_legacy_app_retry",
+            t0 + 10_200,
+        )
+        .expect("legacy uncertain_approve without claimed_approved_children_json MUST remain retryable");
+    assert_eq!(reclaimed_legacy_app.decision_id, "clm_legacy_app");
+    let (approved, children) = ledger
+        .finalize_feature_checkpoint_approval(
+            "feat_legacy_app",
+            1,
+            sha_app,
+            &[101, 102],
+            &reclaimed_legacy_app.claim_id,
+            t0 + 10_300,
+        )
+        .unwrap();
+    assert_eq!(
+        approved.plan_authorization_state,
+        ConsolePlanAuthorizationState::OperatorApproved
+    );
+    assert_eq!(children, vec![101, 102]);
+
+    // 2. Legacy `ReplanCapExceeded` blockers restore BOTH `feat_legacy_rev_null` (NULL claim_id)
+    //    AND `feat_legacy_rev_claim` (non-null claim_id) back to `pending` cleanly!
+    ledger
+        .resolve_human_only_blocker(
+            "feat_legacy_rev_null",
+            "blk_legacy_null",
+            "device:dev_local",
+            "cap_override:legacy",
+            t0 + 10_400,
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint("feat_legacy_rev_null")
+            .unwrap()
+            .is_some(),
+        "legacy ReplanCapExceeded blocker (NULL claim_id) MUST restore checkpoint to pending"
+    );
+
+    ledger
+        .resolve_human_only_blocker(
+            "feat_legacy_rev_claim",
+            "blk_legacy_claim",
+            "device:dev_local",
+            "cap_override:legacy",
+            t0 + 10_500,
+        )
+        .unwrap();
+    assert!(
+        ledger
+            .get_pending_feature_checkpoint("feat_legacy_rev_claim")
+            .unwrap()
+            .is_some(),
+        "legacy ReplanCapExceeded blocker (non-null claim_id) MUST restore checkpoint to pending"
     );
 }

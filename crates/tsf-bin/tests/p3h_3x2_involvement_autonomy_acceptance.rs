@@ -98,9 +98,12 @@ use tsf_policy::console_contracts::{
     ERROR_CODE_LOCAL_UDS_REQUIRED, PairChallengeResponse, PairExchangeResponse,
     RequestFeaturePlanChangesResponse, RevokeDeviceResponse, SessionEventKind,
 };
-use tsf_policy::contract::{ContractCheck, VerificationContract, compute_contract_sha256};
+use tsf_policy::contract::{
+    ContractCheck, VerificationContract, compute_contract_sha256, parse_verification_contract,
+};
 use tsf_policy::decompose::{
     ReconciledDecomposeNodeSummary, initial_decompose_child_label_with_plan_auth,
+    render_decomposed_child_issue_body,
 };
 use tsf_policy::feature::{
     DecisionArbiterOutcome, DecisionObjection, DecisionVerdict, DecisionVerdictProposal,
@@ -462,6 +465,12 @@ struct P3hActivityState {
     /// Exact `VerificationContract` propagated from `Decompose` -> `PublishDecomposeEffects`
     /// keyed by `(repo, child_issue_number)`.
     propagated_child_contracts: BTreeMap<(String, u64), VerificationContract>,
+    /// Production-rendered GitHub issue body markdown (containing `<!-- tsf-decompose ... -->`
+    /// and `<!-- tsf-verification-contract ... -->` blocks) produced by
+    /// `render_decomposed_child_issue_body`, keyed by `(repo, child_issue_number)`.
+    rendered_child_issue_bodies: BTreeMap<(String, u64), String>,
+    /// Decompose child node slug keyed by `(repo, child_issue_number)` for production kickoff summary.
+    child_node_slugs: BTreeMap<(String, u64), String>,
     /// Mapping from real PR number published by `PublishImplementEffects` to `(repo, issue_number)`.
     pr_to_issue: BTreeMap<u64, (String, u64)>,
     // Real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) activity state keyed by `workitem_id`:
@@ -943,6 +952,39 @@ impl AdversarialStage1Executor for P3hDeliveryExecutor {
     }
 }
 
+impl P3hDeliveryExecutor {
+    /// Read the production-rendered child GitHub issue body markdown and parse the embedded
+    /// `VerificationContract` back via the production parser (`parse_verification_contract`),
+    /// matching how `implement.rs` / `adversarial.rs` / `review.rs` / `rework.rs` extract contracts.
+    fn parse_child_issue_body_and_contract(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> (String, VerificationContract, String) {
+        let body = self
+            .state
+            .lock()
+            .unwrap()
+            .rendered_child_issue_bodies
+            .get(&(repo.to_string(), issue_number))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing production-rendered GitHub issue body from Decompose for {repo}/#{issue_number}"
+                )
+            });
+        let parsed = parse_verification_contract(&body)
+            .unwrap_or_else(|err| {
+                panic!("failed to parse VerificationContract from {repo}/#{issue_number} issue body: {err}")
+            })
+            .unwrap_or_else(|| {
+                panic!("missing VerificationContract markdown block in {repo}/#{issue_number} issue body")
+            });
+        let body_sha = compute_issue_body_sha256(&body);
+        (body_sha, parsed.contract, parsed.contract_sha256)
+    }
+}
+
 impl WorkItemContextFetcher for P3hDeliveryExecutor {
     fn fetch_workitem_context<'a>(
         &'a self,
@@ -950,27 +992,12 @@ impl WorkItemContextFetcher for P3hDeliveryExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let contract = self
-                .state
-                .lock()
-                .unwrap()
-                .propagated_child_contracts
-                .get(&(input.repo.clone(), input.issue_number))
-                .cloned()
-                .unwrap_or_else(|| {
-                    panic!(
-                        "missing propagated VerificationContract from Decompose for {}/#{}",
-                        input.repo, input.issue_number
-                    )
-                });
-            let contract_sha = compute_contract_sha256(&contract);
+            let (issue_body_sha256, contract, contract_sha) =
+                self.parse_child_issue_body_and_contract(&input.repo, input.issue_number);
             Ok(FetchWorkItemContextOutput {
                 issue_number: input.issue_number,
                 issue_title: format!("Child Delivery Slice #{}", input.issue_number),
-                issue_body_sha256: compute_issue_body_sha256(&format!(
-                    "Child delivery slice #{} spec",
-                    input.issue_number
-                )),
+                issue_body_sha256,
                 open_blockers: 0,
                 base_branch: "main".into(),
                 base_sha: "base000000000000".into(),
@@ -1109,27 +1136,17 @@ impl AdversarialStage2ContextFetcher for P3hDeliveryExecutor {
         >,
     > {
         Box::pin(async move {
-            let (issue_num, contract) = {
+            let (repo, issue_num) = {
                 let st = self.state.lock().unwrap();
-                let (repo, num) = st
-                    .pr_to_issue
+                st.pr_to_issue
                     .get(&input.pr_number)
                     .cloned()
                     .unwrap_or_else(|| {
                         panic!("unknown PR #{} in fetch_adversarial_stage2_context", input.pr_number)
-                    });
-                let contract = st
-                    .propagated_child_contracts
-                    .get(&(repo.clone(), num))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "missing propagated VerificationContract for {repo}/#{num} in Stage-2 context"
-                        )
-                    });
-                (num, contract)
+                    })
             };
-            let contract_sha = compute_contract_sha256(&contract);
+            let (_, contract, contract_sha) =
+                self.parse_child_issue_body_and_contract(&repo, issue_num);
             Ok(FetchAdversarialStage2ContextOutput {
                 pr_number: input.pr_number,
                 pr_title: format!("feat: child slice #{issue_num}"),
@@ -1161,27 +1178,17 @@ impl ReviewContextFetcher for P3hDeliveryExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<FetchReviewContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let (issue_num, contract) = {
+            let (repo, issue_num) = {
                 let st = self.state.lock().unwrap();
-                let (repo, num) = st
-                    .pr_to_issue
+                st.pr_to_issue
                     .get(&input.pr_number)
                     .cloned()
                     .unwrap_or_else(|| {
                         panic!("unknown PR #{} in fetch_review_context", input.pr_number)
-                    });
-                let contract = st
-                    .propagated_child_contracts
-                    .get(&(repo.clone(), num))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "missing propagated VerificationContract for {repo}/#{num} in review context"
-                        )
-                    });
-                (num, contract)
+                    })
             };
-            let contract_sha = compute_contract_sha256(&contract);
+            let (_, contract, contract_sha) =
+                self.parse_child_issue_body_and_contract(&repo, issue_num);
             Ok(FetchReviewContextOutput {
                 pr_number: input.pr_number,
                 pr_node_id: format!("PR_{}", input.pr_number),
@@ -1233,25 +1240,15 @@ impl ReworkContextFetcher for P3hDeliveryExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<FetchReworkContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let (issue_num, contract) = {
+            let (repo, issue_num) = {
                 let st = self.state.lock().unwrap();
-                let (repo, num) = st
-                    .pr_to_issue
+                st.pr_to_issue
                     .get(&input.pr_number)
                     .cloned()
-                    .unwrap_or_else(|| (input.repo.clone(), input.issue_number.unwrap_or(0)));
-                let contract = st
-                    .propagated_child_contracts
-                    .get(&(repo.clone(), num))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "missing propagated VerificationContract for {repo}/#{num} in rework context"
-                        )
-                    });
-                (num, contract)
+                    .unwrap_or_else(|| (input.repo.clone(), input.issue_number.unwrap_or(0)))
             };
-            let contract_sha = compute_contract_sha256(&contract);
+            let (issue_body_sha256, contract, contract_sha) =
+                self.parse_child_issue_body_and_contract(&repo, issue_num);
             Ok(FetchReworkContextOutput {
                 pr_number: input.pr_number,
                 issue_number: input.issue_number,
@@ -1263,7 +1260,7 @@ impl ReworkContextFetcher for P3hDeliveryExecutor {
                     .unwrap_or_else(|| format!("head-sha-{issue_num}")),
                 base_branch: "main".into(),
                 base_sha: "base000000000000".into(),
-                issue_body_sha256: Some(compute_issue_body_sha256("Child delivery slice")),
+                issue_body_sha256: Some(issue_body_sha256),
                 prompt_packet_md: "# Rework Packet\n".into(),
                 included_prior_attempts: 1,
                 included_discoveries: 0,
@@ -1365,6 +1362,39 @@ async fn verify_real_child_delivery_workflow(
         )
     };
 
+    // Verify production GitHub issue body serialization -> contract parser round-trip
+    // matching `crates/tsf-activities/src/decompose.rs::kickoff_frontier_children`!
+    let (rendered_issue_body, node_slug) = {
+        let st = act_state.lock().unwrap();
+        let body = st
+            .rendered_child_issue_bodies
+            .get(&(repo.to_string(), issue_number))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "promoted child {repo}/#{issue_number} MUST have a production-rendered GitHub issue body from Decompose"
+                )
+            });
+        let slug = st
+            .child_node_slugs
+            .get(&(repo.to_string(), issue_number))
+            .cloned()
+            .unwrap_or_else(|| "child".to_string());
+        (body, slug)
+    };
+    let parsed_contract = parse_verification_contract(&rendered_issue_body)
+        .expect("production parser MUST parse serialized child VerificationContract markdown block")
+        .expect("rendered child issue body MUST contain an embedded VerificationContract block");
+    assert_eq!(
+        parsed_contract.contract, *expected_contract,
+        "parsed VerificationContract from rendered issue body MUST match Decompose contract for {repo}/#{issue_number}"
+    );
+    assert_eq!(
+        parsed_contract.contract_sha256, expected_contract_sha,
+        "parsed contract_sha256 from rendered issue body MUST match expected SHA for {repo}/#{issue_number}"
+    );
+    let issue_body_sha256 = compute_issue_body_sha256(&rendered_issue_body);
+
     let wf_input = WorkItemWorkflowInput {
         workitem_id: wf_id.clone(),
         project_id: project_id.to_string(),
@@ -1385,17 +1415,23 @@ async fn verify_real_child_delivery_workflow(
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: None,
-        enable_explore_execution: false,
+        // Match production `decompose.rs::kickoff_frontier_children`: `enable_explore_execution: true`
+        // proves the serialized+parsed VerificationContract satisfies delivery directly without
+        // falling back to pre-code Explore synthesis.
+        enable_explore_execution: true,
         explore_auto_ready: false,
     };
     let ready_sig = WorkItemSignal {
         delivery_id: format!("del-p3h-{repo}-{issue_number}-{prev_check_runs}"),
         event_type: "issues".into(),
         action: Some("labeled".into()),
+        sender: Some("tsf-factory[bot]".into()),
+        payload_summary: format!("decompose frontier kickoff for #{issue_number} ({node_slug})"),
         issue_number: Some(issue_number),
+        by_human: Some(false),
         label: Some("tsf:ready".into()),
         has_tsf_ready_label: Some(true),
-        by_human: Some(true),
+        issue_body_sha256: Some(issue_body_sha256),
         ..Default::default()
     };
 
@@ -1631,6 +1667,21 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                             "Decompose child ticket MUST carry an immutable VerificationContract",
                         );
                         let contract_sha256 = compute_contract_sha256(&contract);
+                        let rendered_body = render_decomposed_child_issue_body(
+                            input.parent_issue_number,
+                            c,
+                            &contract,
+                            &blocked_by,
+                        );
+                        let parsed_roundtrip = parse_verification_contract(&rendered_body)
+                            .expect("rendered child issue body must contain valid VerificationContract")
+                            .expect("rendered child issue body must embed VerificationContract");
+                        assert_eq!(parsed_roundtrip.contract, contract);
+                        assert_eq!(parsed_roundtrip.contract_sha256, contract_sha256);
+                        st.rendered_child_issue_bodies
+                            .insert((input.repo.clone(), num), rendered_body);
+                        st.child_node_slugs
+                            .insert((input.repo.clone(), num), c.id.clone());
                         st.propagated_child_contracts
                             .insert((input.repo.clone(), num), contract);
                         nodes.push(ReconciledDecomposeNodeSummary {
@@ -5527,11 +5578,18 @@ role = "primary"
             .to_string()
     };
 
-    // Part A (P1 #1): Seed a stale (>60s) crashed `dispatching_approve` claim BEFORE startup!
+    // Part A (P1 #1): Seed BOTH a fresh (10s old, < 60s) crashed `dispatching_approve` claim AND
+    // a fresh (10s old, < 60s) crashed `dispatching_revision` claim BEFORE startup to prove fast
+    // restarts recover ALL leftover in-flight claims immediately without a 60s age gate!
     let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let feat_a_id = {
+    let sha_a_rev = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let now_wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let fast_crash_ts = now_wall_ms.saturating_sub(10_000);
+    let (feat_a_id, feat_a_rev_id) = {
         let guard = ledger.lock().unwrap();
-        let stale_ts = 1_700_000_000_000_i64; // well over 60s before current wall clock
         let feat_a = guard
             .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
                 project_id: "temporal-sdk-zig".into(),
@@ -5539,11 +5597,11 @@ role = "primary"
                 parent_issue_number: 741,
                 workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue-741".into(),
                 involvement: ConsoleFeatureInvolvement::Checkpoint,
-                request_body: "Stale dispatching_approve crash recovery".into(),
+                request_body: "Fast-restart dispatching_approve crash recovery".into(),
                 policy_revision: "pol_crash_1".into(),
                 limits: ConsoleFeaturePlanningLimits::default(),
                 created_by_principal: "device:dev_crash".into(),
-                now_ms: stale_ts,
+                now_ms: fast_crash_ts - 20,
             })
             .unwrap();
         guard
@@ -5559,7 +5617,7 @@ role = "primary"
                     assumptions_and_risks: vec![],
                     limits: ConsoleFeaturePlanningLimits::default(),
                 },
-                stale_ts + 10,
+                fast_crash_ts - 10,
             )
             .unwrap();
         guard
@@ -5569,10 +5627,51 @@ role = "primary"
                 sha_a,
                 &[101, 102],
                 "clm_crashed_app",
-                stale_ts + 20,
+                fast_crash_ts,
             )
             .unwrap();
-        feat_a.feature_id
+
+        let feat_a_rev = guard
+            .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
+                project_id: "temporal-sdk-zig".into(),
+                repo: "mikeacjones/temporal-sdk-zig".into(),
+                parent_issue_number: 743,
+                workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue-743".into(),
+                involvement: ConsoleFeatureInvolvement::Checkpoint,
+                request_body: "Fast-restart dispatching_revision crash recovery".into(),
+                policy_revision: "pol_crash_2".into(),
+                limits: ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_crash".into(),
+                now_ms: fast_crash_ts - 20,
+            })
+            .unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feat_a_rev.feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: sha_a_rev.into(),
+                    spec_summary_md: "## Spec Crash A Rev".into(),
+                    accepted_decisions: vec![],
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: vec![],
+                    assumptions_and_risks: vec![],
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                fast_crash_ts - 10,
+            )
+            .unwrap();
+        guard
+            .claim_feature_checkpoint_revision(
+                &feat_a_rev.feature_id,
+                1,
+                sha_a_rev,
+                "Fast-restart revision feedback",
+                "clm_crashed_rev",
+                fast_crash_ts,
+            )
+            .unwrap();
+        (feat_a.feature_id, feat_a_rev.feature_id)
     };
 
     let approve_calls = Arc::new(Mutex::new(Vec::new()));
@@ -5605,7 +5704,7 @@ role = "primary"
         Some(console),
     );
 
-    // Assert stale `dispatching_approve` transitioned to `uncertain_approve` (NOT `pending`)!
+    // Assert BOTH 10-second-old `dispatching_*` claims transitioned immediately to `uncertain_*`!
     {
         let guard = ledger.lock().unwrap();
         let st = guard
@@ -5615,6 +5714,14 @@ role = "primary"
         assert_eq!(st.status, "uncertain_approve");
         assert_eq!(st.claim_id.as_deref(), Some("clm_crashed_app"));
         assert!(guard.get_pending_feature_checkpoint(&feat_a_id).unwrap().is_none());
+
+        let st_rev = guard
+            .get_feature_checkpoint_state(&feat_a_rev_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_rev.status, "uncertain_revision");
+        assert_eq!(st_rev.claim_id.as_deref(), Some("clm_crashed_rev"));
+        assert!(guard.get_pending_feature_checkpoint(&feat_a_rev_id).unwrap().is_none());
     }
 
     // Competing `request-changes` after crash recovery MUST return 409 and NEVER signal Temporal!
@@ -5634,7 +5741,7 @@ role = "primary"
     assert_eq!(body_blocked_rev["code"], "checkpoint_decision_uncertain");
     assert_eq!(change_calls.lock().unwrap().len(), 0);
 
-    // Exact same-intent `approve` retry after crash recovery MUST succeed 200 OK -> `approved`!
+    // Exact same-intent `approve` retry after fast-restart recovery MUST succeed 200 OK -> `approved`!
     let (st_retry_app, body_retry_app) = api_json_request(
         &router,
         &token,
@@ -5650,6 +5757,39 @@ role = "primary"
     assert_eq!(st_retry_app, StatusCode::OK, "{body_retry_app}");
     assert_eq!(body_retry_app["plan_authorization_state"], "operator_approved");
     assert_eq!(approve_calls.lock().unwrap().len(), 1);
+
+    // Competing `approve` against fast-recovered `uncertain_revision` MUST return 409!
+    let (st_blocked_app, body_blocked_app) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_a_rev_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_a_rev,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(st_blocked_app, StatusCode::CONFLICT, "{body_blocked_app}");
+    assert_eq!(body_blocked_app["code"], "checkpoint_decision_uncertain");
+    assert_eq!(approve_calls.lock().unwrap().len(), 1);
+
+    // Exact same-intent `request-changes` retry after fast-restart recovery MUST succeed 200 OK!
+    let (st_retry_rev, body_retry_rev) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_a_rev_id}/checkpoint/request-changes"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_a_rev,
+            "feedback": "Fast-restart revision feedback"
+        })),
+    )
+    .await;
+    assert_eq!(st_retry_rev, StatusCode::OK, "{body_retry_rev}");
+    assert_eq!(change_calls.lock().unwrap().len(), 1);
 
     // Part B (P1 #2): Reproduce Codex's exact 4-step sequence over real HTTP + worker calls!
     let (st_fb, feat_b) = api_json_request(

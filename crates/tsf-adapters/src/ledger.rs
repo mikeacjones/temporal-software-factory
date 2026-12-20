@@ -662,6 +662,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_V1_SQL)?;
         self.conn.execute_batch(SCHEMA_V2_SQL)?;
         self.conn.execute_batch(SCHEMA_V3_SQL)?;
+        crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {LEDGER_SCHEMA_VERSION};"))?;
         tx.commit()?;
