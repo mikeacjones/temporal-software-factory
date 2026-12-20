@@ -29,7 +29,8 @@ use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::ticket_tracker::{AuthorizedTicketPlan, PlannedTicketItem, TicketTracker};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{
-    AutonomyMode, HostConfig, ProjectsConfig, RunnerPool, TicketTrackerAdapterKind,
+    AutonomyMode, GitHostAdapterKind, HostConfig, ProjectsConfig, RunnerPool,
+    TicketTrackerAdapterKind,
 };
 use tsf_policy::console_contracts::{
     CheckpointPackageDto, ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits,
@@ -2630,7 +2631,7 @@ impl LiveDecomposeExecutor {
         owner: &str,
         repo: &str,
         tracker: Option<&dyn TicketTracker>,
-    ) -> Result<GitHostId, ActivityError> {
+    ) -> Result<(GitHostId, Option<GitHostAdapterKind>), ActivityError> {
         let projects_path = self.cfg.state_dir.join("projects.toml");
         let host_toml_path = self.cfg.state_dir.join("host.toml");
 
@@ -2711,7 +2712,7 @@ impl LiveDecomposeExecutor {
             }
 
             let configured_git_host = repo_entry.effective_git_host_id();
-            if let Some(host_cfg) = load_host_cfg()? {
+            let git_host_adapter_kind = if let Some(host_cfg) = load_host_cfg()? {
                 let trackers = host_cfg.effective_ticket_trackers();
                 let tracker_cfg = trackers.get(&configured_tracker).ok_or_else(|| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
@@ -2730,31 +2731,58 @@ impl LiveDecomposeExecutor {
                         )),
                     )));
                 }
-                let hosts = host_cfg.effective_git_hosts();
-                if !hosts.contains_key(&configured_git_host) {
+                if tracker_cfg.adapter != TicketTrackerAdapterKind::Github {
                     return Err(ActivityError::Application(Box::new(
                         ApplicationFailure::non_retryable(format!(
-                            "Decompose repository '{owner}/{repo}' references git_host '{configured_git_host}' which is not configured in '{}'",
-                            host_toml_path.display()
+                            "Decompose requires a GitHub TicketTracker adapter because LiveDecomposeExecutor still executes GitHub issue/label/comment mutations; refusing non-GitHub ticket_tracker '{configured_tracker}' (adapter '{}')",
+                            tracker_cfg.adapter.as_str()
                         )),
                     )));
                 }
-            } else if configured_tracker != TicketTrackerId::github()
-                && tracker.adapter_kind() == TicketTrackerAdapterKind::Github
+                let hosts = host_cfg.effective_git_hosts();
+                let host_entry = hosts.get(&configured_git_host).ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(
+                            "Decompose repository '{owner}/{repo}' references git_host '{configured_git_host}' which is not configured in '{}'",
+                            host_toml_path.display()
+                        ),
+                    )))
+                })?;
+                Some(host_entry.adapter)
+            } else {
+                if configured_tracker != TicketTrackerId::github()
+                    && tracker.adapter_kind() == TicketTrackerAdapterKind::Github
+                {
+                    // Non-default tracker ID requires explicit host.toml verification.
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Decompose project '{project_id}' configures non-default ticket_tracker '{configured_tracker}' without host.toml configuration"
+                        )),
+                    )));
+                }
+                None
+            };
+
+            // LiveDecomposeExecutor's ValidPlan (post-reconcile comments/labels), approve_decompose_plan,
+            // reconcile_feature_frontier, and ensure_feature_parent_issue still execute direct GitHub
+            // surface mutations, so reject non-GitHub TicketTracker adapters upfront (`#129` R4 P1 #3).
+            if tracker.adapter_kind() != TicketTrackerAdapterKind::Github
+                || configured_tracker != TicketTrackerId::github()
             {
-                // Non-default tracker ID requires explicit host.toml verification.
                 return Err(ActivityError::Application(Box::new(
                     ApplicationFailure::non_retryable(format!(
-                        "Decompose project '{project_id}' configures non-default ticket_tracker '{configured_tracker}' without host.toml configuration"
+                        "Decompose requires the GitHub TicketTracker adapter because LiveDecomposeExecutor still executes GitHub issue/label/comment mutations; refusing non-GitHub ticket_tracker '{configured_tracker}' (adapter '{}')",
+                        tracker.adapter_kind().as_str()
                     )),
                 )));
             }
 
-            return Ok(configured_git_host);
+            return Ok((configured_git_host, git_host_adapter_kind));
         }
 
         // Legacy fallback without an injected `TicketTracker` still validates `projects.toml` / `host.toml`
-        // when present so a project configured for a non-GitHub tracker NEVER silently targets GitHub.
+        // when present so a project configured for a non-GitHub tracker or ambiguous same-slug repo
+        // NEVER silently targets GitHub (`#129` R4 P2 #3).
         if projects_path.exists() {
             let raw = fs::read_to_string(&projects_path).map_err(|e| {
                 ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
@@ -2773,6 +2801,28 @@ impl LiveDecomposeExecutor {
                 .iter()
                 .find(|p| p.project_id == project_id)
             {
+                if !project.enabled {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Decompose project '{project_id}' is disabled (`enabled = false`); refusing Decompose execution"
+                        )),
+                    )));
+                }
+                let repo_entry = match project.resolve_repo_for_host(None, owner, repo) {
+                    Ok(Some(entry)) => entry,
+                    Err(ambig) => {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!("Decompose {ambig}")),
+                        )));
+                    }
+                    Ok(None) => {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "Decompose repository '{owner}/{repo}' is not enrolled in project '{project_id}' (failing closed)"
+                            )),
+                        )));
+                    }
+                };
                 let configured_tracker = project.effective_ticket_tracker_id();
                 if configured_tracker != TicketTrackerId::github() {
                     return Err(ActivityError::Application(Box::new(
@@ -2781,7 +2831,8 @@ impl LiveDecomposeExecutor {
                         )),
                     )));
                 }
-                if let Some(host_cfg) = load_host_cfg()? {
+                let configured_git_host = repo_entry.effective_git_host_id();
+                let git_host_adapter_kind = if let Some(host_cfg) = load_host_cfg()? {
                     let trackers = host_cfg.effective_ticket_trackers();
                     let tracker_cfg = trackers.get(&configured_tracker).ok_or_else(|| {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
@@ -2799,11 +2850,24 @@ impl LiveDecomposeExecutor {
                             )),
                         )));
                     }
-                }
+                    let hosts = host_cfg.effective_git_hosts();
+                    let host_entry = hosts.get(&configured_git_host).ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "Decompose repository '{owner}/{repo}' references git_host '{configured_git_host}' which is not configured in '{}'",
+                                host_toml_path.display()
+                            ),
+                        )))
+                    })?;
+                    Some(host_entry.adapter)
+                } else {
+                    None
+                };
+                return Ok((configured_git_host, git_host_adapter_kind));
             }
         }
 
-        Ok(GitHostId::github())
+        Ok((GitHostId::github(), None))
     }
 
     async fn collect_parent_sub_issues(
@@ -3013,10 +3077,10 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
         Box<dyn Future<Output = Result<PublishDecomposeEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            // Phase 4B (`#129` R3 P1 #2): validate project's configured `ticket_tracker` +
+            // Phase 4B (`#129` R3 P1 #2, R4 P1 #3): validate project's configured `ticket_tracker` +
             // `host.toml` adapter binding BEFORE dispatching ANY external effect (including
             // `InvalidPlan`, `QuotaPaused`, `Fault`, and `ValidPlan`).
-            let configured_git_host = self.validate_decompose_tracker_binding(
+            let (configured_git_host, _) = self.validate_decompose_tracker_binding(
                 &input.project_id,
                 &input.owner,
                 &input.repo,
@@ -4290,12 +4354,26 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
         >,
     > {
         Box::pin(async move {
-            let _ = self.validate_decompose_tracker_binding(
-                &input.project_id,
-                &input.owner,
-                &input.repo,
-                self.ticket_tracker.as_deref(),
-            )?;
+            let (configured_git_host, git_host_adapter_kind) = self
+                .validate_decompose_tracker_binding(
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                    self.ticket_tracker.as_deref(),
+                )?;
+            // Phase 4B (`#129` R4 P1 #4): `reconcile_feature_frontier` verifies child PR merges
+            // against GitHub (`self.cfg.github` + `pr_merge_probe`), so reject any non-GitHub
+            // `git_host` upfront with zero PR merge-probe or GitHub API calls.
+            if configured_git_host.as_str() != "github"
+                || git_host_adapter_kind.is_some_and(|kind| kind != GitHostAdapterKind::Github)
+            {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Decompose reconcile_feature_frontier GitHub PR merge verification for '{}/{}' cannot execute against non-GitHub git_host '{}' (adapter {:?})",
+                        input.owner, input.repo, configured_git_host, git_host_adapter_kind
+                    )),
+                )));
+            }
             // 1. Fail-closed PR merge verification (Spec §8.3, Finding #12):
             //    NEVER treat a closed-but-unmerged PR or an ordinary closed issue without a
             //    merged default-branch PR as a verified merge!

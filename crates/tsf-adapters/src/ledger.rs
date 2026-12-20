@@ -1552,18 +1552,28 @@ impl RunsLedger {
     }
 
     /// Return whether an event with the given `(run_ulid, block_schema)` already exists
-    /// (used for idempotent activity redelivery of `ops-fault@1` Attention Inbox events).
-    pub fn has_event_for_run_schema(
+    /// whose `payload_json` contains every required marker substring (used for specific
+    /// idempotent deduplication of `ops-fault@1` Attention Inbox events so unrelated faults
+    /// on the same run never suppress a distinct alert).
+    pub fn has_event_for_run_schema_containing(
         &self,
         run_ulid: &str,
         block_schema: &str,
+        required_markers: &[&str],
     ) -> Result<bool, LedgerError> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(1) FROM events WHERE run_ulid = ?1 AND block_schema = ?2",
-            params![run_ulid, block_schema],
-            |row| row.get(0),
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM events WHERE run_ulid = ?1 AND block_schema = ?2",
         )?;
-        Ok(count > 0)
+        let rows = stmt.query_map(params![run_ulid, block_schema], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let payload = row?;
+            if required_markers.iter().all(|marker| payload.contains(marker)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// List cursor-ordered event blocks strictly after `after_cursor`.

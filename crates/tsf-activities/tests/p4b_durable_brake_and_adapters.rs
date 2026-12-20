@@ -23,7 +23,10 @@ use tsf_activities::check::{
     CheckEffectsPublisher, CheckRunExecutor, LiveCheckEffectsPublisher, companion_brake_external_id,
 };
 use tsf_activities::climb::{ClimbExecutor, LiveClimbConfig, LiveClimbExecutor};
-use tsf_activities::decompose::{DecomposeExecutor, LiveDecomposeConfig, LiveDecomposeExecutor};
+use tsf_activities::decompose::{
+    DecomposeExecutor, LiveDecomposeConfig, LiveDecomposeExecutor, PullRequestMergeProbe,
+    PullRequestMergeStatus,
+};
 use tsf_activities::{OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_host::{
     BoxGitHostFuture, BrakePublicationRequest, CheckoutSource, ConditionalMergeRequest, GitHost,
@@ -36,15 +39,18 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::github_review::ReviewPullRequestDetail;
 use tsf_adapters::keychain::InMemorySecretStore;
-use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::ticket_tracker::{
     AuthorizedTicketPlan, BoxTicketTrackerFuture, DependencySnapshot, PlanReceipt, TicketSnapshot,
     TicketTracker, TicketTrackerError, TicketUpdate,
 };
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::{AutonomyMode, CheckTier, MergeMethod, RunnerPool};
+use tsf_policy::config::{
+    AutonomyMode, CheckTier, MergeMethod, RunnerPool, TicketTrackerAdapterKind,
+};
 use tsf_policy::contract::{ContractCheck, VerificationContract};
 use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::feature::PlanAuthorization;
 use tsf_policy::id::RunId;
 use tsf_policy::identity::{
     GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId, VerificationTarget,
@@ -52,16 +58,17 @@ use tsf_policy::identity::{
 use tsf_policy::mcp::{ChangeKind, ChildSpec, DecomposePlanProposal};
 use tsf_policy::protection::{ProtectionIntent, ProtectionReport};
 use tsf_policy::trigger::{
-    AuthorityContext, BrakePublicationPolicy, BrakePublicationStatus, CheckoutTarget,
-    PublicationReceipt, deterministic_brake_external_id,
+    AuthorityContext, BrakePublicationIntent, BrakePublicationPolicy, BrakePublicationStatus,
+    CheckoutTarget, PublicationReceipt, deterministic_brake_external_id,
 };
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    AutonomousMergeDisposition, CiHealthKind, ClimbCheckMeasurement, DecomposeEffectKind,
-    ExecuteAutonomousMergeInput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FinalizeClimbCheckOutcomeInput, PersistBrakeOutcomeInput, PublishBrakeInput,
-    PublishCheckEffectsInput, PublishDecomposeEffectsInput, RecordBrakePublicationExhaustedInput,
-    VerifiedCompanionRepo,
+    ApproveDecomposePlanInput, AutonomousMergeDisposition, CiHealthKind, ClimbCheckMeasurement,
+    DecomposeEffectKind, EnsureFeatureParentIssueInput, ExecuteAutonomousMergeInput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, FinalizeClimbCheckOutcomeInput,
+    PersistBrakeOutcomeInput, PublishBrakeInput, PublishCheckEffectsInput,
+    PublishDecomposeEffectsInput, ReconcileFeatureFrontierInput,
+    RecordBrakePublicationExhaustedInput, VerifiedCompanionRepo,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -1125,6 +1132,7 @@ role = "companion_working"
     let comp_ext_id = companion_brake_external_id(
         "multiapp",
         &effects.workitem_id,
+        "github",
         "mikeacjones",
         "app-companion",
         &effects.run_id.to_string(),
@@ -1847,6 +1855,7 @@ impl HumanSurface for StrictAdapterOnlyHumanSurface {
 
 struct RecordingTicketTracker {
     tracker_id: TicketTrackerId,
+    adapter_kind: TicketTrackerAdapterKind,
     plans: Arc<Mutex<Vec<AuthorizedTicketPlan>>>,
     dep_reconciles: Arc<AtomicUsize>,
     tickets_by_num: Arc<Mutex<std::collections::BTreeMap<u64, TicketSnapshot>>>,
@@ -1855,8 +1864,13 @@ struct RecordingTicketTracker {
 
 impl RecordingTicketTracker {
     fn new() -> Self {
+        Self::with_tracker(TicketTrackerId::github(), TicketTrackerAdapterKind::Github)
+    }
+
+    fn with_tracker(tracker_id: TicketTrackerId, adapter_kind: TicketTrackerAdapterKind) -> Self {
         Self {
-            tracker_id: TicketTrackerId::github(),
+            tracker_id,
+            adapter_kind,
             plans: Arc::new(Mutex::new(Vec::new())),
             dep_reconciles: Arc::new(AtomicUsize::new(0)),
             tickets_by_num: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -1868,6 +1882,10 @@ impl RecordingTicketTracker {
 impl TicketTracker for RecordingTicketTracker {
     fn tracker_id(&self) -> &TicketTrackerId {
         &self.tracker_id
+    }
+
+    fn adapter_kind(&self) -> TicketTrackerAdapterKind {
+        self.adapter_kind
     }
 
     fn ticket_web_url(&self, repository: &str, ticket_id: &str) -> String {
@@ -3093,6 +3111,7 @@ role = "companion_working"
     let comp_ext_id = companion_brake_external_id(
         "shelfarr",
         &wi_id,
+        "github",
         "mikeacjones",
         "shelfarr-companion",
         &run_id.to_string(),
@@ -3943,6 +3962,7 @@ role = "companion_working"
     let comp_ext_id = companion_brake_external_id(
         "shelfarr",
         &wi_id,
+        "github",
         "mikeacjones",
         "shelfarr-companion",
         &run_id.to_string(),
@@ -4003,5 +4023,1011 @@ role = "companion_working"
         ops_reports.lock().unwrap().len(),
         1,
         "redelivery MUST NOT duplicate OpsAlertSink reports"
+    );
+}
+
+struct CountingMergeProbe {
+    calls: Arc<AtomicUsize>,
+}
+
+impl PullRequestMergeProbe for CountingMergeProbe {
+    fn fetch_pr_merge_status<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        pr_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<PullRequestMergeStatus, ActivityError>> + Send + 'a>>
+    {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(PullRequestMergeStatus {
+                pr_number,
+                state: "closed".into(),
+                merged: true,
+                merged_at: Some("2026-12-20T00:00:00Z".into()),
+                merge_commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+                base_ref: "main".into(),
+                head_ref: "tsf/issue-201".into(),
+                body: "Closes #201".into(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn r4_p1_1_publish_brake_preflights_all_companions_before_first_external_call() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "multi"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "multi-primary"
+role = "primary"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "multi-comp-a"
+role = "companion_working"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "multi-comp-b"
+role = "companion_working"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let git_host = Arc::new(ScriptedGitHost::new(0));
+    let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+
+    // Persist primary + comp-a intents ONLY (comp-b intent is intentionally missing!).
+    let effects = make_sample_effects(
+        401,
+        "multi",
+        "mikeacjones",
+        "multi-primary",
+        "sha-primary-401",
+        vec![VerifiedCompanionRepo {
+            owner: "mikeacjones".into(),
+            repo: "multi-comp-a".into(),
+            head_sha: "sha-comp-a-401".into(),
+            git_host: None,
+        }],
+    );
+    let persisted = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect("persist primary + first companion intents");
+
+    // Now invoke `publish_brake` with a PENDING primary, PENDING comp-a, and MISSING comp-b!
+    let err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: "multi".into(),
+            owner: "mikeacjones".into(),
+            repo: "multi-primary".into(),
+            git_host: None,
+            head_sha: "sha-primary-401".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            title: "Check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(401),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: vec![
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-a".into(),
+                    head_sha: "sha-comp-a-401".into(),
+                    git_host: None,
+                },
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-b".into(),
+                    head_sha: "sha-comp-b-401".into(),
+                    git_host: None,
+                },
+            ],
+        })
+        .await
+        .expect_err("missing final companion intent MUST fail closed BEFORE publishing primary");
+    assert!(
+        format!("{err:?}").contains("multi-comp-b"),
+        "expected missing companion error for multi-comp-b, got: {err:?}"
+    );
+    assert_eq!(
+        git_host.requests.lock().unwrap().len(),
+        0,
+        "R4 P1 #1: publish_calls MUST be 0 when any companion intent is missing"
+    );
+
+    // Primary intent must still be Pending (untouched).
+    let guard = ledger.lock().unwrap();
+    let prim_row = guard
+        .get_brake_publication(&persisted.external_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prim_row.status, BrakePublicationStatus::Pending);
+    assert_eq!(prim_row.attempt_count, 0);
+}
+
+#[tokio::test]
+async fn r4_p1_2_publish_brake_validates_persisted_intent_identity_and_disambiguates_companion_hosts()
+{
+    // 1. Companion external IDs MUST include git_host so same-slug repos across hosts never collide.
+    let gh_ext = companion_brake_external_id("proj", "wi/1", "github", "mike", "lib", "run1");
+    let fg_ext =
+        companion_brake_external_id("proj", "wi/1", "forgejo_local", "mike", "lib", "run1");
+    assert_ne!(
+        gh_ext, fg_ext,
+        "same-slug companions on distinct git hosts MUST have distinct external_ids"
+    );
+    assert!(gh_ext.contains("/companion/github/mike/lib/"));
+    assert!(fg_ext.contains("/companion/forgejo_local/mike/lib/"));
+
+    // 2. Verify host/repo/SHA/conclusion/policy mismatches fail closed with 0 external calls
+    //    even when the persisted row is ALREADY `Published`!
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "idcheck"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "idcheck-app"
+role = "primary"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "idcheck-comp"
+role = "companion_working"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let git_host = Arc::new(ScriptedGitHost::new(0));
+    let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+
+    let effects = make_sample_effects(
+        402,
+        "idcheck",
+        "mikeacjones",
+        "idcheck-app",
+        "sha-canonical-primary",
+        vec![VerifiedCompanionRepo {
+            owner: "mikeacjones".into(),
+            repo: "idcheck-comp".into(),
+            head_sha: "sha-canonical-comp".into(),
+            git_host: None,
+        }],
+    );
+    let persisted = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect("persist canonical intents");
+
+    // Mark the primary intent as ALREADY `Published` with a receipt to prove even receipt reuse
+    // validates persisted intent identity!
+    {
+        let guard = ledger.lock().unwrap();
+        let receipt = PublicationReceipt {
+            external_id: persisted.external_id.clone(),
+            external_check_id: Some("9999".into()),
+            published_sha: "sha-canonical-primary".into(),
+            context_name: "tsf/check".into(),
+            published_at_ms: 1_766_994_000_000,
+        };
+        guard
+            .record_brake_publication_attempt_result(
+                &persisted.external_id,
+                Ok(&receipt),
+                1_766_994_000_000,
+                false,
+            )
+            .unwrap();
+    }
+
+    let make_pub_input = |head_sha: &str,
+                          conclusion: CheckRunConclusion,
+                          policy: BrakePublicationPolicy,
+                          comp_sha: &str| PublishBrakeInput {
+        run_id: effects.run_id,
+        workitem_id: effects.workitem_id.clone(),
+        project_id: "idcheck".into(),
+        owner: "mikeacjones".into(),
+        repo: "idcheck-app".into(),
+        git_host: None,
+        head_sha: head_sha.into(),
+        external_id: persisted.external_id.clone(),
+        policy,
+        conclusion,
+        title: "Check".into(),
+        summary: "summary".into(),
+        excerpt: String::new(),
+        is_base_check: false,
+        pr_number: Some(402),
+        issue_number: None,
+        pinned_status_message: None,
+        loud_escalation_message: None,
+        add_labels: Vec::new(),
+        verified_companions: vec![VerifiedCompanionRepo {
+            owner: "mikeacjones".into(),
+            repo: "idcheck-comp".into(),
+            head_sha: comp_sha.into(),
+            git_host: None,
+        }],
+    };
+
+    // 2a. Primary head_sha mismatch on Published row -> MUST fail closed (NOT reuse receipt)!
+    let err_sha = publisher
+        .publish_brake(make_pub_input(
+            "sha-tampered-primary",
+            CheckRunConclusion::Success,
+            BrakePublicationPolicy::PullRequest,
+            "sha-canonical-comp",
+        ))
+        .await
+        .expect_err("head_sha mismatch on Published row MUST fail closed");
+    assert!(format!("{err_sha:?}").contains("head_sha"));
+
+    // 2b. Primary conclusion mismatch on Published row -> MUST fail closed!
+    let err_conc = publisher
+        .publish_brake(make_pub_input(
+            "sha-canonical-primary",
+            CheckRunConclusion::Failure,
+            BrakePublicationPolicy::PullRequest,
+            "sha-canonical-comp",
+        ))
+        .await
+        .expect_err("conclusion mismatch on Published row MUST fail closed");
+    assert!(format!("{err_conc:?}").contains("conclusion"));
+
+    // 2c. Primary policy mismatch (PullRequest persisted vs BaseBranch requested) -> MUST fail closed!
+    let err_pol = publisher
+        .publish_brake(make_pub_input(
+            "sha-canonical-primary",
+            CheckRunConclusion::Success,
+            BrakePublicationPolicy::BaseBranch,
+            "sha-canonical-comp",
+        ))
+        .await
+        .expect_err("policy mismatch on Published row MUST fail closed");
+    assert!(format!("{err_pol:?}").contains("policy"));
+
+    // 2d. Companion head_sha mismatch -> MUST fail closed!
+    let err_comp_sha = publisher
+        .publish_brake(make_pub_input(
+            "sha-canonical-primary",
+            CheckRunConclusion::Success,
+            BrakePublicationPolicy::PullRequest,
+            "sha-tampered-comp",
+        ))
+        .await
+        .expect_err("companion head_sha mismatch MUST fail closed");
+    assert!(format!("{err_comp_sha:?}").contains("head_sha"));
+
+    // 2e. Persisted git_host / repository mismatch on a separate external_id -> MUST fail closed!
+    let bogus_ext = "tsf/idcheck/workitem/mikeacjones/idcheck-app/pr/402/bogus-host-repo";
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .upsert_brake_publication_intent(&BrakePublicationIntent {
+                external_id: bogus_ext.into(),
+                project_id: "idcheck".into(),
+                workitem_id: effects.workitem_id.clone(),
+                run_id: effects.run_id.to_string(),
+                repository: RepositoryRef {
+                    git_host: GitHostId::new("forgejo_local").unwrap(),
+                    repository: "mikeacjones/other-repo".into(),
+                    web_url: None,
+                },
+                head_sha: "sha-canonical-primary".into(),
+                policy: BrakePublicationPolicy::PullRequest,
+                conclusion: CheckRunConclusion::Success,
+                summary_title: "Check".into(),
+                summary_markdown: "summary".into(),
+                created_at_ms: 1_766_994_000_000,
+            })
+            .unwrap();
+    }
+    let mut bad_host_input = make_pub_input(
+        "sha-canonical-primary",
+        CheckRunConclusion::Success,
+        BrakePublicationPolicy::PullRequest,
+        "sha-canonical-comp",
+    );
+    bad_host_input.external_id = bogus_ext.into();
+    let err_host_repo = publisher
+        .publish_brake(bad_host_input)
+        .await
+        .expect_err("git_host & repository mismatch MUST fail closed");
+    let err_str = format!("{err_host_repo:?}");
+    assert!(err_str.contains("git_host") && err_str.contains("repository"));
+
+    assert_eq!(
+        git_host.requests.lock().unwrap().len(),
+        0,
+        "R4 P1 #2: all identity mismatch refusals MUST make 0 external publication calls"
+    );
+}
+
+#[tokio::test]
+async fn r4_p1_3_decompose_rejects_matching_non_github_tracker_across_all_four_entrypoints() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "fg-tickets"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "fg-tickets-app"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("host.toml"),
+        r#"
+version = 1
+[temporal]
+profile = "factory"
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-base"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+[signing]
+committer_name = "TSF"
+committer_email = "tsf@example.com"
+ssh_signing_keychain_account = "ssh"
+codesign_cert_sha1 = ""
+[github]
+[observability]
+ops_repo = "mikeacjones/tsf-ops"
+desktop_notifications = false
+[ticket_trackers.forgejo_local]
+adapter = "forgejo"
+base_url = "https://git.local"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let surface = Arc::new(StrictAdapterOnlyHumanSurface::new("unused"));
+    // Inject a MATCHING Forgejo TicketTracker (tracker_id == "forgejo_local", adapter == Forgejo).
+    let tracker = Arc::new(RecordingTicketTracker::with_tracker(
+        TicketTrackerId::new("forgejo_local").unwrap(),
+        TicketTrackerAdapterKind::Forgejo,
+    ));
+    let decompose_exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger,
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+        ops_sink: None,
+    })
+    .with_ticket_tracker(Arc::clone(&tracker) as Arc<dyn TicketTracker>);
+
+    // 1. ValidPlan
+    let valid_plan = DecomposePlanProposal {
+        rationale_md: Some("split".into()),
+        children: vec![ChildSpec {
+            id: "step-1".into(),
+            title: "First step".into(),
+            body_md: "Do first step".into(),
+            depends_on: Vec::new(),
+            contract: Some(VerificationContract {
+                expected_change_kind: ChangeKind::NewFeature,
+                verifications: vec![ContractCheck {
+                    name: "unit".into(),
+                    cmd: "cargo test".into(),
+                    tier: CheckTier::Hermetic,
+                    expect_fail_on_base: false,
+                }],
+                must_touch_globs: Vec::new(),
+                must_not_modify_globs: Vec::new(),
+                behavioral_criteria: vec!["No bypass".into()],
+            }),
+        }],
+    };
+    let err_plan = decompose_exec
+        .publish_decompose_effects(PublishDecomposeEffectsInput {
+            run_id: RunId::from_parts(1_766_995_000_000, 1),
+            workitem_id: "workitem/mikeacjones/fg-tickets-app/issue/61".into(),
+            project_id: "fg-tickets".into(),
+            owner: "mikeacjones".into(),
+            repo: "fg-tickets-app".into(),
+            parent_issue_number: 61,
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: None,
+            model: None,
+            started_at_ms: 1_766_995_000_000,
+            finished_at_ms: 1_766_995_000_100,
+            duration_ms: 100,
+            usage: Default::default(),
+            effect: DecomposeEffectKind::Plan {
+                plan: valid_plan,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                prompt_rev: 1,
+                issue_body_sha256: "body-61".into(),
+                plan_authorization: None,
+            },
+        })
+        .await
+        .expect_err("ValidPlan with non-GitHub TicketTracker MUST fail closed");
+    assert!(format!("{err_plan:?}").contains("non-GitHub"));
+
+    // 2. approve_decompose_plan
+    let err_approve = decompose_exec
+        .approve_decompose_plan(ApproveDecomposePlanInput {
+            run_id: RunId::from_parts(1_766_995_000_000, 2),
+            workitem_id: "workitem/mikeacjones/fg-tickets-app/issue/61".into(),
+            project_id: "fg-tickets".into(),
+            owner: "mikeacjones".into(),
+            repo: "fg-tickets-app".into(),
+            parent_issue_number: 61,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            max_project_workitems: 2,
+            default_pool: RunnerPool::LinuxStandard,
+            base_branch: "main".into(),
+            branch_prefix: "tsf/".into(),
+            operator_login: "mikeacjones".into(),
+            plan_authorization: None,
+            max_parallel_tickets: None,
+            already_dispatched_issue_numbers: Vec::new(),
+            parked_branch_issue_numbers: Vec::new(),
+            verified_merged_issue_numbers: Vec::new(),
+        })
+        .await
+        .expect_err("approve_decompose_plan with non-GitHub TicketTracker MUST fail closed");
+    assert!(format!("{err_approve:?}").contains("non-GitHub"));
+
+    // 3. reconcile_feature_frontier
+    let err_reconcile = decompose_exec
+        .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+            run_id: RunId::from_parts(1_766_995_000_000, 3),
+            workitem_id: "workitem/mikeacjones/fg-tickets-app/issue/61".into(),
+            project_id: "fg-tickets".into(),
+            owner: "mikeacjones".into(),
+            repo: "fg-tickets-app".into(),
+            parent_issue_number: 61,
+            merged_child_issue_number: Some(201),
+            merged_pr_number: Some(301),
+            merged_commit_sha: None,
+            plan_authorization: PlanAuthorization::AwaitingOperator,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            max_project_workitems: 2,
+            max_parallel_tickets: None,
+            default_pool: RunnerPool::LinuxStandard,
+            base_branch: "main".into(),
+            branch_prefix: "tsf/".into(),
+            operator_login: "mikeacjones".into(),
+            already_dispatched_issue_numbers: Vec::new(),
+            parked_branch_issue_numbers: Vec::new(),
+            verified_merged_issue_numbers: Vec::new(),
+        })
+        .await
+        .expect_err("reconcile_feature_frontier with non-GitHub TicketTracker MUST fail closed");
+    assert!(format!("{err_reconcile:?}").contains("non-GitHub"));
+
+    // 4. ensure_feature_parent_issue
+    let err_parent = decompose_exec
+        .ensure_feature_parent_issue(EnsureFeatureParentIssueInput {
+            feature_id: "feat-61".into(),
+            workitem_id: "workitem/mikeacjones/fg-tickets-app/feature/feat-61".into(),
+            project_id: "fg-tickets".into(),
+            owner: "mikeacjones".into(),
+            repo: "fg-tickets-app".into(),
+            request_prompt: "Add feature".into(),
+        })
+        .await
+        .expect_err("ensure_feature_parent_issue with non-GitHub TicketTracker MUST fail closed");
+    assert!(format!("{err_parent:?}").contains("non-GitHub"));
+
+    assert_eq!(surface.add_labels_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.create_issue_comment_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.upsert_pinned_comment_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.create_issue_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.direct_sub_issue_creates.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.get_pr_calls.load(Ordering::SeqCst), 0);
+    assert!(tracker.plans.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn r4_p1_4_reconcile_feature_frontier_rejects_non_github_git_host_on_mixed_provider_project()
+{
+    let tmp = TempDir::new().unwrap();
+    // Mixed provider: Forgejo for code (`git_host = "forgejo_local"`), GitHub for tickets (`ticket_tracker = "github"`).
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "mixed-prov"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "mikeacjones/mixed-app"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("host.toml"),
+        r#"
+version = 1
+[temporal]
+profile = "factory"
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-base"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+[signing]
+committer_name = "TSF"
+committer_email = "tsf@example.com"
+ssh_signing_keychain_account = "ssh"
+codesign_cert_sha1 = ""
+[github]
+[observability]
+ops_repo = "mikeacjones/tsf-ops"
+desktop_notifications = false
+[git_hosts.forgejo_local]
+adapter = "forgejo"
+base_url = "https://git.local"
+"#,
+    )
+    .unwrap();
+
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let surface = Arc::new(StrictAdapterOnlyHumanSurface::new("unused"));
+    let tracker = Arc::new(RecordingTicketTracker::new()); // GitHub TicketTracker
+
+    let exec_with_tracker = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+        ops_sink: None,
+    })
+    .with_ticket_tracker(Arc::clone(&tracker) as Arc<dyn TicketTracker>)
+    .with_pr_merge_probe(Arc::new(CountingMergeProbe {
+        calls: Arc::clone(&probe_calls),
+    }));
+
+    let exec_legacy = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+        ops_sink: None,
+    })
+    .with_pr_merge_probe(Arc::new(CountingMergeProbe {
+        calls: Arc::clone(&probe_calls),
+    }));
+
+    let input = ReconcileFeatureFrontierInput {
+        run_id: RunId::from_parts(1_766_996_000_000, 1),
+        workitem_id: "workitem/mikeacjones/mixed-app/issue/71".into(),
+        project_id: "mixed-prov".into(),
+        owner: "mikeacjones".into(),
+        repo: "mixed-app".into(),
+        parent_issue_number: 71,
+        merged_child_issue_number: Some(201),
+        merged_pr_number: Some(42),
+        merged_commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        plan_authorization: PlanAuthorization::AwaitingOperator,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        max_project_workitems: 2,
+        max_parallel_tickets: None,
+        default_pool: RunnerPool::LinuxStandard,
+        base_branch: "main".into(),
+        branch_prefix: "tsf/".into(),
+        operator_login: "mikeacjones".into(),
+        already_dispatched_issue_numbers: Vec::new(),
+        parked_branch_issue_numbers: Vec::new(),
+        verified_merged_issue_numbers: Vec::new(),
+    };
+
+    let err_with_tracker = exec_with_tracker
+        .reconcile_feature_frontier(input.clone())
+        .await
+        .expect_err("mixed-provider reconcile_feature_frontier (injected tracker) MUST fail closed");
+    assert!(format!("{err_with_tracker:?}").contains("forgejo_local"));
+
+    let err_legacy = exec_legacy
+        .reconcile_feature_frontier(input)
+        .await
+        .expect_err("mixed-provider reconcile_feature_frontier (legacy fallback) MUST fail closed");
+    assert!(format!("{err_legacy:?}").contains("forgejo_local"));
+
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        0,
+        "R4 P1 #4: PR merge probe MUST NOT be called when git_host is non-GitHub"
+    );
+    assert_eq!(surface.get_pr_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn r4_p2_3_decompose_legacy_fallback_rejects_ambiguous_same_slug_repos() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "dual-dec"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+git_host = "github"
+repository = "mike/app"
+role = "primary"
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "mike/app"
+role = "companion_working"
+"#,
+    )
+    .unwrap();
+
+    let surface = Arc::new(StrictAdapterOnlyHumanSurface::new("unused"));
+    // Intentionally NO `.with_ticket_tracker(...)` to exercise the legacy fallback path!
+    let decompose_exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+        ops_sink: None,
+    });
+
+    let err_pub = decompose_exec
+        .publish_decompose_effects(PublishDecomposeEffectsInput {
+            run_id: RunId::from_parts(1_766_997_000_000, 1),
+            workitem_id: "workitem/mike/app/issue/81".into(),
+            project_id: "dual-dec".into(),
+            owner: "mike".into(),
+            repo: "app".into(),
+            parent_issue_number: 81,
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: None,
+            model: None,
+            started_at_ms: 1_766_997_000_000,
+            finished_at_ms: 1_766_997_000_100,
+            duration_ms: 100,
+            usage: Default::default(),
+            effect: DecomposeEffectKind::Fault {
+                fault_code: tsf_policy::fault::FaultCode::NetworkBlip,
+                message: "boom".into(),
+                loud_escalation: false,
+                operator_login: "mike".into(),
+                add_labels: Vec::new(),
+                trigger_global_ops: false,
+            },
+        })
+        .await
+        .expect_err("legacy fallback MUST reject ambiguous same-slug repo in publish_decompose_effects");
+    assert!(format!("{err_pub:?}").contains("ambiguous"));
+
+    let err_parent = decompose_exec
+        .ensure_feature_parent_issue(EnsureFeatureParentIssueInput {
+            feature_id: "feat-81".into(),
+            workitem_id: "workitem/mike/app/feature/feat-81".into(),
+            project_id: "dual-dec".into(),
+            owner: "mike".into(),
+            repo: "app".into(),
+            request_prompt: "Feature".into(),
+        })
+        .await
+        .expect_err("legacy fallback MUST reject ambiguous same-slug repo in ensure_feature_parent_issue");
+    assert!(format!("{err_parent:?}").contains("ambiguous"));
+
+    assert_eq!(surface.add_labels_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.upsert_pinned_comment_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.create_issue_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn r4_p2_1_and_2_exhaustion_specific_dedupe_and_redelivery_preserves_exhausted_companions() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr-companion"
+role = "companion_working"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let ops_reports = Arc::new(Mutex::new(Vec::new()));
+    let ops_sink = Arc::new(RecordingOpsSink {
+        reports: Arc::clone(&ops_reports),
+    });
+    let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, Some(ops_sink))
+        .with_state_dir(tmp.path().to_path_buf());
+
+    let effects = make_sample_effects(
+        405,
+        "shelfarr",
+        "mikeacjones",
+        "shelfarr",
+        "sha-p2-primary-405",
+        vec![VerifiedCompanionRepo {
+            owner: "mikeacjones".into(),
+            repo: "shelfarr-companion".into(),
+            head_sha: "sha-p2-comp-405".into(),
+            git_host: None,
+        }],
+    );
+    let run_id = effects.run_id;
+    let wi_id = effects.workitem_id.clone();
+
+    let persisted = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects,
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect("persist intents");
+    let comp_ext_id = companion_brake_external_id(
+        "shelfarr",
+        &wi_id,
+        "github",
+        "mikeacjones",
+        "shelfarr-companion",
+        &run_id.to_string(),
+    );
+
+    {
+        let guard = ledger.lock().unwrap();
+        // (a) Insert an UNRELATED `ops-fault@1` event for the SAME `run_ulid`!
+        guard
+            .append_event(&EventInsert {
+                project_id: "_ops".into(),
+                channel_path: "ops/".into(),
+                thread_id: wi_id.clone(),
+                workitem_id: Some(wi_id.clone()),
+                run_ulid: Some(run_id.to_string()),
+                block_schema: "ops-fault@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: serde_json::json!({
+                    "fault_code": "NETWORK_BLIP",
+                    "kind": "unrelated_runner_fault",
+                    "summary": "Unrelated transient ops fault on this run",
+                })
+                .to_string(),
+                created_at_ms: 1_766_998_000_000,
+            })
+            .unwrap();
+
+        // (b) Simulate primary Published and companion ALREADY marked `Exhausted` (attempt_count = 1)
+        //     from a prior attempt whose Inbox write failed before succeeding!
+        let primary_receipt = PublicationReceipt {
+            external_id: persisted.external_id.clone(),
+            external_check_id: Some("8801".into()),
+            published_sha: "sha-p2-primary-405".into(),
+            context_name: "tsf/check".into(),
+            published_at_ms: 1_766_998_000_100,
+        };
+        guard
+            .record_brake_publication_attempt_result(
+                &persisted.external_id,
+                Ok(&primary_receipt),
+                1_766_998_000_100,
+                false,
+            )
+            .unwrap();
+        guard
+            .record_brake_publication_attempt_result(
+                &comp_ext_id,
+                Err("prior 503"),
+                1_766_998_000_200,
+                true,
+            )
+            .unwrap();
+    }
+
+    let exhaust_input = RecordBrakePublicationExhaustedInput {
+        run_id,
+        workitem_id: wi_id,
+        project_id: "shelfarr".into(),
+        owner: "mikeacjones".into(),
+        repo: "shelfarr".into(),
+        head_sha: "sha-p2-primary-405".into(),
+        external_id: persisted.external_id.clone(),
+        policy: persisted.policy,
+        conclusion: CheckRunConclusion::Success,
+        error_message: "503 Service Unavailable".into(),
+    };
+
+    // First redelivery after prior companion Exhausted + unrelated ops-fault@1:
+    publisher
+        .record_brake_publication_exhausted(exhaust_input.clone())
+        .await
+        .expect("exhaustion redelivery succeeds");
+
+    // Second redelivery MUST be deduplicated cleanly:
+    publisher
+        .record_brake_publication_exhausted(exhaust_input)
+        .await
+        .expect("second exhaustion redelivery deduplicates cleanly");
+
+    let guard = ledger.lock().unwrap();
+    let comp_row = guard.get_brake_publication(&comp_ext_id).unwrap().unwrap();
+    assert_eq!(comp_row.status, BrakePublicationStatus::Exhausted);
+    assert_eq!(
+        comp_row.attempt_count, 1,
+        "R4 P2 #1: redelivery over already-Exhausted companion MUST NOT increment attempt_count"
+    );
+
+    let events = guard.list_events_after(0, 50).unwrap();
+    let exhaustion_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.block_schema == "ops-fault@1"
+                && e.run_ulid.as_deref() == Some(&run_id.to_string())
+                && e.payload_json.contains("\"kind\":\"brake_publication_exhausted\"")
+        })
+        .collect();
+    assert_eq!(
+        exhaustion_events.len(),
+        1,
+        "R4 P2 #2: unrelated ops-fault@1 MUST NOT suppress brake_publication_exhausted Inbox event, and redelivery MUST deduplicate it"
+    );
+    let payload: serde_json::Value =
+        serde_json::from_str(&exhaustion_events[0].payload_json).unwrap();
+    assert_eq!(payload["primary_published"], true);
+    let summary = payload["summary"].as_str().unwrap_or_default();
+    assert!(
+        summary.contains("mikeacjones/shelfarr-companion") && summary.contains(&comp_ext_id),
+        "R4 P2 #1: Inbox summary MUST preserve already-Exhausted companion repo & external_id, got: {summary}"
+    );
+    let comp_arr = payload["exhausted_companions"]
+        .as_array()
+        .expect("exhausted_companions array");
+    assert_eq!(comp_arr.len(), 1);
+    assert_eq!(comp_arr[0]["external_id"], comp_ext_id);
+    assert_eq!(comp_arr[0]["head_sha"], "sha-p2-comp-405");
+
+    let reports = ops_reports.lock().unwrap();
+    assert_eq!(
+        reports.len(),
+        1,
+        "OpsAlertSink MUST receive exactly 1 exhaustion report"
+    );
+    assert!(
+        reports[0].detail.contains(&comp_ext_id),
+        "OpsAlertSink detail MUST preserve already-Exhausted companion external_id"
     );
 }

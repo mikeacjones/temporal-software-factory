@@ -2567,19 +2567,76 @@ pub struct LiveCheckEffectsPublisher {
 }
 
 /// Deterministic external publication key for a verified `companion_working` repository
-/// inside a multi-repo Check Run (`#129` P1 #7).
+/// inside a multi-repo Check Run (`#129` P1 #7, R4 P1 #2).
+///
+/// Includes `git_host` so same-slug companion repositories across different Git hosts
+/// never collide in `brake_publications`.
 pub fn companion_brake_external_id(
     project_id: &str,
     workitem_id: &str,
+    git_host: &str,
     comp_owner: &str,
     comp_repo: &str,
     run_id: &str,
 ) -> String {
     deterministic_brake_external_id(
         project_id,
-        &format!("{workitem_id}/companion/{comp_owner}/{comp_repo}"),
+        &format!("{workitem_id}/companion/{git_host}/{comp_owner}/{comp_repo}"),
         run_id,
     )
+}
+
+fn validate_persisted_brake_intent(
+    row: &tsf_policy::trigger::BrakePublicationRecord,
+    expected_git_host: &GitHostId,
+    expected_repo_slug: &str,
+    expected_head_sha: &str,
+    expected_conclusion: CheckRunConclusion,
+    expected_policy: BrakePublicationPolicy,
+    label: &str,
+) -> Result<(), ActivityError> {
+    let mut mismatches = Vec::new();
+    if row.repository.git_host != *expected_git_host {
+        mismatches.push(format!(
+            "git_host expected '{}' got '{}'",
+            expected_git_host, row.repository.git_host
+        ));
+    }
+    if row.repository.repository != expected_repo_slug {
+        mismatches.push(format!(
+            "repository expected '{}' got '{}'",
+            expected_repo_slug, row.repository.repository
+        ));
+    }
+    if row.head_sha != expected_head_sha {
+        mismatches.push(format!(
+            "head_sha expected '{}' got '{}'",
+            expected_head_sha, row.head_sha
+        ));
+    }
+    if row.conclusion != expected_conclusion {
+        mismatches.push(format!(
+            "conclusion expected '{}' got '{}'",
+            expected_conclusion.as_str(),
+            row.conclusion.as_str()
+        ));
+    }
+    if row.policy != expected_policy {
+        mismatches.push(format!(
+            "policy expected '{:?}' got '{:?}'",
+            expected_policy, row.policy
+        ));
+    }
+    if !mismatches.is_empty() {
+        return Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(format!(
+                "refusing {label} brake publication for '{}': persisted brake_publications intent identity mismatch ({})",
+                row.external_id,
+                mismatches.join("; ")
+            )),
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -3302,6 +3359,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     let comp_ext_id = companion_brake_external_id(
                         &effects.project_id,
                         &effects.workitem_id,
+                        comp_binding.git_host.as_str(),
                         &comp.owner,
                         &comp.repo,
                         &effects.run_id.to_string(),
@@ -3421,9 +3479,9 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             let details_text = (!input.excerpt.is_empty())
                 .then(|| format!("```\n{}\n```", truncate_tail(&input.excerpt, 8192)));
 
-            // Require an existing durable `brake_publications` intent row in `runs-ledger.db`
-            // BEFORE invoking any external Git host publication call (`#129` R3 P1 #1), and
-            // reconcile against already-published primary receipt so retries never duplicate checks.
+            // Preflight ALL required durable `brake_publications` intent rows (primary AND every
+            // companion) BEFORE issuing ANY external GitHost / GitHub publication call or reusing
+            // an existing `Published` receipt (`#129` R4 P1 #1, R4 P1 #2).
             let primary_row = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 guard
@@ -3436,6 +3494,102 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     input.external_id
                 ))))
             })?;
+            validate_persisted_brake_intent(
+                &primary_row,
+                &primary_binding.git_host,
+                &repo_slug,
+                &input.head_sha,
+                input.conclusion,
+                input.policy,
+                "primary",
+            )?;
+
+            struct PreflightedCompanion<'a> {
+                owner: &'a str,
+                repo: &'a str,
+                slug: String,
+                head_sha: &'a str,
+                external_id: String,
+                binding: ResolvedRepoBinding,
+                policy: BrakePublicationPolicy,
+                publisher: ExternalBrakePublisher<'a>,
+            }
+
+            let mut companions_to_publish: Vec<PreflightedCompanion<'_>> = Vec::new();
+            if !input.is_base_check {
+                for comp in &input.verified_companions {
+                    if comp.head_sha.trim().is_empty() {
+                        continue;
+                    }
+                    let comp_slug = format!("{}/{}", comp.owner, comp.repo);
+                    let comp_binding = self.resolve_repo_binding(
+                        &input.project_id,
+                        &comp.owner,
+                        &comp.repo,
+                        None,
+                        None,
+                        comp.git_host.as_deref(),
+                    )?;
+                    if comp_binding.role == RepoRole::PublicRelease {
+                        continue;
+                    }
+                    let comp_policy = resolve_brake_publication_policy(
+                        comp_binding.role,
+                        false,
+                        false,
+                        false,
+                    );
+                    if comp_policy == BrakePublicationPolicy::LedgerOnly {
+                        continue;
+                    }
+                    let comp_ext_id = companion_brake_external_id(
+                        &input.project_id,
+                        &input.workitem_id,
+                        comp_binding.git_host.as_str(),
+                        &comp.owner,
+                        &comp.repo,
+                        &input.run_id.to_string(),
+                    );
+                    let comp_row = {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        guard
+                            .get_brake_publication(&comp_ext_id)
+                            .map_err(|e| ledger_activity_err("get_brake_publication", e))?
+                    }
+                    .ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                            "refusing external companion brake publication for '{comp_slug}' ('{comp_ext_id}'): durable brake_publications intent row is missing in runs-ledger.db"
+                        ))))
+                    })?;
+                    validate_persisted_brake_intent(
+                        &comp_row,
+                        &comp_binding.git_host,
+                        &comp_slug,
+                        &comp.head_sha,
+                        input.conclusion,
+                        comp_policy,
+                        &format!("companion '{comp_slug}'"),
+                    )?;
+                    if matches!(
+                        comp_row.status,
+                        BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired
+                    ) {
+                        continue;
+                    }
+                    let comp_publisher =
+                        self.validate_external_publisher_for_host(&comp_binding, &comp_slug)?;
+                    companions_to_publish.push(PreflightedCompanion {
+                        owner: &comp.owner,
+                        repo: &comp.repo,
+                        slug: comp_slug,
+                        head_sha: &comp.head_sha,
+                        external_id: comp_ext_id,
+                        binding: comp_binding,
+                        policy: comp_policy,
+                        publisher: comp_publisher,
+                    });
+                }
+            }
 
             if primary_row.status == BrakePublicationStatus::NotRequired
                 || primary_row.policy == BrakePublicationPolicy::LedgerOnly
@@ -3547,157 +3701,99 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 .as_deref()
                 .and_then(|s| s.parse::<u64>().ok());
 
-            // Publish `tsf/check` onto verified `companion_working` repos using their EXACT pinned
+            // Publish `tsf/check` onto preflighted `companion_working` repos using their EXACT pinned
             // `verified_head_sha` and independent deterministic `external_id` reconciliation (`#129` P1 #7).
-            if !input.is_base_check {
-                for comp in &input.verified_companions {
-                    if comp.head_sha.trim().is_empty() {
-                        continue;
-                    }
-                    let comp_slug = format!("{}/{}", comp.owner, comp.repo);
-                    let comp_ext_id = companion_brake_external_id(
-                        &input.project_id,
-                        &input.workitem_id,
-                        &comp.owner,
-                        &comp.repo,
-                        &input.run_id.to_string(),
-                    );
-                    let comp_binding = self.resolve_repo_binding(
-                        &input.project_id,
-                        &comp.owner,
-                        &comp.repo,
-                        None,
-                        None,
-                        comp.git_host.as_deref(),
-                    )?;
-                    if comp_binding.role == RepoRole::PublicRelease {
-                        continue;
-                    }
-                    let comp_policy = resolve_brake_publication_policy(
-                        comp_binding.role,
-                        false,
-                        false,
-                        false,
-                    );
-                    if comp_policy == BrakePublicationPolicy::LedgerOnly {
-                        continue;
-                    }
+            for comp in companions_to_publish {
+                let comp_repo_ref =
+                    self.build_repository_ref(comp.owner, comp.repo, &comp.binding.git_host);
+                let comp_pub_req = BrakePublicationRequest {
+                    external_id: comp.external_id.clone(),
+                    repository: comp_repo_ref,
+                    head_sha: comp.head_sha.to_string(),
+                    context_name: "tsf/check".into(),
+                    conclusion: input.conclusion,
+                    summary_title: input.title.clone(),
+                    summary_markdown: input.summary.clone(),
+                    details_text: details_text.clone(),
+                    policy: comp.policy,
+                };
 
-                    // Require durable companion intent row BEFORE any external publication call (`#129` R3 P1 #1).
-                    let comp_row = {
-                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                        guard
-                            .get_brake_publication(&comp_ext_id)
-                            .map_err(|e| ledger_activity_err("get_brake_publication", e))?
-                    }
-                    .ok_or_else(|| {
-                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                            "refusing external companion brake publication for '{comp_slug}' ('{comp_ext_id}'): durable brake_publications intent row is missing in runs-ledger.db"
-                        ))))
-                    })?;
-                    if matches!(
-                        comp_row.status,
-                        BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired
-                    ) || comp_row.policy == BrakePublicationPolicy::LedgerOnly
-                    {
-                        continue;
-                    }
-
-                    let comp_publisher =
-                        self.validate_external_publisher_for_host(&comp_binding, &comp_slug)?;
-
-                    let comp_repo_ref =
-                        self.build_repository_ref(&comp.owner, &comp.repo, &comp_binding.git_host);
-                    let comp_pub_req = BrakePublicationRequest {
-                        external_id: comp_ext_id.clone(),
-                        repository: comp_repo_ref,
-                        head_sha: comp.head_sha.clone(),
-                        context_name: "tsf/check".into(),
-                        conclusion: input.conclusion,
-                        summary_title: input.title.clone(),
-                        summary_markdown: input.summary.clone(),
-                        details_text: details_text.clone(),
-                        policy: comp_policy,
-                    };
-
-                    let comp_short_sha = &comp.head_sha[..comp.head_sha.len().min(12)];
-                    let comp_op_label = format!("publish_brake(companion {comp_slug}@{comp_short_sha})");
-                    let comp_result: Result<PublicationReceipt, (String, ActivityError)> =
-                        match comp_publisher {
-                            ExternalBrakePublisher::GitHost(host) => {
-                                host.publish_brake(&comp_pub_req).await.map_err(|err| {
+                let comp_short_sha = &comp.head_sha[..comp.head_sha.len().min(12)];
+                let comp_op_label =
+                    format!("publish_brake(companion {}@{comp_short_sha})", comp.slug);
+                let comp_result: Result<PublicationReceipt, (String, ActivityError)> =
+                    match comp.publisher {
+                        ExternalBrakePublisher::GitHost(host) => {
+                            host.publish_brake(&comp_pub_req).await.map_err(|err| {
+                                let msg = format!(
+                                    "companion {}@{comp_short_sha} ({}): {err}",
+                                    comp.slug, comp.external_id
+                                );
+                                let act_err =
+                                    git_host_error_to_activity_error(&comp_op_label, err);
+                                (msg, act_err)
+                            })
+                        }
+                        ExternalBrakePublisher::GitHubFallback(gh) => {
+                            let req = CreateCheckRunRequest {
+                                name: "tsf/check".into(),
+                                head_sha: comp.head_sha.to_string(),
+                                status: "completed".into(),
+                                conclusion: Some(input.conclusion),
+                                external_id: Some(comp.external_id.clone()),
+                                output_title: input.title.clone(),
+                                output_summary: input.summary.clone(),
+                                output_text: details_text.clone(),
+                            };
+                            gh.create_check_run(comp.owner, comp.repo, &req)
+                                .await
+                                .map(|created| PublicationReceipt {
+                                    external_id: comp.external_id.clone(),
+                                    external_check_id: Some(created.id.to_string()),
+                                    published_sha: comp.head_sha.to_string(),
+                                    context_name: "tsf/check".into(),
+                                    published_at_ms: now_ms,
+                                })
+                                .map_err(|err| {
                                     let msg = format!(
-                                        "companion {comp_slug}@{comp_short_sha} ({comp_ext_id}): {err}"
+                                        "companion {}@{comp_short_sha} ({}): {err}",
+                                        comp.slug, comp.external_id
                                     );
-                                    let act_err = git_host_error_to_activity_error(
-                                        &comp_op_label,
-                                        err,
-                                    );
+                                    let act_err =
+                                        github_error_to_activity_error(&comp_op_label, err);
                                     (msg, act_err)
                                 })
-                            }
-                            ExternalBrakePublisher::GitHubFallback(gh) => {
-                                let req = CreateCheckRunRequest {
-                                    name: "tsf/check".into(),
-                                    head_sha: comp.head_sha.clone(),
-                                    status: "completed".into(),
-                                    conclusion: Some(input.conclusion),
-                                    external_id: Some(comp_ext_id.clone()),
-                                    output_title: input.title.clone(),
-                                    output_summary: input.summary.clone(),
-                                    output_text: details_text.clone(),
-                                };
-                                gh.create_check_run(&comp.owner, &comp.repo, &req)
-                                    .await
-                                    .map(|created| PublicationReceipt {
-                                        external_id: comp_ext_id.clone(),
-                                        external_check_id: Some(created.id.to_string()),
-                                        published_sha: comp.head_sha.clone(),
-                                        context_name: "tsf/check".into(),
-                                        published_at_ms: now_ms,
-                                    })
-                                    .map_err(|err| {
-                                        let msg = format!(
-                                            "companion {comp_slug}@{comp_short_sha} ({comp_ext_id}): {err}"
-                                        );
-                                        let act_err = github_error_to_activity_error(
-                                            &comp_op_label,
-                                            err,
-                                        );
-                                        (msg, act_err)
-                                    })
-                            }
-                        };
+                        }
+                    };
 
-                    match comp_result {
-                        Ok(comp_receipt) => {
-                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                            guard
-                                .record_brake_publication_attempt_result(
-                                    &comp_ext_id,
-                                    Ok(&comp_receipt),
-                                    now_ms,
-                                    false,
+                match comp_result {
+                    Ok(comp_receipt) => {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        guard
+                            .record_brake_publication_attempt_result(
+                                &comp.external_id,
+                                Ok(&comp_receipt),
+                                now_ms,
+                                false,
+                            )
+                            .map_err(|err| {
+                                ledger_activity_err(
+                                    "record_brake_publication_attempt_result(companion)",
+                                    err,
                                 )
-                                .map_err(|err| {
-                                    ledger_activity_err(
-                                        "record_brake_publication_attempt_result(companion)",
-                                        err,
-                                    )
-                                })?;
+                            })?;
+                    }
+                    Err((err_msg, act_err)) => {
+                        {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let _ = guard.record_brake_publication_attempt_result(
+                                &comp.external_id,
+                                Err(&err_msg),
+                                now_ms,
+                                false,
+                            );
                         }
-                        Err((err_msg, act_err)) => {
-                            {
-                                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                                let _ = guard.record_brake_publication_attempt_result(
-                                    &comp_ext_id,
-                                    Err(&err_msg),
-                                    now_ms,
-                                    false,
-                                );
-                            }
-                            return Err(act_err);
-                        }
+                        return Err(act_err);
                     }
                 }
             }
@@ -3809,7 +3905,9 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
 
                 // Mark any still-pending companion `brake_publications` rows for this run as
                 // `Exhausted` too and capture exact companion repo/SHA/external_id details!
-                // Skip rows already in `Published`/`NotRequired`/`Exhausted` so redelivery is idempotent.
+                // If a companion row is ALREADY `Exhausted` (e.g. redelivery after a failed Inbox
+                // write), preserve its details in `companion_descs`/`exhausted_companions` WITHOUT
+                // re-incrementing `attempt_count` (`#129` R4 P2 #1).
                 let run_rows = guard
                     .list_brake_publications_for_run(&input.run_id.to_string())
                     .map_err(|err| {
@@ -3822,24 +3920,27 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                             row.status,
                             BrakePublicationStatus::Published
                                 | BrakePublicationStatus::NotRequired
-                                | BrakePublicationStatus::Exhausted
                         )
                     {
                         continue;
                     }
-                    let updated = guard
-                        .record_brake_publication_attempt_result(
-                            &row.external_id,
-                            Err(&input.error_message),
-                            now_ms,
-                            true,
-                        )
-                        .map_err(|err| {
-                            ledger_retryable_activity_err(
-                                "record_brake_publication_attempt_result(companion_exhausted)",
-                                err,
+                    let updated = if row.status == BrakePublicationStatus::Exhausted {
+                        row
+                    } else {
+                        guard
+                            .record_brake_publication_attempt_result(
+                                &row.external_id,
+                                Err(&input.error_message),
+                                now_ms,
+                                true,
                             )
-                        })?;
+                            .map_err(|err| {
+                                ledger_retryable_activity_err(
+                                    "record_brake_publication_attempt_result(companion_exhausted)",
+                                    err,
+                                )
+                            })?
+                    };
                     let short_sha = &updated.head_sha[..updated.head_sha.len().min(12)];
                     companion_descs.push(format!(
                         "{}@{short_sha} ({})",
@@ -3880,10 +3981,20 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 };
 
                 let run_ulid_str = input.run_id.to_string();
+                let external_id_json = serde_json::to_string(&input.external_id)
+                    .unwrap_or_else(|_| format!("\"{}\"", input.external_id));
+                let external_id_marker = format!("\"external_id\":{external_id_json}");
                 inbox_already_recorded = guard
-                    .has_event_for_run_schema(&run_ulid_str, "ops-fault@1")
+                    .has_event_for_run_schema_containing(
+                        &run_ulid_str,
+                        "ops-fault@1",
+                        &[
+                            "\"kind\":\"brake_publication_exhausted\"",
+                            external_id_marker.as_str(),
+                        ],
+                    )
                     .map_err(|err| {
-                        ledger_retryable_activity_err("has_event_for_run_schema", err)
+                        ledger_retryable_activity_err("has_event_for_run_schema_containing", err)
                     })?;
                 if !inbox_already_recorded {
                     let payload_json = serde_json::json!({
