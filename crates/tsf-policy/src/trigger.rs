@@ -220,6 +220,7 @@ pub enum BrakePublicationStatus {
     Pending,
     Published,
     Exhausted,
+    NotRequired,
 }
 
 impl BrakePublicationStatus {
@@ -228,6 +229,7 @@ impl BrakePublicationStatus {
             Self::Pending => "pending",
             Self::Published => "published",
             Self::Exhausted => "exhausted",
+            Self::NotRequired => "not_required",
         }
     }
 
@@ -236,6 +238,7 @@ impl BrakePublicationStatus {
             "pending" => Some(Self::Pending),
             "published" => Some(Self::Published),
             "exhausted" => Some(Self::Exhausted),
+            "not_required" => Some(Self::NotRequired),
             _ => None,
         }
     }

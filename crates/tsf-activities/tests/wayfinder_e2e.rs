@@ -171,6 +171,9 @@ if read_stdin:
     raw = sys.stdin.read()
     body = json.loads(raw) if raw.strip() else None
 
+if endpoint == "user" and method == "GET":
+    sys.stdout.write(json.dumps({{"login": "mikeacjones"}}))
+    sys.exit(0)
 st = load_state()
 parts = endpoint.split("/")
 repo_key = f"{{parts[1]}}/{{parts[2]}}"

@@ -184,3 +184,78 @@ fn gh_cli_operator_client_rejects_bot_identity_and_executes_all_hitl_mutations_a
     assert_eq!(merged.merge_commit_sha, "merged-sha-999");
     assert_eq!(merged.actor, "mikeacjones");
 }
+
+#[test]
+fn gh_cli_operator_client_rejects_wrong_login_before_repo_pr_release_and_token_ops() {
+    let dir = TempDir::new().unwrap();
+    let log_file = dir.path().join("wrong-login.log");
+    let script_path = dir.path().join("fake-gh-wrong");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOG_FILE="{log}"
+ARGS="$*"
+printf '%s\n' "$ARGS" >> "$LOG_FILE"
+case "$ARGS" in
+  "api --method GET user"|"api user")
+    printf '{{"login":"wrong-human"}}\n'
+    ;;
+  "auth token")
+    printf 'gho_wrong_user_token\n'
+    ;;
+  *)
+    printf 'SHOULD_NEVER_MUTATE: %s\n' "$ARGS" >&2
+    exit 99
+    ;;
+esac
+"#,
+        log = log_file.display()
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let client = GhCliOperatorClient::new(&script_path, "mikeacjones");
+
+    assert!(matches!(
+        client.create_repository("mikeacjones", "new-repo", "--private"),
+        Err(GhOperatorError::UnauthorizedIdentity { .. })
+    ));
+    assert!(matches!(
+        client.open_or_find_pull_request(
+            "mikeacjones",
+            "demo",
+            "main",
+            "tsf/branch",
+            "Title",
+            "Body",
+            true,
+        ),
+        Err(GhOperatorError::UnauthorizedIdentity { .. })
+    ));
+    assert!(matches!(
+        client.ensure_release("mikeacjones", "demo", "v1.0.0", "Notes"),
+        Err(GhOperatorError::UnauthorizedIdentity { .. })
+    ));
+    assert!(matches!(
+        client.create_pull_request_url(
+            "mikeacjones",
+            "demo",
+            "main",
+            "tsf/branch",
+            "Title",
+            "Body",
+        ),
+        Err(GhOperatorError::UnauthorizedIdentity { .. })
+    ));
+    assert!(matches!(
+        client.operator_auth_token(),
+        Err(GhOperatorError::UnauthorizedIdentity { .. })
+    ));
+
+    let logged = fs::read_to_string(&log_file).unwrap();
+    assert!(!logged.contains("repo create"), "must not run repo create: {logged}");
+    assert!(!logged.contains("pr create"), "must not run pr create: {logged}");
+    assert!(!logged.contains("pr list"), "must not run pr list: {logged}");
+    assert!(!logged.contains("release create"), "must not run release create: {logged}");
+    assert!(!logged.contains("release view"), "must not run release view: {logged}");
+}

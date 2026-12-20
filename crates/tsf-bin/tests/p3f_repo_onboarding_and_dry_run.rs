@@ -1689,7 +1689,7 @@ async fn p3f_finding2_config_pr_forbids_default_branch_and_uses_server_generated
     let fake_gh = tmp.path().join("fake-gh");
     write_executable_script(
         &fake_gh,
-        "#!/bin/sh\necho 'https://github.com/mikeacjones/sample-rust/pull/77'\n",
+        "#!/bin/sh\nif [ \"$1\" = \"api\" ] && [ \"$4\" = \"user\" ]; then\n  echo '{\"login\":\"mikeacjones\"}'\n  exit 0\nfi\necho 'https://github.com/mikeacjones/sample-rust/pull/77'\n",
     );
 
     // 1. Direct call to LiveGhOnboardingPrOpener with `branch_name == "main"` MUST be rejected!
@@ -2034,7 +2034,7 @@ async fn p3f_finding4_config_pr_push_uses_operator_credentials_not_app_token() {
     write_executable_script(
         &fake_gh,
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then\n  echo '{operator_token}'\n  exit 0\nfi\necho 'https://github.com/mikeacjones/sample-rust/pull/88'\n"
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ] && [ \"$4\" = \"user\" ]; then\n  echo '{{\"login\":\"mikeacjones\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then\n  echo '{operator_token}'\n  exit 0\nfi\necho 'https://github.com/mikeacjones/sample-rust/pull/88'\n"
         ),
     );
 
@@ -5449,7 +5449,7 @@ async fn p3f_round4_finding1_extra_files_path_normalization_collisions_and_stage
     let fake_gh = tmp.path().join("r4-f1-fake-gh");
     write_executable_script(
         &fake_gh,
-        "#!/bin/sh\necho 'https://github.com/mikeacjones/sample-rust/pull/77'\n",
+        "#!/bin/sh\nif [ \"$1\" = \"api\" ] && [ \"$4\" = \"user\" ]; then\n  echo '{\"login\":\"mikeacjones\"}'\n  exit 0\nfi\necho 'https://github.com/mikeacjones/sample-rust/pull/77'\n",
     );
     let opener = LiveGhOnboardingPrOpener::new(&fake_gh)
         .with_remote_url_override(bare.to_str().unwrap());
@@ -7218,7 +7218,7 @@ async fn p3f_round5_finding2_approval_diff_explicitly_represents_newly_created_e
     let fake_gh = tmp.path().join("r5-f2-fake-gh");
     write_executable_script(
         &fake_gh,
-        "#!/bin/sh\necho 'https://github.com/mikeacjones/sample-rust/pull/88'\n",
+        "#!/bin/sh\nif [ \"$1\" = \"api\" ] && [ \"$4\" = \"user\" ]; then\n  echo '{\"login\":\"mikeacjones\"}'\n  exit 0\nfi\necho 'https://github.com/mikeacjones/sample-rust/pull/88'\n",
     );
     let opener = LiveGhOnboardingPrOpener::new(&fake_gh)
         .with_remote_url_override(bare.to_str().unwrap());

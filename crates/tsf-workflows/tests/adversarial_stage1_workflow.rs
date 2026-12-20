@@ -99,6 +99,7 @@ impl ScriptedAdvActivities {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             });
         }
         Ok(ExecuteCheckRunOutput {
@@ -125,6 +126,7 @@ impl ScriptedAdvActivities {
             executed_tests: None,
             perf_guard_results: Vec::new(),
             perf_evidence: None,
+            verified_companions: Vec::new(),
         })
     }
 

@@ -21,6 +21,60 @@ fn trusted_remotes_root(state_dir: &Path) -> PathBuf {
     state_dir.join("trusted-remotes")
 }
 
+fn seed_host_app_toml(state_dir: &Path, owner: &str, app_id: u64) {
+    let rendered = format!(
+        r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "0.0.0.0:7335"
+ui_bind = "0.0.0.0:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-base"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+
+[signing]
+committer_name = "Test Operator"
+committer_email = "test@example.org"
+ssh_signing_keychain_account = "github-ssh-signing-ed25519"
+codesign_cert_sha1 = ""
+
+[github.apps.{owner}]
+app_slug = "tsf-test-app"
+app_id = {app_id}
+installation_id = 789012
+private_key_keychain_account = "github-app-private-key-{owner}"
+webhook_secret_keychain_account = "github-app-webhook-secret-{owner}"
+
+[observability]
+ops_repo = "{owner}/tsf-ops"
+desktop_notifications = false
+"#
+    );
+    tsf_policy::config::HostConfig::from_toml_str(&rendered)
+        .expect("seed_host_app_toml must produce valid HostConfig");
+    fs::write(state_dir.join("host.toml"), rendered).unwrap();
+}
+
 fn seed_local_remote_only(
     state_dir: &Path,
     owner: &str,
@@ -273,6 +327,7 @@ fn ctl_project_set_autonomy_enforces_rung3_sql_gate_and_reconciles_rulesets_for_
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
     let (fake_gh, gh_state_path, gh_log_path) = create_fake_gh(tmp.path());
 
     fs::write(
@@ -992,6 +1047,7 @@ fn codex_r2_p1_4_set_autonomy_pins_remote_head_and_fails_closed_when_tsf_toml_re
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
     let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
 
     fs::write(
@@ -1313,6 +1369,7 @@ fn codex_r3_p1_1_failed_graduation_rolls_back_and_verifies_github_protections() 
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
     let (fake_gh, gh_state_path, gh_log_path) = create_fake_gh(tmp.path());
 
     fs::write(
@@ -1671,6 +1728,7 @@ fn codex_r3_p2_3_dry_run_evaluates_valid_newer_remote_commit_without_mutating_mi
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
     let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
 
     fs::write(
@@ -1812,6 +1870,7 @@ fn codex_r3_p2_4_dry_run_with_wal_without_shm_reads_wal_and_creates_zero_shm() {
     let state_dir = tmp.path().join("live-state");
     fs::create_dir_all(&staging_dir).unwrap();
     fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
     let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
 
     let projects_toml = r#"
@@ -1908,6 +1967,7 @@ fn codex_r4_p1_1_partial_reconciliation_failure_rolls_back_and_verifies_same_rep
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
     let (fake_gh, gh_state_path, gh_log_path) = create_fake_gh(tmp.path());
 
     fs::write(
@@ -2375,6 +2435,7 @@ fn codex_r4_p2_7_dry_run_without_persistent_mirror_validates_remote_ephemerally(
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
     let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
 
     fs::write(
@@ -2901,5 +2962,223 @@ probe = "always"
     assert!(
         !state_dir.join("mirrors").exists(),
         "P2 #2: --dry-run must not create persistent mirrors/"
+    );
+}
+
+#[test]
+fn codex_p4b_p1_3_graduation_fails_closed_without_verified_app_integration_id() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    // Deliberately omit `host.toml` (so no GitHub App `integration_id` exists for `mikeacjones`).
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "missing-app-id"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "missing-app-id"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "missing-app-id", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "missing-app-id", "mikeacjones/missing-app-id");
+
+    for dry_run in [true, false] {
+        let err = run_set_autonomy_with_trusted_root(
+            &state_dir,
+            "missing-app-id",
+            "autonomous_squash",
+            dry_run,
+            &fake_gh,
+        )
+        .expect_err("P1 #3: missing app integration_id MUST fail graduation closed");
+        assert!(
+            matches!(err, ProjectCliError::ProtectionFloorFailed { .. }),
+            "expected ProtectionFloorFailed (dry_run={dry_run}), got: {err:?}"
+        );
+    }
+
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P1 #3: zero gh mutations allowed when app integration_id is missing"
+    );
+    let after = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+}
+
+#[test]
+fn codex_p4b_p1_3_graduation_fails_closed_and_rolls_back_when_live_protection_floor_fails() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    seed_host_app_toml(&state_dir, "mikeacjones", 424242);
+
+    // Create a fake `gh` CLI that accepts ruleset writes, EXCEPT it simulates GitHub failing to
+    // keep `immutable-releases` enabled (`GET immutable-releases` always reports `enabled: false`)
+    // so `evaluate_protection_floor` MUST reject graduation and trigger rollback!
+    let (inner_gh, gh_state_path, _inner_log) = create_fake_gh(tmp.path());
+    let degraded_gh = tmp.path().join("degraded_gh");
+    let wrapper = format!(
+        r#"#!/usr/bin/env python3
+import json, subprocess, sys
+
+args = sys.argv[1:]
+method = "GET"
+endpoint = ""
+i = 1
+while i < len(args):
+    a = args[i]
+    if a in ("-X", "--method"):
+        method = args[i + 1].upper()
+        i += 2
+    elif a in ("-H", "--header", "--input"):
+        i += 2
+    else:
+        endpoint = a.lstrip("/")
+        i += 1
+
+if method == "GET" and endpoint.endswith("/immutable-releases"):
+    sys.stdout.write(json.dumps({{"enabled": False}}))
+    sys.exit(0)
+if method == "PUT" and endpoint.endswith("/immutable-releases"):
+    sys.exit(0)
+
+res = subprocess.run([{inner:?}] + args)
+sys.exit(res.returncode)
+"#,
+        inner = inner_gh.to_str().unwrap(),
+    );
+    fs::write(&degraded_gh, wrapper).unwrap();
+    fs::set_permissions(&degraded_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "degraded-floor"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "degraded-floor"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "degraded-floor", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "degraded-floor", "mikeacjones/degraded-floor");
+
+    let err = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "degraded-floor",
+        "autonomous_squash",
+        false,
+        &degraded_gh,
+    )
+    .expect_err("P1 #3: degraded live protection floor MUST fail graduation closed");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("native protection floor failed") || err_msg.contains("immutable releases"),
+        "expected ProtectionFloorFailed diagnostic, got: {err_msg}"
+    );
+
+    // `projects.toml` MUST remain at `human_merge`!
+    let after = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+
+    // And GitHub `tsf-default-branch` MUST have been rolled back to `required_approving_review_count: 1`!
+    let gh_state: Value =
+        serde_json::from_str(&fs::read_to_string(&gh_state_path).unwrap()).unwrap();
+    let rulesets = gh_state["repos"]["mikeacjones/degraded-floor"]["rulesets"]
+        .as_object()
+        .unwrap();
+    let default_branch_rs = rulesets
+        .values()
+        .find(|rs| rs["name"] == "tsf-default-branch")
+        .expect("default branch ruleset");
+    let pr_rule = default_branch_rs["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "pull_request")
+        .expect("pull_request rule");
+    assert_eq!(
+        pr_rule["parameters"]["required_approving_review_count"], 1,
+        "rollback must restore 1 required approving review after protection floor failure"
     );
 }

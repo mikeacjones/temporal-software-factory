@@ -2057,3 +2057,54 @@ fn webhook_routes_wayfinder_issues_and_operator_replies_to_serialized_issue_work
         other => panic!("expected Dispatch, got {other:?}"),
     }
 }
+
+#[test]
+fn codex_p4b_p1_9_github_webhook_drops_same_named_repo_enrolled_only_under_non_github_host() {
+    let projects = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "shelfarr-forgejo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "mikeacjones/shelfarr"
+role = "primary"
+"#,
+    )
+    .expect("valid forgejo-only project");
+
+    let gh_issue_payload = json!({
+        "action": "labeled",
+        "sender": { "login": "mikeacjones" },
+        "repository": {
+            "name": "shelfarr",
+            "owner": { "login": "mikeacjones" }
+        },
+        "label": { "name": "tsf:ready" },
+        "issue": {
+            "number": 42,
+            "state": "open",
+            "body": "Forgejo repo spoofed via GitHub webhook",
+            "labels": [{ "name": "tsf:ready" }]
+        }
+    });
+
+    assert_eq!(
+        route_gh("issues", &gh_issue_payload, &projects, DEFAULT_OPERATOR_LOGIN),
+        WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::UnenrolledOrPausedRepo,
+        },
+        "GitHub webhook MUST NOT cross-match a repo enrolled exclusively under git_host='forgejo_local'"
+    );
+}

@@ -1002,6 +1002,7 @@ async fn three_instant_circuit_breakers_demote_projects_toml_restore_human_revie
                 loud_escalation_message: None,
                 add_labels: Vec::new(),
                 trigger_global_ops: false,
+                verified_companions: Vec::new(),
             })
             .await
             .unwrap();

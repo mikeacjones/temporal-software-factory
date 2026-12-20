@@ -116,6 +116,7 @@ impl GatedAgentActivities {
             executed_tests: None,
             perf_guard_results: Vec::new(),
             perf_evidence: None,
+            verified_companions: Vec::new(),
         })
     }
 
@@ -707,6 +708,7 @@ impl LifecycleActivities {
             executed_tests: None,
             perf_guard_results: Vec::new(),
             perf_evidence: None,
+            verified_companions: Vec::new(),
         })
     }
 
@@ -1483,6 +1485,7 @@ impl BaseCheckGateActivities {
             executed_tests: None,
             perf_guard_results: Vec::new(),
             perf_evidence: None,
+            verified_companions: Vec::new(),
         })
     }
 

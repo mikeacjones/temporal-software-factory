@@ -13,15 +13,18 @@ use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::git_host::{BrakePublicationRequest, GitHost};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::git_publish::{
     BundlePublishRequest, GitPublishError, inspect_bundle_against_base,
     publish_bundle_signed_and_guarded,
 };
 use tsf_adapters::github::{CreateCheckRunRequest, CreatePullRequestRequest, HumanSurface};
+use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::{
-    CiHealthRow, ClimbScoreCacheRow, DiscoveryRow, EventInsert, RunFtsEntry, RunRecord, RunsLedger,
+    CheckOutcomePersistence, CiHealthRow, ClimbScoreCacheRow, DiscoveryRow, EventInsert,
+    RunFtsEntry, RunRecord, RunsLedger,
 };
 use tsf_adapters::signing::SshCommitSigner;
 use tsf_policy::climb::{
@@ -35,11 +38,16 @@ use tsf_policy::config::{
 use tsf_policy::evidence::EvidenceBlackboardInput;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::id::RunId;
+use tsf_policy::identity::{GitHostId, RepositoryRef};
 use tsf_policy::implement::PromptDiscoveryInput;
 use tsf_policy::mcp::{
     ChangeKind, ClimbOutcomeProposal, ClimbStatus, RunProposal, validate_changed_paths,
 };
 use tsf_policy::readiness::evaluate_project_readiness;
+use tsf_policy::trigger::{
+    BrakePublicationIntent, BrakePublicationPolicy, BrakePublicationStatus, PublicationReceipt,
+    deterministic_brake_external_id, resolve_brake_publication_policy,
+};
 use tsf_policy::ui::CLIMB_RESULT_BLOCK_SCHEMA;
 use tsf_workflows::activities::{
     ClimbBaseScoreSnapshot, ExecuteAgentRunOutput, FetchClimbContextInput, FetchClimbContextOutput,
@@ -47,7 +55,7 @@ use tsf_workflows::activities::{
     PublishClimbEffectsInput, PublishClimbEffectsOutput, RecordClimbBaseScoreInput,
 };
 
-use crate::github_error_to_activity_error;
+use crate::{git_host_error_to_activity_error, github_error_to_activity_error};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEAD_END_TTL_MS: i64 = 30 * DAY_MS;
@@ -95,11 +103,20 @@ pub struct LiveClimbConfig {
 /// Production Orchestrator executor for Hill-Climbing (`[[climbs]]` / `Ratchet`, `#51`).
 pub struct LiveClimbExecutor {
     cfg: LiveClimbConfig,
+    git_host: Option<Arc<dyn GitHost>>,
 }
 
 impl LiveClimbExecutor {
     pub fn new(cfg: LiveClimbConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            git_host: None,
+        }
+    }
+
+    pub fn with_git_host(mut self, git_host: Arc<dyn GitHost>) -> Self {
+        self.git_host = Some(git_host);
+        self
     }
 
     fn load_projects_config(&self) -> Result<ProjectsConfig, ActivityError> {
@@ -1526,31 +1543,161 @@ impl ClimbExecutor for LiveClimbExecutor {
             } else {
                 format!("tsf/check discarded (climb `{}`)", input.climb_name)
             };
-            let check_req = CreateCheckRunRequest {
-                name: "tsf/check".into(),
-                head_sha: input.head_sha.clone(),
-                status: "completed".into(),
-                conclusion: Some(conclusion),
-                external_id: Some(format!("climb-check-{}", input.run_id)),
-                output_title: check_title,
-                output_summary: summary.clone(),
-                output_text: (!check_out.raw_excerpt.is_empty()).then(|| check_out.raw_excerpt.clone()),
-            };
-            let check_run_id = self
-                .cfg
-                .github
-                .create_check_run(&input.owner, &input.repo, &check_req)
-                .await
-                .map(|r| r.id)
-                .map_err(|e| github_error_to_activity_error("Climb create_check_run", e))?;
 
+            let projects_cfg = self.load_projects_config()?;
+            let matched_repo = projects_cfg
+                .projects
+                .iter()
+                .find(|p| p.project_id == input.project_id)
+                .and_then(|p| {
+                    p.repos.iter().find(|r| {
+                        r.effective_owner_and_name()
+                            .map(|(o, n)| {
+                                o.eq_ignore_ascii_case(&input.owner)
+                                    && n.eq_ignore_ascii_case(&input.repo)
+                            })
+                            .unwrap_or_else(|| {
+                                r.owner.eq_ignore_ascii_case(&input.owner)
+                                    && r.name.eq_ignore_ascii_case(&input.repo)
+                            })
+                    })
+                })
+                .or_else(|| {
+                    projects_cfg
+                        .find_enrolled_repo(&input.owner, &input.repo)
+                        .map(|(_, r)| r)
+                });
+            let (repo_role, resolved_host_id) = match matched_repo {
+                Some(r) => (r.role, r.effective_git_host_id()),
+                None if self.cfg.state_dir.join("projects.toml").exists() => {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Climb repository '{repo_slug}' is not enrolled in projects.toml (failing closed)"
+                        )),
+                    )));
+                }
+                None => (RepoRole::Primary, GitHostId::github()),
+            };
+            let policy = resolve_brake_publication_policy(repo_role, false, false, false);
+            let external_id = deterministic_brake_external_id(
+                &input.project_id,
+                &input.workitem_id,
+                &input.run_id.to_string(),
+            );
+            let web_url = if let Some(host) = &self.git_host
+                && host.host_id() == &resolved_host_id
+            {
+                Some(host.repository_web_url(&repo_slug))
+            } else if resolved_host_id.as_str() == "github" {
+                Some(format!("{DEFAULT_GITHUB_WEB_BASE_URL}/{repo_slug}"))
+            } else {
+                None
+            };
+            let repository = RepositoryRef {
+                git_host: resolved_host_id.clone(),
+                repository: repo_slug.clone(),
+                web_url,
+            };
+
+            let started_ms = if check_out.started_at_ms > 0 {
+                check_out.started_at_ms
+            } else {
+                input.now_ms
+            };
+            let finished_ms = if check_out.finished_at_ms > 0 {
+                check_out.finished_at_ms
+            } else {
+                input.now_ms
+            };
+
+            let run_record = RunRecord {
+                run_ulid: input.run_id.to_string(),
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                repo: repo_slug.clone(),
+                task: "check".into(),
+                tier: "deterministic".into(),
+                runner_pool: input.pool.as_str().into(),
+                harness: None,
+                model: None,
+                effort: None,
+                epoch_id: input.epoch_id as i64,
+                base_sha: input.base_sha.clone(),
+                head_sha: Some(input.head_sha.clone()),
+                failure_bucket: (!accepted).then(|| FailureBucket::TaskFailure.as_str().into()),
+                fault_code: (!accepted).then(|| FaultCode::CheckFailed.as_str().into()),
+                failure_sig_hash: None,
+                duration_ms: Some(check_out.duration_ms as i64),
+                turns: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                thinking_tokens: None,
+                landed_at_ms: None,
+                archive_pruned_stage: 0,
+                started_at_ms: started_ms,
+                finished_at_ms: Some(finished_ms),
+            };
+            let fts = RunFtsEntry {
+                summary_text: summary.clone(),
+                findings_text: String::new(),
+                check_excerpt: check_out.raw_excerpt.clone(),
+                tool_signatures: String::new(),
+            };
+            let ci_health_rows = [CiHealthRow {
+                sighting_id: 0,
+                project_id: input.project_id.clone(),
+                repo: repo_slug.clone(),
+                step_name: format!("climb:{}", input.climb_name),
+                event_kind: if accepted { "pass" } else { "fail" }.into(),
+                duration_ms: check_out.duration_ms as i64,
+                failure_sig_hash: None,
+                fault_code: (!accepted).then(|| FaultCode::CheckFailed.as_str().into()),
+                run_ulid: input.run_id.to_string(),
+                recorded_at_ms: input.now_ms,
+            }];
+            let intent = BrakePublicationIntent {
+                external_id: external_id.clone(),
+                project_id: input.project_id.clone(),
+                workitem_id: input.workitem_id.clone(),
+                run_id: input.run_id.to_string(),
+                repository: repository.clone(),
+                head_sha: input.head_sha.clone(),
+                policy,
+                conclusion,
+                summary_title: check_title.clone(),
+                summary_markdown: summary.clone(),
+                created_at_ms: input.now_ms,
+            };
+
+            // 1. Persist RunRecord, CI health, and BrakePublicationIntent atomically in `RunsLedger`
+            //    STRICTLY BEFORE any external Git host publication (`#129` P1 #8).
             let mut dead_end_recorded = false;
-            let event_id = {
+            let (pub_record, event_id) = {
                 let guard = self.cfg.ledger.lock().map_err(|_| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         "poisoned RunsLedger mutex",
                     )))
                 })?;
+
+                let pub_record = guard
+                    .record_check_outcome_and_publication_intent(&CheckOutcomePersistence {
+                        run_record: &run_record,
+                        fts: Some(&fts),
+                        ci_health_rows: &ci_health_rows,
+                        base_check_cache: None,
+                        event: None,
+                        post_merge_base_break_at_ms: None,
+                        brake_intent: Some(&intent),
+                        companion_brake_intents: &[],
+                    })
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "Climb record_check_outcome_and_publication_intent failed: {e}"
+                            ),
+                        )))
+                    })?;
 
                 if accepted && let Some(m) = meas {
                     let samples_json =
@@ -1567,67 +1714,6 @@ impl ClimbExecutor for LiveClimbExecutor {
                         recorded_at_ms: input.now_ms,
                     });
                 }
-
-                let started_ms = if check_out.started_at_ms > 0 {
-                    check_out.started_at_ms
-                } else {
-                    input.now_ms
-                };
-                let finished_ms = if check_out.finished_at_ms > 0 {
-                    check_out.finished_at_ms
-                } else {
-                    input.now_ms
-                };
-                let _ = guard.upsert_run(
-                    &RunRecord {
-                        run_ulid: input.run_id.to_string(),
-                        workitem_id: input.workitem_id.clone(),
-                        project_id: input.project_id.clone(),
-                        repo: repo_slug.clone(),
-                        task: "check".into(),
-                        tier: "deterministic".into(),
-                        runner_pool: input.pool.as_str().into(),
-                        harness: None,
-                        model: None,
-                        effort: None,
-                        epoch_id: input.epoch_id as i64,
-                        base_sha: input.base_sha.clone(),
-                        head_sha: Some(input.head_sha.clone()),
-                        failure_bucket: (!accepted)
-                            .then(|| FailureBucket::TaskFailure.as_str().into()),
-                        fault_code: (!accepted).then(|| FaultCode::CheckFailed.as_str().into()),
-                        failure_sig_hash: None,
-                        duration_ms: Some(check_out.duration_ms as i64),
-                        turns: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        cache_read_tokens: None,
-                        thinking_tokens: None,
-                        landed_at_ms: None,
-                        archive_pruned_stage: 0,
-                        started_at_ms: started_ms,
-                        finished_at_ms: Some(finished_ms),
-                    },
-                    Some(&RunFtsEntry {
-                        summary_text: summary.clone(),
-                        findings_text: String::new(),
-                        check_excerpt: check_out.raw_excerpt.clone(),
-                        tool_signatures: String::new(),
-                    }),
-                );
-
-                let _ = guard.record_ci_health(&CiHealthRow {
-                    sighting_id: 0,
-                    project_id: input.project_id.clone(),
-                    repo: repo_slug.clone(),
-                    step_name: format!("climb:{}", input.climb_name),
-                    event_kind: if accepted { "pass" } else { "fail" }.into(),
-                    duration_ms: check_out.duration_ms as i64,
-                    failure_sig_hash: None,
-                    fault_code: (!accepted).then(|| FaultCode::CheckFailed.as_str().into()),
-                    run_ulid: input.run_id.to_string(),
-                    recorded_at_ms: input.now_ms,
-                });
 
                 if !accepted {
                     let hyp = input
@@ -1683,7 +1769,7 @@ impl ClimbExecutor for LiveClimbExecutor {
                 }
 
                 drop(guard);
-                self.append_climb_result_event(
+                let ev_id = self.append_climb_result_event(
                     &input.project_id,
                     Some(&input.workitem_id),
                     input.run_id,
@@ -1700,7 +1786,130 @@ impl ClimbExecutor for LiveClimbExecutor {
                     dead_end_recorded,
                     &summary,
                     input.now_ms,
-                )?
+                )?;
+                (pub_record, ev_id)
+            };
+
+            // 2. Publish `tsf/check` via `GitHost::publish_brake` (reconciling by deterministic
+            //    `external_id`) and persist the receipt in `brake_publications` (`#129` P1 #8).
+            let check_run_id = if policy == BrakePublicationPolicy::LedgerOnly {
+                None
+            } else if let Some(existing_receipt) = pub_record
+                .as_ref()
+                .filter(|r| r.status == BrakePublicationStatus::Published)
+                .and_then(|r| r.receipt.as_ref())
+            {
+                existing_receipt
+                    .external_check_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+            } else {
+                let details_text = (!check_out.raw_excerpt.is_empty())
+                    .then(|| check_out.raw_excerpt.clone());
+                let publish_res: Result<PublicationReceipt, (String, ActivityError)> =
+                    if let Some(host) = &self.git_host {
+                        if host.host_id() != &resolved_host_id {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "Climb GitHost adapter '{}' does not match repository '{repo_slug}' git_host '{}'",
+                                    host.host_id(),
+                                    resolved_host_id
+                                )),
+                            )));
+                        }
+                        host.publish_brake(&BrakePublicationRequest {
+                            external_id: external_id.clone(),
+                            repository,
+                            head_sha: input.head_sha.clone(),
+                            context_name: "tsf/check".into(),
+                            conclusion,
+                            summary_title: check_title.clone(),
+                            summary_markdown: summary.clone(),
+                            details_text,
+                            policy,
+                        })
+                        .await
+                        .map_err(|err| {
+                            let msg = err.to_string();
+                            let act_err =
+                                git_host_error_to_activity_error("Climb publish_brake", err);
+                            (msg, act_err)
+                        })
+                    } else {
+                        if resolved_host_id.as_str() != "github" {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "Climb repository '{repo_slug}' uses non-GitHub git_host '{resolved_host_id}' without a matching GitHost adapter"
+                                )),
+                            )));
+                        }
+                        let check_req = CreateCheckRunRequest {
+                            name: "tsf/check".into(),
+                            head_sha: input.head_sha.clone(),
+                            status: "completed".into(),
+                            conclusion: Some(conclusion),
+                            external_id: Some(external_id.clone()),
+                            output_title: check_title,
+                            output_summary: summary.clone(),
+                            output_text: details_text,
+                        };
+                        self.cfg
+                            .github
+                            .create_check_run(&input.owner, &input.repo, &check_req)
+                            .await
+                            .map(|r| PublicationReceipt {
+                                external_id: external_id.clone(),
+                                external_check_id: Some(r.id.to_string()),
+                                published_sha: input.head_sha.clone(),
+                                context_name: "tsf/check".into(),
+                                published_at_ms: input.now_ms,
+                            })
+                            .map_err(|e| {
+                                let msg = e.to_string();
+                                let act_err =
+                                    github_error_to_activity_error("Climb create_check_run", e);
+                                (msg, act_err)
+                            })
+                    };
+
+                match publish_res {
+                    Ok(receipt) => {
+                        let guard = self.cfg.ledger.lock().map_err(|_| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                "poisoned RunsLedger mutex",
+                            )))
+                        })?;
+                        guard
+                            .record_brake_publication_attempt_result(
+                                &external_id,
+                                Ok(&receipt),
+                                input.now_ms,
+                                false,
+                            )
+                            .map_err(|e| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "Climb record_brake_publication_attempt_result failed: {e}"
+                                    )),
+                                ))
+                            })?;
+                        receipt
+                            .external_check_id
+                            .as_deref()
+                            .and_then(|s| s.parse::<u64>().ok())
+                    }
+                    Err((err_msg, act_err)) => {
+                        if let Ok(guard) = self.cfg.ledger.lock() {
+                            let _ = guard.record_brake_publication_attempt_result(
+                                &external_id,
+                                Err(&err_msg),
+                                input.now_ms,
+                                false,
+                            );
+                        }
+                        return Err(act_err);
+                    }
+                }
             };
 
             if !accepted {
@@ -1737,7 +1946,7 @@ impl ClimbExecutor for LiveClimbExecutor {
                 discarded: !accepted,
                 dead_end_recorded,
                 climb_result_event_id: Some(event_id),
-                check_run_id: Some(check_run_id),
+                check_run_id,
                 improvement,
                 base_score,
                 candidate_score,

@@ -128,6 +128,10 @@ fn write_fake_gh(dir: &Path, log_path: &Path) -> std::path::PathBuf {
     let script = format!(
         r#"#!/bin/sh
 echo "$@" >> "{log}"
+if [ "$1" = "api" ] && [ "$4" = "user" ]; then
+  echo '{{"login":"mikeacjones"}}'
+  exit 0
+fi
 if [ "$1" = "auth" ] && [ "$2" = "token" ]; then
   echo "gho_operator_test_token"
   exit 0

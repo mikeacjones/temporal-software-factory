@@ -166,6 +166,7 @@ impl ScriptedPerfActivities {
             executed_tests: Some(12),
             perf_guard_results: perf_results,
             perf_evidence: scripted.perf_evidence,
+            verified_companions: Vec::new(),
         })
     }
 

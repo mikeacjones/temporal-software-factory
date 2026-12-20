@@ -26,6 +26,7 @@ use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::ledger_sessions::{CreateHumanOnlyBlockerParams, scrub_json_value};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
+use tsf_adapters::ticket_tracker::{AuthorizedTicketPlan, PlannedTicketItem, TicketTracker};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, HostConfig, ProjectsConfig, RunnerPool};
 use tsf_policy::console_contracts::{
@@ -44,6 +45,8 @@ use tsf_policy::decompose::{
     topological_order_children, verify_live_decompose_dag_integrity,
 };
 use tsf_policy::fault::FaultCode;
+use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef};
+use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::feature::{
     CheckpointReviewPackage, CheckpointTicketContract, CheckpointTicketNode, CommandProbeKind,
     FeatureInvolvement, HumanOnlyBlockerKind, PlanAuthorization, VerificationRequirement,
@@ -67,7 +70,7 @@ use tsf_workflows::activities::{
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
 
 use crate::webhook::{ProjectsProvider, WebhookTriggerClient};
-use crate::{OpsAlertSink, github_error_to_activity_error};
+use crate::{OpsAlertSink, github_error_to_activity_error, ticket_tracker_error_to_activity_error};
 
 /// Default inter-mutation pacing delay (`1_000ms` = `1s`) recommended by GitHub's secondary
 /// rate-limit guidelines between consecutive content-creating REST mutations (`#49` AC 2).
@@ -1383,6 +1386,7 @@ pub async fn kickoff_frontier_children_with_trigger(
 /// verification, and unblocked frontier kickoff.
 pub struct LiveDecomposeExecutor {
     cfg: LiveDecomposeConfig,
+    ticket_tracker: Option<Arc<dyn TicketTracker>>,
     mutation_pacing: Duration,
     pacer: Arc<dyn MutationPacer>,
     secret_store: Option<Arc<dyn SecretStore>>,
@@ -1395,6 +1399,7 @@ impl LiveDecomposeExecutor {
     pub fn new(cfg: LiveDecomposeConfig) -> Self {
         Self {
             cfg,
+            ticket_tracker: None,
             mutation_pacing: DEFAULT_GITHUB_MUTATION_PACING,
             pacer: Arc::new(TokioSleepMutationPacer),
             secret_store: None,
@@ -1402,6 +1407,11 @@ impl LiveDecomposeExecutor {
             command_probe_runner: None,
             pr_merge_probe: None,
         }
+    }
+
+    pub fn with_ticket_tracker(mut self, ticket_tracker: Arc<dyn TicketTracker>) -> Self {
+        self.ticket_tracker = Some(ticket_tracker);
+        self
     }
 
     pub fn with_mutation_pacing(mut self, delay: Duration, pacer: Arc<dyn MutationPacer>) -> Self {
@@ -2877,23 +2887,6 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         }
                     };
 
-                    let (existing_subs, linked_sub_issue_ids) = self
-                        .collect_parent_sub_issues(
-                            &input.owner,
-                            &input.repo,
-                            input.parent_issue_number,
-                        )
-                        .await?;
-
-                    let mut existing_by_slug: BTreeMap<String, SubIssueSummary> = BTreeMap::new();
-                    for sub in existing_subs {
-                        if let Some(marker) = parse_decompose_marker(&sub.body)
-                            && marker.parent_issue_number == input.parent_issue_number
-                        {
-                            existing_by_slug.entry(marker.node_slug).or_insert(sub);
-                        }
-                    }
-
                     let mut did_first_mutation = false;
                     let mut resolved_by_slug: BTreeMap<String, SubIssueSummary> = BTreeMap::new();
                     let mut reconciled_nodes: Vec<ReconciledDecomposeNodeSummary> =
@@ -2907,180 +2900,473 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         plan_authorization.as_ref(),
                     );
 
-                    // Pass 1: Topologically create/reconcile sub-issues and link them via `issue.id`.
-                    // When immediately promoting (`PlanAuthorization::{OperatorApproved,PolicyAuthorized}`
-                    // or legacy `autonomous_squash`), defer `tsf:ready` until Pass 3 STRICTLY AFTER
-                    // `blocked_by` edges are wired so GitHub webhooks never observe an unblocked
-                    // `tsf:ready` child early!
-                    for &child_idx in &order {
-                        let child = &plan.children[child_idx];
-                        let contract = child
-                            .contract
-                            .as_ref()
-                            .expect("topological_order_children verified contract presence");
-                        let contract_sha256 = compute_contract_sha256(contract);
-
-                        let blocker_issue_numbers: Vec<u64> = child
-                            .depends_on
-                            .iter()
-                            .filter_map(|dep_slug| resolved_by_slug.get(dep_slug).map(|s| s.number))
-                            .collect();
-
-                        let stamped_body = render_decomposed_child_issue_body(
-                            input.parent_issue_number,
-                            child,
-                            contract,
-                            &blocker_issue_numbers,
-                        );
-
-                        let (mut summary, created) = if let Some(existing) =
-                            existing_by_slug.get(&child.id)
-                        {
-                            let updated = if existing.title != child.title
-                                || existing.body != stamped_body
-                            {
-                                self.pace_before_next_mutation(&mut did_first_mutation)
-                                    .await;
-                                self.cfg
-                                    .github
-                                    .update_issue_ticket(
-                                        &input.owner,
-                                        &input.repo,
-                                        existing.number,
-                                        &child.title,
-                                        &stamped_body,
-                                    )
-                                    .await
-                                    .map_err(|err| {
-                                        github_error_to_activity_error("update_issue_ticket", err)
-                                    })?
-                            } else {
-                                existing.clone()
-                            };
-
-                            if !should_promote_immediately
-                                && updated.state.eq_ignore_ascii_case("open")
-                                && !updated.labels.iter().any(|l| l == target_label)
-                                && !updated.labels.iter().any(|l| l == "tsf:ready")
-                            {
-                                self.pace_before_next_mutation(&mut did_first_mutation)
-                                    .await;
-                                self.cfg
-                                    .github
-                                    .add_labels(
-                                        &input.owner,
-                                        &input.repo,
-                                        updated.number,
-                                        &[target_label.to_string()],
-                                    )
-                                    .await
-                                    .map_err(|err| {
-                                        github_error_to_activity_error(
-                                            "add_labels(initial_decompose)",
-                                            err,
-                                        )
-                                    })?;
-                            }
-                            (updated, false)
+                    if let Some(tracker) = &self.ticket_tracker {
+                        // Phase 4B (`#129` P1 #8): route sub-issue creation, parent sub-issue
+                        // linking, and native `blocked_by` dependency reconciliation through the
+                        // narrow `TicketTracker` adapter seam.
+                        let repo_slug = format!("{}/{}", input.owner, input.repo);
+                        let repository = RepositoryRef {
+                            git_host: GitHostId::github(),
+                            repository: repo_slug.clone(),
+                            web_url: None,
+                        };
+                        let parent_ticket = TicketRef {
+                            tracker: tracker.tracker_id().clone(),
+                            ticket_id: format!("{repo_slug}#{}", input.parent_issue_number),
+                            display_key: format!("#{}", input.parent_issue_number),
+                            web_url: Some(tracker.ticket_web_url(
+                                &repo_slug,
+                                &input.parent_issue_number.to_string(),
+                            )),
+                        };
+                        let stable_key_for = |slug: &str| {
+                            format!("decompose:{}:{slug}", input.parent_issue_number)
+                        };
+                        let create_labels: Vec<String> = if should_promote_immediately {
+                            Vec::new()
                         } else {
-                            let create_labels: Vec<String> = if should_promote_immediately {
-                                Vec::new()
-                            } else {
-                                vec![target_label.into()]
-                            };
-                            self.pace_before_next_mutation(&mut did_first_mutation)
-                                .await;
-                            let created_issue = self
-                                .cfg
-                                .github
-                                .create_sub_issue_ticket(
-                                    &input.owner,
-                                    &input.repo,
-                                    &child.title,
-                                    &stamped_body,
-                                    &create_labels,
-                                )
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error("create_sub_issue_ticket", err)
-                                })?;
-                            (created_issue, true)
+                            vec![target_label.into()]
                         };
 
-                        if !linked_sub_issue_ids.contains(&summary.id) {
-                            self.pace_before_next_mutation(&mut did_first_mutation)
-                                .await;
-                            self.cfg
-                                .github
-                                .add_sub_issue_link(
-                                    &input.owner,
-                                    &input.repo,
+                        let initial_items: Vec<PlannedTicketItem> = order
+                            .iter()
+                            .map(|&child_idx| {
+                                let child = &plan.children[child_idx];
+                                let contract = child
+                                    .contract
+                                    .as_ref()
+                                    .expect("topological_order_children verified contract presence");
+                                let body = render_decomposed_child_issue_body(
                                     input.parent_issue_number,
-                                    summary.id,
-                                )
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error("add_sub_issue_link", err)
-                                })?;
-                        }
+                                    child,
+                                    contract,
+                                    &[],
+                                );
+                                PlannedTicketItem {
+                                    stable_key: stable_key_for(&child.id),
+                                    title: child.title.clone(),
+                                    body,
+                                    labels: create_labels.clone(),
+                                    blocked_by_keys: child
+                                        .depends_on
+                                        .iter()
+                                        .map(|dep| stable_key_for(dep))
+                                        .collect(),
+                                }
+                            })
+                            .collect();
 
-                        // Ensure local summary reflects `stamped_body` for SHA-256 computation.
-                        summary.body = stamped_body;
-                        resolved_by_slug.insert(child.id.clone(), summary.clone());
-                        reconciled_nodes.push(ReconciledDecomposeNodeSummary {
-                            node_slug: child.id.clone(),
-                            issue_number: summary.number,
-                            issue_database_id: summary.id,
-                            title: child.title.clone(),
-                            created,
-                            blocked_by_issue_numbers: blocker_issue_numbers,
-                            initial_label: target_label.into(),
-                            contract_sha256,
-                        });
-                    }
-
-                    // Pass 2: Wire native `blocked_by` dependency edges using numeric database `issue.id`!
-                    for &child_idx in &order {
-                        let child = &plan.children[child_idx];
-                        if child.depends_on.is_empty() {
-                            continue;
-                        }
-                        let child_summary = &resolved_by_slug[&child.id];
-                        let existing_blockers = self
-                            .cfg
-                            .github
-                            .list_blocked_by_dependencies(
-                                &input.owner,
-                                &input.repo,
-                                child_summary.number,
-                            )
+                        let receipt = tracker
+                            .reconcile_plan(&AuthorizedTicketPlan {
+                                repository: repository.clone(),
+                                parent: parent_ticket.clone(),
+                                items: initial_items,
+                                authority: AuthorityContext::Factory,
+                            })
                             .await
                             .map_err(|err| {
-                                github_error_to_activity_error("list_blocked_by_dependencies", err)
+                                ticket_tracker_error_to_activity_error("reconcile_plan", err)
                             })?;
-                        let existing_blocker_ids: BTreeSet<u64> =
-                            existing_blockers.iter().map(|b| b.id).collect();
 
-                        for dep_slug in &child.depends_on {
-                            let blocker = &resolved_by_slug[dep_slug];
-                            if !existing_blocker_ids.contains(&blocker.id) {
+                        let _dep_snapshot = tracker
+                            .reconcile_dependencies(&parent_ticket)
+                            .await
+                            .map_err(|err| {
+                                ticket_tracker_error_to_activity_error(
+                                    "reconcile_dependencies",
+                                    err,
+                                )
+                            })?;
+
+                        let parse_ticket_num = |raw: &str| -> Option<u64> {
+                            raw.rsplit_once('#')
+                                .map(|(_, n)| n)
+                                .unwrap_or(raw)
+                                .trim()
+                                .parse::<u64>()
+                                .ok()
+                        };
+                        let created_nums: BTreeSet<u64> = receipt
+                            .created_tickets
+                            .iter()
+                            .filter_map(|t| parse_ticket_num(&t.ticket_id))
+                            .collect();
+
+                        let db_ids_by_num: BTreeMap<u64, u64> = self
+                            .collect_parent_sub_issues(
+                                &input.owner,
+                                &input.repo,
+                                input.parent_issue_number,
+                            )
+                            .await
+                            .map(|(subs, _)| subs.into_iter().map(|s| (s.number, s.id)).collect())
+                            .unwrap_or_default();
+
+                        for ticket_ref in receipt
+                            .created_tickets
+                            .iter()
+                            .chain(receipt.updated_tickets.iter())
+                        {
+                            let Some(num) = parse_ticket_num(&ticket_ref.ticket_id) else {
+                                continue;
+                            };
+                            let qualified_ref = TicketRef {
+                                tracker: ticket_ref.tracker.clone(),
+                                ticket_id: if ticket_ref.ticket_id.contains('#') {
+                                    ticket_ref.ticket_id.clone()
+                                } else {
+                                    format!("{repo_slug}#{num}")
+                                },
+                                display_key: ticket_ref.display_key.clone(),
+                                web_url: ticket_ref.web_url.clone().or_else(|| {
+                                    Some(tracker.ticket_web_url(&repo_slug, &num.to_string()))
+                                }),
+                            };
+                            let snap = tracker.read(&qualified_ref).await.map_err(|err| {
+                                ticket_tracker_error_to_activity_error("read", err)
+                            })?;
+                            if let Some(marker) = parse_decompose_marker(&snap.body)
+                                && marker.parent_issue_number == input.parent_issue_number
+                            {
+                                let db_id = db_ids_by_num.get(&num).copied().unwrap_or(num);
+                                resolved_by_slug.insert(
+                                    marker.node_slug,
+                                    SubIssueSummary {
+                                        id: db_id,
+                                        number: num,
+                                        title: snap.title,
+                                        body: snap.body,
+                                        state: snap.state,
+                                        labels: snap.labels,
+                                    },
+                                );
+                            }
+                        }
+
+                        // If any child has blockers, stamp concrete `#blocker` numbers into its
+                        // body via an idempotent second `TicketTracker::reconcile_plan` pass so
+                        // live ticket bodies match the frozen DAG digest.
+                        let mut restamp_items = Vec::new();
+                        for &child_idx in &order {
+                            let child = &plan.children[child_idx];
+                            if child.depends_on.is_empty() {
+                                continue;
+                            }
+                            let contract = child
+                                .contract
+                                .as_ref()
+                                .expect("topological_order_children verified contract presence");
+                            let blocker_issue_numbers: Vec<u64> = child
+                                .depends_on
+                                .iter()
+                                .filter_map(|dep_slug| {
+                                    resolved_by_slug.get(dep_slug).map(|s| s.number)
+                                })
+                                .collect();
+                            if blocker_issue_numbers.is_empty() {
+                                continue;
+                            }
+                            let stamped = render_decomposed_child_issue_body(
+                                input.parent_issue_number,
+                                child,
+                                contract,
+                                &blocker_issue_numbers,
+                            );
+                            let current_body = resolved_by_slug
+                                .get(&child.id)
+                                .map(|s| s.body.as_str())
+                                .unwrap_or_default();
+                            if !current_body.contains(&stamped) {
+                                restamp_items.push(PlannedTicketItem {
+                                    stable_key: stable_key_for(&child.id),
+                                    title: child.title.clone(),
+                                    body: stamped,
+                                    labels: create_labels.clone(),
+                                    blocked_by_keys: child
+                                        .depends_on
+                                        .iter()
+                                        .map(|dep| stable_key_for(dep))
+                                        .collect(),
+                                });
+                            }
+                        }
+                        if !restamp_items.is_empty() {
+                            let _ = tracker
+                                .reconcile_plan(&AuthorizedTicketPlan {
+                                    repository,
+                                    parent: parent_ticket,
+                                    items: restamp_items,
+                                    authority: AuthorityContext::Factory,
+                                })
+                                .await
+                                .map_err(|err| {
+                                    ticket_tracker_error_to_activity_error(
+                                        "reconcile_plan(restamp)",
+                                        err,
+                                    )
+                                })?;
+                            for &child_idx in &order {
+                                let child = &plan.children[child_idx];
+                                if child.depends_on.is_empty() {
+                                    continue;
+                                }
+                                if let Some(entry) = resolved_by_slug.get_mut(&child.id) {
+                                    let q_ref = TicketRef {
+                                        tracker: tracker.tracker_id().clone(),
+                                        ticket_id: format!("{repo_slug}#{}", entry.number),
+                                        display_key: format!("#{}", entry.number),
+                                        web_url: Some(tracker.ticket_web_url(
+                                            &repo_slug,
+                                            &entry.number.to_string(),
+                                        )),
+                                    };
+                                    if let Ok(snap) = tracker.read(&q_ref).await {
+                                        entry.body = snap.body;
+                                        entry.title = snap.title;
+                                        entry.labels = snap.labels;
+                                    }
+                                }
+                            }
+                        }
+
+                        for &child_idx in &order {
+                            let child = &plan.children[child_idx];
+                            let contract = child
+                                .contract
+                                .as_ref()
+                                .expect("topological_order_children verified contract presence");
+                            let contract_sha256 = compute_contract_sha256(contract);
+                            let blocker_issue_numbers: Vec<u64> = child
+                                .depends_on
+                                .iter()
+                                .filter_map(|dep_slug| {
+                                    resolved_by_slug.get(dep_slug).map(|s| s.number)
+                                })
+                                .collect();
+                            let Some(summary) = resolved_by_slug.get(&child.id) else {
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "TicketTracker::reconcile_plan did not return reconciled ticket for child '{}'",
+                                        child.id
+                                    )),
+                                )));
+                            };
+                            reconciled_nodes.push(ReconciledDecomposeNodeSummary {
+                                node_slug: child.id.clone(),
+                                issue_number: summary.number,
+                                issue_database_id: summary.id,
+                                title: child.title.clone(),
+                                created: created_nums.contains(&summary.number),
+                                blocked_by_issue_numbers: blocker_issue_numbers,
+                                initial_label: target_label.into(),
+                                contract_sha256,
+                            });
+                        }
+                    } else {
+                        let (existing_subs, linked_sub_issue_ids) = self
+                            .collect_parent_sub_issues(
+                                &input.owner,
+                                &input.repo,
+                                input.parent_issue_number,
+                            )
+                            .await?;
+
+                        let mut existing_by_slug: BTreeMap<String, SubIssueSummary> =
+                            BTreeMap::new();
+                        for sub in existing_subs {
+                            if let Some(marker) = parse_decompose_marker(&sub.body)
+                                && marker.parent_issue_number == input.parent_issue_number
+                            {
+                                existing_by_slug.entry(marker.node_slug).or_insert(sub);
+                            }
+                        }
+
+                        // Pass 1: Topologically create/reconcile sub-issues and link them via `issue.id`.
+                        // When immediately promoting (`PlanAuthorization::{OperatorApproved,PolicyAuthorized}`
+                        // or legacy `autonomous_squash`), defer `tsf:ready` until Pass 3 STRICTLY AFTER
+                        // `blocked_by` edges are wired so GitHub webhooks never observe an unblocked
+                        // `tsf:ready` child early!
+                        for &child_idx in &order {
+                            let child = &plan.children[child_idx];
+                            let contract = child
+                                .contract
+                                .as_ref()
+                                .expect("topological_order_children verified contract presence");
+                            let contract_sha256 = compute_contract_sha256(contract);
+
+                            let blocker_issue_numbers: Vec<u64> = child
+                                .depends_on
+                                .iter()
+                                .filter_map(|dep_slug| {
+                                    resolved_by_slug.get(dep_slug).map(|s| s.number)
+                                })
+                                .collect();
+
+                            let stamped_body = render_decomposed_child_issue_body(
+                                input.parent_issue_number,
+                                child,
+                                contract,
+                                &blocker_issue_numbers,
+                            );
+
+                            let (mut summary, created) = if let Some(existing) =
+                                existing_by_slug.get(&child.id)
+                            {
+                                let updated = if existing.title != child.title
+                                    || existing.body != stamped_body
+                                {
+                                    self.pace_before_next_mutation(&mut did_first_mutation)
+                                        .await;
+                                    self.cfg
+                                        .github
+                                        .update_issue_ticket(
+                                            &input.owner,
+                                            &input.repo,
+                                            existing.number,
+                                            &child.title,
+                                            &stamped_body,
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "update_issue_ticket",
+                                                err,
+                                            )
+                                        })?
+                                } else {
+                                    existing.clone()
+                                };
+
+                                if !should_promote_immediately
+                                    && updated.state.eq_ignore_ascii_case("open")
+                                    && !updated.labels.iter().any(|l| l == target_label)
+                                    && !updated.labels.iter().any(|l| l == "tsf:ready")
+                                {
+                                    self.pace_before_next_mutation(&mut did_first_mutation)
+                                        .await;
+                                    self.cfg
+                                        .github
+                                        .add_labels(
+                                            &input.owner,
+                                            &input.repo,
+                                            updated.number,
+                                            &[target_label.to_string()],
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "add_labels(initial_decompose)",
+                                                err,
+                                            )
+                                        })?;
+                                }
+                                (updated, false)
+                            } else {
+                                let create_labels: Vec<String> = if should_promote_immediately {
+                                    Vec::new()
+                                } else {
+                                    vec![target_label.into()]
+                                };
                                 self.pace_before_next_mutation(&mut did_first_mutation)
                                     .await;
-                                self.cfg
+                                let created_issue = self
+                                    .cfg
                                     .github
-                                    .add_blocked_by_dependency(
+                                    .create_sub_issue_ticket(
                                         &input.owner,
                                         &input.repo,
-                                        child_summary.number,
-                                        blocker.id,
+                                        &child.title,
+                                        &stamped_body,
+                                        &create_labels,
                                     )
                                     .await
                                     .map_err(|err| {
                                         github_error_to_activity_error(
-                                            "add_blocked_by_dependency",
+                                            "create_sub_issue_ticket",
                                             err,
                                         )
                                     })?;
+                                (created_issue, true)
+                            };
+
+                            if !linked_sub_issue_ids.contains(&summary.id) {
+                                self.pace_before_next_mutation(&mut did_first_mutation)
+                                    .await;
+                                self.cfg
+                                    .github
+                                    .add_sub_issue_link(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.parent_issue_number,
+                                        summary.id,
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        github_error_to_activity_error("add_sub_issue_link", err)
+                                    })?;
+                            }
+
+                            // Ensure local summary reflects `stamped_body` for SHA-256 computation.
+                            summary.body = stamped_body;
+                            resolved_by_slug.insert(child.id.clone(), summary.clone());
+                            reconciled_nodes.push(ReconciledDecomposeNodeSummary {
+                                node_slug: child.id.clone(),
+                                issue_number: summary.number,
+                                issue_database_id: summary.id,
+                                title: child.title.clone(),
+                                created,
+                                blocked_by_issue_numbers: blocker_issue_numbers,
+                                initial_label: target_label.into(),
+                                contract_sha256,
+                            });
+                        }
+
+                        // Pass 2: Wire native `blocked_by` dependency edges using numeric database `issue.id`!
+                        for &child_idx in &order {
+                            let child = &plan.children[child_idx];
+                            if child.depends_on.is_empty() {
+                                continue;
+                            }
+                            let child_summary = &resolved_by_slug[&child.id];
+                            let existing_blockers = self
+                                .cfg
+                                .github
+                                .list_blocked_by_dependencies(
+                                    &input.owner,
+                                    &input.repo,
+                                    child_summary.number,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error(
+                                        "list_blocked_by_dependencies",
+                                        err,
+                                    )
+                                })?;
+                            let existing_blocker_ids: BTreeSet<u64> =
+                                existing_blockers.iter().map(|b| b.id).collect();
+
+                            for dep_slug in &child.depends_on {
+                                let blocker = &resolved_by_slug[dep_slug];
+                                if !existing_blocker_ids.contains(&blocker.id) {
+                                    self.pace_before_next_mutation(&mut did_first_mutation)
+                                        .await;
+                                    self.cfg
+                                        .github
+                                        .add_blocked_by_dependency(
+                                            &input.owner,
+                                            &input.repo,
+                                            child_summary.number,
+                                            blocker.id,
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "add_blocked_by_dependency",
+                                                err,
+                                            )
+                                        })?;
+                                }
                             }
                         }
                     }

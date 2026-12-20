@@ -39,6 +39,9 @@ pub enum TicketTrackerError {
         message: String,
     },
 
+    #[error("ticket tracker configuration error: {0}")]
+    Configuration(String),
+
     #[error("ticket tracker provider error: {0}")]
     Provider(String),
 }

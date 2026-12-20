@@ -58,6 +58,16 @@ pub enum GhOperatorError {
     Conflict(String),
 }
 
+/// Live GitHub issue summary returned by operator issue list/create/update helpers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorIssueSummary {
+    pub id: u64,
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+}
+
 /// Live GitHub issue state fetched via host `gh` CLI prior to HITL optimistic concurrency verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperatorIssueSnapshot {
@@ -310,7 +320,8 @@ impl GhCliOperatorClient {
     }
 
     /// Fetch the authenticated operator's git token via `gh auth token` (strictly stripping
-    /// ambient bot env vars so operator identity is never confused with factory App tokens).
+    /// ambient bot env vars and verifying expected operator identity before returning any token
+    /// so operator credentials are never confused with factory App tokens or an unintended account).
     pub fn operator_auth_token(&self) -> Result<Option<String>, GhOperatorError> {
         let mut cmd = Command::new(&self.gh_bin);
         cmd.args(["auth", "token"]);
@@ -330,16 +341,21 @@ impl GhCliOperatorClient {
             });
         }
         let tok = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok((!tok.is_empty()).then_some(tok))
+        if tok.is_empty() {
+            return Ok(None);
+        }
+        let _ = self.ensure_verified_operator()?;
+        Ok(Some(tok))
     }
 
-    /// Create a GitHub repository as the operator (`gh repo create <owner>/<repo> <visibility_flag>`).
+    /// Create a GitHub repository as the verified operator (`gh repo create <owner>/<repo> <visibility_flag>`).
     pub fn create_repository(
         &self,
         owner: &str,
         repo: &str,
         visibility_flag: &str,
     ) -> Result<String, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
         let full_repo = format!("{owner}/{repo}");
         let mut cmd = Command::new(&self.gh_bin);
         cmd.args(["repo", "create", &full_repo, visibility_flag]);
@@ -374,6 +390,7 @@ impl GhCliOperatorClient {
         body: &str,
         draft: bool,
     ) -> Result<(u64, String), GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
         let full_repo = format!("{owner}/{repo}");
         let mut list_cmd = Command::new(&self.gh_bin);
         list_cmd.args([
@@ -458,7 +475,7 @@ impl GhCliOperatorClient {
         ))
     }
 
-    /// Idempotently view or create a GitHub Release with `--verify-tag` under operator authority.
+    /// Idempotently view or create a GitHub Release with `--verify-tag` under verified operator authority.
     pub fn ensure_release(
         &self,
         owner: &str,
@@ -466,6 +483,7 @@ impl GhCliOperatorClient {
         tag: &str,
         notes: &str,
     ) -> Result<String, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
         let full_repo = format!("{owner}/{repo}");
         let mut view_cmd = Command::new(&self.gh_bin);
         view_cmd.args(["release", "view", tag, "--repo", &full_repo, "--json", "url"]);
@@ -638,6 +656,7 @@ impl GhCliOperatorClient {
         title: &str,
         body: &str,
     ) -> Result<String, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
         let full_repo = format!("{owner}/{repo}");
         let endpoint = format!("pr create {full_repo}");
         let raw = self.run_gh_api_raw(
@@ -741,6 +760,88 @@ impl GhCliOperatorClient {
             body: body_text,
             linked_issue,
         })
+    }
+
+    /// List repository issues (excluding pull requests) under verified operator authority.
+    pub fn list_repo_issues_detailed(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<OperatorIssueSummary>, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues?state=all&per_page=100");
+        let items = self.api_get_paginated_json_array(&ep)?;
+        let mut out = Vec::new();
+        for item in items {
+            if item.get("pull_request").is_some() {
+                continue;
+            }
+            let Some(id) = item.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(number) = item.get("number").and_then(Value::as_u64) else {
+                continue;
+            };
+            out.push(OperatorIssueSummary {
+                id,
+                number,
+                title: item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                body: item
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                state: item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("open")
+                    .to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Create an issue (returning database `id` + `number`) as the verified operator.
+    pub fn create_sub_issue_ticket(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<OperatorIssueSummary, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues");
+        let payload = serde_json::to_string(&json!({
+            "title": title,
+            "body": body,
+            "labels": labels,
+        }))?;
+        let raw = self.run_gh_api("POST", &ep, Some(&payload))?;
+        parse_operator_issue_summary(&raw, &ep)
+    }
+
+    /// Update an issue's title and body (returning database `id` + `number`) as the verified operator.
+    pub fn update_issue_ticket(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        title: &str,
+        body: &str,
+    ) -> Result<OperatorIssueSummary, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let ep = format!("repos/{owner}/{repo}/issues/{issue_number}");
+        let payload = serde_json::to_string(&json!({
+            "title": title,
+            "body": body,
+        }))?;
+        let raw = self.run_gh_api("PATCH", &ep, Some(&payload))?;
+        parse_operator_issue_summary(&raw, &ep)
     }
 
     /// Create an issue as the verified operator.
@@ -1344,6 +1445,44 @@ impl OperatorGitHubClient for GhCliOperatorClient {
             actor,
         })
     }
+}
+
+fn parse_operator_issue_summary(
+    raw: &str,
+    endpoint: &str,
+) -> Result<OperatorIssueSummary, GhOperatorError> {
+    let parsed: Value =
+        serde_json::from_str(raw).map_err(|source| GhOperatorError::JsonParse {
+            endpoint: endpoint.to_string(),
+            source,
+        })?;
+    let id = parsed
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| GhOperatorError::Validation("issue response missing id".into()))?;
+    let number = parsed
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| GhOperatorError::Validation("issue response missing number".into()))?;
+    Ok(OperatorIssueSummary {
+        id,
+        number,
+        title: parsed
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        body: parsed
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        state: parsed
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("open")
+            .to_string(),
+    })
 }
 
 fn parse_pr_number_from_url(url: &str) -> Option<u64> {

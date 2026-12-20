@@ -808,6 +808,7 @@ async fn public_release_two_step_pipeline_extracts_whitelist_enforces_public_own
                     executed_tests: None,
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
+                    verified_companions: Vec::new(),
                 })
             })
         }
@@ -926,6 +927,10 @@ async fn public_release_two_step_pipeline_extracts_whitelist_enforces_public_own
     let script = format!(
         r#"#!/bin/sh
 echo "$@" >> "{log}"
+if [ "$1" = "api" ] && [ "$4" = "user" ]; then
+  echo '{{"login":"mikeacjones"}}'
+  exit 0
+fi
 if [ "$1" = "auth" ] && [ "$2" = "token" ]; then
   echo "gho_operator_mikeacjones_token"
   exit 0
@@ -1696,7 +1701,7 @@ async fn public_release_step2_fails_when_public_pages_url_returns_non_200() {
     let fake_gh = temp.path().join("fake-gh");
     std::fs::write(
         &fake_gh,
-        "#!/bin/sh\nif [ \"$1\" = \"release\" ] && [ \"$2\" = \"view\" ]; then exit 1; fi\nif [ \"$1\" = \"release\" ] && [ \"$2\" = \"create\" ]; then echo \"https://github.com/mikeacjones/SpokenShelf/releases/tag/v1.4.0\"; exit 0; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"api\" ] && [ \"$4\" = \"user\" ]; then echo '{\"login\":\"mikeacjones\"}'; exit 0; fi\nif [ \"$1\" = \"release\" ] && [ \"$2\" = \"view\" ]; then exit 1; fi\nif [ \"$1\" = \"release\" ] && [ \"$2\" = \"create\" ]; then echo \"https://github.com/mikeacjones/SpokenShelf/releases/tag/v1.4.0\"; exit 0; fi\nexit 0\n",
     )
     .unwrap();
     std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();

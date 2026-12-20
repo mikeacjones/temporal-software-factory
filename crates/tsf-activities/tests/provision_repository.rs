@@ -139,6 +139,9 @@ if read_stdin:
     body = json.loads(raw) if raw.strip() else None
 
 log_call({{"cmd": "api", "method": method, "endpoint": endpoint, "body": body}})
+if endpoint == "user" and method == "GET":
+    sys.stdout.write(json.dumps({{"login": "mikeacjones"}}))
+    sys.exit(0)
 st = load_state()
 if st.get("fail_next_rulesets"):
     st["fail_next_rulesets"] = False

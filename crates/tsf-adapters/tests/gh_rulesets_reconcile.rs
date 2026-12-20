@@ -306,3 +306,122 @@ fn live_reconcile_enforces_working_and_public_release_rulesets_idempotently_and_
             .unwrap()
     );
 }
+
+#[test]
+fn gh_rulesets_strips_ambient_tokens_and_rejects_wrong_operator_identity_before_mutating() {
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("env_calls.ndjson");
+    let script_path = tmp.path().join("env_check_gh");
+    fs::write(&log_path, "").unwrap();
+
+    // Fake `gh` script that records GH_TOKEN, GITHUB_TOKEN, GH_PROMPT_DISABLED on every call
+    // and returns a wrong / bot user login on `GET user`.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+LOG = {log:?}
+args = sys.argv[1:]
+with open(LOG, "a") as f:
+    f.write(json.dumps({{
+        "args": args,
+        "gh_token": os.environ.get("GH_TOKEN"),
+        "github_token": os.environ.get("GITHUB_TOKEN"),
+        "gh_prompt_disabled": os.environ.get("GH_PROMPT_DISABLED"),
+    }}) + "\n")
+
+method = "GET"
+endpoint = None
+i = 1
+while i < len(args):
+    a = args[i]
+    if a in ("-X", "--method"):
+        method = args[i + 1].upper()
+        i += 2
+    elif a in ("-H", "--header", "--input"):
+        i += 2
+    else:
+        endpoint = a.lstrip("/")
+        i += 1
+
+if endpoint == "user":
+    sys.stdout.write(json.dumps({{"login": "tsf-factory[bot]"}}))
+    sys.exit(0)
+if endpoint and endpoint.endswith("/contents/.tsf.toml"):
+    sys.stdout.write("version = 1\n")
+    sys.exit(0)
+if endpoint and endpoint.endswith("/rulesets") and method == "GET":
+    sys.stdout.write("[]")
+    sys.exit(0)
+if endpoint and endpoint.endswith("/immutable-releases") and method == "GET":
+    sys.stdout.write(json.dumps({{"enabled": False}}))
+    sys.exit(0)
+sys.stderr.write(f"unexpected mutating call: {{method}} {{endpoint}}\n")
+sys.exit(99)
+"#,
+        log = log_path.to_str().unwrap(),
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Set ambient bot tokens in-process to verify child subprocesses NEVER inherit them.
+    // SAFETY: test-only env mutation; child subprocess must strip both vars.
+    unsafe {
+        std::env::set_var("GH_TOKEN", "ghs_leaked_bot_token_1");
+        std::env::set_var("GITHUB_TOKEN", "ghs_leaked_bot_token_2");
+    }
+
+    let client = GhCliRulesetClient::new(&script_path).with_expected_operator_login("mikeacjones");
+
+    // 1. Read-only `fetch_repo_file_raw` succeeds and strips ambient tokens + sets GH_PROMPT_DISABLED=1.
+    let content = client
+        .fetch_repo_file_raw("mikeacjones", "demo", ".tsf.toml")
+        .expect("fetch_repo_file_raw");
+    assert_eq!(content.as_deref(), Some("version = 1\n"));
+
+    // 2. Mutating `reconcile_repo_protections` MUST reject `tsf-factory[bot]` BEFORE any POST/PUT!
+    let err = client
+        .reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            role: RepoRole::Primary,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            app_integration_id: Some(424242),
+            dry_run: false,
+        })
+        .expect_err("wrong operator login must fail closed before mutating rulesets");
+    assert!(
+        matches!(
+            err,
+            tsf_adapters::gh_rulesets::GhRulesetsError::UnauthorizedIdentity { .. }
+        ),
+        "expected UnauthorizedIdentity, got: {err:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("GH_TOKEN");
+        std::env::remove_var("GITHUB_TOKEN");
+    }
+
+    let calls = read_calls(&log_path);
+    assert!(!calls.is_empty());
+    for call in &calls {
+        assert!(
+            call["gh_token"].is_null(),
+            "GH_TOKEN MUST be stripped from gh subprocess: {call}"
+        );
+        assert!(
+            call["github_token"].is_null(),
+            "GITHUB_TOKEN MUST be stripped from gh subprocess: {call}"
+        );
+        assert_eq!(
+            call["gh_prompt_disabled"], "1",
+            "GH_PROMPT_DISABLED=1 MUST be set on gh subprocess: {call}"
+        );
+        let args = call["args"].as_array().unwrap();
+        assert!(
+            !args.iter().any(|a| a == "POST" || a == "PUT"),
+            "zero POST/PUT mutations allowed when operator identity check fails: {call}"
+        );
+    }
+}

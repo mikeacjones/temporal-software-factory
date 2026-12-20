@@ -32,18 +32,17 @@ use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
+use tsf_adapters::git_host::GitHostError;
 use tsf_adapters::github::{GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::session_runtime::{InteractiveSessionRuntime, RunInteractiveTurnRequest};
 use tsf_adapters::telemetry::OtlpExporter;
+use tsf_adapters::ticket_tracker::TicketTrackerError;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
 use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
-use tsf_policy::trigger::{
-    BrakePublicationPolicy, BrakePublicationStatus, deterministic_brake_external_id,
-};
 use tsf_workflows::activities::{
     ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ArchiveAndUploadTestFlightInput,
@@ -133,6 +132,78 @@ pub fn github_error_to_activity_error(context: &str, err: GitHubError) -> Activi
                 .type_name(FaultCode::NetworkBlip.as_str().to_string())
                 .build(),
         )),
+    }
+}
+
+/// Convert a [`GitHostError`] into a Temporal [`ActivityError`], mapping rate-limit delays and
+/// separating transient transport/provider faults from permanent configuration/authority failures.
+pub fn git_host_error_to_activity_error(op: &str, err: GitHostError) -> ActivityError {
+    match err {
+        GitHostError::RateLimited {
+            retry_after_secs,
+            message,
+        } => ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!("{op} rate limited: {message}"))
+                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                .next_retry_delay(std::time::Duration::from_secs(retry_after_secs.max(1)))
+                .build(),
+        )),
+        GitHostError::Provider(msg) | GitHostError::Conflict(msg) | GitHostError::NotFound(msg) => {
+            ActivityError::Application(Box::new(
+                ApplicationFailure::builder(format!("{op} transient Git host error: {msg}"))
+                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                    .build(),
+            ))
+        }
+        GitHostError::InvalidTarget(msg) | GitHostError::UnsupportedCapability(msg) => {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "{op} permanent Git host error: {msg}"
+            ))))
+        }
+        GitHostError::UnauthorizedAuthority {
+            operation,
+            expected,
+            actual,
+        } => ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+            "{op} unauthorized authority on '{operation}': expected {expected:?}, got {actual:?}"
+        )))),
+    }
+}
+
+/// Convert a [`TicketTrackerError`] into a Temporal [`ActivityError`].
+pub fn ticket_tracker_error_to_activity_error(
+    op: &str,
+    err: TicketTrackerError,
+) -> ActivityError {
+    match err {
+        TicketTrackerError::RateLimited {
+            retry_after_secs,
+            message,
+        } => ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!("{op} rate limited: {message}"))
+                .type_name(FaultCode::UpstreamOverloaded.as_str().to_string())
+                .next_retry_delay(std::time::Duration::from_secs(retry_after_secs.max(1)))
+                .build(),
+        )),
+        TicketTrackerError::Provider(msg) | TicketTrackerError::NotFound(msg) => {
+            ActivityError::Application(Box::new(
+                ApplicationFailure::builder(format!("{op} transient ticket tracker error: {msg}"))
+                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                    .build(),
+            ))
+        }
+        TicketTrackerError::InvalidTarget(msg) | TicketTrackerError::Configuration(msg) => {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "{op} permanent ticket tracker error: {msg}"
+            ))))
+        }
+        TicketTrackerError::UnauthorizedAuthority {
+            operation,
+            expected,
+            actual,
+        } => ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+            "{op} unauthorized authority on '{operation}': expected {expected:?}, got {actual:?}"
+        )))),
     }
 }
 
@@ -341,6 +412,7 @@ impl RunnerActivitiesImpl {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             })
         };
 
@@ -830,20 +902,11 @@ impl OrchestratorActivitiesImpl {
         if let Some(pub_impl) = &self.check_publisher {
             return pub_impl.persist_brake_outcome(input).await;
         }
-        let external_id = deterministic_brake_external_id(
-            &input.effects.project_id,
-            &input.effects.workitem_id,
-            &input.effects.run_id.to_string(),
-        );
-        Ok(PersistBrakeOutcomeOutput {
-            run_id: input.effects.run_id,
-            external_id,
-            policy: BrakePublicationPolicy::LedgerOnly,
-            ledger_recorded: false,
-            base_cache_written: false,
-            already_published: false,
-            receipt: None,
-        })
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "CheckEffectsPublisher not configured on this worker for PersistBrakeOutcome",
+            ),
+        )))
     }
 
     #[activity(definition = tsf_workflows::activities::PublishBrake)]
@@ -855,14 +918,11 @@ impl OrchestratorActivitiesImpl {
         if let Some(pub_impl) = &self.check_publisher {
             return pub_impl.publish_brake(input).await;
         }
-        Ok(PublishBrakeOutput {
-            run_id: input.run_id,
-            external_id: input.external_id,
-            status: BrakePublicationStatus::Published,
-            receipt: None,
-            check_run_id: None,
-            pinned_comment_id: None,
-        })
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "CheckEffectsPublisher not configured on this worker for PublishBrake",
+            ),
+        )))
     }
 
     #[activity(definition = tsf_workflows::activities::RecordBrakePublicationExhausted)]
@@ -874,12 +934,11 @@ impl OrchestratorActivitiesImpl {
         if let Some(pub_impl) = &self.check_publisher {
             return pub_impl.record_brake_publication_exhausted(input).await;
         }
-        Ok(RecordBrakePublicationExhaustedOutput {
-            run_id: input.run_id,
-            external_id: input.external_id,
-            status: BrakePublicationStatus::Exhausted,
-            inbox_event_recorded: false,
-        })
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "CheckEffectsPublisher not configured on this worker for RecordBrakePublicationExhausted",
+            ),
+        )))
     }
 
     #[activity(definition = tsf_workflows::activities::FetchWorkitemContext)]

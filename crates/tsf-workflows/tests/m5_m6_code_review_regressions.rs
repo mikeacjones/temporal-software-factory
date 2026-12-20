@@ -194,6 +194,7 @@ impl RegressionActivities {
             executed_tests: None,
             perf_guard_results: Vec::new(),
             perf_evidence: None,
+            verified_companions: Vec::new(),
         })
     }
 

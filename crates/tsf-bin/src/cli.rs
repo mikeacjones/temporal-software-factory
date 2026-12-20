@@ -31,14 +31,17 @@ use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, ReporterOpsAlertSink,
     RunnerActivitiesImpl, TrustedReleaseActivitiesImpl, WebhookReplayExecutor,
 };
+use tsf_adapters::git_host::GitHost;
 use tsf_adapters::github::{
     CheckPublishSurface, GitHubAppClient, HumanSurface, NoopNotifier, OpsFaultReporter,
     TerminalNotifier,
 };
 use tsf_adapters::github_git_host::GitHubGitHost;
+use tsf_adapters::github_ticket_tracker::GitHubTicketTracker;
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
+use tsf_adapters::ticket_tracker::TicketTracker;
 use tsf_adapters::upstream_watch::UpstreamSourceClient;
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig};
@@ -725,6 +728,16 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             ),
         );
 
+        let git_host_opt: Option<Arc<dyn GitHost>> = gh_client.as_ref().map(|gh| {
+            Arc::new(
+                GitHubGitHost::new(Arc::clone(gh))
+                    .with_app_integration_ids(app_ids_for_breaker.clone()),
+            ) as Arc<dyn GitHost>
+        });
+        let ticket_tracker_opt: Option<Arc<dyn TicketTracker>> = gh_client
+            .as_ref()
+            .map(|gh| Arc::new(GitHubTicketTracker::new(Arc::clone(gh))) as Arc<dyn TicketTracker>);
+
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
@@ -735,11 +748,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         )
         .with_state_dir(state_dir.clone())
         .with_circuit_breaker(Arc::clone(&circuit_breaker));
-        if let Some(gh) = gh_client.as_ref() {
-            check_publisher = check_publisher.with_git_host(Arc::new(
-                GitHubGitHost::new(Arc::clone(gh))
-                    .with_app_integration_ids(app_ids_for_breaker),
-            ));
+        if let Some(git_host) = git_host_opt.as_ref() {
+            check_publisher = check_publisher.with_git_host(Arc::clone(git_host));
         }
         orch_impl = orch_impl
             .with_check_publisher(Arc::new(check_publisher))
@@ -778,8 +788,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     )
                     .with_github_app_client(Arc::clone(&gh)),
                 ))
-                .with_autonomous_merge_executor(Arc::new(
-                    tsf_activities::automerge::LiveAutonomousMergeExecutor::new(
+                .with_autonomous_merge_executor(Arc::new({
+                    let mut exec = tsf_activities::automerge::LiveAutonomousMergeExecutor::new(
                         tsf_activities::automerge::LiveAutonomousMergeExecutorConfig {
                             state_dir: state_dir.clone(),
                             ledger: Arc::clone(&ledger),
@@ -789,8 +799,12 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                                     .with_coordinator(tsf_workflows::COORDINATOR_WORKFLOW_ID),
                             )),
                         },
-                    ),
-                ))
+                    );
+                    if let Some(git_host) = git_host_opt.as_ref() {
+                        exec = exec.with_git_host(Arc::clone(git_host));
+                    }
+                    exec
+                }))
                 .with_review_publisher(Arc::new(LiveReviewEffectsPublisher::new(
                     ReviewPublisherConfig {
                         state_dir: state_dir.clone(),
@@ -827,8 +841,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         },
                     ),
                 ))
-                .with_decompose_executor(Arc::new(
-                    tsf_activities::decompose::LiveDecomposeExecutor::new(
+                .with_decompose_executor(Arc::new({
+                    let mut exec = tsf_activities::decompose::LiveDecomposeExecutor::new(
                         tsf_activities::decompose::LiveDecomposeConfig {
                             state_dir: state_dir.clone(),
                             ledger: Arc::clone(&ledger),
@@ -836,8 +850,12 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             trigger_client: Some(Arc::clone(&trigger_client)),
                             ops_sink: ops_sink.clone(),
                         },
-                    ),
-                ));
+                    );
+                    if let Some(tracker) = ticket_tracker_opt.as_ref() {
+                        exec = exec.with_ticket_tracker(Arc::clone(tracker));
+                    }
+                    exec
+                }));
             match UpstreamSourceClient::new(Some(state_dir.clone())) {
                 Ok(upstream_client) => {
                     let kc = FactoryKeychain::in_dir(&state_dir);
@@ -963,8 +981,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         },
                     ),
                 ));
-                orch_impl = orch_impl.with_climb_executor(Arc::new(
-                    tsf_activities::climb::LiveClimbExecutor::new(
+                orch_impl = orch_impl.with_climb_executor(Arc::new({
+                    let mut exec = tsf_activities::climb::LiveClimbExecutor::new(
                         tsf_activities::climb::LiveClimbConfig {
                             state_dir: state_dir.clone(),
                             ledger: Arc::clone(&ledger),
@@ -975,8 +993,12 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             committer_email: hc.signing.committer_email.clone(),
                             git_remote_base_url: None,
                         },
-                    ),
-                ));
+                    );
+                    if let Some(git_host) = git_host_opt.as_ref() {
+                        exec = exec.with_git_host(Arc::clone(git_host));
+                    }
+                    exec
+                }));
             }
         }
 

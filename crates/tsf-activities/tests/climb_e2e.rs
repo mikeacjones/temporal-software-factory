@@ -1508,11 +1508,10 @@ async fn climb_ac2_ac3_ac4_clean_room_pareto_discard_dead_end_memory_and_uphill_
     let orch_impl = OrchestratorActivitiesImpl::default()
         .with_ledger(Arc::clone(&ledger))
         .with_climb_executor(Arc::clone(&climb_exec) as Arc<dyn ClimbExecutor>)
-        .with_check_publisher(Arc::new(LiveCheckEffectsPublisher::new(
-            Arc::clone(&ledger),
-            Some(check_pub_surface),
-            None,
-        )))
+        .with_check_publisher(Arc::new(
+            LiveCheckEffectsPublisher::new(Arc::clone(&ledger), Some(check_pub_surface), None)
+                .with_state_dir(state_dir.clone()),
+        ))
         .with_adversarial_publisher(Arc::new(LiveAdversarialEffectsPublisher::new(
             AdversarialPublisherConfig {
                 ledger: Arc::clone(&ledger),

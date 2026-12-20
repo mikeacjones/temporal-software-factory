@@ -1368,4 +1368,591 @@ fn durable_brake_publications_ledger_enforces_idempotency_and_retry_state_transi
         Some(BrakePublicationStatus::Exhausted)
     );
     assert!(ledger.list_pending_brake_publications(10).unwrap().is_empty());
+
+    // 7. P2 #2: LedgerOnly policy is stored with BrakePublicationStatus::NotRequired and
+    //    NEVER appears in list_pending_brake_publications!
+    let ext_id_lo =
+        deterministic_brake_external_id("shelfarr", "workitem/mikeacjones/shelfarr/base", "run-lo");
+    let mut intent_lo = intent_2;
+    intent_lo.external_id = ext_id_lo.clone();
+    intent_lo.run_id = "run-lo".into();
+    intent_lo.policy = BrakePublicationPolicy::LedgerOnly;
+    let lo_rec = ledger.upsert_brake_publication_intent(&intent_lo).unwrap();
+    assert_eq!(lo_rec.status, BrakePublicationStatus::NotRequired);
+    assert!(
+        ledger.list_pending_brake_publications(10).unwrap().is_empty(),
+        "P2 #2: LedgerOnly intent must NEVER appear in list_pending_brake_publications"
+    );
+}
+
+#[tokio::test]
+async fn codex_p4b_p1_1_operator_reconcile_plan_makes_zero_app_client_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Mock HTTP server that counts EVERY request sent to `app_client`.
+    let app_hits = Arc::new(AtomicUsize::new(0));
+    let app_hits_srv = Arc::clone(&app_hits);
+    let counting_app = Router::new().fallback(move || {
+        let hits = Arc::clone(&app_hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "app_client must not be called" })))
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, counting_app).await.unwrap();
+    });
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_secret("github-app-pem-mikeacjones", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 77777,
+            installation_id: 88888,
+            private_key_keychain_account: "github-app-pem-mikeacjones".into(),
+            webhook_secret_keychain_account: "github-webhook-secret-mikeacjones".into(),
+        },
+    );
+    let app_client = Arc::new(
+        GitHubAppClient::new(apps, secret_store)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
+
+    let repo_ref = RepositoryRef::new(GitHostId::github(), "mikeacjones/shelfarr", None).unwrap();
+    let parent_ref = TicketRef {
+        tracker: TicketTrackerId::github(),
+        ticket_id: "42".into(),
+        display_key: "#42".into(),
+        web_url: None,
+    };
+    let plan = AuthorizedTicketPlan {
+        repository: repo_ref.clone(),
+        parent: parent_ref,
+        items: vec![
+            PlannedTicketItem {
+                stable_key: "op-step-1".into(),
+                title: "Operator Step 1".into(),
+                body: "First step".into(),
+                labels: vec!["tsf:ready".into()],
+                blocked_by_keys: vec![],
+            },
+            PlannedTicketItem {
+                stable_key: "op-step-2".into(),
+                title: "Operator Step 2".into(),
+                body: "Second step".into(),
+                labels: vec!["tsf:ready".into()],
+                blocked_by_keys: vec!["op-step-1".into()],
+            },
+        ],
+        authority: AuthorityContext::Operator,
+    };
+
+    // 1. Missing operator_client MUST fail closed with TicketTrackerError::Configuration and ZERO app_client calls!
+    let tracker_no_op =
+        GitHubTicketTracker::new(Arc::clone(&app_client)).with_default_repository(repo_ref.clone());
+    let cfg_err = tracker_no_op
+        .reconcile_plan(&plan)
+        .await
+        .expect_err("Operator reconcile_plan without operator_client must fail closed");
+    assert!(
+        matches!(cfg_err, TicketTrackerError::Configuration(_)),
+        "expected Configuration error, got {cfg_err:?}"
+    );
+    assert_eq!(app_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Stateful fake operator `gh` CLI handling GET issues, POST issues, PATCH issues, labels,
+    //    sub_issues, and blocked_by strictly via operator_client!
+    let tmp = TempDir::new().unwrap();
+    let state_file = tmp.path().join("op_issues_state.json");
+    std::fs::write(
+        &state_file,
+        r#"{"next_num": 101, "issues": [], "sub_links": [], "blocked_by": [], "label_adds": []}"#,
+    )
+    .unwrap();
+    let fake_gh = write_executable_script(
+        tmp.path(),
+        "fake-gh-op-tracker",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+STATE = {state:?}
+def load():
+    with open(STATE) as f:
+        return json.load(f)
+def save(st):
+    with open(STATE, "w") as f:
+        json.dump(st, f)
+
+args = sys.argv[1:]
+method = "GET"
+read_stdin = False
+endpoint = ""
+i = 1
+while i < len(args):
+    a = args[i]
+    if a in ("-X", "--method"):
+        method = args[i + 1].upper()
+        i += 2
+    elif a == "--input":
+        read_stdin = (args[i + 1] == "-")
+        i += 2
+    elif a in ("-H", "--header"):
+        i += 2
+    elif a.startswith("-"):
+        i += 1
+    else:
+        endpoint = a.lstrip("/")
+        i += 1
+
+body = None
+if read_stdin:
+    raw = sys.stdin.read()
+    body = json.loads(raw) if raw.strip() else None
+
+if endpoint == "user" and method == "GET":
+    print(json.dumps({{"login": "mikeacjones"}}))
+    sys.exit(0)
+
+st = load()
+ep_path = endpoint.split("?")[0]
+if ep_path == "repos/mikeacjones/shelfarr/issues" and method == "GET":
+    print(json.dumps([st["issues"]]))
+    sys.exit(0)
+if ep_path == "repos/mikeacjones/shelfarr/issues" and method == "POST":
+    num = st["next_num"]
+    st["next_num"] += 1
+    iss = {{"id": 800000 + num, "number": num, "title": body["title"], "body": body["body"], "state": "open"}}
+    st["issues"].append(iss)
+    save(st)
+    print(json.dumps(iss))
+    sys.exit(0)
+if ep_path.startswith("repos/mikeacjones/shelfarr/issues/") and ep_path.endswith("/sub_issues") and method == "POST":
+    st["sub_links"].append(body["sub_issue_id"])
+    save(st)
+    print("{{}}")
+    sys.exit(0)
+if ep_path.startswith("repos/mikeacjones/shelfarr/issues/") and ep_path.endswith("/dependencies/blocked_by") and method == "POST":
+    st["blocked_by"].append(body["issue_id"])
+    save(st)
+    print("{{}}")
+    sys.exit(0)
+if ep_path.startswith("repos/mikeacjones/shelfarr/issues/") and ep_path.endswith("/labels") and method == "POST":
+    st["label_adds"].append(body["labels"])
+    save(st)
+    print("[]")
+    sys.exit(0)
+if ep_path.startswith("repos/mikeacjones/shelfarr/issues/") and method == "PATCH":
+    num = int(ep_path.rsplit("/", 1)[1])
+    for iss in st["issues"]:
+        if iss["number"] == num:
+            iss["title"] = body["title"]
+            iss["body"] = body["body"]
+            save(st)
+            print(json.dumps(iss))
+            sys.exit(0)
+
+sys.stderr.write(f"unhandled: {{method}} {{endpoint}}\n")
+sys.exit(1)
+"#,
+            state = state_file.to_str().unwrap(),
+        ),
+    );
+
+    let tracker = GitHubTicketTracker::new(app_client)
+        .with_default_repository(repo_ref)
+        .with_operator_client(Arc::new(GhCliOperatorClient::new(&fake_gh, "mikeacjones")));
+
+    let pass1 = tracker
+        .reconcile_plan(&plan)
+        .await
+        .expect("operator reconcile_plan pass 1");
+    assert_eq!(pass1.created_tickets.len(), 2);
+    assert_eq!(pass1.updated_tickets.len(), 0);
+    assert_eq!(pass1.linked_dependencies, 1);
+
+    let pass2 = tracker
+        .reconcile_plan(&plan)
+        .await
+        .expect("operator reconcile_plan pass 2 idempotent update");
+    assert_eq!(pass2.created_tickets.len(), 0);
+    assert_eq!(pass2.updated_tickets.len(), 2);
+    assert_eq!(pass2.linked_dependencies, 1);
+
+    assert_eq!(
+        app_hits.load(Ordering::SeqCst),
+        0,
+        "P1 #1: AuthorityContext::Operator reconcile_plan MUST make ZERO calls to app_client!"
+    );
+}
+
+#[tokio::test]
+async fn codex_p4b_p1_7_find_check_run_by_external_id_uses_filter_all_and_paginates() {
+    use axum::extract::Query;
+
+    #[derive(Clone, Debug)]
+    struct RecordedCheckRunQuery {
+        check_name: Option<String>,
+        filter: Option<String>,
+        per_page: Option<String>,
+        page: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct PaginationState {
+        queries: Vec<RecordedCheckRunQuery>,
+    }
+
+    let pag_state = Arc::new(Mutex::new(PaginationState::default()));
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_test_paginated_token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+            get(
+                |State(st): State<Arc<Mutex<PaginationState>>>,
+                 Query(q): Query<BTreeMap<String, String>>| async move {
+                    let check_name = q.get("check_name").cloned();
+                    let filter = q.get("filter").cloned();
+                    let per_page = q.get("per_page").cloned();
+                    let page = q.get("page").cloned();
+                    st.lock()
+                        .unwrap()
+                        .queries
+                        .push(RecordedCheckRunQuery {
+                            check_name,
+                            filter,
+                            per_page,
+                            page: page.clone(),
+                        });
+
+                    if page.as_deref() == Some("1") {
+                        let page1: Vec<Value> = (1..=100u64)
+                            .map(|i| {
+                                json!({
+                                    "id": 1000 + i,
+                                    "name": "tsf/check",
+                                    "external_id": format!("tsf/shelfarr/other/run-{i}"),
+                                    "head_sha": "deadbeef",
+                                    "status": "completed",
+                                    "conclusion": "success"
+                                })
+                            })
+                            .collect();
+                        (StatusCode::OK, Json(json!({ "check_runs": page1 })))
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "check_runs": [
+                                    {
+                                        "id": 2042,
+                                        "name": "tsf/check",
+                                        "external_id": "tsf/shelfarr/workitem/pr/17/run-target",
+                                        "head_sha": "deadbeef",
+                                        "status": "completed",
+                                        "conclusion": "success"
+                                    }
+                                ]
+                            })),
+                        )
+                    }
+                },
+            ),
+        )
+        .with_state(Arc::clone(&pag_state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_secret("github-app-pem-mikeacjones", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 77777,
+            installation_id: 88888,
+            private_key_keychain_account: "github-app-pem-mikeacjones".into(),
+            webhook_secret_keychain_account: "github-webhook-secret-mikeacjones".into(),
+        },
+    );
+    let client = GitHubAppClient::new(apps, secret_store)
+        .unwrap()
+        .with_api_base_url(format!("http://{addr}"));
+
+    let found = client
+        .find_check_run_by_external_id(
+            "mikeacjones",
+            "shelfarr",
+            "deadbeef",
+            "tsf/check",
+            "tsf/shelfarr/workitem/pr/17/run-target",
+        )
+        .await
+        .expect("paginated lookup succeeds")
+        .expect("must find matching check run on page 2");
+    assert_eq!(found.id, 2042);
+
+    let queries = pag_state.lock().unwrap().queries.clone();
+    assert_eq!(queries.len(), 2, "must fetch page 1 then page 2: {queries:?}");
+    for (idx, q) in queries.iter().enumerate() {
+        assert_eq!(q.check_name.as_deref(), Some("tsf/check"));
+        assert_eq!(q.filter.as_deref(), Some("all"), "must pass filter=all");
+        assert_eq!(q.per_page.as_deref(), Some("100"), "must pass per_page=100");
+        assert_eq!(q.page.as_deref(), Some(if idx == 0 { "1" } else { "2" }));
+    }
+}
+
+#[test]
+fn codex_p4b_p1_5_and_p2_2_atomic_check_outcome_persistence_rollback_and_idempotency() {
+    use tsf_adapters::ledger::{
+        BaseCheckCacheRow, CheckOutcomePersistence, CiHealthRow, EventInsert, LedgerError,
+        RunFtsEntry, RunRecord,
+    };
+
+    let ledger = RunsLedger::open_in_memory().expect("open ledger");
+    let run_id = "01JCHECKATOMIC000000000001";
+    let ext_id =
+        deterministic_brake_external_id("shelfarr", "workitem/mikeacjones/shelfarr/pr/17", run_id);
+
+    let run_record = RunRecord {
+        run_ulid: run_id.into(),
+        workitem_id: "workitem/mikeacjones/shelfarr/pr/17".into(),
+        project_id: "shelfarr".into(),
+        repo: "mikeacjones/shelfarr".into(),
+        task: "check".into(),
+        tier: "deterministic".into(),
+        runner_pool: "linux-standard".into(),
+        harness: None,
+        model: None,
+        effort: None,
+        epoch_id: 1,
+        base_sha: Some("aaaa1111".into()),
+        head_sha: Some("bbbb2222".into()),
+        failure_bucket: Some("code".into()),
+        fault_code: Some("check_failed".into()),
+        failure_sig_hash: Some("sig-123".into()),
+        duration_ms: Some(1500),
+        turns: None,
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        thinking_tokens: None,
+        landed_at_ms: None,
+        archive_pruned_stage: 0,
+        started_at_ms: 1_780_000_000_000,
+        finished_at_ms: Some(1_780_000_001_500),
+    };
+    let fts = RunFtsEntry {
+        summary_text: "unit tests failed".into(),
+        findings_text: "Check failed".into(),
+        check_excerpt: "assertion failed".into(),
+        tool_signatures: String::new(),
+    };
+    let ci_rows = vec![CiHealthRow {
+        sighting_id: 0,
+        project_id: "shelfarr".into(),
+        repo: "mikeacjones/shelfarr".into(),
+        step_name: "unit".into(),
+        event_kind: "fail".into(),
+        duration_ms: 1500,
+        failure_sig_hash: Some("sig-123".into()),
+        fault_code: Some("check_failed".into()),
+        run_ulid: run_id.into(),
+        recorded_at_ms: 1_780_000_001_500,
+    }];
+    let base_cache = BaseCheckCacheRow {
+        repo: "mikeacjones/shelfarr".into(),
+        base_sha: "bbbb2222".into(),
+        check_config_sha: "cfg-sha-1".into(),
+        passed: false,
+        failing_step: Some("unit".into()),
+        failure_sig_hash: Some("sig-123".into()),
+        run_ulid: run_id.into(),
+        recorded_at_ms: 1_780_000_001_500,
+    };
+    let intent = BrakePublicationIntent {
+        external_id: ext_id.clone(),
+        project_id: "shelfarr".into(),
+        workitem_id: "workitem/mikeacjones/shelfarr/pr/17".into(),
+        run_id: run_id.into(),
+        repository: RepositoryRef::new(GitHostId::github(), "mikeacjones/shelfarr", None).unwrap(),
+        head_sha: "bbbb2222".into(),
+        policy: BrakePublicationPolicy::PullRequest,
+        conclusion: CheckRunConclusion::Failure,
+        summary_title: "Checks failed".into(),
+        summary_markdown: "Unit step failed".into(),
+        created_at_ms: 1_780_000_001_500,
+    };
+
+    // 1. Atomic rollback: invalid event block_schema AFTER runs/ci_health/base_cache/brake_publications
+    //    MUST roll back the ENTIRE transaction so ZERO partial rows exist!
+    let bad_event = EventInsert {
+        project_id: "shelfarr".into(),
+        channel_path: "shelfarr/prs".into(),
+        thread_id: "workitem/mikeacjones/shelfarr/pr/17".into(),
+        workitem_id: Some("workitem/mikeacjones/shelfarr/pr/17".into()),
+        run_ulid: Some(run_id.into()),
+        block_schema: "nonexistent-schema@99".into(),
+        actionable: false,
+        prompt_rev: None,
+        issue_body_sha256: None,
+        payload_json: "{}".into(),
+        created_at_ms: 1_780_000_001_500,
+    };
+    let rb_err = ledger
+        .record_check_outcome_and_publication_intent(&CheckOutcomePersistence {
+            run_record: &run_record,
+            fts: Some(&fts),
+            ci_health_rows: &ci_rows,
+            base_check_cache: Some(&base_cache),
+            event: Some(&bad_event),
+            post_merge_base_break_at_ms: Some(1_780_000_001_500),
+            brake_intent: Some(&intent),
+            companion_brake_intents: &[],
+        })
+        .expect_err("invalid event schema must fail and roll back entire transaction");
+    assert!(matches!(rb_err, LedgerError::UnsupportedBlockSchema(_)));
+    assert!(ledger.get_run(run_id).unwrap().is_none(), "runs must roll back");
+    assert!(
+        ledger.get_brake_publication(&ext_id).unwrap().is_none(),
+        "brake_publications must roll back"
+    );
+    assert!(
+        ledger.list_ci_health("shelfarr", "mikeacjones/shelfarr", 10).unwrap().is_empty(),
+        "ci_health must roll back"
+    );
+    assert!(
+        ledger
+            .get_base_check_cache("mikeacjones/shelfarr", "bbbb2222", "cfg-sha-1")
+            .unwrap()
+            .is_none(),
+        "base_check_cache must roll back"
+    );
+    assert!(
+        ledger.get_project_rollup("shelfarr").unwrap().is_none(),
+        "project_rollups must roll back"
+    );
+
+    // 2. Atomic commit with valid event persists all 6 artifacts in ONE transaction.
+    let valid_event = EventInsert {
+        block_schema: "check-failure@1".into(),
+        ..bad_event
+    };
+    let persistence = CheckOutcomePersistence {
+        run_record: &run_record,
+        fts: Some(&fts),
+        ci_health_rows: &ci_rows,
+        base_check_cache: Some(&base_cache),
+        event: Some(&valid_event),
+        post_merge_base_break_at_ms: Some(1_780_000_001_500),
+        brake_intent: Some(&intent),
+        companion_brake_intents: &[],
+    };
+    let committed = ledger
+        .record_check_outcome_and_publication_intent(&persistence)
+        .expect("atomic commit succeeds")
+        .expect("returns brake publication record");
+    assert_eq!(committed.status, BrakePublicationStatus::Pending);
+    assert!(ledger.get_run(run_id).unwrap().is_some());
+    assert_eq!(
+        ledger
+            .list_ci_health("shelfarr", "mikeacjones/shelfarr", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(ledger.list_events_after(0, 10).unwrap().len(), 1);
+    assert_eq!(
+        ledger
+            .get_project_rollup("shelfarr")
+            .unwrap()
+            .and_then(|r| r.last_post_merge_break_at_ms),
+        Some(1_780_000_001_500)
+    );
+
+    // 3. Idempotent redelivery with the same run_id + external_id MUST NOT duplicate
+    //    ci_health sightings or events and MUST preserve existing brake_publications state!
+    let receipt = PublicationReceipt {
+        external_id: ext_id.clone(),
+        external_check_id: Some("555".into()),
+        published_sha: "bbbb2222".into(),
+        context_name: "tsf/check".into(),
+        published_at_ms: 1_780_000_002_000,
+    };
+    ledger
+        .record_brake_publication_attempt_result(&ext_id, Ok(&receipt), 1_780_000_002_000, false)
+        .unwrap();
+    let redelivered = ledger
+        .record_check_outcome_and_publication_intent(&persistence)
+        .expect("idempotent redelivery succeeds")
+        .expect("returns existing brake publication record");
+    assert_eq!(redelivered.status, BrakePublicationStatus::Published);
+    assert_eq!(redelivered.receipt.as_ref(), Some(&receipt));
+    assert_eq!(
+        ledger
+            .list_ci_health("shelfarr", "mikeacjones/shelfarr", 10)
+            .unwrap()
+            .len(),
+        1,
+        "redelivery must NOT duplicate ci_health rows"
+    );
+    assert_eq!(
+        ledger.list_events_after(0, 10).unwrap().len(),
+        1,
+        "redelivery must NOT duplicate event rows"
+    );
+
+    // 4. LedgerOnly policy via atomic method -> NotRequired and never listed as pending!
+    let lo_run_id = "01JCHECKATOMIC000000000002";
+    let mut lo_run = run_record;
+    lo_run.run_ulid = lo_run_id.into();
+    let mut lo_intent = intent;
+    lo_intent.external_id = deterministic_brake_external_id(
+        "shelfarr",
+        "workitem/mikeacjones/shelfarr/pr/17",
+        lo_run_id,
+    );
+    lo_intent.run_id = lo_run_id.into();
+    lo_intent.policy = BrakePublicationPolicy::LedgerOnly;
+    let lo_rec = ledger
+        .record_check_outcome_and_publication_intent(&CheckOutcomePersistence {
+            run_record: &lo_run,
+            fts: None,
+            ci_health_rows: &[],
+            base_check_cache: None,
+            event: None,
+            post_merge_base_break_at_ms: None,
+            brake_intent: Some(&lo_intent),
+            companion_brake_intents: &[],
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(lo_rec.status, BrakePublicationStatus::NotRequired);
+    assert!(ledger.list_pending_brake_publications(10).unwrap().is_empty());
 }

@@ -105,6 +105,15 @@ pub enum ProjectCliError {
     },
 
     #[error(
+        "refusing to graduate project '{project_id}' to `autonomous_squash` — native protection floor failed for '{repo}': {reasons}"
+    )]
+    ProtectionFloorFailed {
+        project_id: String,
+        repo: String,
+        reasons: String,
+    },
+
+    #[error(
         "concurrent edit conflict on projects.toml: expected revision '{expected}', found '{actual}'; re-run after reviewing the concurrent change"
     )]
     RegistryConflict { expected: String, actual: String },

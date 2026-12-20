@@ -390,3 +390,146 @@ fn github_protection_report_evaluates_autonomy_protection_floor_fail_closed() {
         .iter()
         .any(|d| d.capability == ProtectionCapability::SourcePinnedRequiredChecks));
 }
+
+#[test]
+fn codex_p4b_p1_4_protection_report_rejects_unknown_expected_app_id_bypass_actors_and_excludes() {
+    use tsf_adapters::github_rulesets::BypassActor;
+
+    let intent = ProtectionIntent::for_working_repository(AutonomyMode::AutonomousSquash);
+    let pinned_branch = desired_github_default_branch_ruleset(
+        RepoRole::Primary,
+        AutonomyMode::AutonomousSquash,
+        Some(424242),
+        MergeMethod::Squash,
+    );
+    let tags = desired_github_immutable_tags_ruleset();
+
+    let base_branch = ExistingGitHubRuleset {
+        id: 1,
+        name: pinned_branch.name,
+        target: pinned_branch.target,
+        enforcement: pinned_branch.enforcement,
+        conditions: pinned_branch.conditions,
+        bypass_actors: pinned_branch.bypass_actors,
+        rules: pinned_branch.rules,
+    };
+    let base_tags = ExistingGitHubRuleset {
+        id: 2,
+        name: tags.name,
+        target: tags.target,
+        enforcement: tags.enforcement,
+        conditions: tags.conditions,
+        bypass_actors: tags.bypass_actors,
+        rules: tags.rules,
+    };
+
+    // 1. Unknown expected_integration_id (`None`) MUST NEVER produce VerifiedNative / integration_id_verified,
+    //    even when the live ruleset carries a positive integration_id (424242)!
+    let unknown_expected = build_github_protection_report(
+        &intent,
+        &[base_branch.clone(), base_tags.clone()],
+        Some(true),
+        None,
+    );
+    assert!(
+        !unknown_expected.integration_id_verified,
+        "expected_integration_id=None must NEVER mark integration_id_verified=true"
+    );
+    assert_ne!(
+        unknown_expected.required_checks,
+        NativeGuaranteeLevel::VerifiedNative,
+        "expected_integration_id=None must NEVER mark required_checks=VerifiedNative"
+    );
+    let unknown_eval = evaluate_protection_floor(
+        &intent,
+        &unknown_expected,
+        AutonomyMode::AutonomousSquash,
+        true,
+    );
+    assert!(!unknown_eval.eligible);
+
+    // 2. Unauthorized bypass_actors (bot Integration bypass, non-admin role, or bypass_mode='always')
+    //    MUST NEVER produce VerifiedNative default_branch_protection!
+    for bad_actor in [
+        BypassActor {
+            actor_id: 424242,
+            actor_type: "Integration".into(),
+            bypass_mode: "always".into(),
+        },
+        BypassActor {
+            actor_id: 4,
+            actor_type: "RepositoryRole".into(),
+            bypass_mode: "pull_request".into(),
+        },
+        BypassActor {
+            actor_id: 5,
+            actor_type: "RepositoryRole".into(),
+            bypass_mode: "always".into(),
+        },
+    ] {
+        let mut bypassed = base_branch.clone();
+        bypassed.bypass_actors.push(bad_actor);
+        let report = build_github_protection_report(
+            &intent,
+            &[bypassed, base_tags.clone()],
+            Some(true),
+            Some(424242),
+        );
+        assert_ne!(
+            report.default_branch_protection,
+            NativeGuaranteeLevel::VerifiedNative,
+            "unauthorized bypass_actor must downgrade default_branch_protection"
+        );
+        let eval = evaluate_protection_floor(&intent, &report, AutonomyMode::AutonomousSquash, true);
+        assert!(!eval.eligible);
+        assert!(eval
+            .degraded_guarantees
+            .iter()
+            .any(|d| d.capability == ProtectionCapability::DefaultBranchProtection));
+    }
+
+    // 3. Excluded `~DEFAULT_BRANCH` (or `*` or `refs/heads/main`) in `conditions.ref_name.exclude`
+    //    MUST NEVER produce VerifiedNative default_branch_protection!
+    for excluded_pattern in ["~DEFAULT_BRANCH", "*", "refs/heads/main"] {
+        let mut excluded = base_branch.clone();
+        excluded
+            .conditions
+            .ref_name
+            .exclude
+            .push(excluded_pattern.into());
+        let report = build_github_protection_report(
+            &intent,
+            &[excluded, base_tags.clone()],
+            Some(true),
+            Some(424242),
+        );
+        assert_ne!(
+            report.default_branch_protection,
+            NativeGuaranteeLevel::VerifiedNative,
+            "ref_name.exclude=['{excluded_pattern}'] must downgrade default_branch_protection"
+        );
+        let eval = evaluate_protection_floor(&intent, &report, AutonomyMode::AutonomousSquash, true);
+        assert!(!eval.eligible);
+    }
+
+    // 4. Excluded tags in `tsf-immutable-tags` MUST NEVER produce VerifiedNative immutable_tags!
+    let mut excluded_tags = base_tags;
+    excluded_tags
+        .conditions
+        .ref_name
+        .exclude
+        .push("refs/tags/v*".into());
+    let tags_report = build_github_protection_report(
+        &intent,
+        &[base_branch, excluded_tags],
+        Some(true),
+        Some(424242),
+    );
+    assert_ne!(
+        tags_report.immutable_tags,
+        NativeGuaranteeLevel::VerifiedNative
+    );
+    let tags_eval =
+        evaluate_protection_floor(&intent, &tags_report, AutonomyMode::AutonomousSquash, true);
+    assert!(!tags_eval.eligible);
+}

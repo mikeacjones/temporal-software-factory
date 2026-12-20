@@ -60,6 +60,24 @@ pub(crate) fn publish_brake_retry_policy(timing: WorkflowTimingConfig) -> RetryP
     }
 }
 
+pub(crate) fn exhaust_brake_alert_retry_policy(timing: WorkflowTimingConfig) -> RetryPolicy {
+    if timing.stall_deadline_secs < 60 {
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_millis(50))
+            .maximum_interval(Duration::from_millis(200))
+            .backoff_coefficient(2.0)
+            .maximum_attempts(4)
+            .build()
+    } else {
+        RetryPolicy::builder()
+            .initial_interval(Duration::from_secs(1))
+            .maximum_interval(Duration::from_secs(15))
+            .backoff_coefficient(2.0)
+            .maximum_attempts(5)
+            .build()
+    }
+}
+
 pub(crate) enum ChildCheckResult {
     Completed(Box<ExecuteCheckRunOutput>),
     Cancelled,
@@ -364,6 +382,7 @@ async fn publish_check_effects(
         pinned_status_message: req.pinned_status_message.clone(),
         loud_escalation_message: req.loud_escalation_message.clone(),
         add_labels: req.add_labels.clone(),
+        verified_companions: req.verified_companions.clone(),
     };
     if let Err(err) = ctx
         .execute_activity(OrchestratorActivities::publish_brake, publish_req, pub_opts)
@@ -371,25 +390,25 @@ async fn publish_check_effects(
     {
         let exhaust_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
             .task_queue(ORCHESTRATOR_TASK_QUEUE)
+            .retry_policy(exhaust_brake_alert_retry_policy(timing))
             .build();
-        let _ = ctx
-            .execute_activity(
-                OrchestratorActivities::record_brake_publication_exhausted,
-                RecordBrakePublicationExhaustedInput {
-                    run_id: req.run_id,
-                    workitem_id: req.workitem_id,
-                    project_id: req.project_id,
-                    owner: req.owner,
-                    repo: req.repo,
-                    head_sha: req.head_sha,
-                    external_id: persisted.external_id,
-                    policy: persisted.policy,
-                    conclusion: req.conclusion,
-                    error_message: err.to_string(),
-                },
-                exhaust_opts,
-            )
-            .await;
+        ctx.execute_activity(
+            OrchestratorActivities::record_brake_publication_exhausted,
+            RecordBrakePublicationExhaustedInput {
+                run_id: req.run_id,
+                workitem_id: req.workitem_id,
+                project_id: req.project_id,
+                owner: req.owner,
+                repo: req.repo,
+                head_sha: req.head_sha,
+                external_id: persisted.external_id,
+                policy: persisted.policy,
+                conclusion: req.conclusion,
+                error_message: err.to_string(),
+            },
+            exhaust_opts,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -606,6 +625,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     add_labels: vec!["needs-human".into(), "tsf:fault".into()],
                     trigger_global_ops: false,
                     step_results: check_out.step_results.clone(),
+                    verified_companions: check_out.verified_companions.clone(),
                 },
             )
             .await?;
@@ -684,6 +704,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     add_labels: Vec::new(),
                     trigger_global_ops: false,
                     step_results: check_out.step_results.clone(),
+                    verified_companions: check_out.verified_companions.clone(),
                 },
             )
             .await?;
@@ -752,6 +773,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     add_labels: vec!["tsf:paused-ops".into()],
                     trigger_global_ops: true,
                     step_results: check_out.step_results.clone(),
+                    verified_companions: check_out.verified_companions.clone(),
                 },
             )
             .await?;
@@ -908,6 +930,11 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
                         step_results: check_out.step_results.clone(),
+                        verified_companions: last_flaky_passed_output
+                            .as_ref()
+                            .map(|o| o.verified_companions.clone())
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| check_out.verified_companions.clone()),
                     },
                 )
                 .await?;
@@ -1046,6 +1073,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                                 add_labels: Vec::new(),
                                 trigger_global_ops: false,
                                 step_results: base_out.step_results.clone(),
+                                verified_companions: Vec::new(),
                             },
                         )
                         .await?;
@@ -1136,6 +1164,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         trigger_global_ops: policy.global_ops.file_tsf_ops_ticket
                             || triggers_autonomy_demotion,
                         step_results: check_out.step_results.clone(),
+                        verified_companions: check_out.verified_companions.clone(),
                     },
                 )
                 .await?;
@@ -1219,6 +1248,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
                         step_results: check_out.step_results.clone(),
+                        verified_companions: check_out.verified_companions.clone(),
                     },
                 )
                 .await?;
@@ -1365,6 +1395,7 @@ async fn finalize_climb_check_flow(
                             add_labels: vec!["needs-human".into(), "tsf:fault".into()],
                             trigger_global_ops: false,
                             step_results: base_out.step_results.clone(),
+                            verified_companions: Vec::new(),
                         },
                     )
                     .await?;

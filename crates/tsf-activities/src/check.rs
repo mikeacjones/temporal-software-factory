@@ -13,7 +13,7 @@ use std::time::Duration;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::crypto::sha256_hex;
-use tsf_adapters::git_host::{BrakePublicationRequest, GitHost, GitHostError};
+use tsf_adapters::git_host::{BrakePublicationRequest, GitHost};
 use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
 use tsf_adapters::github::{
     CheckPublishSurface, CreateCheckRunRequest, GitHubAppClient, OpsFaultReport,
@@ -21,8 +21,8 @@ use tsf_adapters::github::{
 use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::ledger::{
-    BaseCheckCacheRow, CiHealthRow, EventInsert, ExecutedTestCountCacheRow, RunFtsEntry, RunRecord,
-    RunsLedger,
+    BaseCheckCacheRow, CheckOutcomePersistence, CiHealthRow, EventInsert,
+    ExecutedTestCountCacheRow, RunFtsEntry, RunRecord, RunsLedger,
 };
 use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
@@ -39,8 +39,8 @@ use tsf_policy::climb::{
     validate_climb_immutable_coverage,
 };
 use tsf_policy::config::{
-    AutonomyMode, CheckStepConfig, CheckTier, ClimbConfig, PerfGuardConfig, PerfOptimizeConfig,
-    ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
+    AutonomyMode, CheckStepConfig, CheckTier, ClimbConfig, GitHostAdapterKind, HostConfig,
+    PerfGuardConfig, PerfOptimizeConfig, ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
 };
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, prepend_greppable_error_summary,
@@ -66,6 +66,7 @@ use tsf_workflows::activities::{
     PersistBrakeOutcomeInput, PersistBrakeOutcomeOutput, PublishBrakeInput, PublishBrakeOutput,
     PublishCheckEffectsInput, PublishCheckEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     RecordBrakePublicationExhaustedInput, RecordBrakePublicationExhaustedOutput,
+    VerifiedCompanionRepo,
 };
 
 use crate::runner_common::{
@@ -75,7 +76,7 @@ use crate::runner_common::{
     resolve_public_release_project_context, sync_bare_mirror_for_run,
     write_initial_active_run_lease,
 };
-use crate::{OpsAlertSink, github_error_to_activity_error};
+use crate::{OpsAlertSink, git_host_error_to_activity_error, github_error_to_activity_error};
 
 /// Default heartbeat interval for `ExecuteCheckRun` (`500ms` so server-initiated superseded-SHA
 /// cancellations arrive in `< 700ms` even during `40m` Stage-A drain, Spec §1.2 / ADR-0008).
@@ -313,6 +314,7 @@ impl RunnerCheckRunExecutor {
                     executed_tests: None,
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
+                    verified_companions: Vec::new(),
                 });
             }
         }
@@ -477,6 +479,7 @@ impl RunnerCheckRunExecutor {
                         executed_tests: None,
                         perf_guard_results: Vec::new(),
                         perf_evidence: None,
+                        verified_companions: Vec::new(),
                     });
                 }
                 let mut out = preflight_failed_output(
@@ -594,6 +597,7 @@ impl RunnerCheckRunExecutor {
                     executed_tests: None,
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
+                    verified_companions: Vec::new(),
                 });
             }
             let adv_on = floor
@@ -742,6 +746,7 @@ impl RunnerCheckRunExecutor {
                     executed_tests: None,
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
+                    verified_companions: Vec::new(),
                 });
             }
             found
@@ -827,6 +832,7 @@ impl RunnerCheckRunExecutor {
                         executed_tests: None,
                         perf_guard_results: Vec::new(),
                         perf_evidence: None,
+                        verified_companions: Vec::new(),
                     });
                 }
             }
@@ -897,6 +903,7 @@ impl RunnerCheckRunExecutor {
                     executed_tests: None,
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
+                    verified_companions: Vec::new(),
                 });
             }
 
@@ -1001,6 +1008,7 @@ impl RunnerCheckRunExecutor {
                     executed_tests: None,
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
+                    verified_companions: Vec::new(),
                 });
             }
         }
@@ -1181,7 +1189,10 @@ impl RunnerCheckRunExecutor {
                 })?;
                 match comp_tar {
                     Ok(bytes) => companion_checkouts.push(CompanionCheckCheckout {
+                        owner: comp.owner.clone(),
                         name: comp.name.clone(),
+                        head_sha: comp_sha,
+                        git_host: comp.git_host.clone(),
                         tar_bytes: bytes,
                         repo_cfg: comp_cfg,
                         modified_on_branch,
@@ -2391,6 +2402,21 @@ impl RunnerCheckRunExecutor {
             None
         };
 
+        let verified_companions: Vec<VerifiedCompanionRepo> = if input.is_base_check {
+            Vec::new()
+        } else {
+            companion_checkouts
+                .iter()
+                .filter(|c| c.modified_on_branch && !c.head_sha.is_empty())
+                .map(|c| VerifiedCompanionRepo {
+                    owner: c.owner.clone(),
+                    repo: c.name.clone(),
+                    head_sha: c.head_sha.clone(),
+                    git_host: c.git_host.clone(),
+                })
+                .collect()
+        };
+
         Ok(ExecuteCheckRunOutput {
             run_id: input.run_id,
             passed,
@@ -2415,6 +2441,7 @@ impl RunnerCheckRunExecutor {
             executed_tests,
             perf_guard_results,
             perf_evidence,
+            verified_companions,
         })
     }
 
@@ -2539,6 +2566,35 @@ pub struct LiveCheckEffectsPublisher {
     circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
 }
 
+/// Deterministic external publication key for a verified `companion_working` repository
+/// inside a multi-repo Check Run (`#129` P1 #7).
+pub fn companion_brake_external_id(
+    project_id: &str,
+    workitem_id: &str,
+    comp_owner: &str,
+    comp_repo: &str,
+    run_id: &str,
+) -> String {
+    deterministic_brake_external_id(
+        project_id,
+        &format!("{workitem_id}/companion/{comp_owner}/{comp_repo}"),
+        run_id,
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedRepoBinding {
+    role: RepoRole,
+    publish_base_checks: bool,
+    git_host: GitHostId,
+    adapter_kind: Option<GitHostAdapterKind>,
+}
+
+enum ExternalBrakePublisher<'a> {
+    GitHost(&'a Arc<dyn GitHost>),
+    GitHubFallback(&'a Arc<dyn CheckPublishSurface>),
+}
+
 impl LiveCheckEffectsPublisher {
     pub fn new(
         ledger: Arc<Mutex<RunsLedger>>,
@@ -2573,76 +2629,197 @@ impl LiveCheckEffectsPublisher {
         self
     }
 
-    fn resolve_repo_role_and_ci(
+    fn resolve_repo_binding(
         &self,
         project_id: &str,
         owner: &str,
         repo: &str,
         role_override: Option<RepoRole>,
         publish_base_override: Option<bool>,
-    ) -> (RepoRole, bool, Option<GitHostId>) {
-        let mut from_cfg_role = None;
-        let mut from_cfg_publish_base = None;
-        let mut from_cfg_host = None;
+        git_host_override: Option<&str>,
+    ) -> Result<ResolvedRepoBinding, ActivityError> {
+        let non_retryable = |msg: String| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(msg)))
+        };
 
-        if let Some(state_dir) = &self.state_dir
-            && let Ok(raw) = std::fs::read_to_string(state_dir.join("projects.toml"))
-            && let Ok(cfg) = ProjectsConfig::from_toml_str(&raw)
-        {
-            if let Some(project) = cfg.projects.iter().find(|p| p.project_id == project_id) {
-                from_cfg_publish_base = Some(project.ci.publish_base_checks);
-                if let Some(r) = project.repos.iter().find(|r| {
-                    r.effective_owner_and_name()
-                        .map(|(o, n)| {
-                            o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo)
+        let parsed_override_host = match git_host_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(GitHostId::new(raw).map_err(|e| {
+                non_retryable(format!(
+                    "invalid git_host override '{raw}' for '{owner}/{repo}': {e}"
+                ))
+            })?),
+            None => None,
+        };
+
+        if let Some(state_dir) = &self.state_dir {
+            let projects_path = state_dir.join("projects.toml");
+            let raw = std::fs::read_to_string(&projects_path).map_err(|e| {
+                non_retryable(format!(
+                    "cannot load '{}' to verify repository role/git_host for '{owner}/{repo}' (failing closed): {e}",
+                    projects_path.display()
+                ))
+            })?;
+            let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+                non_retryable(format!(
+                    "invalid projects.toml '{}' while resolving '{owner}/{repo}' (failing closed): {e}",
+                    projects_path.display()
+                ))
+            })?;
+
+            let matched = cfg
+                .projects
+                .iter()
+                .find(|p| p.project_id == project_id)
+                .and_then(|project| {
+                    project
+                        .repos
+                        .iter()
+                        .find(|r| {
+                            r.effective_owner_and_name()
+                                .map(|(o, n)| {
+                                    o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo)
+                                })
+                                .unwrap_or_else(|| {
+                                    r.owner.eq_ignore_ascii_case(owner)
+                                        && r.name.eq_ignore_ascii_case(repo)
+                                })
                         })
-                        .unwrap_or_else(|| {
-                            r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
-                        })
-                }) {
-                    from_cfg_role = Some(r.role);
-                    from_cfg_host = Some(r.effective_git_host_id());
-                }
-            } else if let Some((project, r)) = cfg.find_enrolled_repo(owner, repo) {
-                from_cfg_publish_base = Some(project.ci.publish_base_checks);
-                from_cfg_role = Some(r.role);
-                from_cfg_host = Some(r.effective_git_host_id());
+                        .map(|r| (project, r))
+                })
+                .or_else(|| cfg.find_enrolled_repo(owner, repo));
+
+            let Some((project, repo_entry)) = matched else {
+                return Err(non_retryable(format!(
+                    "repository '{owner}/{repo}' (project '{project_id}') is not enrolled in '{}'; refusing to default to primary role",
+                    projects_path.display()
+                )));
+            };
+
+            let cfg_host = repo_entry.effective_git_host_id();
+            if let Some(ref ov) = parsed_override_host
+                && ov != &cfg_host
+            {
+                return Err(non_retryable(format!(
+                    "git_host mismatch for '{owner}/{repo}': request specified '{ov}' but projects.toml binds '{cfg_host}'"
+                )));
             }
+
+            let host_toml_path = state_dir.join("host.toml");
+            let adapter_kind = if host_toml_path.exists() {
+                let host_raw = std::fs::read_to_string(&host_toml_path).map_err(|e| {
+                    non_retryable(format!(
+                        "cannot load '{}' to verify git_host adapter for '{owner}/{repo}' (failing closed): {e}",
+                        host_toml_path.display()
+                    ))
+                })?;
+                let host_cfg = HostConfig::from_toml_str(&host_raw).map_err(|e| {
+                    non_retryable(format!(
+                        "invalid host.toml '{}' while resolving '{owner}/{repo}' (failing closed): {e}",
+                        host_toml_path.display()
+                    ))
+                })?;
+                let hosts = host_cfg.effective_git_hosts();
+                let entry = hosts.get(&cfg_host).ok_or_else(|| {
+                    non_retryable(format!(
+                        "repository '{owner}/{repo}' references git_host '{cfg_host}' which is not configured in '{}'",
+                        host_toml_path.display()
+                    ))
+                })?;
+                Some(entry.adapter)
+            } else {
+                None
+            };
+
+            return Ok(ResolvedRepoBinding {
+                role: role_override.unwrap_or(repo_entry.role),
+                publish_base_checks: publish_base_override.unwrap_or(project.ci.publish_base_checks),
+                git_host: cfg_host,
+                adapter_kind,
+            });
         }
 
-        let role = role_override.or(from_cfg_role).unwrap_or(RepoRole::Primary);
-        let publish_base_checks = publish_base_override
-            .or(from_cfg_publish_base)
-            .unwrap_or(false);
-        (role, publish_base_checks, from_cfg_host)
+        let Some(role) = role_override else {
+            return Err(non_retryable(format!(
+                "cannot resolve repository role for '{owner}/{repo}' (project '{project_id}'): state_dir/projects.toml is not configured and no explicit repo_role was supplied"
+            )));
+        };
+
+        Ok(ResolvedRepoBinding {
+            role,
+            publish_base_checks: publish_base_override.unwrap_or(false),
+            git_host: parsed_override_host.unwrap_or_else(GitHostId::github),
+            adapter_kind: None,
+        })
     }
 
-    fn build_repository_ref(
-        &self,
-        owner: &str,
-        repo: &str,
-        git_host_override: Option<&str>,
-        cfg_host: Option<GitHostId>,
-    ) -> RepositoryRef {
+    fn build_repository_ref(&self, owner: &str, repo: &str, git_host: &GitHostId) -> RepositoryRef {
         let repo_slug = format!("{owner}/{repo}");
-        if let Some(host) = &self.git_host {
-            return RepositoryRef {
-                git_host: host.host_id().clone(),
-                repository: repo_slug.clone(),
-                web_url: Some(host.repository_web_url(&repo_slug)),
-            };
-        }
-        let host_id = git_host_override
-            .and_then(|id| GitHostId::new(id).ok())
-            .or(cfg_host)
-            .unwrap_or_else(GitHostId::github);
-        let web_url = (host_id.as_str() == "github")
-            .then(|| format!("{DEFAULT_GITHUB_WEB_BASE_URL}/{repo_slug}"));
+        let web_url = if let Some(host) = &self.git_host
+            && host.host_id() == git_host
+        {
+            Some(host.repository_web_url(&repo_slug))
+        } else if git_host.as_str() == "github" {
+            Some(format!("{DEFAULT_GITHUB_WEB_BASE_URL}/{repo_slug}"))
+        } else {
+            None
+        };
         RepositoryRef {
-            git_host: host_id,
+            git_host: git_host.clone(),
             repository: repo_slug,
             web_url,
         }
+    }
+
+    fn validate_external_publisher_for_host(
+        &self,
+        binding: &ResolvedRepoBinding,
+        repo_slug: &str,
+    ) -> Result<ExternalBrakePublisher<'_>, ActivityError> {
+        let non_retryable = |msg: String| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(msg)))
+        };
+
+        if binding.role == RepoRole::PublicRelease {
+            return Err(non_retryable(format!(
+                "refusing external Brake publication on public_release repository '{repo_slug}'"
+            )));
+        }
+
+        if let Some(host) = &self.git_host {
+            if host.host_id() != &binding.git_host {
+                return Err(non_retryable(format!(
+                    "configured GitHost adapter '{}' does not match repository '{repo_slug}' configured git_host '{}'",
+                    host.host_id(),
+                    binding.git_host
+                )));
+            }
+            if binding.adapter_kind == Some(GitHostAdapterKind::Forgejo)
+                && host.host_id().as_str() == "github"
+            {
+                return Err(non_retryable(format!(
+                    "repository '{repo_slug}' resolves to Forgejo adapter in host.toml; refusing to route to GitHub adapter"
+                )));
+            }
+            return Ok(ExternalBrakePublisher::GitHost(host));
+        }
+
+        if let Some(gh) = &self.github {
+            let is_github_host = binding.git_host.as_str() == "github"
+                && binding
+                    .adapter_kind
+                    .is_none_or(|kind| kind == GitHostAdapterKind::Github);
+            if !is_github_host {
+                return Err(non_retryable(format!(
+                    "repository '{repo_slug}' is bound to non-GitHub git_host '{}' (adapter {:?}); refusing to route to legacy GitHub CheckPublishSurface",
+                    binding.git_host, binding.adapter_kind
+                )));
+            }
+            return Ok(ExternalBrakePublisher::GitHubFallback(gh));
+        }
+
+        Err(non_retryable(format!(
+            "cannot publish Brake for '{repo_slug}': neither GitHost nor CheckPublishSurface is configured on this worker"
+        )))
     }
 
     fn persist_check_ledger_rows(
@@ -2651,8 +2828,8 @@ impl LiveCheckEffectsPublisher {
         repo_slug: &str,
         now_ms: i64,
         brake_intent: Option<&BrakePublicationIntent>,
+        companion_brake_intents: &[BrakePublicationIntent],
     ) -> Result<(bool, Option<tsf_policy::trigger::BrakePublicationRecord>), ActivityError> {
-        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
         let record = RunRecord {
             run_ulid: input.run_id.to_string(),
             workitem_id: input.workitem_id.clone(),
@@ -2691,30 +2868,26 @@ impl LiveCheckEffectsPublisher {
             check_excerpt: input.excerpt.clone(),
             tool_signatures: String::new(),
         };
-        guard
-            .upsert_run(&record, Some(&fts))
-            .map_err(|e| ledger_activity_err("upsert_run", e))?;
 
         let default_step_name = input
             .failing_step
             .clone()
             .unwrap_or_else(|| "tsf/check".into());
 
+        let mut ci_health_rows = Vec::new();
         if input.step_results.is_empty() {
-            guard
-                .record_ci_health(&CiHealthRow {
-                    sighting_id: 0,
-                    project_id: input.project_id.clone(),
-                    repo: repo_slug.to_string(),
-                    step_name: default_step_name.clone(),
-                    event_kind: input.ci_health_kind.as_str().into(),
-                    duration_ms: input.duration_ms as i64,
-                    failure_sig_hash: input.failure_sig_hash.clone(),
-                    fault_code: input.fault_code.map(|c| c.as_str().into()),
-                    run_ulid: input.run_id.to_string(),
-                    recorded_at_ms: now_ms,
-                })
-                .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+            ci_health_rows.push(CiHealthRow {
+                sighting_id: 0,
+                project_id: input.project_id.clone(),
+                repo: repo_slug.to_string(),
+                step_name: default_step_name.clone(),
+                event_kind: input.ci_health_kind.as_str().into(),
+                duration_ms: input.duration_ms as i64,
+                failure_sig_hash: input.failure_sig_hash.clone(),
+                fault_code: input.fault_code.map(|c| c.as_str().into()),
+                run_ulid: input.run_id.to_string(),
+                recorded_at_ms: now_ms,
+            });
         } else {
             let mut recorded_non_pass = false;
             for step in &input.step_results {
@@ -2733,59 +2906,47 @@ impl LiveCheckEffectsPublisher {
                         input.fault_code.map(|c| c.as_str().to_string()),
                     )
                 };
-                guard
-                    .record_ci_health(&CiHealthRow {
-                        sighting_id: 0,
-                        project_id: input.project_id.clone(),
-                        repo: repo_slug.to_string(),
-                        step_name: step.name.clone(),
-                        event_kind: step_kind.into(),
-                        duration_ms: step.duration_ms as i64,
-                        failure_sig_hash: sig_hash,
-                        fault_code: fault_str,
-                        run_ulid: input.run_id.to_string(),
-                        recorded_at_ms: now_ms,
-                    })
-                    .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                ci_health_rows.push(CiHealthRow {
+                    sighting_id: 0,
+                    project_id: input.project_id.clone(),
+                    repo: repo_slug.to_string(),
+                    step_name: step.name.clone(),
+                    event_kind: step_kind.into(),
+                    duration_ms: step.duration_ms as i64,
+                    failure_sig_hash: sig_hash,
+                    fault_code: fault_str,
+                    run_ulid: input.run_id.to_string(),
+                    recorded_at_ms: now_ms,
+                });
             }
             if input.ci_health_kind != CiHealthKind::Pass && !recorded_non_pass {
-                guard
-                    .record_ci_health(&CiHealthRow {
-                        sighting_id: 0,
-                        project_id: input.project_id.clone(),
-                        repo: repo_slug.to_string(),
-                        step_name: default_step_name.clone(),
-                        event_kind: input.ci_health_kind.as_str().into(),
-                        duration_ms: input.duration_ms as i64,
-                        failure_sig_hash: input.failure_sig_hash.clone(),
-                        fault_code: input.fault_code.map(|c| c.as_str().into()),
-                        run_ulid: input.run_id.to_string(),
-                        recorded_at_ms: now_ms,
-                    })
-                    .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                ci_health_rows.push(CiHealthRow {
+                    sighting_id: 0,
+                    project_id: input.project_id.clone(),
+                    repo: repo_slug.to_string(),
+                    step_name: default_step_name.clone(),
+                    event_kind: input.ci_health_kind.as_str().into(),
+                    duration_ms: input.duration_ms as i64,
+                    failure_sig_hash: input.failure_sig_hash.clone(),
+                    fault_code: input.fault_code.map(|c| c.as_str().into()),
+                    run_ulid: input.run_id.to_string(),
+                    recorded_at_ms: now_ms,
+                });
             }
         }
 
-        let wrote_base = if input.is_base_check {
-            guard
-                .put_base_check_cache(&BaseCheckCacheRow {
-                    repo: repo_slug.to_string(),
-                    base_sha: input.head_sha.clone(),
-                    check_config_sha: input.check_config_sha.clone(),
-                    passed: input.conclusion == CheckRunConclusion::Success,
-                    failing_step: input.failing_step.clone(),
-                    failure_sig_hash: input.failure_sig_hash.clone(),
-                    run_ulid: input.run_id.to_string(),
-                    recorded_at_ms: now_ms,
-                })
-                .map_err(|e| ledger_activity_err("put_base_check_cache", e))?;
-            true
-        } else {
-            false
-        };
+        let base_check_cache = input.is_base_check.then(|| BaseCheckCacheRow {
+            repo: repo_slug.to_string(),
+            base_sha: input.head_sha.clone(),
+            check_config_sha: input.check_config_sha.clone(),
+            passed: input.conclusion == CheckRunConclusion::Success,
+            failing_step: input.failing_step.clone(),
+            failure_sig_hash: input.failure_sig_hash.clone(),
+            run_ulid: input.run_id.to_string(),
+            recorded_at_ms: now_ms,
+        });
 
-        // Record structured event (`flake-sighting@1` or `check-failure@1`).
-        if matches!(
+        let event = if matches!(
             input.ci_health_kind,
             CiHealthKind::Flake | CiHealthKind::Fail | CiHealthKind::Refused
         ) {
@@ -2805,7 +2966,7 @@ impl LiveCheckEffectsPublisher {
                 "summary": input.summary,
             })
             .to_string();
-            let _ = guard.append_event(&EventInsert {
+            Some(EventInsert {
                 project_id: input.project_id.clone(),
                 channel_path: format!("{}/prs", input.project_id),
                 thread_id: input.workitem_id.clone(),
@@ -2817,28 +2978,32 @@ impl LiveCheckEffectsPublisher {
                 issue_body_sha256: None,
                 payload_json,
                 created_at_ms: now_ms,
-            });
-        }
+            })
+        } else {
+            None
+        };
 
         // Circuit-Breaker #1 (`#52` AC 4): record post-merge `base_branch` break whenever
         // `BaseBranchBroken` is reported or a `base_branch` check (`is_base_check`) fails.
         let is_base_break = input.fault_code == Some(FaultCode::BaseBranchBroken)
             || (input.is_base_check && input.conclusion != CheckRunConclusion::Success);
-        if is_base_break {
-            let _ = guard.record_post_merge_base_break(&input.project_id, now_ms);
-        }
+        let post_merge_base_break_at_ms = is_base_break.then_some(now_ms);
 
-        let pub_record = if let Some(intent) = brake_intent {
-            Some(
-                guard
-                    .upsert_brake_publication_intent(intent)
-                    .map_err(|e| ledger_activity_err("upsert_brake_publication_intent", e))?,
-            )
-        } else {
-            None
-        };
+        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+        let pub_record = guard
+            .record_check_outcome_and_publication_intent(&CheckOutcomePersistence {
+                run_record: &record,
+                fts: Some(&fts),
+                ci_health_rows: &ci_health_rows,
+                base_check_cache: base_check_cache.as_ref(),
+                event: event.as_ref(),
+                post_merge_base_break_at_ms,
+                brake_intent,
+                companion_brake_intents,
+            })
+            .map_err(|e| ledger_activity_err("record_check_outcome_and_publication_intent", e))?;
 
-        Ok((wrote_base, pub_record))
+        Ok((base_check_cache.is_some(), pub_record))
     }
 
     async fn trigger_post_persist_alerts(&self, input: &PublishCheckEffectsInput, repo_slug: &str) {
@@ -3026,7 +3191,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
 
             // 2. Persist `runs` (+ `runs_fts`), `ci_health`, `base_check_cache`, and `events` in `runs-ledger.db`.
             let (base_cache_written, _) =
-                self.persist_check_ledger_rows(&input, &repo_slug, now_ms, None)?;
+                self.persist_check_ledger_rows(&input, &repo_slug, now_ms, None, &[])?;
 
             // 3. Circuit-breaker & global `tsf:ops` alert when triggered.
             self.trigger_post_persist_alerts(&input, &repo_slug).await;
@@ -3055,21 +3220,22 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 current_unix_ms()
             };
 
-            let (role, publish_base_checks, cfg_host) = self.resolve_repo_role_and_ci(
+            let binding = self.resolve_repo_binding(
                 &effects.project_id,
                 &effects.owner,
                 &effects.repo,
                 input.repo_role,
                 input.publish_base_checks_override,
-            );
+                None,
+            )?;
             let policy = if !effects.is_base_check && !effects.publish_github_check {
                 BrakePublicationPolicy::LedgerOnly
             } else {
                 resolve_brake_publication_policy(
-                    role,
+                    binding.role,
                     effects.is_base_check,
                     input.is_base_comparison,
-                    publish_base_checks,
+                    binding.publish_base_checks,
                 )
             };
 
@@ -3079,7 +3245,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 &effects.run_id.to_string(),
             );
             let repository =
-                self.build_repository_ref(&effects.owner, &effects.repo, None, cfg_host);
+                self.build_repository_ref(&effects.owner, &effects.repo, &binding.git_host);
             let intent = BrakePublicationIntent {
                 external_id: external_id.clone(),
                 project_id: effects.project_id.clone(),
@@ -3094,13 +3260,100 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 created_at_ms: now_ms,
             };
 
-            let (base_cache_written, pub_record) =
-                self.persist_check_ledger_rows(effects, &repo_slug, now_ms, Some(&intent))?;
+            let mut companion_intents = Vec::new();
+            if !effects.is_base_check
+                && !input.is_base_comparison
+                && policy != BrakePublicationPolicy::LedgerOnly
+            {
+                for comp in &effects.verified_companions {
+                    if comp.head_sha.trim().is_empty() {
+                        continue;
+                    }
+                    let comp_binding = self.resolve_repo_binding(
+                        &effects.project_id,
+                        &comp.owner,
+                        &comp.repo,
+                        if self.state_dir.is_none() {
+                            Some(RepoRole::CompanionWorking)
+                        } else {
+                            None
+                        },
+                        None,
+                        comp.git_host.as_deref(),
+                    )?;
+                    let comp_policy = resolve_brake_publication_policy(
+                        comp_binding.role,
+                        false,
+                        false,
+                        false,
+                    );
+                    let comp_ext_id = companion_brake_external_id(
+                        &effects.project_id,
+                        &effects.workitem_id,
+                        &comp.owner,
+                        &comp.repo,
+                        &effects.run_id.to_string(),
+                    );
+                    let comp_repo_ref = self.build_repository_ref(
+                        &comp.owner,
+                        &comp.repo,
+                        &comp_binding.git_host,
+                    );
+                    companion_intents.push(BrakePublicationIntent {
+                        external_id: comp_ext_id,
+                        project_id: effects.project_id.clone(),
+                        workitem_id: effects.workitem_id.clone(),
+                        run_id: effects.run_id.to_string(),
+                        repository: comp_repo_ref,
+                        head_sha: comp.head_sha.clone(),
+                        policy: comp_policy,
+                        conclusion: effects.conclusion,
+                        summary_title: effects.title.clone(),
+                        summary_markdown: effects.summary.clone(),
+                        created_at_ms: now_ms,
+                    });
+                }
+            }
+
+            let (base_cache_written, pub_record) = self.persist_check_ledger_rows(
+                effects,
+                &repo_slug,
+                now_ms,
+                Some(&intent),
+                &companion_intents,
+            )?;
+
+            let companions_already_published = if companion_intents.is_empty() {
+                true
+            } else {
+                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                let mut all_done = true;
+                for ci in &companion_intents {
+                    if ci.policy == BrakePublicationPolicy::LedgerOnly {
+                        continue;
+                    }
+                    let status = guard
+                        .get_brake_publication(&ci.external_id)
+                        .map_err(|e| ledger_activity_err("get_brake_publication", e))?
+                        .map(|r| r.status);
+                    if !matches!(
+                        status,
+                        Some(BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired)
+                    ) {
+                        all_done = false;
+                        break;
+                    }
+                }
+                all_done
+            };
 
             self.trigger_post_persist_alerts(effects, &repo_slug).await;
 
             let (already_published, receipt) = match pub_record {
-                Some(rec) => (rec.status == BrakePublicationStatus::Published, rec.receipt),
+                Some(rec) => (
+                    rec.status == BrakePublicationStatus::Published && companions_already_published,
+                    rec.receipt,
+                ),
                 None => (false, None),
             };
 
@@ -3126,105 +3379,129 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 return Ok(PublishBrakeOutput {
                     run_id: input.run_id,
                     external_id: input.external_id,
-                    status: BrakePublicationStatus::Published,
+                    status: BrakePublicationStatus::NotRequired,
                     receipt: None,
                     check_run_id: None,
                     pinned_comment_id: None,
                 });
             }
 
-            let details_text = (!input.excerpt.is_empty())
-                .then(|| format!("```\n{}\n```", truncate_tail(&input.excerpt, 8192)));
-            let repository = self.build_repository_ref(
+            let repo_slug = format!("{}/{}", input.owner, input.repo);
+            let primary_binding = self.resolve_repo_binding(
+                &input.project_id,
                 &input.owner,
                 &input.repo,
-                input.git_host.as_deref(),
+                if self.state_dir.is_none() {
+                    Some(RepoRole::Primary)
+                } else {
+                    None
+                },
                 None,
-            );
-            let pub_req = BrakePublicationRequest {
-                external_id: input.external_id.clone(),
-                repository,
-                head_sha: input.head_sha.clone(),
-                context_name: "tsf/check".into(),
-                conclusion: input.conclusion,
-                summary_title: input.title.clone(),
-                summary_markdown: input.summary.clone(),
-                details_text: details_text.clone(),
-                policy: input.policy,
+                input.git_host.as_deref(),
+            )?;
+            let primary_publisher =
+                self.validate_external_publisher_for_host(&primary_binding, &repo_slug)?;
+
+            let details_text = (!input.excerpt.is_empty())
+                .then(|| format!("```\n{}\n```", truncate_tail(&input.excerpt, 8192)));
+
+            // Reconcile against already-published primary receipt in `runs-ledger.db` so retries
+            // after a companion check, comment, or label failure never duplicate the primary check.
+            let existing_primary_receipt = {
+                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                guard
+                    .get_brake_publication(&input.external_id)
+                    .map_err(|e| ledger_activity_err("get_brake_publication", e))?
+                    .filter(|r| r.status == BrakePublicationStatus::Published)
+                    .and_then(|r| r.receipt)
             };
 
-            let publish_result: Result<PublicationReceipt, (String, ActivityError)> =
-                if let Some(host) = &self.git_host {
-                    host.publish_brake(&pub_req).await.map_err(|err| {
-                        let msg = err.to_string();
-                        let act_err = git_host_error_to_activity_error("publish_brake", err);
-                        (msg, act_err)
-                    })
-                } else if let Some(gh) = &self.github {
-                    let req = CreateCheckRunRequest {
-                        name: "tsf/check".into(),
-                        head_sha: input.head_sha.clone(),
-                        status: "completed".into(),
-                        conclusion: Some(input.conclusion),
-                        external_id: Some(input.external_id.clone()),
-                        output_title: input.title.clone(),
-                        output_summary: input.summary.clone(),
-                        output_text: details_text.clone(),
-                    };
-                    gh.create_check_run(&input.owner, &input.repo, &req)
-                        .await
-                        .map(|created| PublicationReceipt {
-                            external_id: input.external_id.clone(),
-                            external_check_id: Some(created.id.to_string()),
-                            published_sha: input.head_sha.clone(),
-                            context_name: "tsf/check".into(),
-                            published_at_ms: now_ms,
-                        })
-                        .map_err(|err| {
-                            let msg = err.to_string();
-                            let act_err = github_error_to_activity_error("publish_brake", err);
-                            (msg, act_err)
-                        })
-                } else {
-                    Ok(PublicationReceipt {
-                        external_id: input.external_id.clone(),
-                        external_check_id: None,
-                        published_sha: input.head_sha.clone(),
-                        context_name: "tsf/check".into(),
-                        published_at_ms: now_ms,
-                    })
+            let receipt = if let Some(existing) = existing_primary_receipt {
+                existing
+            } else {
+                let repository =
+                    self.build_repository_ref(&input.owner, &input.repo, &primary_binding.git_host);
+                let pub_req = BrakePublicationRequest {
+                    external_id: input.external_id.clone(),
+                    repository,
+                    head_sha: input.head_sha.clone(),
+                    context_name: "tsf/check".into(),
+                    conclusion: input.conclusion,
+                    summary_title: input.title.clone(),
+                    summary_markdown: input.summary.clone(),
+                    details_text: details_text.clone(),
+                    policy: input.policy,
                 };
 
-            let receipt = match publish_result {
-                Ok(receipt) => {
-                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                    if let Err(err) = guard.record_brake_publication_attempt_result(
-                        &input.external_id,
-                        Ok(&receipt),
-                        now_ms,
-                        false,
-                    ) && !matches!(
-                        err,
-                        tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)
-                    ) {
-                        return Err(ledger_activity_err(
-                            "record_brake_publication_attempt_result",
-                            err,
-                        ));
-                    }
-                    receipt
-                }
-                Err((err_msg, act_err)) => {
-                    {
+                let publish_result: Result<PublicationReceipt, (String, ActivityError)> =
+                    match primary_publisher {
+                        ExternalBrakePublisher::GitHost(host) => {
+                            host.publish_brake(&pub_req).await.map_err(|err| {
+                                let msg = err.to_string();
+                                let act_err = git_host_error_to_activity_error("publish_brake", err);
+                                (msg, act_err)
+                            })
+                        }
+                        ExternalBrakePublisher::GitHubFallback(gh) => {
+                            let req = CreateCheckRunRequest {
+                                name: "tsf/check".into(),
+                                head_sha: input.head_sha.clone(),
+                                status: "completed".into(),
+                                conclusion: Some(input.conclusion),
+                                external_id: Some(input.external_id.clone()),
+                                output_title: input.title.clone(),
+                                output_summary: input.summary.clone(),
+                                output_text: details_text.clone(),
+                            };
+                            gh.create_check_run(&input.owner, &input.repo, &req)
+                                .await
+                                .map(|created| PublicationReceipt {
+                                    external_id: input.external_id.clone(),
+                                    external_check_id: Some(created.id.to_string()),
+                                    published_sha: input.head_sha.clone(),
+                                    context_name: "tsf/check".into(),
+                                    published_at_ms: now_ms,
+                                })
+                                .map_err(|err| {
+                                    let msg = err.to_string();
+                                    let act_err =
+                                        github_error_to_activity_error("publish_brake", err);
+                                    (msg, act_err)
+                                })
+                        }
+                    };
+
+                match publish_result {
+                    Ok(receipt) => {
                         let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                        let _ = guard.record_brake_publication_attempt_result(
+                        if let Err(err) = guard.record_brake_publication_attempt_result(
                             &input.external_id,
-                            Err(&err_msg),
+                            Ok(&receipt),
                             now_ms,
                             false,
-                        );
+                        ) && !matches!(
+                            err,
+                            tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)
+                        ) {
+                            return Err(ledger_activity_err(
+                                "record_brake_publication_attempt_result",
+                                err,
+                            ));
+                        }
+                        receipt
                     }
-                    return Err(act_err);
+                    Err((err_msg, act_err)) => {
+                        {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let _ = guard.record_brake_publication_attempt_result(
+                                &input.external_id,
+                                Err(&err_msg),
+                                now_ms,
+                                false,
+                            );
+                        }
+                        return Err(act_err);
+                    }
                 }
             };
 
@@ -3232,93 +3509,193 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 .external_check_id
                 .as_deref()
                 .and_then(|s| s.parse::<u64>().ok());
-            let mut pinned_comment_id = None;
 
-            if let Some(gh) = &self.github {
-                // Publish `tsf/check` onto open `companion_working` PRs sharing this delivery branch (`#34` AC 3).
-                if !input.is_base_check
-                    && let Some(state_dir) = &self.state_dir
-                {
-                    let mirrors = BareMirrorStore::in_state_dir(state_dir);
-                    let base_branch = mirrors
-                        .read_blob(&input.owner, &input.repo, &input.head_sha, ".tsf.toml")
-                        .ok()
-                        .flatten()
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .and_then(|s| RepoConfig::from_toml_str(&s).ok())
-                        .map(|c| c.git.base_branch)
-                        .unwrap_or_else(|| "main".into());
-                    if let Some(delivery_branch) = find_delivery_branch_at_sha(
-                        &mirrors,
-                        &input.owner,
-                        &input.repo,
-                        &input.head_sha,
-                        &base_branch,
-                    ) {
-                        let base_req = CreateCheckRunRequest {
-                            name: "tsf/check".into(),
-                            head_sha: input.head_sha.clone(),
-                            status: "completed".into(),
-                            conclusion: Some(input.conclusion),
-                            external_id: Some(input.external_id.clone()),
-                            output_title: input.title.clone(),
-                            output_summary: input.summary.clone(),
-                            output_text: details_text.clone(),
-                        };
-                        for comp in load_companion_working_repos(
-                            state_dir,
-                            &input.project_id,
-                            &input.owner,
-                            &input.repo,
-                        ) {
-                            if let Ok(Some(comp_pr)) = gh
-                                .find_open_pr_for_branch(&comp.owner, &comp.name, &delivery_branch)
-                                .await
-                                && !comp_pr.head_sha.is_empty()
-                            {
-                                let mut comp_req = base_req.clone();
-                                comp_req.head_sha = comp_pr.head_sha;
-                                let _ = gh
-                                    .create_check_run(&comp.owner, &comp.name, &comp_req)
-                                    .await;
+            // Publish `tsf/check` onto verified `companion_working` repos using their EXACT pinned
+            // `verified_head_sha` and independent deterministic `external_id` reconciliation (`#129` P1 #7).
+            if !input.is_base_check {
+                for comp in &input.verified_companions {
+                    if comp.head_sha.trim().is_empty() {
+                        continue;
+                    }
+                    let comp_slug = format!("{}/{}", comp.owner, comp.repo);
+                    let comp_ext_id = companion_brake_external_id(
+                        &input.project_id,
+                        &input.workitem_id,
+                        &comp.owner,
+                        &comp.repo,
+                        &input.run_id.to_string(),
+                    );
+                    let comp_already_done = {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        guard
+                            .get_brake_publication(&comp_ext_id)
+                            .map_err(|e| ledger_activity_err("get_brake_publication", e))?
+                            .is_some_and(|r| {
+                                matches!(
+                                    r.status,
+                                    BrakePublicationStatus::Published
+                                        | BrakePublicationStatus::NotRequired
+                                )
+                            })
+                    };
+                    if comp_already_done {
+                        continue;
+                    }
+
+                    let comp_binding = self.resolve_repo_binding(
+                        &input.project_id,
+                        &comp.owner,
+                        &comp.repo,
+                        if self.state_dir.is_none() {
+                            Some(RepoRole::CompanionWorking)
+                        } else {
+                            None
+                        },
+                        None,
+                        comp.git_host.as_deref(),
+                    )?;
+                    if comp_binding.role == RepoRole::PublicRelease {
+                        continue;
+                    }
+                    let comp_policy = resolve_brake_publication_policy(
+                        comp_binding.role,
+                        false,
+                        false,
+                        false,
+                    );
+                    if comp_policy == BrakePublicationPolicy::LedgerOnly {
+                        continue;
+                    }
+                    let comp_publisher =
+                        self.validate_external_publisher_for_host(&comp_binding, &comp_slug)?;
+
+                    let comp_repo_ref =
+                        self.build_repository_ref(&comp.owner, &comp.repo, &comp_binding.git_host);
+                    let comp_pub_req = BrakePublicationRequest {
+                        external_id: comp_ext_id.clone(),
+                        repository: comp_repo_ref,
+                        head_sha: comp.head_sha.clone(),
+                        context_name: "tsf/check".into(),
+                        conclusion: input.conclusion,
+                        summary_title: input.title.clone(),
+                        summary_markdown: input.summary.clone(),
+                        details_text: details_text.clone(),
+                        policy: comp_policy,
+                    };
+
+                    let comp_result: Result<PublicationReceipt, (String, ActivityError)> =
+                        match comp_publisher {
+                            ExternalBrakePublisher::GitHost(host) => {
+                                host.publish_brake(&comp_pub_req).await.map_err(|err| {
+                                    let msg = err.to_string();
+                                    let act_err = git_host_error_to_activity_error(
+                                        "publish_brake(companion)",
+                                        err,
+                                    );
+                                    (msg, act_err)
+                                })
                             }
+                            ExternalBrakePublisher::GitHubFallback(gh) => {
+                                let req = CreateCheckRunRequest {
+                                    name: "tsf/check".into(),
+                                    head_sha: comp.head_sha.clone(),
+                                    status: "completed".into(),
+                                    conclusion: Some(input.conclusion),
+                                    external_id: Some(comp_ext_id.clone()),
+                                    output_title: input.title.clone(),
+                                    output_summary: input.summary.clone(),
+                                    output_text: details_text.clone(),
+                                };
+                                gh.create_check_run(&comp.owner, &comp.repo, &req)
+                                    .await
+                                    .map(|created| PublicationReceipt {
+                                        external_id: comp_ext_id.clone(),
+                                        external_check_id: Some(created.id.to_string()),
+                                        published_sha: comp.head_sha.clone(),
+                                        context_name: "tsf/check".into(),
+                                        published_at_ms: now_ms,
+                                    })
+                                    .map_err(|err| {
+                                        let msg = err.to_string();
+                                        let act_err = github_error_to_activity_error(
+                                            "publish_brake(companion)",
+                                            err,
+                                        );
+                                        (msg, act_err)
+                                    })
+                            }
+                        };
+
+                    match comp_result {
+                        Ok(comp_receipt) => {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            if let Err(err) = guard.record_brake_publication_attempt_result(
+                                &comp_ext_id,
+                                Ok(&comp_receipt),
+                                now_ms,
+                                false,
+                            ) && !matches!(
+                                err,
+                                tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)
+                            ) {
+                                return Err(ledger_activity_err(
+                                    "record_brake_publication_attempt_result(companion)",
+                                    err,
+                                ));
+                            }
+                        }
+                        Err((err_msg, act_err)) => {
+                            {
+                                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                let _ = guard.record_brake_publication_attempt_result(
+                                    &comp_ext_id,
+                                    Err(&err_msg),
+                                    now_ms,
+                                    false,
+                                );
+                            }
+                            return Err(act_err);
                         }
                     }
                 }
+            }
 
-                if let Some(target_num) = input.pr_number.or(input.issue_number) {
-                    if let Some(pinned_msg) = &input.pinned_status_message {
-                        let cid = gh
-                            .upsert_pinned_status_comment(
-                                &input.owner,
-                                &input.repo,
-                                target_num,
-                                &input.workitem_id,
-                                pinned_msg,
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("upsert_pinned_status_comment", err)
-                            })?;
-                        pinned_comment_id = Some(cid);
-                    }
-                    if let Some(loud_msg) = &input.loud_escalation_message {
-                        gh.create_escalation_comment(
+            let mut pinned_comment_id = None;
+            let primary_is_github = primary_binding.git_host.as_str() == "github"
+                && primary_binding
+                    .adapter_kind
+                    .is_none_or(|kind| kind == GitHostAdapterKind::Github);
+
+            if primary_is_github
+                && let Some(gh) = &self.github
+                && let Some(target_num) = input.pr_number.or(input.issue_number)
+            {
+                if let Some(pinned_msg) = &input.pinned_status_message {
+                    let cid = gh
+                        .upsert_pinned_status_comment(
                             &input.owner,
                             &input.repo,
                             target_num,
-                            loud_msg,
+                            &input.workitem_id,
+                            pinned_msg,
                         )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    pinned_comment_id = Some(cid);
+                }
+                if let Some(loud_msg) = &input.loud_escalation_message {
+                    gh.create_escalation_comment(&input.owner, &input.repo, target_num, loud_msg)
                         .await
                         .map_err(|err| {
                             github_error_to_activity_error("create_escalation_comment", err)
                         })?;
-                    }
-                    if !input.add_labels.is_empty() {
-                        gh.add_labels(&input.owner, &input.repo, target_num, &input.add_labels)
-                            .await
-                            .map_err(|err| github_error_to_activity_error("add_labels", err))?;
-                    }
+                }
+                if !input.add_labels.is_empty() {
+                    gh.add_labels(&input.owner, &input.repo, target_num, &input.add_labels)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
                 }
             }
 
@@ -3352,7 +3729,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 &input.head_sha[..input.head_sha.len().min(12)],
                 input.conclusion.as_str(),
             );
-            let inbox_event_recorded = {
+            {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 if let Err(err) = guard.record_brake_publication_attempt_result(
                     &input.external_id,
@@ -3363,7 +3740,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     err,
                     tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)
                 ) {
-                    return Err(ledger_activity_err(
+                    return Err(ledger_retryable_activity_err(
                         "record_brake_publication_attempt_result",
                         err,
                     ));
@@ -3396,8 +3773,13 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         payload_json,
                         created_at_ms: now_ms,
                     })
-                    .is_ok()
-            };
+                    .map_err(|err| {
+                        ledger_retryable_activity_err(
+                            "append_event(brake_publication_exhausted)",
+                            err,
+                        )
+                    })?;
+            }
 
             if let Some(sink) = &self.ops_sink {
                 let report = OpsFaultReport {
@@ -3426,41 +3808,9 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 run_id: input.run_id,
                 external_id: input.external_id,
                 status: BrakePublicationStatus::Exhausted,
-                inbox_event_recorded,
+                inbox_event_recorded: true,
             })
         })
-    }
-}
-
-fn git_host_error_to_activity_error(op: &str, err: GitHostError) -> ActivityError {
-    match err {
-        GitHostError::RateLimited {
-            retry_after_secs,
-            message,
-        } => ActivityError::Application(Box::new(
-            ApplicationFailure::builder(format!("{op} rate limited: {message}"))
-                .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                .next_retry_delay(Duration::from_secs(retry_after_secs.max(1)))
-                .build(),
-        )),
-        GitHostError::Provider(msg) | GitHostError::Conflict(msg) | GitHostError::NotFound(msg) => {
-            ActivityError::Application(Box::new(
-                ApplicationFailure::builder(format!("{op} transient Git host error: {msg}"))
-                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                    .build(),
-            ))
-        }
-        GitHostError::InvalidTarget(msg)
-        | GitHostError::UnsupportedCapability(msg) => ActivityError::Application(Box::new(
-            ApplicationFailure::non_retryable(format!("{op} permanent Git host error: {msg}")),
-        )),
-        GitHostError::UnauthorizedAuthority {
-            operation,
-            expected,
-            actual,
-        } => ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-            "{op} unauthorized authority on '{operation}': expected {expected:?}, got {actual:?}"
-        )))),
     }
 }
 
@@ -3468,6 +3818,17 @@ fn ledger_activity_err(op: &str, err: tsf_adapters::ledger::LedgerError) -> Acti
     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
         "runs-ledger.db {op} failed: {err}"
     ))))
+}
+
+fn ledger_retryable_activity_err(
+    op: &str,
+    err: tsf_adapters::ledger::LedgerError,
+) -> ActivityError {
+    ActivityError::Application(Box::new(
+        ApplicationFailure::builder(format!("runs-ledger.db {op} failed: {err}"))
+            .type_name("LedgerWriteError".to_string())
+            .build(),
+    ))
 }
 
 fn preflight_failed_output(
@@ -3501,6 +3862,7 @@ fn preflight_failed_output(
         executed_tests: None,
         perf_guard_results: Vec::new(),
         perf_evidence: None,
+        verified_companions: Vec::new(),
     }
 }
 
@@ -3535,11 +3897,15 @@ fn runner_failed_output(
         executed_tests: None,
         perf_guard_results: Vec::new(),
         perf_evidence: None,
+        verified_companions: Vec::new(),
     }
 }
 
 struct CompanionCheckCheckout {
+    owner: String,
     name: String,
+    head_sha: String,
+    git_host: Option<String>,
     tar_bytes: Vec<u8>,
     repo_cfg: Option<RepoConfig>,
     modified_on_branch: bool,

@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
+use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
+use tsf_adapters::git_host::{ConditionalMergeRequest, GitHost};
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{HumanSurface, OpsFaultReport};
 use tsf_adapters::github_automerge::{
@@ -24,11 +26,13 @@ use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, MergeMethod, ProjectsConfig, RepoConfig};
 use tsf_policy::fault::FaultCode;
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef};
 use tsf_policy::readiness::{
     AUTONOMY_CIRCUIT_BREAKER_WINDOW, AutonomyCircuitBreakerInput, AutonomyCircuitBreakerReason,
     ProjectAutonomyDemotionDiff, apply_autonomy_demotion_to_project,
     evaluate_autonomy_circuit_breaker, is_retro_branch_or_pr, should_trigger_watermark_retro,
 };
+use tsf_policy::trigger::AuthorityContext;
 use tsf_workflows::WorkflowTimingConfig;
 use tsf_workflows::activities::{
     AutonomousMergeDisposition, ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput,
@@ -37,7 +41,7 @@ use tsf_workflows::scheduled::{ScheduledRetroInput, ScheduledTaskKind, Scheduled
 
 use crate::runner_common::load_companion_working_repos;
 use crate::webhook::WebhookTriggerClient;
-use crate::{OpsAlertSink, github_error_to_activity_error};
+use crate::{OpsAlertSink, git_host_error_to_activity_error, github_error_to_activity_error};
 
 /// Injectable GitHub Ruleset reconciler seam so `AutonomyCircuitBreakerController` uses
 /// `GhCliRulesetClient` in production and hermetic recorders in tests (`#52` AC 4).
@@ -329,11 +333,128 @@ pub struct LiveAutonomousMergeExecutorConfig {
 /// Production retryable `ExecuteAutonomousMerge` implementation on `orchestrator` (`#52` AC 3).
 pub struct LiveAutonomousMergeExecutor {
     cfg: LiveAutonomousMergeExecutorConfig,
+    git_host: Option<Arc<dyn GitHost>>,
 }
 
 impl LiveAutonomousMergeExecutor {
     pub fn new(cfg: LiveAutonomousMergeExecutorConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            git_host: None,
+        }
+    }
+
+    pub fn with_git_host(mut self, git_host: Arc<dyn GitHost>) -> Self {
+        self.git_host = Some(git_host);
+        self
+    }
+
+    fn resolve_repo_git_host_id(&self, owner: &str, repo: &str) -> Result<GitHostId, ActivityError> {
+        let projects_path = self.cfg.state_dir.join("projects.toml");
+        if !projects_path.exists() {
+            return Ok(GitHostId::github());
+        }
+        let raw = fs::read_to_string(&projects_path).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "failed to read '{}': {e}",
+                projects_path.display()
+            ))))
+        })?;
+        let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "invalid projects.toml '{}': {e}",
+                projects_path.display()
+            ))))
+        })?;
+        Ok(cfg
+            .find_enrolled_repo(owner, repo)
+            .map(|(_, r)| r.effective_git_host_id())
+            .unwrap_or_else(GitHostId::github))
+    }
+
+    async fn execute_conditional_merge(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        expected_head_sha: String,
+        merge_method: MergeMethod,
+    ) -> Result<SquashMergePullRequestOutcome, ActivityError> {
+        let configured_host = self.resolve_repo_git_host_id(owner, repo)?;
+        if let Some(host) = &self.git_host {
+            if host.host_id() != &configured_host {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Automerge GitHost adapter '{}' does not match repository '{owner}/{repo}' git_host '{configured_host}'",
+                        host.host_id()
+                    )),
+                )));
+            }
+            let repo_slug = format!("{owner}/{repo}");
+            let pr_id = pr_number.to_string();
+            let repo_ref = RepositoryRef {
+                git_host: host.host_id().clone(),
+                repository: repo_slug.clone(),
+                web_url: Some(host.repository_web_url(&repo_slug)),
+            };
+            let pr_ref = PullRequestRef {
+                repository: repo_ref,
+                pull_request_id: pr_id.clone(),
+                display_key: format!("#{pr_number}"),
+                web_url: Some(host.pull_request_web_url(&repo_slug, &pr_id)),
+            };
+            let receipt = host
+                .merge_pr(&ConditionalMergeRequest {
+                    pull_request: pr_ref,
+                    expected_head_sha,
+                    merge_method,
+                    commit_title: None,
+                    commit_message: None,
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map_err(|err| git_host_error_to_activity_error("merge_pr", err))?;
+
+            if receipt.merged {
+                Ok(SquashMergePullRequestOutcome::Merged {
+                    sha: receipt.merge_commit_sha.unwrap_or_default(),
+                    message: receipt.message,
+                })
+            } else if receipt.head_sha_mismatch {
+                Ok(SquashMergePullRequestOutcome::HeadShaMismatch {
+                    status: 409,
+                    message: receipt.message,
+                })
+            } else {
+                Ok(SquashMergePullRequestOutcome::NotMergeable {
+                    status: 405,
+                    message: receipt.message,
+                })
+            }
+        } else {
+            if configured_host.as_str() != "github" {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Automerge repository '{owner}/{repo}' uses non-GitHub git_host '{configured_host}' without a matching GitHost adapter"
+                    )),
+                )));
+            }
+            self.cfg
+                .github
+                .merge_pull_request_squash(
+                    owner,
+                    repo,
+                    pr_number,
+                    &SquashMergePullRequestRequest {
+                        sha: expected_head_sha,
+                        commit_title: None,
+                        commit_message: None,
+                        merge_method: Some(merge_method),
+                    },
+                )
+                .await
+                .map_err(|err| github_error_to_activity_error("merge_pull_request_squash", err))
+        }
     }
 
     /// Resolve `[git].merge_method` from the repository's base-anchored `.tsf.toml` in the host
@@ -479,26 +600,19 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 undrafted = true;
             }
 
-            // 5. Synchronous `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with base-anchored
-            //    `[git].merge_method` (`"rebase"` default, `"merge"`, or opt-in `"squash"`) and `sha: head_sha` (`#76`).
+            // 5. Synchronous conditional merge with base-anchored `[git].merge_method`
+            //    (`"rebase"` default, `"merge"`, or opt-in `"squash"`) and `expected_head_sha` (`#76`, `#129` P1 #8).
             let merge_method =
                 self.resolve_repo_merge_method(&input.owner, &input.repo, &input.base_sha);
             let merge_outcome = self
-                .cfg
-                .github
-                .merge_pull_request_squash(
+                .execute_conditional_merge(
                     &input.owner,
                     &input.repo,
                     input.pr_number,
-                    &SquashMergePullRequestRequest {
-                        sha: input.head_sha.clone(),
-                        commit_title: None,
-                        commit_message: None,
-                        merge_method: Some(merge_method),
-                    },
+                    input.head_sha.clone(),
+                    merge_method,
                 )
-                .await
-                .map_err(|err| github_error_to_activity_error("merge_pull_request_squash", err))?;
+                .await?;
 
             match merge_outcome {
                 SquashMergePullRequestOutcome::Merged { sha, .. } => {
@@ -541,18 +655,12 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                 );
                                 if !comp_pr.head_sha.is_empty()
                                     && let Ok(SquashMergePullRequestOutcome::Merged { .. }) = self
-                                        .cfg
-                                        .github
-                                        .merge_pull_request_squash(
+                                        .execute_conditional_merge(
                                             &comp.owner,
                                             &comp.name,
                                             comp_pr.number,
-                                            &SquashMergePullRequestRequest {
-                                                sha: comp_pr.head_sha,
-                                                commit_title: None,
-                                                commit_message: None,
-                                                merge_method: Some(comp_merge_method),
-                                            },
+                                            comp_pr.head_sha,
+                                            comp_merge_method,
                                         )
                                         .await
                                 {

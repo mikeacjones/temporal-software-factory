@@ -1114,11 +1114,14 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
         github: review_gh,
         ops_sink: None,
     }));
-    let check_pub = Arc::new(LiveCheckEffectsPublisher::new(
-        ledger.clone(),
-        Some(gh_client.clone() as Arc<dyn CheckPublishSurface>),
-        None,
-    ));
+    let check_pub = Arc::new(
+        LiveCheckEffectsPublisher::new(
+            ledger.clone(),
+            Some(gh_client.clone() as Arc<dyn CheckPublishSurface>),
+            None,
+        )
+        .with_state_dir(state_dir.clone()),
+    );
 
     let orch_impl = OrchestratorActivitiesImpl::default()
         .with_context_fetcher(ctx_fetcher)

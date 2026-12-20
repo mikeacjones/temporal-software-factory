@@ -311,22 +311,57 @@ pub fn build_github_protection_report(
                 .any(|inc| inc == "~DEFAULT_BRANCH")
     });
 
+    let default_branch_scope_ok = default_branch_ruleset.is_some_and(|rs| {
+        if !rs.conditions.ref_name.exclude.is_empty() {
+            diagnostics.push(format!(
+                "tsf-default-branch ruleset has non-empty ref_name.exclude ({:?}), weakening default-branch scope",
+                rs.conditions.ref_name.exclude
+            ));
+            false
+        } else {
+            true
+        }
+    });
+
+    let default_branch_bypass_ok = default_branch_ruleset.is_some_and(|rs| {
+        let unauthorized: Vec<&BypassActor> = rs
+            .bypass_actors
+            .iter()
+            .filter(|actor| !is_allowed_default_branch_bypass_actor(actor))
+            .collect();
+        if !unauthorized.is_empty() {
+            diagnostics.push(format!(
+                "tsf-default-branch ruleset contains unauthorized bypass_actors ({unauthorized:?}); only RepositoryRole {REPOSITORY_ADMIN_ROLE_ID} with bypass_mode='pull_request' is allowed"
+            ));
+            false
+        } else {
+            true
+        }
+    });
+
     let (default_branch_protection, signed_commits, review_thread_resolution) =
         if let Some(rs) = default_branch_ruleset {
             let has_deletion = rs.rules.iter().any(|r| r.rule_type == "deletion");
             let has_non_ff = rs.rules.iter().any(|r| r.rule_type == "non_fast_forward");
             let pr_rule = rs.rules.iter().find(|r| r.rule_type == "pull_request");
-            let pr_ok = pr_rule.is_some();
+            let pr_approvals_ok = pr_rule
+                .and_then(|r| r.parameters.as_ref())
+                .and_then(|p| p.get("required_approving_review_count"))
+                .and_then(Value::as_u64)
+                .is_some_and(|count| count >= u64::from(intent.required_approving_review_count));
+            let pr_ok = pr_rule.is_some()
+                && (intent.required_approving_review_count == 0 || pr_approvals_ok);
 
-            let branch_ok = (!intent.block_deletion || has_deletion)
+            let branch_rules_ok = (!intent.block_deletion || has_deletion)
                 && (!intent.block_force_push || has_non_ff)
                 && (!intent.default_branch_pr_only || pr_ok);
-            if !branch_ok {
+            if !branch_rules_ok {
                 diagnostics.push(
                     "tsf-default-branch ruleset is missing required deletion, non_fast_forward, or pull_request rules"
                         .into(),
                 );
             }
+            let branch_ok = branch_rules_ok && default_branch_scope_ok && default_branch_bypass_ok;
             let branch_level = if branch_ok {
                 NativeGuaranteeLevel::VerifiedNative
             } else {
@@ -337,8 +372,10 @@ pub fn build_github_protection_report(
             if intent.require_signed_commits && !sig_ok {
                 diagnostics.push("tsf-default-branch ruleset missing required_signatures rule".into());
             }
-            let sig_level = if sig_ok {
+            let sig_level = if sig_ok && default_branch_scope_ok && default_branch_bypass_ok {
                 NativeGuaranteeLevel::VerifiedNative
+            } else if sig_ok {
+                NativeGuaranteeLevel::SoftwareFallbackOnly
             } else {
                 NativeGuaranteeLevel::Unavailable
             };
@@ -354,8 +391,10 @@ pub fn build_github_protection_report(
                         .into(),
                 );
             }
-            let thread_level = if thread_ok {
+            let thread_level = if thread_ok && default_branch_scope_ok && default_branch_bypass_ok {
                 NativeGuaranteeLevel::VerifiedNative
+            } else if thread_ok {
+                NativeGuaranteeLevel::SoftwareFallbackOnly
             } else {
                 NativeGuaranteeLevel::Unavailable
             };
@@ -408,17 +447,28 @@ pub fn build_github_protection_report(
                             .and_then(Value::as_u64)
                             .filter(|id| *id > 0);
                         let pinned_ok = match (expected_int_id, actual_int_id) {
-                            (Some(exp), Some(act)) => act == exp,
+                            (Some(exp), Some(act)) if act == exp => true,
+                            (Some(exp), Some(act)) => {
+                                diagnostics.push(format!(
+                                    "required check '{required_ctx}' has integration_id={act} (expected {exp})"
+                                ));
+                                false
+                            }
                             (Some(exp), None) => {
                                 diagnostics.push(format!(
                                     "required check '{required_ctx}' omits integration_id (expected {exp})"
                                 ));
                                 false
                             }
-                            (None, Some(_)) => true,
+                            (None, Some(act)) => {
+                                diagnostics.push(format!(
+                                    "required check '{required_ctx}' has integration_id={act} but expected app integration_id is not configured"
+                                ));
+                                false
+                            }
                             (None, None) => {
                                 diagnostics.push(format!(
-                                    "required check '{required_ctx}' has no source-pinned integration_id"
+                                    "required check '{required_ctx}' has no source-pinned integration_id and expected app integration_id is not configured"
                                 ));
                                 false
                             }
@@ -437,10 +487,16 @@ pub fn build_github_protection_report(
 
             if !all_contexts_present {
                 (NativeGuaranteeLevel::Unavailable, false)
-            } else if all_integration_ids_pinned {
+            } else if all_integration_ids_pinned
+                && default_branch_scope_ok
+                && default_branch_bypass_ok
+            {
                 (NativeGuaranteeLevel::VerifiedNative, true)
             } else {
-                (NativeGuaranteeLevel::SoftwareFallbackOnly, false)
+                (
+                    NativeGuaranteeLevel::SoftwareFallbackOnly,
+                    all_integration_ids_pinned,
+                )
             }
         } else {
             diagnostics.push("tsf-default-branch missing required_status_checks rule".into());
@@ -465,11 +521,12 @@ pub fn build_github_protection_report(
         let has_deletion = tag_rs.rules.iter().any(|r| r.rule_type == "deletion");
         let has_non_ff = tag_rs.rules.iter().any(|r| r.rule_type == "non_fast_forward");
         let zero_bypass = tag_rs.bypass_actors.is_empty();
-        if has_update && has_deletion && has_non_ff && zero_bypass {
+        let no_excludes = tag_rs.conditions.ref_name.exclude.is_empty();
+        if has_update && has_deletion && has_non_ff && zero_bypass && no_excludes {
             NativeGuaranteeLevel::VerifiedNative
         } else {
             diagnostics.push(
-                "tsf-immutable-tags ruleset is incomplete or contains forbidden bypass_actors"
+                "tsf-immutable-tags ruleset is incomplete, excludes tags, or contains forbidden bypass_actors"
                     .into(),
             );
             NativeGuaranteeLevel::SoftwareFallbackOnly
@@ -605,6 +662,12 @@ fn apply_github_ruleset_action(
             Ok(())
         }
     }
+}
+
+fn is_allowed_default_branch_bypass_actor(actor: &BypassActor) -> bool {
+    actor.actor_type == "RepositoryRole"
+        && actor.actor_id == REPOSITORY_ADMIN_ROLE_ID
+        && actor.bypass_mode == "pull_request"
 }
 
 fn ruleset_semantically_matches(

@@ -415,6 +415,7 @@ async fn check_effects_publisher_records_per_step_rolling_30d_ci_health_and_gate
                     duration_ms: 450,
                 },
             ],
+            verified_companions: Vec::new(),
         })
         .await
         .expect("publish passing check");
@@ -465,6 +466,7 @@ async fn check_effects_publisher_records_per_step_rolling_30d_ci_health_and_gate
                     duration_ms: 560,
                 },
             ],
+            verified_companions: Vec::new(),
         })
         .await
         .expect("publish flaky check");
@@ -515,6 +517,7 @@ async fn check_effects_publisher_records_per_step_rolling_30d_ci_health_and_gate
                     duration_ms: 520,
                 },
             ],
+            verified_companions: Vec::new(),
         })
         .await
         .expect("publish failing check");
@@ -551,6 +554,7 @@ async fn check_effects_publisher_records_per_step_rolling_30d_ci_health_and_gate
             add_labels: vec![],
             trigger_global_ops: false,
             step_results: vec![],
+            verified_companions: Vec::new(),
         })
         .await
         .expect("publish refused check");

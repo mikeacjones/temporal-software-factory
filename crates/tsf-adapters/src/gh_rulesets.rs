@@ -6,16 +6,20 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tsf_policy::config::{AutonomyMode, MergeMethod, RepoRole};
+use tsf_policy::protection::{ProtectionIntent, ProtectionReport};
+use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
+use crate::gh_operator::{GhCliOperatorClient, GhOperatorError, OperatorGitHubClient};
 use crate::github_rulesets::{
     DEFAULT_BRANCH_RULESET_NAME, ExistingGitHubRuleset, GitHubImmutableReleasesAction,
-    GitHubRulesetAction, IMMUTABLE_TAGS_RULESET_NAME, desired_github_default_branch_ruleset,
-    desired_github_immutable_tags_ruleset, plan_github_immutable_releases,
-    plan_github_ruleset_reconciliation,
+    GitHubRulesetAction, IMMUTABLE_TAGS_RULESET_NAME, build_github_protection_report,
+    desired_github_default_branch_ruleset, desired_github_immutable_tags_ruleset,
+    plan_github_immutable_releases, plan_github_ruleset_reconciliation,
 };
 
 use crate::host_checks::DEFAULT_GH_BIN;
@@ -46,6 +50,11 @@ pub enum GhRulesetsError {
 
     #[error("failed to serialize Ruleset payload: {0}")]
     JsonSerialize(#[from] serde_json::Error),
+
+    #[error(
+        "unauthorized host gh identity '{actual}': operator GitHub ruleset mutations must execute strictly as '{expected}' (never a [bot] identity)"
+    )]
+    UnauthorizedIdentity { expected: String, actual: String },
 }
 
 /// Request to reconcile immutability protections on a single GitHub repository.
@@ -108,6 +117,8 @@ struct ImmutableReleasesStatus {
 #[derive(Debug, Clone)]
 pub struct GhCliRulesetClient {
     gh_bin: PathBuf,
+    expected_operator_login: Option<String>,
+    verified_login: Arc<Mutex<Option<String>>>,
 }
 
 impl GhCliRulesetClient {
@@ -115,25 +126,86 @@ impl GhCliRulesetClient {
     pub fn new(gh_bin: impl Into<PathBuf>) -> Self {
         Self {
             gh_bin: gh_bin.into(),
+            expected_operator_login: None,
+            verified_login: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Resolve the default host `gh` executable (`/opt/homebrew/bin/gh` if present, else `gh`).
+    /// Require `gh api user` to resolve strictly to `expected_login` (never a `[bot]`)
+    /// before any mutating `gh api` call (`POST`/`PUT`/`PATCH`/`DELETE`).
+    pub fn with_expected_operator_login(mut self, expected_login: impl Into<String>) -> Self {
+        self.expected_operator_login = Some(expected_login.into());
+        self.verified_login = Arc::new(Mutex::new(None));
+        self
+    }
+
+    /// Resolve the default host `gh` executable (`/opt/homebrew/bin/gh` if present, else `gh`)
+    /// enforcing `DEFAULT_OPERATOR_LOGIN` (`mikeacjones`) before any mutation.
     pub fn resolve_default() -> Self {
         let homebrew = PathBuf::from(DEFAULT_GH_BIN);
-        if homebrew.exists() {
+        let client = if homebrew.exists() {
             Self::new(homebrew)
         } else {
             Self::new("gh")
-        }
+        };
+        client.with_expected_operator_login(DEFAULT_OPERATOR_LOGIN)
     }
 
     pub fn gh_bin(&self) -> &Path {
         &self.gh_bin
     }
 
+    pub fn expected_operator_login(&self) -> Option<&str> {
+        self.expected_operator_login.as_deref()
+    }
+
+    fn ensure_verified_operator(&self) -> Result<(), GhRulesetsError> {
+        let Some(expected) = self.expected_operator_login.as_deref() else {
+            return Ok(());
+        };
+        if self
+            .verified_login
+            .lock()
+            .expect("verified_login mutex")
+            .is_some()
+        {
+            return Ok(());
+        }
+        let op = GhCliOperatorClient::new(&self.gh_bin, expected);
+        let verified = op
+            .verify_operator_identity()
+            .map_err(|err| match err {
+                GhOperatorError::UnauthorizedIdentity { expected, actual } => {
+                    GhRulesetsError::UnauthorizedIdentity { expected, actual }
+                }
+                GhOperatorError::Spawn { bin, source } => GhRulesetsError::Spawn { bin, source },
+                GhOperatorError::CommandFailed {
+                    method,
+                    endpoint,
+                    code,
+                    stderr,
+                } => GhRulesetsError::CommandFailed {
+                    method,
+                    endpoint,
+                    code,
+                    stderr,
+                },
+                GhOperatorError::JsonParse { endpoint, source } => {
+                    GhRulesetsError::JsonParse { endpoint, source }
+                }
+                other => GhRulesetsError::CommandFailed {
+                    method: "GET".into(),
+                    endpoint: "user".into(),
+                    code: -1,
+                    stderr: other.to_string(),
+                },
+            })?;
+        *self.verified_login.lock().expect("verified_login mutex") = Some(verified);
+        Ok(())
+    }
+
     /// Fetch raw file contents from a GitHub repository read-only via `gh api`
-    /// (returns `Ok(None)` on HTTP `404`).
+    /// (returns `Ok(None)` on HTTP `404`), strictly isolating operator credentials.
     pub fn fetch_repo_file_raw(
         &self,
         owner: &str,
@@ -141,18 +213,20 @@ impl GhCliRulesetClient {
         file_path: &str,
     ) -> Result<Option<String>, GhRulesetsError> {
         let endpoint = format!("repos/{owner}/{repo}/contents/{file_path}");
-        let output = Command::new(&self.gh_bin)
-            .args([
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw+json",
-                &endpoint,
-            ])
-            .output()
-            .map_err(|source| GhRulesetsError::Spawn {
-                bin: self.gh_bin.clone(),
-                source,
-            })?;
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args([
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            &endpoint,
+        ]);
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
+        let output = cmd.output().map_err(|source| GhRulesetsError::Spawn {
+            bin: self.gh_bin.clone(),
+            source,
+        })?;
 
         if output.status.success() {
             return Ok(Some(String::from_utf8_lossy(&output.stdout).to_string()));
@@ -222,6 +296,26 @@ impl GhCliRulesetClient {
             immutable_tags,
             immutable_releases,
         })
+    }
+
+    /// Inspect live GitHub Repository Rulesets and Immutable Releases state for `owner/repo`
+    /// and construct a verified [`ProtectionReport`] evaluated against `intent` and
+    /// `expected_integration_id`.
+    pub fn inspect_live_protection_report(
+        &self,
+        owner: &str,
+        repo: &str,
+        intent: &ProtectionIntent,
+        expected_integration_id: Option<u64>,
+    ) -> Result<ProtectionReport, GhRulesetsError> {
+        let existing = self.fetch_managed_rulesets(owner, repo)?;
+        let immutable_enabled = self.get_immutable_releases_enabled(owner, repo)?;
+        Ok(build_github_protection_report(
+            intent,
+            &existing,
+            immutable_enabled,
+            expected_integration_id,
+        ))
     }
 
     pub(crate) fn fetch_immutable_releases_enabled(
@@ -406,8 +500,14 @@ impl GhCliRulesetClient {
         endpoint: &str,
         json_body: Option<&str>,
     ) -> Result<String, GhRulesetsError> {
+        if !method.eq_ignore_ascii_case("GET") {
+            self.ensure_verified_operator()?;
+        }
         let mut cmd = Command::new(&self.gh_bin);
         cmd.args(["api", "--method", method, endpoint]);
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
         if json_body.is_some() {
             cmd.args(["--input", "-"]);
             cmd.stdin(Stdio::piped());

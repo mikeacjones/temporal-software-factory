@@ -20,7 +20,10 @@ use crate::activities::{
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::workitem::{
-    check::{P4B_DURABLE_BRAKE_PUBLICATION_PATCH, publish_brake_retry_policy},
+    check::{
+        P4B_DURABLE_BRAKE_PUBLICATION_PATCH, exhaust_brake_alert_retry_policy,
+        publish_brake_retry_policy,
+    },
     climb::execute_scheduled_ratchet, explore::execute_scheduled_explore,
     retro::execute_scheduled_retro, scout::execute_scheduled_scout,
     upstream_watch::execute_scheduled_upstream_watch,
@@ -399,6 +402,7 @@ async fn execute_post_merge_base_check(
         loud_escalation_message: None,
         add_labels: Vec::new(),
         trigger_global_ops: false,
+        verified_companions: Vec::new(),
     };
 
     let orch_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
@@ -412,56 +416,57 @@ async fn execute_post_merge_base_check(
                 orch_opts,
             )
             .await;
-    } else if let Ok(persisted) = ctx
-        .execute_activity(
-            OrchestratorActivities::persist_brake_outcome,
-            PersistBrakeOutcomeInput {
-                effects: effects.clone(),
-                is_base_comparison: false,
-                repo_role: None,
-                publish_base_checks_override: base_chk.publish_base_checks,
-            },
-            orch_opts,
-        )
-        .await
-        && persisted.policy != BrakePublicationPolicy::LedgerOnly
-        && !persisted.already_published
-    {
-        let pub_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
-            .task_queue(ORCHESTRATOR_TASK_QUEUE)
-            .retry_policy(publish_brake_retry_policy(trigger_input.timing))
-            .build();
-        let publish_req = PublishBrakeInput {
-            run_id: effects.run_id,
-            workitem_id: effects.workitem_id.clone(),
-            project_id: effects.project_id.clone(),
-            owner: effects.owner.clone(),
-            repo: effects.repo.clone(),
-            git_host: None,
-            head_sha: effects.head_sha.clone(),
-            external_id: persisted.external_id.clone(),
-            policy: persisted.policy,
-            conclusion: effects.conclusion,
-            title: effects.title.clone(),
-            summary: effects.summary.clone(),
-            excerpt: effects.excerpt.clone(),
-            is_base_check: true,
-            pr_number: None,
-            issue_number: None,
-            pinned_status_message: None,
-            loud_escalation_message: None,
-            add_labels: Vec::new(),
-        };
-        if let Err(err) = ctx
-            .execute_activity(OrchestratorActivities::publish_brake, publish_req, pub_opts)
-            .await
-        {
-            let exhaust_opts =
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
-                    .task_queue(ORCHESTRATOR_TASK_QUEUE)
-                    .build();
-            let _ = ctx
-                .execute_activity(
+    } else {
+        let persisted = ctx
+            .execute_activity(
+                OrchestratorActivities::persist_brake_outcome,
+                PersistBrakeOutcomeInput {
+                    effects: effects.clone(),
+                    is_base_comparison: false,
+                    repo_role: None,
+                    publish_base_checks_override: base_chk.publish_base_checks,
+                },
+                orch_opts,
+            )
+            .await?;
+
+        if persisted.policy != BrakePublicationPolicy::LedgerOnly && !persisted.already_published {
+            let pub_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                .retry_policy(publish_brake_retry_policy(trigger_input.timing))
+                .build();
+            let publish_req = PublishBrakeInput {
+                run_id: effects.run_id,
+                workitem_id: effects.workitem_id.clone(),
+                project_id: effects.project_id.clone(),
+                owner: effects.owner.clone(),
+                repo: effects.repo.clone(),
+                git_host: None,
+                head_sha: effects.head_sha.clone(),
+                external_id: persisted.external_id.clone(),
+                policy: persisted.policy,
+                conclusion: effects.conclusion,
+                title: effects.title.clone(),
+                summary: effects.summary.clone(),
+                excerpt: effects.excerpt.clone(),
+                is_base_check: true,
+                pr_number: None,
+                issue_number: None,
+                pinned_status_message: None,
+                loud_escalation_message: None,
+                add_labels: Vec::new(),
+                verified_companions: Vec::new(),
+            };
+            if let Err(err) = ctx
+                .execute_activity(OrchestratorActivities::publish_brake, publish_req, pub_opts)
+                .await
+            {
+                let exhaust_opts =
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                        .retry_policy(exhaust_brake_alert_retry_policy(trigger_input.timing))
+                        .build();
+                ctx.execute_activity(
                     OrchestratorActivities::record_brake_publication_exhausted,
                     RecordBrakePublicationExhaustedInput {
                         run_id: effects.run_id,
@@ -477,7 +482,8 @@ async fn execute_post_merge_base_check(
                     },
                     exhaust_opts,
                 )
-                .await;
+                .await?;
+            }
         }
     }
 

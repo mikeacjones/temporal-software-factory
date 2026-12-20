@@ -1061,11 +1061,36 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
         github: review_gh,
         ops_sink: None,
     }));
-    let check_pub = Arc::new(LiveCheckEffectsPublisher::new(
-        ledger.clone(),
-        Some(gh_client as Arc<dyn CheckPublishSurface>),
-        None,
-    ));
+    std::fs::write(
+        state_dir.join("projects.toml"),
+        r#"version = 1
+
+[[projects]]
+project_id = "e2e-demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "e2e-demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    let check_pub = Arc::new(
+        LiveCheckEffectsPublisher::new(
+            ledger.clone(),
+            Some(gh_client as Arc<dyn CheckPublishSurface>),
+            None,
+        )
+        .with_state_dir(state_dir.clone()),
+    );
 
     let orch_impl = OrchestratorActivitiesImpl::default()
         .with_context_fetcher(ctx_fetcher)

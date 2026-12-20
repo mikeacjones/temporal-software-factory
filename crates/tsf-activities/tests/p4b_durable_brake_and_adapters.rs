@@ -16,29 +16,52 @@ use temporalio_sdk::testing::{
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
-use tsf_activities::check::{CheckEffectsPublisher, CheckRunExecutor, LiveCheckEffectsPublisher};
+use tsf_activities::automerge::{
+    AutonomousMergeExecutor, LiveAutonomousMergeExecutor, LiveAutonomousMergeExecutorConfig,
+};
+use tsf_activities::check::{
+    CheckEffectsPublisher, CheckRunExecutor, LiveCheckEffectsPublisher, companion_brake_external_id,
+};
+use tsf_activities::climb::{ClimbExecutor, LiveClimbConfig, LiveClimbExecutor};
+use tsf_activities::decompose::{DecomposeExecutor, LiveDecomposeConfig, LiveDecomposeExecutor};
 use tsf_activities::{OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_host::{
     BoxGitHostFuture, BrakePublicationRequest, CheckoutSource, ConditionalMergeRequest, GitHost,
     GitHostError, MergeReceipt, PullRequestMutation, PullRequestSnapshot, RepositorySnapshot,
     ResolvedVerificationRevision,
 };
-use tsf_adapters::github::OpsFaultReport;
+use tsf_adapters::github::{
+    CheckPublishSurface, CheckRunResponse, CreateCheckRunRequest, GitHubError, HumanSurface,
+    OpsFaultReport, OpsIssueSummary, PullRequestInfo,
+};
+use tsf_adapters::github_review::ReviewPullRequestDetail;
+use tsf_adapters::keychain::InMemorySecretStore;
 use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::ticket_tracker::{
+    AuthorizedTicketPlan, BoxTicketTrackerFuture, DependencySnapshot, PlanReceipt, TicketSnapshot,
+    TicketTracker, TicketTrackerError, TicketUpdate,
+};
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::config::{AutonomyMode, CheckTier, MergeMethod, RunnerPool};
+use tsf_policy::contract::{ContractCheck, VerificationContract};
 use tsf_policy::fault::CheckRunConclusion;
 use tsf_policy::id::RunId;
-use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, VerificationTarget};
+use tsf_policy::identity::{
+    GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId, VerificationTarget,
+};
+use tsf_policy::mcp::{ChangeKind, ChildSpec, DecomposePlanProposal};
 use tsf_policy::protection::{ProtectionIntent, ProtectionReport};
 use tsf_policy::trigger::{
     AuthorityContext, BrakePublicationPolicy, BrakePublicationStatus, CheckoutTarget,
-    PublicationReceipt,
+    PublicationReceipt, deterministic_brake_external_id,
 };
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    CiHealthKind, ExecuteCheckRunInput, ExecuteCheckRunOutput, PersistBrakeOutcomeInput,
-    PublishBrakeInput, PublishCheckEffectsInput,
+    AutonomousMergeDisposition, CiHealthKind, ClimbCheckMeasurement, DecomposeEffectKind,
+    ExecuteAutonomousMergeInput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    FinalizeClimbCheckOutcomeInput, PersistBrakeOutcomeInput, PublishBrakeInput,
+    PublishCheckEffectsInput, PublishDecomposeEffectsInput, RecordBrakePublicationExhaustedInput,
+    VerifiedCompanionRepo,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -54,6 +77,7 @@ struct ScriptedGitHost {
     host_id: GitHostId,
     fail_first_n: usize,
     requests: Arc<Mutex<Vec<BrakePublicationRequest>>>,
+    merge_requests: Arc<Mutex<Vec<ConditionalMergeRequest>>>,
 }
 
 impl ScriptedGitHost {
@@ -62,6 +86,7 @@ impl ScriptedGitHost {
             host_id: GitHostId::github(),
             fail_first_n,
             requests: Arc::new(Mutex::new(Vec::new())),
+            merge_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -163,9 +188,20 @@ impl GitHost for ScriptedGitHost {
 
     fn merge_pr<'a>(
         &'a self,
-        _req: &'a ConditionalMergeRequest,
+        req: &'a ConditionalMergeRequest,
     ) -> BoxGitHostFuture<'a, MergeReceipt> {
-        Box::pin(async { Err(GitHostError::UnsupportedCapability("merge_pr".into())) })
+        self.merge_requests.lock().unwrap().push(req.clone());
+        let pr = req.pull_request.clone();
+        Box::pin(async move {
+            Ok(MergeReceipt {
+                pull_request: pr,
+                merged: true,
+                merge_commit_sha: Some("merged_sha_via_githost_0123456789abcdef".into()),
+                message: "merged via GitHost".into(),
+                head_sha_mismatch: false,
+                not_mergeable: false,
+            })
+        })
     }
 }
 
@@ -212,6 +248,7 @@ impl CheckRunExecutor for CountingCheckExecutor {
                 executed_tests: Some(8),
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             })
         })
     }
@@ -231,8 +268,45 @@ impl OpsAlertSink for RecordingOpsSink {
     }
 }
 
+fn write_test_projects_toml(
+    state_dir: &std::path::Path,
+    project_id: &str,
+    owner: &str,
+    repo: &str,
+    git_host: Option<&str>,
+) {
+    let host_line = git_host
+        .map(|h| format!("git_host = \"{h}\"\n"))
+        .unwrap_or_default();
+    let raw = format!(
+        r#"version = 1
+
+[[projects]]
+project_id = "{project_id}"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "{owner}"
+name = "{repo}"
+role = "primary"
+{host_line}"#
+    );
+    tsf_policy::config::ProjectsConfig::from_toml_str(&raw)
+        .expect("helper projects.toml must be valid");
+    std::fs::write(state_dir.join("projects.toml"), raw).unwrap();
+}
+
 #[tokio::test]
 async fn live_durable_brake_publication_retries_transient_outage_without_rerunning_runner() {
+    let tmp = TempDir::new().unwrap();
+    write_test_projects_toml(tmp.path(), "shelfarr", "mikeacjones", "shelfarr", None);
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
     let git_host = Arc::new(ScriptedGitHost::new(1)); // fail attempt 1, succeed attempt 2
     let ops_reports = Arc::new(Mutex::new(Vec::new()));
@@ -242,6 +316,7 @@ async fn live_durable_brake_publication_retries_transient_outage_without_rerunni
 
     let publisher = Arc::new(
         LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, Some(ops_sink))
+            .with_state_dir(tmp.path().to_path_buf())
             .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>),
     );
     let runner_runs = Arc::new(AtomicUsize::new(0));
@@ -413,6 +488,8 @@ async fn live_durable_brake_publication_retries_transient_outage_without_rerunni
 
 #[tokio::test]
 async fn live_exhausted_publish_brake_marks_ledger_exhausted_and_surfaces_attention_inbox() {
+    let tmp = TempDir::new().unwrap();
+    write_test_projects_toml(tmp.path(), "shelfarr", "mikeacjones", "shelfarr", None);
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
     let git_host = Arc::new(ScriptedGitHost::new(99)); // fail every attempt
     let ops_reports = Arc::new(Mutex::new(Vec::new()));
@@ -422,6 +499,7 @@ async fn live_exhausted_publish_brake_marks_ledger_exhausted_and_surfaces_attent
 
     let publisher = Arc::new(
         LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, Some(ops_sink))
+            .with_state_dir(tmp.path().to_path_buf())
             .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>),
     );
     let runner_runs = Arc::new(AtomicUsize::new(0));
@@ -702,6 +780,7 @@ role = "primary"
             add_labels: Vec::new(),
             trigger_global_ops: false,
             step_results: Vec::new(),
+            verified_companions: Vec::new(),
         }
     };
 
@@ -737,6 +816,7 @@ role = "primary"
             pinned_status_message: None,
             loud_escalation_message: None,
             add_labels: Vec::new(),
+            verified_companions: Vec::new(),
         })
         .await
         .unwrap();
@@ -816,6 +896,7 @@ role = "primary"
             pinned_status_message: None,
             loud_escalation_message: None,
             add_labels: Vec::new(),
+            verified_companions: Vec::new(),
         })
         .await
         .unwrap();
@@ -823,5 +904,1257 @@ role = "primary"
         git_host.requests.lock().unwrap().len(),
         1,
         "LedgerOnly policies must never hit the external GitHost API"
+    );
+}
+
+// =========================================================================
+// Pass 2 Regression Tests (`#129` P1 #5, #6, #7, #8, #9 and P2 #3)
+// =========================================================================
+
+fn make_sample_effects(
+    run_seq: u128,
+    project_id: &str,
+    owner: &str,
+    repo: &str,
+    head_sha: &str,
+    verified_companions: Vec<VerifiedCompanionRepo>,
+) -> PublishCheckEffectsInput {
+    PublishCheckEffectsInput {
+        run_id: RunId::from_parts(1_766_400_000_000, run_seq),
+        workitem_id: format!("workitem/{owner}/{repo}/pr/{run_seq}"),
+        project_id: project_id.into(),
+        owner: owner.into(),
+        repo: repo.into(),
+        pr_number: Some(run_seq as u64),
+        issue_number: None,
+        head_sha: head_sha.into(),
+        base_sha: Some("base_sha_0001".into()),
+        epoch_id: 1,
+        pool: RunnerPool::LinuxStandard,
+        check_config_sha: "cfg-pass2".into(),
+        is_base_check: false,
+        publish_github_check: true,
+        conclusion: CheckRunConclusion::Success,
+        ci_health_kind: CiHealthKind::Pass,
+        fault_code: None,
+        failing_step: None,
+        failure_sig_hash: None,
+        title: "tsf/check passed".into(),
+        summary: "all checks green".into(),
+        excerpt: String::new(),
+        duration_ms: 40,
+        started_at_ms: 1_766_400_000_000,
+        finished_at_ms: 1_766_400_000_040,
+        pinned_status_message: Some("`tsf/check` passed".into()),
+        loud_escalation_message: None,
+        add_labels: Vec::new(),
+        trigger_global_ops: false,
+        step_results: Vec::new(),
+        verified_companions,
+    }
+}
+
+struct FailingOnceCommentSurface {
+    comment_attempts: AtomicUsize,
+    find_pr_calls: AtomicUsize,
+    create_check_calls: AtomicUsize,
+}
+
+impl FailingOnceCommentSurface {
+    fn new() -> Self {
+        Self {
+            comment_attempts: AtomicUsize::new(0),
+            find_pr_calls: AtomicUsize::new(0),
+            create_check_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl CheckPublishSurface for FailingOnceCommentSurface {
+    fn create_check_run<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _req: &'a CreateCheckRunRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckRunResponse, GitHubError>> + Send + 'a>> {
+        self.create_check_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(CheckRunResponse {
+                id: 777,
+                html_url: None,
+            })
+        })
+    }
+
+    fn upsert_pinned_status_comment<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _workitem_id: &'a str,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        let attempt = self.comment_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move {
+            if attempt == 1 {
+                return Err(GitHubError::Api {
+                    status: 503,
+                    message: "simulated transient comment failure".into(),
+                });
+            }
+            Ok(555)
+        })
+    }
+
+    fn create_escalation_comment<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn add_labels<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _branch_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>>
+    {
+        self.find_pr_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(Some(PullRequestInfo {
+                number: 99,
+                html_url: None,
+                head_ref: "tsf/branch".into(),
+                head_sha: "MOVED_UNVERIFIED_COMPANION_HEAD_SHA".into(),
+                base_ref: "main".into(),
+                base_sha: "base".into(),
+                draft: false,
+                title: "companion".into(),
+                body: String::new(),
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn p1_5_and_p1_7_atomic_primary_and_pinned_companion_intents_reconcile_without_duplication() {
+    let tmp = TempDir::new().unwrap();
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "multiapp"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "app-primary"
+role = "primary"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "app-companion"
+role = "companion_working"
+"#;
+    std::fs::write(tmp.path().join("projects.toml"), projects_toml).unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let git_host = Arc::new(ScriptedGitHost::new(0));
+    let gh_surface = Arc::new(FailingOnceCommentSurface::new());
+    let publisher = LiveCheckEffectsPublisher::new(
+        Arc::clone(&ledger),
+        Some(Arc::clone(&gh_surface) as Arc<dyn CheckPublishSurface>),
+        None,
+    )
+    .with_state_dir(tmp.path().to_path_buf())
+    .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+
+    let companions = vec![VerifiedCompanionRepo {
+        owner: "mikeacjones".into(),
+        repo: "app-companion".into(),
+        head_sha: "comp_verified_sha_pinned_1111".into(),
+        git_host: None,
+    }];
+    let effects = make_sample_effects(
+        51,
+        "multiapp",
+        "mikeacjones",
+        "app-primary",
+        "primary_verified_sha_0001",
+        companions.clone(),
+    );
+
+    // 1. Atomic persistence commits Run + primary intent + companion intent together.
+    let persisted = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            is_base_comparison: false,
+            repo_role: None,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect("persist_brake_outcome succeeds");
+    assert!(persisted.ledger_recorded);
+    assert!(!persisted.already_published);
+
+    let comp_ext_id = companion_brake_external_id(
+        "multiapp",
+        &effects.workitem_id,
+        "mikeacjones",
+        "app-companion",
+        &effects.run_id.to_string(),
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        assert!(guard.get_run(&effects.run_id.to_string()).unwrap().is_some());
+        let prim_rec = guard
+            .get_brake_publication(&persisted.external_id)
+            .unwrap()
+            .expect("primary intent persisted");
+        assert_eq!(prim_rec.status, BrakePublicationStatus::Pending);
+        assert_eq!(prim_rec.head_sha, "primary_verified_sha_0001");
+
+        let comp_rec = guard
+            .get_brake_publication(&comp_ext_id)
+            .unwrap()
+            .expect("companion intent persisted atomically in same transaction");
+        assert_eq!(comp_rec.status, BrakePublicationStatus::Pending);
+        assert_eq!(comp_rec.head_sha, "comp_verified_sha_pinned_1111");
+    }
+
+    let pub_input = PublishBrakeInput {
+        run_id: effects.run_id,
+        workitem_id: effects.workitem_id.clone(),
+        project_id: effects.project_id.clone(),
+        owner: effects.owner.clone(),
+        repo: effects.repo.clone(),
+        git_host: None,
+        head_sha: effects.head_sha.clone(),
+        external_id: persisted.external_id.clone(),
+        policy: persisted.policy,
+        conclusion: effects.conclusion,
+        title: effects.title.clone(),
+        summary: effects.summary.clone(),
+        excerpt: String::new(),
+        is_base_check: false,
+        pr_number: effects.pr_number,
+        issue_number: None,
+        pinned_status_message: effects.pinned_status_message.clone(),
+        loud_escalation_message: None,
+        add_labels: Vec::new(),
+        verified_companions: companions,
+    };
+
+    // 2. Attempt 1 publishes primary + companion checks, then fails on comment upsert.
+    let err = publisher
+        .publish_brake(pub_input.clone())
+        .await
+        .expect_err("attempt 1 must fail due to transient comment error");
+    assert!(format!("{err:?}").contains("upsert_pinned_status_comment"));
+
+    // 3. Attempt 2 retries: primary + companion are ALREADY Published in ledger -> ZERO duplicates!
+    let out = publisher
+        .publish_brake(pub_input)
+        .await
+        .expect("attempt 2 succeeds after comment recovers");
+    assert_eq!(out.status, BrakePublicationStatus::Published);
+    assert_eq!(out.pinned_comment_id, Some(555));
+
+    let host_reqs = git_host.requests.lock().unwrap();
+    assert_eq!(
+        host_reqs.len(),
+        2,
+        "retry after comment failure MUST NOT duplicate primary or companion check runs"
+    );
+    assert_eq!(host_reqs[0].repository.repository, "mikeacjones/app-primary");
+    assert_eq!(host_reqs[0].head_sha, "primary_verified_sha_0001");
+    assert_eq!(host_reqs[0].external_id, persisted.external_id);
+
+    assert_eq!(
+        host_reqs[1].repository.repository,
+        "mikeacjones/app-companion"
+    );
+    assert_eq!(
+        host_reqs[1].head_sha,
+        "comp_verified_sha_pinned_1111",
+        "companion check MUST publish to pinned verified_head_sha, NEVER mutable PR head"
+    );
+    assert_eq!(host_reqs[1].external_id, comp_ext_id);
+
+    assert_eq!(
+        gh_surface.find_pr_calls.load(Ordering::SeqCst),
+        0,
+        "must never fetch mutable companion PR head at publication time"
+    );
+
+    let guard = ledger.lock().unwrap();
+    let comp_rec = guard
+        .get_brake_publication(&comp_ext_id)
+        .unwrap()
+        .expect("companion publication record");
+    assert_eq!(comp_rec.status, BrakePublicationStatus::Published);
+    assert_eq!(
+        comp_rec.receipt.as_ref().map(|r| r.published_sha.as_str()),
+        Some("comp_verified_sha_pinned_1111")
+    );
+}
+
+#[tokio::test]
+async fn p1_6_missing_git_host_and_missing_check_publisher_fail_closed_never_synthetic_success() {
+    let tmp = TempDir::new().unwrap();
+    write_test_projects_toml(tmp.path(), "shelfarr", "mikeacjones", "shelfarr", None);
+
+    // 1. LiveCheckEffectsPublisher::publish_brake with neither GitHost nor CheckPublishSurface fails closed.
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp.path().to_path_buf());
+    let effects = make_sample_effects(61, "shelfarr", "mikeacjones", "shelfarr", "sha-p1-6", vec![]);
+    let persisted = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            is_base_comparison: false,
+            repo_role: None,
+            publish_base_checks_override: None,
+        })
+        .await
+        .unwrap();
+    let pub_err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: effects.project_id.clone(),
+            owner: effects.owner.clone(),
+            repo: effects.repo.clone(),
+            git_host: None,
+            head_sha: effects.head_sha.clone(),
+            external_id: persisted.external_id.clone(),
+            policy: BrakePublicationPolicy::PullRequest,
+            conclusion: CheckRunConclusion::Success,
+            title: "tsf/check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(61),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: Vec::new(),
+        })
+        .await
+        .expect_err("publish_brake without GitHost or CheckPublishSurface MUST fail closed");
+    assert!(
+        format!("{pub_err:?}").contains("neither GitHost nor CheckPublishSurface"),
+        "unexpected error: {pub_err:?}"
+    );
+
+    // 2. OrchestratorActivitiesImpl without check_publisher fails closed on all 3 P4B Brake activities!
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // Unconfigured OrchestratorActivitiesImpl (check_publisher = None).
+    let orch_acts = OrchestratorActivitiesImpl::default();
+    let runner_acts = RunnerActivitiesImpl::default().with_check_executor(Arc::new(
+        CountingCheckExecutor {
+            runs: Arc::new(AtomicUsize::new(0)),
+            observed_targets: Arc::new(Mutex::new(Vec::new())),
+        },
+    ));
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<tsf_workflows::scheduled::ScheduledTriggerWorkflow>()
+        .unwrap()
+        .register_activities(orch_acts)
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(runner_acts)
+        .build();
+
+    let mut orch_w = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_w = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_w.shutdown_handle();
+    let runner_sd = runner_w.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let sched = client
+                .start_workflow(
+                    tsf_workflows::scheduled::ScheduledTriggerWorkflow::run,
+                    tsf_workflows::scheduled::ScheduledTriggerInput {
+                        schedule_name: "p1-6-missing-publisher".into(),
+                        project_id: "shelfarr".into(),
+                        task_kind: tsf_workflows::scheduled::ScheduledTaskKind::PostMergeBaseCheck(
+                            tsf_workflows::scheduled::ScheduledPostMergeBaseCheckInput {
+                                owner: "mikeacjones".into(),
+                                repo: "shelfarr".into(),
+                                base_sha: "sha-p1-6-sched".into(),
+                                pool: RunnerPool::LinuxStandard,
+                                autonomy_mode: AutonomyMode::HumanMerge,
+                                publish_base_checks: Some(true),
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, "sched/p1-6-missing-pub")
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let res = sched.get_result(Default::default()).await;
+            assert!(
+                res.is_err(),
+                "unconfigured check_publisher MUST fail PersistBrakeOutcome and ScheduledTriggerWorkflow, got: {res:?}"
+            );
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p1_9_missing_or_corrupt_projects_toml_and_mismatched_git_host_fail_closed() {
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let git_host = Arc::new(ScriptedGitHost::new(0)); // host_id = "github"
+    let effects = make_sample_effects(91, "shelfarr", "mikeacjones", "shelfarr", "sha-p1-9", vec![]);
+
+    // 1. state_dir = None and repo_role = None -> FAIL CLOSED (never default to Primary!).
+    let pub_no_dir = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let err = pub_no_dir
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            is_base_comparison: false,
+            repo_role: None,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect_err("missing state_dir + missing repo_role MUST fail closed");
+    assert!(format!("{err:?}").contains("cannot resolve repository role"));
+
+    // 2. state_dir exists but projects.toml is missing -> FAIL CLOSED.
+    let tmp_missing = TempDir::new().unwrap();
+    let pub_missing = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp_missing.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    assert!(
+        pub_missing
+            .persist_brake_outcome(PersistBrakeOutcomeInput {
+                effects: effects.clone(),
+                is_base_comparison: false,
+                repo_role: None,
+                publish_base_checks_override: None,
+            })
+            .await
+            .is_err()
+    );
+
+    // 3. projects.toml is corrupt TOML -> FAIL CLOSED.
+    let tmp_bad = TempDir::new().unwrap();
+    std::fs::write(tmp_bad.path().join("projects.toml"), "not valid = [ toml").unwrap();
+    let pub_bad = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp_bad.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    assert!(
+        pub_bad
+            .persist_brake_outcome(PersistBrakeOutcomeInput {
+                effects: effects.clone(),
+                is_base_comparison: false,
+                repo_role: None,
+                publish_base_checks_override: None,
+            })
+            .await
+            .is_err()
+    );
+
+    // 4. Repository NOT enrolled in projects.toml -> FAIL CLOSED (never defaults to Primary!).
+    let tmp_unenrolled = TempDir::new().unwrap();
+    write_test_projects_toml(tmp_unenrolled.path(), "other", "mikeacjones", "other-repo", None);
+    let pub_unenrolled = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp_unenrolled.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let unenrolled_err = pub_unenrolled
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            is_base_comparison: false,
+            repo_role: None,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect_err("unenrolled repository MUST fail closed");
+    assert!(format!("{unenrolled_err:?}").contains("not enrolled"));
+
+    // 5. Repository bound to `git_host = "forgejo_local"` while worker has GitHub GitHost -> FAIL CLOSED!
+    let tmp_forgejo = TempDir::new().unwrap();
+    write_test_projects_toml(
+        tmp_forgejo.path(),
+        "shelfarr",
+        "mikeacjones",
+        "shelfarr",
+        Some("forgejo_local"),
+    );
+    let pub_mismatch = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp_forgejo.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let persisted = pub_mismatch
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            is_base_comparison: false,
+            repo_role: None,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect("persist records intent with forgejo_local repository ref");
+    let rec = ledger
+        .lock()
+        .unwrap()
+        .get_brake_publication(&persisted.external_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec.repository.git_host.as_str(),
+        "forgejo_local",
+        "persisted intent must preserve repository git_host without overwriting with github"
+    );
+
+    let mismatch_err = pub_mismatch
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: effects.project_id.clone(),
+            owner: effects.owner.clone(),
+            repo: effects.repo.clone(),
+            git_host: None,
+            head_sha: effects.head_sha.clone(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: effects.conclusion,
+            title: effects.title.clone(),
+            summary: effects.summary.clone(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: effects.pr_number,
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: Vec::new(),
+        })
+        .await
+        .expect_err("mismatched git_host MUST fail closed");
+    assert!(format!("{mismatch_err:?}").contains("does not match"));
+    assert!(
+        git_host.requests.lock().unwrap().is_empty(),
+        "GitHub GitHost MUST NEVER be called for a forgejo_local repository"
+    );
+}
+
+#[tokio::test]
+async fn p2_3_exhausted_inbox_write_failure_returns_error_not_swallowed() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&db_path).unwrap()));
+
+    // Inject a SQLite trigger that forces INSERT INTO events to fail deterministically.
+    let status = std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("CREATE TRIGGER fail_events_insert BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'simulated inbox disk full'); END;")
+        .status()
+        .expect("sqlite3 binary available on macOS");
+    assert!(status.success());
+
+    let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None);
+    let err = publisher
+        .record_brake_publication_exhausted(RecordBrakePublicationExhaustedInput {
+            run_id: RunId::from_parts(1_766_500_000_000, 1),
+            workitem_id: "workitem/mikeacjones/shelfarr/pr/88".into(),
+            project_id: "shelfarr".into(),
+            owner: "mikeacjones".into(),
+            repo: "shelfarr".into(),
+            head_sha: "sha-p2-3".into(),
+            external_id: "brake-ext-p2-3".into(),
+            policy: BrakePublicationPolicy::PullRequest,
+            conclusion: CheckRunConclusion::Success,
+            error_message: "503 Service Unavailable".into(),
+        })
+        .await
+        .expect_err("Attention Inbox write error MUST NOT be swallowed in record_brake_publication_exhausted");
+    assert!(
+        format!("{err:?}").contains("append_event(brake_publication_exhausted)"),
+        "unexpected error: {err:?}"
+    );
+}
+
+struct StrictAdapterOnlyHumanSurface {
+    direct_check_runs: AtomicUsize,
+    direct_merges: AtomicUsize,
+    direct_sub_issue_creates: AtomicUsize,
+    pr_head_sha: String,
+}
+
+impl StrictAdapterOnlyHumanSurface {
+    fn new(pr_head_sha: &str) -> Self {
+        Self {
+            direct_check_runs: AtomicUsize::new(0),
+            direct_merges: AtomicUsize::new(0),
+            direct_sub_issue_creates: AtomicUsize::new(0),
+            pr_head_sha: pr_head_sha.into(),
+        }
+    }
+}
+
+impl HumanSurface for StrictAdapterOnlyHumanSurface {
+    fn list_open_ops_issues<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _label: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<OpsIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn create_issue<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _title: &'a str,
+        _body: &'a str,
+        _labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn create_issue_comment<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn upsert_pinned_status_comment<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _workitem_id: &'a str,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(42) })
+    }
+
+    fn create_check_run<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _req: &'a CreateCheckRunRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckRunResponse, GitHubError>> + Send + 'a>> {
+        self.direct_check_runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Err(GitHubError::Api {
+                status: 500,
+                message: "direct HumanSurface::create_check_run bypassed GitHost".into(),
+            })
+        })
+    }
+
+    fn get_pull_request<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        pr_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewPullRequestDetail, GitHubError>> + Send + 'a>>
+    {
+        let head_sha = self.pr_head_sha.clone();
+        Box::pin(async move {
+            Ok(ReviewPullRequestDetail {
+                number: pr_number,
+                node_id: format!("PR_node_{pr_number}"),
+                title: "feat: automerge via GitHost".into(),
+                body: String::new(),
+                state: "open".into(),
+                draft: false,
+                mergeable: Some(true),
+                html_url: Some(format!("https://github.com/mikeacjones/shelfarr/pull/{pr_number}")),
+                author_login: "tsf-factory[bot]".into(),
+                author_is_bot: true,
+                labels: Vec::new(),
+                requested_reviewers: Vec::new(),
+                head_ref: "tsf/issue-80".into(),
+                head_sha,
+                base_ref: "main".into(),
+                base_sha: "base_sha_80".into(),
+            })
+        })
+    }
+
+    fn merge_pull_request_squash<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+        _req: &'a tsf_adapters::github_automerge::SquashMergePullRequestRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_adapters::github_automerge::SquashMergePullRequestOutcome,
+                        GitHubError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.direct_merges.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Err(GitHubError::Api {
+                status: 500,
+                message: "direct HumanSurface::merge_pull_request_squash bypassed GitHost".into(),
+            })
+        })
+    }
+
+    fn create_sub_issue_ticket<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _title: &'a str,
+        _body: &'a str,
+        _labels: &'a [String],
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<tsf_adapters::github_subissues::SubIssueSummary, GitHubError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.direct_sub_issue_creates.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Err(GitHubError::Api {
+                status: 500,
+                message: "direct HumanSurface::create_sub_issue_ticket bypassed TicketTracker"
+                    .into(),
+            })
+        })
+    }
+
+    fn list_sub_issues<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _parent_issue_number: u64,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<Vec<tsf_adapters::github_subissues::SubIssueSummary>, GitHubError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_repo_issues_detailed<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<Vec<tsf_adapters::github_subissues::SubIssueSummary>, GitHubError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct RecordingTicketTracker {
+    tracker_id: TicketTrackerId,
+    plans: Arc<Mutex<Vec<AuthorizedTicketPlan>>>,
+    dep_reconciles: Arc<AtomicUsize>,
+    tickets_by_num: Arc<Mutex<std::collections::BTreeMap<u64, TicketSnapshot>>>,
+    next_num: AtomicUsize,
+}
+
+impl RecordingTicketTracker {
+    fn new() -> Self {
+        Self {
+            tracker_id: TicketTrackerId::github(),
+            plans: Arc::new(Mutex::new(Vec::new())),
+            dep_reconciles: Arc::new(AtomicUsize::new(0)),
+            tickets_by_num: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            next_num: AtomicUsize::new(200),
+        }
+    }
+}
+
+impl TicketTracker for RecordingTicketTracker {
+    fn tracker_id(&self) -> &TicketTrackerId {
+        &self.tracker_id
+    }
+
+    fn ticket_web_url(&self, repository: &str, ticket_id: &str) -> String {
+        format!("https://github.com/{repository}/issues/{ticket_id}")
+    }
+
+    fn read<'a>(&'a self, ticket: &'a TicketRef) -> BoxTicketTrackerFuture<'a, TicketSnapshot> {
+        let num = ticket
+            .ticket_id
+            .rsplit_once('#')
+            .map(|(_, n)| n)
+            .unwrap_or(&ticket.ticket_id)
+            .parse::<u64>()
+            .unwrap_or(0);
+        let snap = self.tickets_by_num.lock().unwrap().get(&num).cloned();
+        Box::pin(async move {
+            snap.ok_or_else(|| TicketTrackerError::NotFound(format!("ticket #{num} not found")))
+        })
+    }
+
+    fn reconcile_plan<'a>(
+        &'a self,
+        plan: &'a AuthorizedTicketPlan,
+    ) -> BoxTicketTrackerFuture<'a, PlanReceipt> {
+        self.plans.lock().unwrap().push(plan.clone());
+        let mut created = Vec::new();
+        let mut updated = Vec::new();
+        let mut linked_dependencies = 0usize;
+        let mut store = self.tickets_by_num.lock().unwrap();
+
+        for item in &plan.items {
+            let marker = format!("<!-- tsf-plan-item:{} -->", item.stable_key);
+            let full_body = if item.body.contains(&marker) {
+                item.body.clone()
+            } else {
+                format!("{marker}\n\n{}", item.body)
+            };
+            let existing_num = store
+                .iter()
+                .find(|(_, snap)| snap.body.contains(&marker))
+                .map(|(n, _)| *n);
+            let num = match existing_num {
+                Some(n) => {
+                    let tref = TicketRef {
+                        tracker: self.tracker_id.clone(),
+                        ticket_id: n.to_string(),
+                        display_key: format!("#{n}"),
+                        web_url: Some(self.ticket_web_url(&plan.repository.repository, &n.to_string())),
+                    };
+                    if let Some(s) = store.get_mut(&n) {
+                        s.title = item.title.clone();
+                        s.body = full_body;
+                        s.labels = item.labels.clone();
+                    }
+                    updated.push(tref);
+                    n
+                }
+                None => {
+                    let n = self.next_num.fetch_add(1, Ordering::SeqCst) as u64;
+                    let tref = TicketRef {
+                        tracker: self.tracker_id.clone(),
+                        ticket_id: n.to_string(),
+                        display_key: format!("#{n}"),
+                        web_url: Some(self.ticket_web_url(&plan.repository.repository, &n.to_string())),
+                    };
+                    store.insert(
+                        n,
+                        TicketSnapshot {
+                            ticket: tref.clone(),
+                            repository: Some(plan.repository.clone()),
+                            title: item.title.clone(),
+                            body: full_body,
+                            state: "open".into(),
+                            labels: item.labels.clone(),
+                            comments: Vec::new(),
+                            open_blocker_count: Some(item.blocked_by_keys.len() as u32),
+                        },
+                    );
+                    created.push(tref);
+                    n
+                }
+            };
+            linked_dependencies += item.blocked_by_keys.len();
+            let _ = num;
+        }
+        let parent = plan.parent.clone();
+        Box::pin(async move {
+            Ok(PlanReceipt {
+                parent,
+                created_tickets: created,
+                updated_tickets: updated,
+                linked_dependencies,
+            })
+        })
+    }
+
+    fn reconcile_dependencies<'a>(
+        &'a self,
+        parent: &'a TicketRef,
+    ) -> BoxTicketTrackerFuture<'a, DependencySnapshot> {
+        self.dep_reconciles.fetch_add(1, Ordering::SeqCst);
+        let parent_cl = parent.clone();
+        Box::pin(async move {
+            Ok(DependencySnapshot {
+                parent: parent_cl,
+                sub_tickets: Vec::new(),
+                edges: Vec::new(),
+                native_dependencies_supported: true,
+            })
+        })
+    }
+
+    fn publish_update<'a>(
+        &'a self,
+        _update: &'a TicketUpdate,
+    ) -> BoxTicketTrackerFuture<'a, PublicationReceipt> {
+        Box::pin(async {
+            Err(TicketTrackerError::Provider(
+                "publish_update not expected in this test".into(),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn p1_8_climb_automerge_and_decompose_route_through_extracted_adapters() {
+    let tmp = TempDir::new().unwrap();
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+"#;
+    std::fs::write(tmp.path().join("projects.toml"), projects_toml).unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let surface = Arc::new(StrictAdapterOnlyHumanSurface::new("automerge_head_sha_80"));
+
+    // --- 1. Climb: persists Run + BrakePublicationIntent BEFORE GitHost::publish_brake ---
+    let climb_git_host = Arc::new(ScriptedGitHost::new(1)); // fail attempt 1, succeed attempt 2
+    let climb_exec = LiveClimbExecutor::new(LiveClimbConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        secret_store: Arc::new(InMemorySecretStore::default()),
+        signing_key_account: "ssh".into(),
+        committer_name: "TSF".into(),
+        committer_email: "tsf@example.com".into(),
+        git_remote_base_url: None,
+    })
+    .with_git_host(Arc::clone(&climb_git_host) as Arc<dyn GitHost>);
+
+    let climb_run_id = RunId::from_parts(1_766_600_000_000, 1);
+    let climb_wi = "workitem/mikeacjones/shelfarr/pr/81".to_string();
+    let climb_input = FinalizeClimbCheckOutcomeInput {
+        run_id: climb_run_id,
+        workitem_id: climb_wi.clone(),
+        project_id: "shelfarr".into(),
+        owner: "mikeacjones".into(),
+        repo: "shelfarr".into(),
+        pr_number: Some(81),
+        issue_number: None,
+        branch_name: Some("tsf/climb-perf".into()),
+        head_sha: "climb_head_sha_81".into(),
+        base_sha: Some("climb_base_sha_81".into()),
+        epoch_id: 1,
+        pool: RunnerPool::LinuxStandard,
+        climb_name: "perf".into(),
+        hypothesis: Some("reduce allocations".into()),
+        changed_paths: vec!["src/lib.rs".into()],
+        check_outcome: Box::new(ExecuteCheckRunOutput {
+            run_id: climb_run_id,
+            passed: true,
+            check_config_sha: "cfg-climb".into(),
+            flaky_reruns_allowed: 0,
+            failing_step: None,
+            exit_code: Some(0),
+            raw_excerpt: "ok".into(),
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            duration_ms: 50,
+            step_results: Vec::new(),
+            archive_path: None,
+            started_at_ms: 1_766_600_000_000,
+            finished_at_ms: 1_766_600_000_050,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: Some(ClimbCheckMeasurement {
+                climb_name: "perf".into(),
+                direction: tsf_policy::config::ClimbDirection::Maximize,
+                min_delta: 0.05,
+                target_score: None,
+                unit: "ops/s".into(),
+                samples: vec![120.0, 121.0, 122.0],
+                median_score: 121.0,
+            }),
+            executed_tests: Some(4),
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
+            verified_companions: Vec::new(),
+        }),
+        base_score_snapshot: None,
+        now_ms: 1_766_600_000_100,
+    };
+
+    // Attempt 1 fails in GitHost::publish_brake, yet Run + Pending BrakePublicationIntent MUST
+    // ALREADY be durably persisted in RunsLedger!
+    assert!(
+        climb_exec
+            .finalize_climb_check_outcome(climb_input.clone())
+            .await
+            .is_err()
+    );
+    let climb_ext_id =
+        deterministic_brake_external_id("shelfarr", &climb_wi, &climb_run_id.to_string());
+    {
+        let guard = ledger.lock().unwrap();
+        assert!(
+            guard.get_run(&climb_run_id.to_string()).unwrap().is_some(),
+            "Climb Run MUST be persisted in RunsLedger BEFORE GitHost::publish_brake!"
+        );
+        let intent_row = guard
+            .get_brake_publication(&climb_ext_id)
+            .unwrap()
+            .expect("Climb BrakePublicationIntent must exist before publication succeeds");
+        assert_eq!(intent_row.status, BrakePublicationStatus::Pending);
+        assert_eq!(intent_row.attempt_count, 1);
+    }
+
+    // Attempt 2 succeeds via GitHost::publish_brake with identical external_id and updates receipt.
+    let climb_out = climb_exec
+        .finalize_climb_check_outcome(climb_input)
+        .await
+        .expect("Climb retry succeeds");
+    assert!(climb_out.accepted);
+    assert_eq!(climb_out.check_run_id, Some(9002));
+    assert_eq!(surface.direct_check_runs.load(Ordering::SeqCst), 0);
+    {
+        let reqs = climb_git_host.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].external_id, climb_ext_id);
+        assert_eq!(reqs[1].external_id, climb_ext_id);
+        let guard = ledger.lock().unwrap();
+        let rec = guard.get_brake_publication(&climb_ext_id).unwrap().unwrap();
+        assert_eq!(rec.status, BrakePublicationStatus::Published);
+        assert_eq!(rec.attempt_count, 2);
+    }
+
+    // --- 2. Automerge: routes conditional expected-SHA merge through GitHost::merge_pr ---
+    let merge_git_host = Arc::new(ScriptedGitHost::new(0));
+    let automerge_exec = LiveAutonomousMergeExecutor::new(LiveAutonomousMergeExecutorConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+    })
+    .with_git_host(Arc::clone(&merge_git_host) as Arc<dyn GitHost>);
+
+    let merge_out = automerge_exec
+        .execute_autonomous_merge(ExecuteAutonomousMergeInput {
+            run_id: RunId::from_parts(1_766_600_001_000, 2),
+            workitem_id: "workitem/mikeacjones/shelfarr/pr/80".into(),
+            project_id: "shelfarr".into(),
+            owner: "mikeacjones".into(),
+            repo: "shelfarr".into(),
+            pr_number: 80,
+            issue_number: None,
+            head_sha: "automerge_head_sha_80".into(),
+            base_sha: "base_sha_80".into(),
+            head_branch_hint: Some("tsf/issue-80".into()),
+            epoch_id: 1,
+            force_human_merge: false,
+            operator_login: "mikeacjones".into(),
+        })
+        .await
+        .expect("Automerge succeeds via GitHost::merge_pr");
+    assert!(matches!(
+        merge_out.disposition,
+        AutonomousMergeDisposition::Merged { .. }
+    ));
+    assert_eq!(surface.direct_merges.load(Ordering::SeqCst), 0);
+    {
+        let merges = merge_git_host.merge_requests.lock().unwrap();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].expected_head_sha, "automerge_head_sha_80");
+        assert_eq!(merges[0].pull_request.pull_request_id, "80");
+        assert_eq!(merges[0].merge_method, MergeMethod::Rebase);
+        assert_eq!(merges[0].authority, AuthorityContext::Factory);
+    }
+
+    // --- 3. Decompose: routes sub-issue creation & dependency reconciliation through TicketTracker ---
+    let tracker = Arc::new(RecordingTicketTracker::new());
+    let decompose_exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+        ops_sink: None,
+    })
+    .with_ticket_tracker(Arc::clone(&tracker) as Arc<dyn TicketTracker>);
+
+    let contract = VerificationContract {
+        expected_change_kind: ChangeKind::NewFeature,
+        verifications: vec![ContractCheck {
+            name: "unit".into(),
+            cmd: "cargo test".into(),
+            tier: CheckTier::Hermetic,
+            expect_fail_on_base: false,
+        }],
+        must_touch_globs: vec![],
+        must_not_modify_globs: vec![],
+        behavioral_criteria: vec!["No bypass".into()],
+    };
+    let plan = DecomposePlanProposal {
+        rationale_md: Some("Two-step DAG".into()),
+        children: vec![
+            ChildSpec {
+                id: "step-a".into(),
+                title: "Step A".into(),
+                body_md: "First step".into(),
+                depends_on: vec![],
+                contract: Some(contract.clone()),
+            },
+            ChildSpec {
+                id: "step-b".into(),
+                title: "Step B".into(),
+                body_md: "Depends on Step A".into(),
+                depends_on: vec!["step-a".into()],
+                contract: Some(contract),
+            },
+        ],
+    };
+
+    let dec_out = decompose_exec
+        .publish_decompose_effects(PublishDecomposeEffectsInput {
+            run_id: RunId::from_parts(1_766_600_002_000, 3),
+            workitem_id: "workitem/mikeacjones/shelfarr/issue/50".into(),
+            project_id: "shelfarr".into(),
+            owner: "mikeacjones".into(),
+            repo: "shelfarr".into(),
+            parent_issue_number: 50,
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: None,
+            model: None,
+            started_at_ms: 1_766_600_002_000,
+            finished_at_ms: 1_766_600_002_100,
+            duration_ms: 100,
+            usage: Default::default(),
+            effect: DecomposeEffectKind::Plan {
+                plan,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                prompt_rev: 1,
+                issue_body_sha256: "body-sha-50".into(),
+                plan_authorization: None,
+            },
+        })
+        .await
+        .expect("Decompose succeeds via TicketTracker");
+    assert_eq!(dec_out.reconciled_nodes.len(), 2);
+    assert_eq!(dec_out.reconciled_nodes[0].node_slug, "step-a");
+    assert_eq!(dec_out.reconciled_nodes[1].node_slug, "step-b");
+    assert_eq!(
+        dec_out.reconciled_nodes[1].blocked_by_issue_numbers,
+        vec![dec_out.reconciled_nodes[0].issue_number]
+    );
+    assert_eq!(surface.direct_sub_issue_creates.load(Ordering::SeqCst), 0);
+    assert!(
+        !tracker.plans.lock().unwrap().is_empty(),
+        "Decompose MUST call TicketTracker::reconcile_plan"
+    );
+    assert_eq!(
+        tracker.dep_reconciles.load(Ordering::SeqCst),
+        1,
+        "Decompose MUST call TicketTracker::reconcile_dependencies"
     );
 }

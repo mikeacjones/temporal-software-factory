@@ -984,6 +984,7 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
                     executed_tests: Some(5),
                     perf_guard_results: vec![],
                     perf_evidence: None,
+                    verified_companions: Vec::new(),
                 }
             } else {
                 // Feed deterministic benchmark sample numbers through the ACTUAL production
@@ -1087,6 +1088,7 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
                     executed_tests: Some(5),
                     perf_guard_results,
                     perf_evidence: Some(perf_evidence),
+                    verified_companions: Vec::new(),
                 }
             };
             self.state

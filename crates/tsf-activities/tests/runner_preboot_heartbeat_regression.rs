@@ -397,8 +397,31 @@ async fn pre_boot_setup_longer_than_heartbeat_timeout_does_not_halt_at_gate1_run
             runner_arc,
             cache_dir.clone(),
         )));
+    std::fs::write(
+        state_dir.join("projects.toml"),
+        r#"version = 1
+
+[[projects]]
+project_id = "audiobookshelf-ios"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "audiobookshelf-ios"
+role = "primary"
+"#,
+    )
+    .unwrap();
     let orch_impl = OrchestratorActivitiesImpl::default().with_check_publisher(Arc::new(
-        LiveCheckEffectsPublisher::new(ledger.clone(), Some(gh_surface.clone()), None),
+        LiveCheckEffectsPublisher::new(ledger.clone(), Some(gh_surface.clone()), None)
+            .with_state_dir(state_dir.clone()),
     ));
 
     let env = WorkflowEnvironment::start_local(

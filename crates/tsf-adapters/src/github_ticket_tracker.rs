@@ -113,6 +113,17 @@ impl GitHubTicketTracker {
         }
     }
 
+    fn require_operator_client(
+        &self,
+        operation: &'static str,
+    ) -> Result<Arc<GhCliOperatorClient>, TicketTrackerError> {
+        self.operator_client.clone().ok_or_else(|| {
+            TicketTrackerError::Configuration(format!(
+                "operator authority requested for '{operation}' but no GhCliOperatorClient is configured (refusing to fall back to Factory App credentials)"
+            ))
+        })
+    }
+
     fn map_operator_error(err: GhOperatorError) -> TicketTrackerError {
         match err {
             GhOperatorError::Validation(msg) => TicketTrackerError::InvalidTarget(msg),
@@ -216,82 +227,79 @@ impl TicketTracker for GitHubTicketTracker {
             })?;
             let parent_num = parse_issue_number(&plan.parent.ticket_id)?;
 
-            // Fetch existing repository issues so reconciliation is idempotent by stable_key marker.
-            let existing =
-                HumanSurface::list_repo_issues_detailed(self.app_client.as_ref(), owner, repo)
+            match plan.authority {
+                AuthorityContext::Factory => {
+                    // Fetch existing repository issues strictly via Factory App client so
+                    // reconciliation is idempotent by stable_key marker.
+                    let existing = HumanSurface::list_repo_issues_detailed(
+                        self.app_client.as_ref(),
+                        owner,
+                        repo,
+                    )
                     .await
                     .map_err(Self::map_github_error)?;
 
-            let mut key_to_issue: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-            let mut created_tickets = Vec::new();
-            let mut updated_tickets = Vec::new();
+                    let mut key_to_issue: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+                    let mut created_tickets = Vec::new();
+                    let mut updated_tickets = Vec::new();
 
-            for item in &plan.items {
-                let marker = plan_item_marker(&item.stable_key);
-                let body_with_marker = if item.body.contains(&marker) {
-                    item.body.clone()
-                } else {
-                    format!("{marker}\n\n{}", item.body)
-                };
+                    for item in &plan.items {
+                        let marker = plan_item_marker(&item.stable_key);
+                        let body_with_marker = if item.body.contains(&marker) {
+                            item.body.clone()
+                        } else {
+                            format!("{marker}\n\n{}", item.body)
+                        };
 
-                let matched = existing
-                    .iter()
-                    .find(|iss| iss.body.contains(&marker));
+                        let matched = existing.iter().find(|iss| iss.body.contains(&marker));
 
-                let summary = match matched {
-                    Some(curr) => {
-                        let updated = HumanSurface::update_issue_ticket(
-                            self.app_client.as_ref(),
-                            owner,
-                            repo,
-                            curr.number,
-                            &item.title,
-                            &body_with_marker,
-                        )
-                        .await
-                        .map_err(Self::map_github_error)?;
-                        updated_tickets.push(TicketRef {
-                            tracker: self.tracker_id.clone(),
-                            ticket_id: updated.number.to_string(),
-                            display_key: format!("#{}", updated.number),
-                            web_url: Some(
-                                self.ticket_web_url(
-                                    &plan.repository.repository,
-                                    &updated.number.to_string(),
-                                ),
-                            ),
-                        });
-                        updated
-                    }
-                    None => {
-                        let created = HumanSurface::create_sub_issue_ticket(
-                            self.app_client.as_ref(),
-                            owner,
-                            repo,
-                            &item.title,
-                            &body_with_marker,
-                            &item.labels,
-                        )
-                        .await
-                        .map_err(Self::map_github_error)?;
-                        created_tickets.push(TicketRef {
-                            tracker: self.tracker_id.clone(),
-                            ticket_id: created.number.to_string(),
-                            display_key: format!("#{}", created.number),
-                            web_url: Some(
-                                self.ticket_web_url(
-                                    &plan.repository.repository,
-                                    &created.number.to_string(),
-                                ),
-                            ),
-                        });
-                        created
-                    }
-                };
+                        let summary = match matched {
+                            Some(curr) => {
+                                let updated = HumanSurface::update_issue_ticket(
+                                    self.app_client.as_ref(),
+                                    owner,
+                                    repo,
+                                    curr.number,
+                                    &item.title,
+                                    &body_with_marker,
+                                )
+                                .await
+                                .map_err(Self::map_github_error)?;
+                                updated_tickets.push(TicketRef {
+                                    tracker: self.tracker_id.clone(),
+                                    ticket_id: updated.number.to_string(),
+                                    display_key: format!("#{}", updated.number),
+                                    web_url: Some(self.ticket_web_url(
+                                        &plan.repository.repository,
+                                        &updated.number.to_string(),
+                                    )),
+                                });
+                                updated
+                            }
+                            None => {
+                                let created = HumanSurface::create_sub_issue_ticket(
+                                    self.app_client.as_ref(),
+                                    owner,
+                                    repo,
+                                    &item.title,
+                                    &body_with_marker,
+                                    &item.labels,
+                                )
+                                .await
+                                .map_err(Self::map_github_error)?;
+                                created_tickets.push(TicketRef {
+                                    tracker: self.tracker_id.clone(),
+                                    ticket_id: created.number.to_string(),
+                                    display_key: format!("#{}", created.number),
+                                    web_url: Some(self.ticket_web_url(
+                                        &plan.repository.repository,
+                                        &created.number.to_string(),
+                                    )),
+                                });
+                                created
+                            }
+                        };
 
-                // Attach as native GitHub sub-issue under `parent_num`.
-                match plan.authority {
-                    AuthorityContext::Factory => {
                         HumanSurface::add_sub_issue_link(
                             self.app_client.as_ref(),
                             owner,
@@ -301,39 +309,20 @@ impl TicketTracker for GitHubTicketTracker {
                         )
                         .await
                         .map_err(Self::map_github_error)?;
-                    }
-                    AuthorityContext::Operator => {
-                        let op = self
-                            .operator_client
-                            .clone()
-                            .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
-                        let owner_s = owner.to_string();
-                        let repo_s = repo.to_string();
-                        let sub_id = summary.id;
-                        tokio::task::spawn_blocking(move || {
-                            op.add_sub_issue_link(&owner_s, &repo_s, parent_num, sub_id)
-                        })
-                        .await
-                        .map_err(|e| TicketTrackerError::Provider(e.to_string()))?
-                        .map_err(Self::map_operator_error)?;
-                    }
-                }
 
-                key_to_issue.insert(item.stable_key.clone(), (summary.number, summary.id));
-            }
+                        key_to_issue.insert(item.stable_key.clone(), (summary.number, summary.id));
+                    }
 
-            // Link native `blocked_by` edges.
-            let mut linked_dependencies = 0usize;
-            for item in &plan.items {
-                let Some(&(child_number, _)) = key_to_issue.get(&item.stable_key) else {
-                    continue;
-                };
-                for blocker_key in &item.blocked_by_keys {
-                    let Some(&(_, blocker_db_id)) = key_to_issue.get(blocker_key) else {
-                        continue;
-                    };
-                    match plan.authority {
-                        AuthorityContext::Factory => {
+                    // Link native `blocked_by` edges strictly via Factory App client.
+                    let mut linked_dependencies = 0usize;
+                    for item in &plan.items {
+                        let Some(&(child_number, _)) = key_to_issue.get(&item.stable_key) else {
+                            continue;
+                        };
+                        for blocker_key in &item.blocked_by_keys {
+                            let Some(&(_, blocker_db_id)) = key_to_issue.get(blocker_key) else {
+                                continue;
+                            };
                             HumanSurface::add_blocked_by_dependency(
                                 self.app_client.as_ref(),
                                 owner,
@@ -343,37 +332,144 @@ impl TicketTracker for GitHubTicketTracker {
                             )
                             .await
                             .map_err(Self::map_github_error)?;
+                            linked_dependencies += 1;
                         }
-                        AuthorityContext::Operator => {
-                            let op = self
-                                .operator_client
-                                .clone()
-                                .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
-                            let owner_s = owner.to_string();
-                            let repo_s = repo.to_string();
-                            tokio::task::spawn_blocking(move || {
+                    }
+
+                    Ok(PlanReceipt {
+                        parent: plan.parent.clone(),
+                        created_tickets,
+                        updated_tickets,
+                        linked_dependencies,
+                    })
+                }
+                AuthorityContext::Operator => {
+                    // Operator-authorized plan reconciliation MUST execute strictly through the
+                    // configured operator `gh` client — NEVER touching `self.app_client`!
+                    let op = self.require_operator_client("reconcile_plan")?;
+                    let owner_s = owner.to_string();
+                    let repo_s = repo.to_string();
+                    let repo_slug = plan.repository.repository.clone();
+                    let tracker_id = self.tracker_id.clone();
+                    let web_base_url = self.web_base_url.clone();
+                    let parent = plan.parent.clone();
+                    let items = plan.items.clone();
+
+                    tokio::task::spawn_blocking(move || {
+                        let ticket_url = |num: u64| {
+                            format!(
+                                "{}/{}/issues/{num}",
+                                web_base_url,
+                                repo_slug.trim_matches('/')
+                            )
+                        };
+
+                        let existing = op
+                            .list_repo_issues_detailed(&owner_s, &repo_s)
+                            .map_err(Self::map_operator_error)?;
+
+                        let mut key_to_issue: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+                        let mut created_tickets = Vec::new();
+                        let mut updated_tickets = Vec::new();
+
+                        for item in &items {
+                            let marker = plan_item_marker(&item.stable_key);
+                            let body_with_marker = if item.body.contains(&marker) {
+                                item.body.clone()
+                            } else {
+                                format!("{marker}\n\n{}", item.body)
+                            };
+
+                            let matched = existing.iter().find(|iss| iss.body.contains(&marker));
+
+                            let summary = match matched {
+                                Some(curr) => {
+                                    let updated = op
+                                        .update_issue_ticket(
+                                            &owner_s,
+                                            &repo_s,
+                                            curr.number,
+                                            &item.title,
+                                            &body_with_marker,
+                                        )
+                                        .map_err(Self::map_operator_error)?;
+                                    if !item.labels.is_empty() {
+                                        op.add_labels(
+                                            &owner_s,
+                                            &repo_s,
+                                            updated.number,
+                                            &item.labels,
+                                        )
+                                        .map_err(Self::map_operator_error)?;
+                                    }
+                                    updated_tickets.push(TicketRef {
+                                        tracker: tracker_id.clone(),
+                                        ticket_id: updated.number.to_string(),
+                                        display_key: format!("#{}", updated.number),
+                                        web_url: Some(ticket_url(updated.number)),
+                                    });
+                                    updated
+                                }
+                                None => {
+                                    let created = op
+                                        .create_sub_issue_ticket(
+                                            &owner_s,
+                                            &repo_s,
+                                            &item.title,
+                                            &body_with_marker,
+                                            &item.labels,
+                                        )
+                                        .map_err(Self::map_operator_error)?;
+                                    created_tickets.push(TicketRef {
+                                        tracker: tracker_id.clone(),
+                                        ticket_id: created.number.to_string(),
+                                        display_key: format!("#{}", created.number),
+                                        web_url: Some(ticket_url(created.number)),
+                                    });
+                                    created
+                                }
+                            };
+
+                            op.add_sub_issue_link(&owner_s, &repo_s, parent_num, summary.id)
+                                .map_err(Self::map_operator_error)?;
+
+                            key_to_issue
+                                .insert(item.stable_key.clone(), (summary.number, summary.id));
+                        }
+
+                        let mut linked_dependencies = 0usize;
+                        for item in &items {
+                            let Some(&(child_number, _)) = key_to_issue.get(&item.stable_key)
+                            else {
+                                continue;
+                            };
+                            for blocker_key in &item.blocked_by_keys {
+                                let Some(&(_, blocker_db_id)) = key_to_issue.get(blocker_key)
+                                else {
+                                    continue;
+                                };
                                 op.add_blocked_by_dependency(
                                     &owner_s,
                                     &repo_s,
                                     child_number,
                                     blocker_db_id,
                                 )
-                            })
-                            .await
-                            .map_err(|e| TicketTrackerError::Provider(e.to_string()))?
-                            .map_err(Self::map_operator_error)?;
+                                .map_err(Self::map_operator_error)?;
+                                linked_dependencies += 1;
+                            }
                         }
-                    }
-                    linked_dependencies += 1;
+
+                        Ok(PlanReceipt {
+                            parent,
+                            created_tickets,
+                            updated_tickets,
+                            linked_dependencies,
+                        })
+                    })
+                    .await
+                    .map_err(|e| TicketTrackerError::Provider(e.to_string()))?
                 }
             }
-
-            Ok(PlanReceipt {
-                parent: plan.parent.clone(),
-                created_tickets,
-                updated_tickets,
-                linked_dependencies,
-            })
         })
     }
 
@@ -500,10 +596,7 @@ impl TicketTracker for GitHubTicketTracker {
                     })
                 }
                 (AuthorityContext::Operator, TicketUpdateKind::Comment { body }) => {
-                    let op = self
-                        .operator_client
-                        .clone()
-                        .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
+                    let op = self.require_operator_client("publish_update(comment)")?;
                     let owner_s = owner.to_string();
                     let repo_s = repo.to_string();
                     let body_s = body.clone();
@@ -543,10 +636,7 @@ impl TicketTracker for GitHubTicketTracker {
                     })
                 }
                 (AuthorityContext::Operator, TicketUpdateKind::AddLabels { labels }) => {
-                    let op = self
-                        .operator_client
-                        .clone()
-                        .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
+                    let op = self.require_operator_client("publish_update(add_labels)")?;
                     let owner_s = owner.to_string();
                     let repo_s = repo.to_string();
                     let labels_owned = labels.clone();
@@ -583,10 +673,7 @@ impl TicketTracker for GitHubTicketTracker {
                     })
                 }
                 (AuthorityContext::Operator, TicketUpdateKind::RemoveLabel { label }) => {
-                    let op = self
-                        .operator_client
-                        .clone()
-                        .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
+                    let op = self.require_operator_client("publish_update(remove_label)")?;
                     let owner_s = owner.to_string();
                     let repo_s = repo.to_string();
                     let label_s = label.clone();
@@ -617,10 +704,7 @@ impl TicketTracker for GitHubTicketTracker {
                     })
                 }
                 (AuthorityContext::Operator, TicketUpdateKind::Close { reason }) => {
-                    let op = self
-                        .operator_client
-                        .clone()
-                        .unwrap_or_else(|| Arc::new(GhCliOperatorClient::resolve_default()));
+                    let op = self.require_operator_client("publish_update(close)")?;
                     let owner_s = owner.to_string();
                     let repo_s = repo.to_string();
                     let reason_s = reason.clone();

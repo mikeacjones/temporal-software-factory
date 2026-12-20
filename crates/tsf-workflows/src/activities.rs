@@ -182,6 +182,16 @@ pub struct PerfEvidenceSnapshot {
     pub optimize_min_gain_rel: Option<f64>,
 }
 
+/// Pinned companion repository head SHA that was actually verified during a Check Run (`#129` P1 #7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedCompanionRepo {
+    pub owner: String,
+    pub repo: String,
+    pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
+}
+
 /// Structured output returned by `RunnerActivities::execute_check_run` for all expected
 /// policy, preflight, runner, and check outcomes (ADR-0003).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -230,6 +240,10 @@ pub struct ExecuteCheckRunOutput {
     pub perf_guard_results: Vec<PerfGuardResult>,
     #[serde(default)]
     pub perf_evidence: Option<PerfEvidenceSnapshot>,
+    /// Modified `companion_working` repositories and the exact pinned `head_sha`s verified
+    /// during this Check Run so external Brake publication never posts to a moved companion head.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_companions: Vec<VerifiedCompanionRepo>,
 }
 
 /// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.
@@ -467,6 +481,10 @@ pub struct PublishCheckEffectsInput {
     /// Executed `[[checks]]` step results so `<project>/ci-health` records per-step outcomes (`#42`).
     #[serde(default)]
     pub step_results: Vec<CheckStepResult>,
+    /// Modified `companion_working` repositories and the exact pinned `head_sha`s verified
+    /// during this Check Run (`#129` P1 #7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_companions: Vec<VerifiedCompanionRepo>,
 }
 
 /// Output from `OrchestratorActivities::publish_check_effects`.
@@ -543,6 +561,10 @@ pub struct PublishBrakeInput {
     pub loud_escalation_message: Option<String>,
     #[serde(default)]
     pub add_labels: Vec<String>,
+    /// Modified `companion_working` repositories and the exact pinned `head_sha`s verified
+    /// during this Check Run (`#129` P1 #7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_companions: Vec<VerifiedCompanionRepo>,
 }
 
 /// Output from `OrchestratorActivities::publish_brake`.

@@ -331,12 +331,35 @@ flaky_reruns = 0
             cache_dir.clone(),
         )));
 
+    std::fs::write(
+        state_dir.join("projects.toml"),
+        r#"version = 1
+
+[[projects]]
+project_id = "check-demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "check-demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
     let orch_impl = OrchestratorActivitiesImpl::default().with_check_publisher(Arc::new(
         LiveCheckEffectsPublisher::new(
             ledger.clone(),
             Some(gh_surface.clone()),
             Some(ops_sink.clone()),
-        ),
+        )
+        .with_state_dir(state_dir.clone()),
     ));
 
     let env = WorkflowEnvironment::start_local(
@@ -651,12 +674,35 @@ async fn check_brake_refuses_runs_with_disk_floor_refused_and_alerts_ops_below_s
 
     let runner_impl = RunnerActivitiesImpl::default()
         .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)));
+    std::fs::write(
+        state_dir.join("projects.toml"),
+        r#"version = 1
+
+[[projects]]
+project_id = "disk-demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "disk-demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
     let orch_impl = OrchestratorActivitiesImpl::default().with_check_publisher(Arc::new(
         LiveCheckEffectsPublisher::new(
             ledger.clone(),
             Some(gh_surface.clone()),
             Some(ops_sink.clone()),
-        ),
+        )
+        .with_state_dir(state_dir.clone()),
     ));
 
     let env = WorkflowEnvironment::start_local(

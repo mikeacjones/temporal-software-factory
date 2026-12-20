@@ -552,10 +552,7 @@ pub fn decode_and_route_github_webhook(
             "{DEFAULT_GITHUB_WEB_BASE_URL}/{repo_owner}/{repo_name}"
         )),
     };
-    let Some((project, enrolled_repo)) = projects
-        .find_enrolled_repo_ref(&gh_repo_ref)
-        .or_else(|| projects.find_enrolled_repo(repo_owner, repo_name))
-    else {
+    let Some((project, enrolled_repo)) = projects.find_enrolled_repo_ref(&gh_repo_ref) else {
         return Ok(WebhookRouteDecision::Drop {
             reason: WebhookDropReason::UnenrolledOrPausedRepo,
         });

@@ -26,6 +26,7 @@ use tsf_adapters::host_checks::HostConfigFlockGuard;
 use tsf_policy::config::{
     AutonomyMode, ConfigError, ProjectEntry, ProjectRepoEntry, RepoConfig, RepoRole,
 };
+use tsf_policy::protection::{ProtectionIntent, evaluate_protection_floor};
 use tsf_policy::readiness::{ProjectReadinessReport, RungReadinessVerdict};
 
 use crate::project::{
@@ -785,6 +786,31 @@ pub fn set_project_autonomy_with_options(
         (None, None, load_optional_host_app_ids(state_dir)?)
     };
 
+    // P1 #3: Fail closed BEFORE mutating GitHub protections or `projects.toml` when graduating
+    // to `autonomous_squash` without a verified GitHub App `integration_id` configured in
+    // `host.toml` for every working repository owner.
+    if target_mode == AutonomyMode::AutonomousSquash {
+        for repo_entry in &repos_snapshot {
+            if repo_entry.role == RepoRole::PublicRelease {
+                continue;
+            }
+            let verified_app_id = host_app_ids
+                .get(&repo_entry.owner.to_ascii_lowercase())
+                .copied()
+                .filter(|id| *id > 0);
+            if verified_app_id.is_none() {
+                return Err(ProjectCliError::ProtectionFloorFailed {
+                    project_id: args.project_id,
+                    repo: repo_entry.full_name(),
+                    reasons: format!(
+                        "missing verified GitHub App integration_id in host.toml for owner '{}'; source-pinned required status checks cannot be enforced for autonomous_squash",
+                        repo_entry.owner
+                    ),
+                });
+            }
+        }
+    }
+
     let mut repo_reports = Vec::with_capacity(repos_snapshot.len());
     let mut mutated_repos: Vec<&ProjectRepoEntry> = Vec::new();
     // P1 #1: Roll back GitHub protections whenever a live graduation (`-> autonomous_squash`)
@@ -797,7 +823,8 @@ pub fn set_project_autonomy_with_options(
         let slug = repo_entry.full_name();
         let app_integration_id = host_app_ids
             .get(&repo_entry.owner.to_ascii_lowercase())
-            .copied();
+            .copied()
+            .filter(|id| *id > 0);
         // P1 #1: Record `repo_entry` BEFORE calling `reconcile_repo_protections` so if a partial
         // failure occurs mid-reconciliation (e.g. `tsf-default-branch` relaxed to 0 approvals,
         // then `immutable-releases` failed), rollback STILL reconciles this repo back to
@@ -833,6 +860,65 @@ pub fn set_project_autonomy_with_options(
                 return Err(err);
             }
         };
+
+        // P1 #3: Verify live post-reconciliation GitHub rulesets + immutable releases against
+        // `tsf_policy::protection::evaluate_protection_floor` BEFORE committing `projects.toml`!
+        if target_mode == AutonomyMode::AutonomousSquash && !args.dry_run {
+            let intent = match repo_entry.role {
+                RepoRole::PublicRelease => ProtectionIntent::for_public_release(),
+                RepoRole::Primary | RepoRole::CompanionWorking => {
+                    ProtectionIntent::for_working_repository(target_mode)
+                }
+            };
+            let live_report = match gh_client.inspect_live_protection_report(
+                &repo_entry.owner,
+                &repo_entry.name,
+                &intent,
+                app_integration_id,
+            ) {
+                Ok(report) => report,
+                Err(source) => {
+                    let err = ProjectCliError::GitHubProtections {
+                        repo: slug.clone(),
+                        source,
+                    };
+                    if should_rollback_on_failure {
+                        return Err(rollback_and_verify_github_protections(
+                            &gh_client,
+                            &mutated_repos,
+                            previous_autonomy_mode,
+                            &host_app_ids,
+                            err,
+                        ));
+                    }
+                    return Err(err);
+                }
+            };
+            let eval = evaluate_protection_floor(&intent, &live_report, target_mode, false);
+            if !eval.eligible {
+                let reasons = if eval.blocking_reasons.is_empty() {
+                    live_report.diagnostics.join("; ")
+                } else {
+                    eval.blocking_reasons.join("; ")
+                };
+                let err = ProjectCliError::ProtectionFloorFailed {
+                    project_id: args.project_id.clone(),
+                    repo: slug.clone(),
+                    reasons,
+                };
+                if should_rollback_on_failure {
+                    return Err(rollback_and_verify_github_protections(
+                        &gh_client,
+                        &mutated_repos,
+                        previous_autonomy_mode,
+                        &host_app_ids,
+                        err,
+                    ));
+                }
+                return Err(err);
+            }
+        }
+
         repo_reports.push(SetAutonomyRepoReport {
             repo: slug,
             role: repo_entry.role,

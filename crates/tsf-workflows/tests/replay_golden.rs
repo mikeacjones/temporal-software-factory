@@ -386,6 +386,7 @@ mod main_v1_workitem_fixture {
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
                         step_results: Vec::new(),
+                        verified_companions: Vec::new(),
                     },
                     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
                         .task_queue(ORCHESTRATOR_TASK_QUEUE)
@@ -648,6 +649,7 @@ mod main_v1_workitem_fixture {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             })
         }
 
@@ -3079,6 +3081,7 @@ mod p4a_publish_recovery_fixture {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             })
         }
 

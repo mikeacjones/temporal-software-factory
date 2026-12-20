@@ -40,6 +40,22 @@ pub enum LedgerError {
     BrakePublicationNotFound(String),
 }
 
+/// Input payload for [`RunsLedger::record_check_outcome_and_publication_intent`], persisting a
+/// completed Brake/Check run, optional bounded FTS index, CI health sightings, optional base-check
+/// cache entry, optional structured event, optional post-merge base-break timestamp, and optional
+/// durable [`BrakePublicationIntent`] atomically inside one SQLite `IMMEDIATE` transaction.
+#[derive(Debug, Clone)]
+pub struct CheckOutcomePersistence<'a> {
+    pub run_record: &'a RunRecord,
+    pub fts: Option<&'a RunFtsEntry>,
+    pub ci_health_rows: &'a [CiHealthRow],
+    pub base_check_cache: Option<&'a BaseCheckCacheRow>,
+    pub event: Option<&'a EventInsert>,
+    pub post_merge_base_break_at_ms: Option<i64>,
+    pub brake_intent: Option<&'a BrakePublicationIntent>,
+    pub companion_brake_intents: &'a [BrakePublicationIntent],
+}
+
 /// One row of the `runs` table (Spec §1.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -672,6 +688,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_V2_SQL)?;
         self.conn.execute_batch(SCHEMA_V3_SQL)?;
         self.conn.execute_batch(SCHEMA_BRAKE_PUBLICATIONS_SQL)?;
+        migrate_brake_publications_status_constraint_if_needed(&self.conn)?;
         crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {LEDGER_SCHEMA_VERSION};"))?;
@@ -825,45 +842,174 @@ impl RunsLedger {
         Ok(())
     }
 
+    /// Atomically persist a completed Brake/Check outcome (`runs`, optional `runs_fts`,
+    /// `ci_health` sightings, optional `base_check_cache`, optional `project_rollups` post-merge
+    /// break timestamp, optional `brake_publications` intent, and optional `events` row) inside a
+    /// single SQLite `IMMEDIATE` transaction (ADR-0020, Spec §2.6).
+    ///
+    /// - A failure at any step rolls back the entire transaction so a completed Brake can never
+    ///   be recorded without its durable publication intent (or vice versa).
+    /// - Redelivery with the same `run_record.run_ulid` and `intent.external_id` is strictly
+    ///   idempotent: existing `ci_health` rows for `run_ulid`, existing `events` rows for
+    ///   `(run_ulid, block_schema)`, and existing `brake_publications` state/receipts are never
+    ///   duplicated or reset.
+    /// - `BrakePublicationPolicy::LedgerOnly` intents are persisted with
+    ///   [`BrakePublicationStatus::NotRequired`] and never appear in
+    ///   [`Self::list_pending_brake_publications`].
+    pub fn record_check_outcome_and_publication_intent(
+        &self,
+        payload: &CheckOutcomePersistence<'_>,
+    ) -> Result<Option<BrakePublicationRecord>, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let record = payload.run_record;
+
+        // 1. Upsert `runs` + optional `runs_fts`.
+        upsert_run_conn(&self.conn, record, payload.fts)?;
+
+        // 2. Insert `ci_health` rows idempotently (skip if sightings already exist for `run_ulid`).
+        if !payload.ci_health_rows.is_empty() {
+            let already_has_ci_health: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM ci_health WHERE run_ulid = ?1 LIMIT 1",
+                    params![record.run_ulid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if already_has_ci_health.is_none() {
+                for row in payload.ci_health_rows {
+                    self.conn.execute(
+                        "INSERT INTO ci_health (
+                            project_id, repo, step_name, event_kind, duration_ms,
+                            failure_sig_hash, fault_code, run_ulid, recorded_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            row.project_id,
+                            row.repo,
+                            row.step_name,
+                            row.event_kind,
+                            row.duration_ms,
+                            row.failure_sig_hash,
+                            row.fault_code,
+                            row.run_ulid,
+                            row.recorded_at_ms,
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        // 3. Upsert optional `base_check_cache`.
+        if let Some(cache) = payload.base_check_cache {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO base_check_cache
+                 (repo, base_sha, check_config_sha, passed, failing_step, failure_sig_hash, run_ulid, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    cache.repo,
+                    cache.base_sha,
+                    cache.check_config_sha,
+                    i64::from(cache.passed),
+                    cache.failing_step,
+                    cache.failure_sig_hash,
+                    cache.run_ulid,
+                    cache.recorded_at_ms,
+                ],
+            )?;
+        }
+
+        // 4. Upsert optional `project_rollups` post-merge base-break timestamp.
+        if let Some(occurred_at_ms) = payload.post_merge_base_break_at_ms {
+            self.conn.execute(
+                "INSERT INTO project_rollups (
+                    project_id, merged_delivery_prs, retro_watermark_pr_count,
+                    last_post_merge_break_at_ms, last_human_revert_at_ms, rolling_outcomes_json
+                 ) VALUES (?1, 0, 0, ?2, NULL, '[]')
+                 ON CONFLICT(project_id) DO UPDATE SET
+                    last_post_merge_break_at_ms = MAX(
+                        COALESCE(project_rollups.last_post_merge_break_at_ms, 0),
+                        excluded.last_post_merge_break_at_ms
+                    )",
+                params![record.project_id, occurred_at_ms],
+            )?;
+        }
+
+        // 5. Upsert optional primary + companion `brake_publications` intents idempotently on `external_id`.
+        let pub_record = if let Some(intent) = payload.brake_intent {
+            upsert_brake_publication_intent_conn(&self.conn, intent)?;
+            Some(
+                self.get_brake_publication_inner(&intent.external_id)?
+                    .ok_or_else(|| {
+                        LedgerError::BrakePublicationNotFound(intent.external_id.clone())
+                    })?,
+            )
+        } else {
+            None
+        };
+        for comp_intent in payload.companion_brake_intents {
+            upsert_brake_publication_intent_conn(&self.conn, comp_intent)?;
+        }
+
+        // 6. Append optional structured event idempotently on `(run_ulid, block_schema)`.
+        if let Some(event) = payload.event {
+            if !tsf_policy::ui::UiBlockSchema::parse(&event.block_schema).is_known() {
+                return Err(LedgerError::UnsupportedBlockSchema(
+                    event.block_schema.clone(),
+                ));
+            }
+            let dedupe_run_ulid = event
+                .run_ulid
+                .as_deref()
+                .unwrap_or(record.run_ulid.as_str());
+            let already_has_event: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM events WHERE run_ulid = ?1 AND block_schema = ?2 LIMIT 1",
+                    params![dedupe_run_ulid, event.block_schema],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if already_has_event.is_none() {
+                self.conn.execute(
+                    "INSERT INTO events (
+                        project_id, channel_path, thread_id, workitem_id, run_ulid,
+                        block_schema, actionable, prompt_rev, issue_body_sha256, payload_json, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        event.project_id,
+                        event.channel_path,
+                        event.thread_id,
+                        event.workitem_id,
+                        event.run_ulid,
+                        event.block_schema,
+                        i64::from(event.actionable),
+                        event.prompt_rev,
+                        event.issue_body_sha256,
+                        event.payload_json,
+                        event.created_at_ms,
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(pub_record)
+    }
+
     /// Atomically persist a durable Brake publication intent BEFORE any external Git host
     /// publication call (ADR-0020, Spec §2.6).
     ///
     /// Idempotent on `external_id`: if a row with the same `external_id` already exists, its
     /// publication state, attempt count, and receipt are preserved untouched so retries never
-    /// reset a `published` or in-progress record.
+    /// reset a `published` or in-progress record. `LedgerOnly` intents are persisted with
+    /// [`BrakePublicationStatus::NotRequired`] and never queued as `pending`.
     pub fn upsert_brake_publication_intent(
         &self,
         intent: &BrakePublicationIntent,
     ) -> Result<BrakePublicationRecord, LedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
-        let policy_str = brake_policy_as_str(intent.policy);
-        let conclusion_str = intent.conclusion.as_str();
-        self.conn.execute(
-            "INSERT INTO brake_publications (
-                external_id, project_id, workitem_id, run_id, git_host, repository,
-                head_sha, policy, conclusion, summary_title, summary_markdown,
-                status, attempt_count, created_at_ms, updated_at_ms
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, ?11,
-                'pending', 0, ?12, ?12
-             )
-             ON CONFLICT(external_id) DO NOTHING",
-            params![
-                intent.external_id,
-                intent.project_id,
-                intent.workitem_id,
-                intent.run_id,
-                intent.repository.git_host.as_str(),
-                intent.repository.repository,
-                intent.head_sha,
-                policy_str,
-                conclusion_str,
-                intent.summary_title,
-                intent.summary_markdown,
-                intent.created_at_ms,
-            ],
-        )?;
+        upsert_brake_publication_intent_conn(&self.conn, intent)?;
         let record = self
             .get_brake_publication_inner(&intent.external_id)?
             .ok_or_else(|| LedgerError::BrakePublicationNotFound(intent.external_id.clone()))?;
@@ -914,7 +1060,10 @@ impl RunsLedger {
                 )?;
             }
             Err(err_msg) => {
-                if existing.status != BrakePublicationStatus::Published {
+                if !matches!(
+                    existing.status,
+                    BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired
+                ) {
                     let next_status = if exhausted { "exhausted" } else { "pending" };
                     self.conn.execute(
                         "UPDATE brake_publications
@@ -946,6 +1095,7 @@ impl RunsLedger {
     }
 
     /// List pending [`BrakePublicationRecord`] rows eligible for retry, oldest-updated first.
+    /// Excludes `ledger_only` / `not_required` intents that require zero external publication.
     pub fn list_pending_brake_publications(
         &self,
         limit: usize,
@@ -956,7 +1106,7 @@ impl RunsLedger {
                     status, attempt_count, external_check_id, published_sha, context_name,
                     published_at_ms, last_error, created_at_ms, updated_at_ms
              FROM brake_publications
-             WHERE status = 'pending'
+             WHERE status = 'pending' AND policy != 'ledger_only'
              ORDER BY updated_at_ms ASC, created_at_ms ASC, external_id ASC
              LIMIT ?1",
         )?;
@@ -3142,7 +3292,7 @@ CREATE TABLE IF NOT EXISTS brake_publications (
     conclusion        TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
     summary_title     TEXT NOT NULL,
     summary_markdown  TEXT NOT NULL,
-    status            TEXT NOT NULL CHECK (status IN ('pending','published','exhausted')),
+    status            TEXT NOT NULL CHECK (status IN ('pending','published','exhausted','not_required')),
     attempt_count     INTEGER NOT NULL DEFAULT 0,
     external_check_id TEXT,
     published_sha     TEXT,
@@ -3155,6 +3305,207 @@ CREATE TABLE IF NOT EXISTS brake_publications (
 CREATE INDEX IF NOT EXISTS idx_brake_pub_status ON brake_publications(status, updated_at_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_brake_pub_project ON brake_publications(project_id, created_at_ms DESC);
 "#;
+
+fn upsert_run_conn(
+    conn: &Connection,
+    record: &RunRecord,
+    fts: Option<&RunFtsEntry>,
+) -> Result<(), LedgerError> {
+    conn.execute(
+        "INSERT INTO runs (
+            run_ulid, workitem_id, project_id, repo, task, tier, runner_pool,
+            harness, model, effort, epoch_id, base_sha, head_sha,
+            failure_bucket, fault_code, failure_sig_hash, duration_ms, turns,
+            input_tokens, output_tokens, cache_read_tokens, thinking_tokens,
+            landed_at_ms, archive_pruned_stage, started_at_ms, finished_at_ms
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22,
+            ?23, ?24, ?25, ?26
+        )
+        ON CONFLICT(run_ulid) DO UPDATE SET
+            workitem_id = excluded.workitem_id,
+            project_id = excluded.project_id,
+            repo = excluded.repo,
+            task = excluded.task,
+            tier = excluded.tier,
+            runner_pool = excluded.runner_pool,
+            harness = excluded.harness,
+            model = excluded.model,
+            effort = excluded.effort,
+            epoch_id = excluded.epoch_id,
+            base_sha = excluded.base_sha,
+            head_sha = excluded.head_sha,
+            failure_bucket = excluded.failure_bucket,
+            fault_code = excluded.fault_code,
+            failure_sig_hash = excluded.failure_sig_hash,
+            duration_ms = excluded.duration_ms,
+            turns = excluded.turns,
+            input_tokens = excluded.input_tokens,
+            output_tokens = excluded.output_tokens,
+            cache_read_tokens = excluded.cache_read_tokens,
+            thinking_tokens = excluded.thinking_tokens,
+            landed_at_ms = excluded.landed_at_ms,
+            archive_pruned_stage = excluded.archive_pruned_stage,
+            started_at_ms = excluded.started_at_ms,
+            finished_at_ms = excluded.finished_at_ms",
+        params![
+            record.run_ulid,
+            record.workitem_id,
+            record.project_id,
+            record.repo,
+            record.task,
+            record.tier,
+            record.runner_pool,
+            record.harness,
+            record.model,
+            record.effort,
+            record.epoch_id,
+            record.base_sha,
+            record.head_sha,
+            record.failure_bucket,
+            record.fault_code,
+            record.failure_sig_hash,
+            record.duration_ms,
+            record.turns,
+            record.input_tokens,
+            record.output_tokens,
+            record.cache_read_tokens,
+            record.thinking_tokens,
+            record.landed_at_ms,
+            record.archive_pruned_stage,
+            record.started_at_ms,
+            record.finished_at_ms,
+        ],
+    )?;
+
+    if let Some(entry) = fts {
+        let capped = cap_fts_entry(entry, MAX_RUN_FTS_BYTES);
+        conn.execute(
+            "DELETE FROM runs_fts WHERE run_ulid = ?1",
+            params![record.run_ulid],
+        )?;
+        conn.execute(
+            "INSERT INTO runs_fts (
+                run_ulid, project_id, repo, task,
+                summary_text, findings_text, check_excerpt, tool_signatures
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.run_ulid,
+                record.project_id,
+                record.repo,
+                record.task,
+                capped.summary_text,
+                capped.findings_text,
+                capped.check_excerpt,
+                capped.tool_signatures,
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn upsert_brake_publication_intent_conn(
+    conn: &Connection,
+    intent: &BrakePublicationIntent,
+) -> Result<(), LedgerError> {
+    let policy_str = brake_policy_as_str(intent.policy);
+    let conclusion_str = intent.conclusion.as_str();
+    let initial_status = if intent.policy == BrakePublicationPolicy::LedgerOnly {
+        BrakePublicationStatus::NotRequired.as_str()
+    } else {
+        BrakePublicationStatus::Pending.as_str()
+    };
+    conn.execute(
+        "INSERT INTO brake_publications (
+            external_id, project_id, workitem_id, run_id, git_host, repository,
+            head_sha, policy, conclusion, summary_title, summary_markdown,
+            status, attempt_count, created_at_ms, updated_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, 0, ?13, ?13
+         )
+         ON CONFLICT(external_id) DO NOTHING",
+        params![
+            intent.external_id,
+            intent.project_id,
+            intent.workitem_id,
+            intent.run_id,
+            intent.repository.git_host.as_str(),
+            intent.repository.repository,
+            intent.head_sha,
+            policy_str,
+            conclusion_str,
+            intent.summary_title,
+            intent.summary_markdown,
+            initial_status,
+            intent.created_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn migrate_brake_publications_status_constraint_if_needed(
+    conn: &Connection,
+) -> Result<(), LedgerError> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'brake_publications'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(sql) = table_sql
+        && !sql.contains("not_required")
+    {
+        conn.execute_batch(
+            "ALTER TABLE brake_publications RENAME TO brake_publications_old;
+             CREATE TABLE brake_publications (
+                 external_id       TEXT PRIMARY KEY,
+                 project_id        TEXT NOT NULL,
+                 workitem_id       TEXT NOT NULL,
+                 run_id            TEXT NOT NULL,
+                 git_host          TEXT NOT NULL,
+                 repository        TEXT NOT NULL,
+                 head_sha          TEXT NOT NULL,
+                 policy            TEXT NOT NULL CHECK (policy IN ('ledger_only','pull_request','base_branch')),
+                 conclusion        TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
+                 summary_title     TEXT NOT NULL,
+                 summary_markdown  TEXT NOT NULL,
+                 status            TEXT NOT NULL CHECK (status IN ('pending','published','exhausted','not_required')),
+                 attempt_count     INTEGER NOT NULL DEFAULT 0,
+                 external_check_id TEXT,
+                 published_sha     TEXT,
+                 context_name      TEXT,
+                 published_at_ms   INTEGER,
+                 last_error        TEXT,
+                 created_at_ms     INTEGER NOT NULL,
+                 updated_at_ms     INTEGER NOT NULL
+             );
+             INSERT INTO brake_publications (
+                 external_id, project_id, workitem_id, run_id, git_host, repository,
+                 head_sha, policy, conclusion, summary_title, summary_markdown,
+                 status, attempt_count, external_check_id, published_sha, context_name,
+                 published_at_ms, last_error, created_at_ms, updated_at_ms
+             )
+             SELECT
+                 external_id, project_id, workitem_id, run_id, git_host, repository,
+                 head_sha, policy, conclusion, summary_title, summary_markdown,
+                 CASE WHEN policy = 'ledger_only' AND status = 'pending' THEN 'not_required' ELSE status END,
+                 attempt_count, external_check_id, published_sha, context_name,
+                 published_at_ms, last_error, created_at_ms, updated_at_ms
+             FROM brake_publications_old;
+             DROP TABLE brake_publications_old;
+             CREATE INDEX IF NOT EXISTS idx_brake_pub_status ON brake_publications(status, updated_at_ms ASC);
+             CREATE INDEX IF NOT EXISTS idx_brake_pub_project ON brake_publications(project_id, created_at_ms DESC);",
+        )?;
+    }
+    Ok(())
+}
 
 fn brake_policy_as_str(policy: BrakePublicationPolicy) -> &'static str {
     match policy {

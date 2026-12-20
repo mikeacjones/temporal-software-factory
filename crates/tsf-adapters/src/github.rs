@@ -809,7 +809,8 @@ impl GitHubAppClient {
     }
 
     /// Look up an existing GitHub Check Run on `head_sha` matching `(check_name, external_id)`
-    /// so durable Brake publication retries reconcile idempotently before posting a new check.
+    /// across all runs (`filter=all`) and pages so durable Brake publication retries reconcile
+    /// idempotently before posting a new check.
     pub async fn find_check_run_by_external_id(
         &self,
         owner: &str,
@@ -824,30 +825,51 @@ impl GitHubAppClient {
             check_runs: Vec<ExistingCheckRunSummary>,
         }
 
+        const PER_PAGE: usize = 100;
+        const MAX_PAGES: u32 = 20;
+
         let now_secs = current_unix_secs();
         let scope = TokenScope::for_repo(repo).with_permission("checks", "read");
         let token = self.installation_token(owner, &scope, now_secs).await?;
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{owner}/{repo}/commits/{head_sha}/check-runs",
-                self.api_base_url
-            ))
-            .query(&[("check_name", check_name), ("per_page", "100")])
-            .bearer_auth(token.as_str())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .send()
-            .await?;
-        if resp.status().as_u16() == 404 {
-            return Ok(None);
+        let url = format!(
+            "{}/repos/{owner}/{repo}/commits/{head_sha}/check-runs",
+            self.api_base_url
+        );
+
+        for page in 1..=MAX_PAGES {
+            let page_str = page.to_string();
+            let resp = self
+                .http
+                .get(&url)
+                .query(&[
+                    ("check_name", check_name),
+                    ("filter", "all"),
+                    ("per_page", "100"),
+                    ("page", page_str.as_str()),
+                ])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            if resp.status().as_u16() == 404 {
+                return Ok(None);
+            }
+            let resp = check_github_response(resp, now_secs).await?;
+            let list: CheckRunsListApi = resp.json().await?;
+            let count = list.check_runs.len();
+            if let Some(found) = list
+                .check_runs
+                .into_iter()
+                .find(|cr| cr.external_id.as_deref() == Some(external_id))
+            {
+                return Ok(Some(found));
+            }
+            if count < PER_PAGE {
+                break;
+            }
         }
-        let resp = check_github_response(resp, now_secs).await?;
-        let list: CheckRunsListApi = resp.json().await?;
-        Ok(list
-            .check_runs
-            .into_iter()
-            .find(|cr| cr.external_id.as_deref() == Some(external_id)))
+        Ok(None)
     }
 
     async fn mint_jwt_for_owner(&self, owner: &str, now_secs: u64) -> Result<String, GitHubError> {

@@ -141,6 +141,7 @@ impl ScriptedActivities {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             }),
             "sha-flaky" if attempt == 1 => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -166,6 +167,7 @@ impl ScriptedActivities {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             }),
             "sha-broken-head" | "sha-broken-base" => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -191,6 +193,7 @@ impl ScriptedActivities {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             }),
             _ => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -216,6 +219,7 @@ impl ScriptedActivities {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             }),
         }
     }

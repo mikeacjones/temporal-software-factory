@@ -562,6 +562,7 @@ impl tsf_activities::check::CheckRunExecutor for HeartbeatingCheckExecutor {
                 executed_tests: None,
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
+                verified_companions: Vec::new(),
             })
         })
     }
