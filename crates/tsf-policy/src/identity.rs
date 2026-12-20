@@ -405,7 +405,7 @@ impl WorkItemIdentity {
                 if repository.git_host.is_default_github()
                     && ticket.tracker.is_default_github()
                     && let Some((owner, repo)) = repository.owner_and_repo()
-                    && is_ascii_positive_digits(&ticket.ticket_id)
+                    && is_canonical_u64(&ticket.ticket_id)
                 {
                     return Ok(format!("workitem/{owner}/{repo}/issue/{}", ticket.ticket_id));
                 }
@@ -420,7 +420,7 @@ impl WorkItemIdentity {
             Self::PullRequest { pull_request } => {
                 if pull_request.repository.git_host.is_default_github()
                     && let Some((owner, repo)) = pull_request.repository.owner_and_repo()
-                    && is_ascii_positive_digits(&pull_request.pull_request_id)
+                    && is_canonical_u64(&pull_request.pull_request_id)
                 {
                     return Ok(format!(
                         "workitem/{owner}/{repo}/pr/{}",
@@ -447,9 +447,41 @@ impl WorkItemIdentity {
             }
         })?;
 
+        // Match complete 5-segment legacy workflow IDs (`workitem/<owner>/<repo>/{issue,pr}/<u64>`)
+        // BEFORE checking the `v2/` prefix so legitimate GitHub owners named `"v2"` round-trip
+        // cleanly as legacy identities (v2 workflow IDs always have 6 or 7 total segments).
+        let parts: Vec<&str> = rest.split('/').collect();
+        match parts.as_slice() {
+            [owner, repo, "issue", num_str]
+                if !owner.is_empty() && !repo.is_empty() && is_canonical_u64(num_str) =>
+            {
+                let issue_number =
+                    num_str
+                        .parse::<u64>()
+                        .map_err(|_| IdentityError::InvalidWorkflowId {
+                            workflow_id: workflow_id.to_string(),
+                            reason: "legacy issue number must be a canonical unsigned integer",
+                        })?;
+                return Self::legacy_github_issue(owner, repo, issue_number);
+            }
+            [owner, repo, "pr", num_str]
+                if !owner.is_empty() && !repo.is_empty() && is_canonical_u64(num_str) =>
+            {
+                let pr_number =
+                    num_str
+                        .parse::<u64>()
+                        .map_err(|_| IdentityError::InvalidWorkflowId {
+                            workflow_id: workflow_id.to_string(),
+                            reason: "legacy PR number must be a canonical unsigned integer",
+                        })?;
+                return Self::legacy_github_pr(owner, repo, pr_number);
+            }
+            _ => {}
+        }
+
         if let Some(v2_rest) = rest.strip_prefix("v2/") {
-            let parts: Vec<&str> = v2_rest.split('/').collect();
-            match parts.as_slice() {
+            let v2_parts: Vec<&str> = v2_rest.split('/').collect();
+            match v2_parts.as_slice() {
                 ["ticket", git_host, tracker, enc_repo, enc_ticket_id] => {
                     let repository = RepositoryRef::new(
                         GitHostId::new(*git_host)?,
@@ -457,7 +489,7 @@ impl WorkItemIdentity {
                         None,
                     )?;
                     let ticket_id = decode_id_segment(workflow_id, enc_ticket_id)?;
-                    let display_key = if is_ascii_positive_digits(&ticket_id) {
+                    let display_key = if is_canonical_u64(&ticket_id) {
                         format!("#{ticket_id}")
                     } else {
                         ticket_id.clone()
@@ -478,7 +510,7 @@ impl WorkItemIdentity {
                         None,
                     )?;
                     let pull_request_id = decode_id_segment(workflow_id, enc_pr_id)?;
-                    let display_key = if is_ascii_positive_digits(&pull_request_id) {
+                    let display_key = if is_canonical_u64(&pull_request_id) {
                         format!("#{pull_request_id}")
                     } else {
                         pull_request_id.clone()
@@ -498,52 +530,43 @@ impl WorkItemIdentity {
                 }),
             }
         } else {
-            let parts: Vec<&str> = rest.split('/').collect();
-            match parts.as_slice() {
-                [owner, repo, "issue", num_str] if !owner.is_empty() && !repo.is_empty() => {
-                    let issue_number =
-                        num_str
-                            .parse::<u64>()
-                            .map_err(|_| IdentityError::InvalidWorkflowId {
-                                workflow_id: workflow_id.to_string(),
-                                reason: "legacy issue number must be an unsigned integer",
-                            })?;
-                    Self::legacy_github_issue(owner, repo, issue_number)
-                }
-                [owner, repo, "pr", num_str] if !owner.is_empty() && !repo.is_empty() => {
-                    let pr_number =
-                        num_str
-                            .parse::<u64>()
-                            .map_err(|_| IdentityError::InvalidWorkflowId {
-                                workflow_id: workflow_id.to_string(),
-                                reason: "legacy PR number must be an unsigned integer",
-                            })?;
-                    Self::legacy_github_pr(owner, repo, pr_number)
-                }
-                _ => Err(IdentityError::InvalidWorkflowId {
-                    workflow_id: workflow_id.to_string(),
-                    reason: "expected 'workitem/<owner>/<repo>/{issue,pr}/<n>' or 'workitem/v2/...'",
-                }),
-            }
+            Err(IdentityError::InvalidWorkflowId {
+                workflow_id: workflow_id.to_string(),
+                reason: "expected 'workitem/<owner>/<repo>/{issue,pr}/<n>' or 'workitem/v2/...'",
+            })
         }
     }
 }
 
-fn is_ascii_positive_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+fn is_canonical_u64(s: &str) -> bool {
+    s.parse::<u64>().ok().is_some_and(|n| n.to_string() == s)
 }
 
 fn encode_id_segment(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(raw.len());
-    for byte in raw.as_bytes() {
-        match byte {
-            b'%' => out.push_str("%25"),
-            b'/' => out.push_str("%2F"),
-            b' ' => out.push_str("%20"),
-            _ => out.push(*byte as char),
+    for &byte in raw.as_bytes() {
+        if matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+        ) {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
         }
     }
     out
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn decode_id_segment(workflow_id: &str, encoded: &str) -> Result<String, IdentityError> {
@@ -558,12 +581,13 @@ fn decode_id_segment(workflow_id: &str, encoded: &str) -> Result<String, Identit
                     reason: "truncated percent-escape in workflow ID segment",
                 });
             }
-            let hex = &encoded[i + 1..i + 3];
-            let decoded = u8::from_str_radix(hex, 16).map_err(|_| IdentityError::InvalidWorkflowId {
-                workflow_id: workflow_id.to_string(),
-                reason: "invalid hex escape in workflow ID segment",
-            })?;
-            out.push(decoded);
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) else {
+                return Err(IdentityError::InvalidWorkflowId {
+                    workflow_id: workflow_id.to_string(),
+                    reason: "invalid hex escape in workflow ID segment",
+                });
+            };
+            out.push((hi << 4) | lo);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -693,5 +717,93 @@ mod tests {
             let t_back: VerificationTarget = serde_json::from_str(&t_json).unwrap();
             assert_eq!(t_back, target);
         }
+    }
+
+    #[test]
+    fn workflow_id_codec_handles_v2_owner_utf8_malformed_hex_leading_zeros_and_overflow() {
+        // 1. Legitimate GitHub owner named "v2" round-trips cleanly as a legacy workflow ID.
+        let v2_owner_issue = "workitem/v2/demo/issue/7";
+        let parsed_v2_owner =
+            WorkItemIdentity::from_workflow_id(v2_owner_issue).expect("parse owner named v2");
+        assert_eq!(
+            parsed_v2_owner,
+            WorkItemIdentity::legacy_github_issue("v2", "demo", 7).unwrap()
+        );
+        assert_eq!(parsed_v2_owner.to_workflow_id().unwrap(), v2_owner_issue);
+
+        let v2_owner_pr = "workitem/v2/demo/pr/7";
+        let parsed_v2_pr =
+            WorkItemIdentity::from_workflow_id(v2_owner_pr).expect("parse PR for owner named v2");
+        assert_eq!(
+            parsed_v2_pr,
+            WorkItemIdentity::legacy_github_pr("v2", "demo", 7).unwrap()
+        );
+        assert_eq!(parsed_v2_pr.to_workflow_id().unwrap(), v2_owner_pr);
+
+        // 2. Unicode ("café") percent-encodes raw UTF-8 bytes and round-trips losslessly.
+        let unicode_ticket = WorkItemIdentity::Ticket {
+            repository: RepositoryRef::new(
+                GitHostId::new("forgejo-local").unwrap(),
+                "org/café",
+                None,
+            )
+            .unwrap(),
+            ticket: TicketRef {
+                tracker: TicketTrackerId::new("forgejo-local").unwrap(),
+                ticket_id: "café".into(),
+                display_key: "café".into(),
+                web_url: None,
+            },
+        };
+        let unicode_wf_id = unicode_ticket.to_workflow_id().unwrap();
+        assert_eq!(
+            unicode_wf_id,
+            "workitem/v2/ticket/forgejo-local/forgejo-local/org%2Fcaf%C3%A9/caf%C3%A9"
+        );
+        let decoded_unicode = WorkItemIdentity::from_workflow_id(&unicode_wf_id).unwrap();
+        assert_eq!(decoded_unicode, unicode_ticket);
+
+        // 3. Malformed UTF-8 percent escape ("%€") MUST return Err and never panic.
+        let malformed = "workitem/v2/ticket/github/forgejo-local/org%2Frepo/%€";
+        let err = WorkItemIdentity::from_workflow_id(malformed).unwrap_err();
+        assert!(matches!(err, IdentityError::InvalidWorkflowId { .. }));
+
+        // 4. Default-provider ticket "007" uses lossless v2 format (never mutated to "7").
+        let leading_zero = WorkItemIdentity::Ticket {
+            repository: RepositoryRef::new(GitHostId::github(), "org/demo", None).unwrap(),
+            ticket: TicketRef {
+                tracker: TicketTrackerId::github(),
+                ticket_id: "007".into(),
+                display_key: "007".into(),
+                web_url: None,
+            },
+        };
+        let lz_wf_id = leading_zero.to_workflow_id().unwrap();
+        assert!(
+            lz_wf_id.starts_with("workitem/v2/ticket/github/github/"),
+            "expected lossless v2 workflow ID for '007', got '{lz_wf_id}'"
+        );
+        let decoded_lz = WorkItemIdentity::from_workflow_id(&lz_wf_id).unwrap();
+        assert_eq!(decoded_lz, leading_zero);
+        assert!(WorkItemIdentity::from_workflow_id("workitem/org/demo/issue/007").is_err());
+
+        // 5. Default-provider ticket > u64::MAX uses lossless v2 format and round-trips cleanly.
+        let huge_id = "99999999999999999999999999999";
+        let huge_ticket = WorkItemIdentity::Ticket {
+            repository: RepositoryRef::new(GitHostId::github(), "org/demo", None).unwrap(),
+            ticket: TicketRef {
+                tracker: TicketTrackerId::github(),
+                ticket_id: huge_id.into(),
+                display_key: huge_id.into(),
+                web_url: None,
+            },
+        };
+        let huge_wf_id = huge_ticket.to_workflow_id().unwrap();
+        assert!(
+            huge_wf_id.starts_with("workitem/v2/ticket/github/github/"),
+            "expected lossless v2 workflow ID for > u64::MAX, got '{huge_wf_id}'"
+        );
+        let decoded_huge = WorkItemIdentity::from_workflow_id(&huge_wf_id).unwrap();
+        assert_eq!(decoded_huge, huge_ticket);
     }
 }

@@ -2951,10 +2951,15 @@ async fn feature_planning_d3fef61_histories_replay_deterministically_under_curre
 }
 
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-fn load_p4a_golden_history(filename: &str) -> WorkflowHistory {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn p4a_golden_history_path(filename: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../testdata/histories")
-        .join(filename);
+        .join(filename)
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn load_p4a_golden_history(filename: &str) -> WorkflowHistory {
+    let path = p4a_golden_history_path(filename);
     let bytes = std::fs::read(&path).unwrap_or_else(|err| {
         panic!(
             "committed pre-Phase-4 golden history '{}' must exist: {err}",
@@ -2966,85 +2971,370 @@ fn load_p4a_golden_history(filename: &str) -> WorkflowHistory {
 }
 
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-#[tokio::test]
-async fn p4a_run_workflow_pre_phase4_history_replays_cleanly() {
-    let history = load_p4a_golden_history("p4a-run-workflow-pre-phase4.json");
+async fn replay_golden_history_file(filename: &str) {
+    let history = load_p4a_golden_history(filename);
     let replayer_opts = WorkflowReplayerOptions::new()
         .detect_nondeterministic_futures(true)
         .register_workflow::<tsf_workflows::RunWorkflow>()
         .expect("register RunWorkflow")
-        .build();
-    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
-
-    replayer
-        .replay_workflow(history)
-        .await
-        .expect("pre-Phase-4 RunWorkflow history must replay without [TMPRL1100]");
-}
-
-#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-#[tokio::test]
-async fn p4a_capacity_coordinator_pre_phase4_history_replays_cleanly() {
-    let history = load_p4a_golden_history("p4a-capacity-coordinator-pre-phase4.json");
-    let replayer_opts = WorkflowReplayerOptions::new()
-        .detect_nondeterministic_futures(true)
         .register_workflow::<tsf_workflows::CapacityCoordinatorWorkflow>()
         .expect("register CapacityCoordinatorWorkflow")
-        .build();
-    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
-
-    replayer
-        .replay_workflow(history)
-        .await
-        .expect("pre-Phase-4 CapacityCoordinatorWorkflow history must replay without [TMPRL1100]");
-}
-
-#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-#[tokio::test]
-async fn p4a_scheduled_trigger_pre_phase4_history_replays_cleanly() {
-    let history = load_p4a_golden_history("p4a-scheduled-trigger-pre-phase4.json");
-    let replayer_opts = WorkflowReplayerOptions::new()
-        .detect_nondeterministic_futures(true)
         .register_workflow::<tsf_workflows::ScheduledTriggerWorkflow>()
         .expect("register ScheduledTriggerWorkflow")
-        .build();
-    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
-
-    replayer
-        .replay_workflow(history)
-        .await
-        .expect("pre-Phase-4 ScheduledTriggerWorkflow history must replay without [TMPRL1100]");
-}
-
-#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-#[tokio::test]
-async fn p4a_interactive_turn_pre_phase4_history_replays_cleanly() {
-    let history = load_p4a_golden_history("p4a-interactive-turn-pre-phase4.json");
-    let replayer_opts = WorkflowReplayerOptions::new()
-        .detect_nondeterministic_futures(true)
         .register_workflow::<tsf_workflows::InteractiveTurnWorkflow>()
         .expect("register InteractiveTurnWorkflow")
-        .build();
-    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
-
-    replayer
-        .replay_workflow(history)
-        .await
-        .expect("pre-Phase-4 InteractiveTurnWorkflow history must replay without [TMPRL1100]");
-}
-
-#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-#[tokio::test]
-async fn p4a_workitem_pr_check_cancel_pre_phase4_history_replays_cleanly() {
-    let history = load_p4a_golden_history("p4a-workitem-pr-check-cancel-pre-phase4.json");
-    let replayer_opts = WorkflowReplayerOptions::new()
-        .detect_nondeterministic_futures(true)
         .register_workflow::<tsf_workflows::WorkItemWorkflow>()
         .expect("register WorkItemWorkflow")
         .build();
     let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
 
-    replayer.replay_workflow(history).await.expect(
-        "pre-Phase-4 WorkItemWorkflow PR-check + superseded-SHA cancel history must replay without [TMPRL1100]",
-    );
+    replayer.replay_workflow(history).await.unwrap_or_else(|err| {
+        panic!("pre-Phase-4 golden history '{filename}' must replay without [TMPRL1100]: {err}")
+    });
+}
+
+#[allow(dead_code)]
+mod p4a_publish_recovery_fixture {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use temporalio_client::{
+        ClientOptions, WorkflowFetchHistoryOptions, WorkflowHistory, WorkflowQueryOptions,
+        WorkflowSignalOptions, WorkflowStartOptions,
+    };
+    use temporalio_common::protos::temporal::api::history::v1::history_event;
+    use temporalio_macros::activities;
+    use temporalio_sdk::activities::{ActivityContext, ActivityError};
+    use temporalio_sdk::error::ApplicationFailure;
+    use temporalio_sdk::testing::{
+        EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
+    };
+    use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+    use tokio::task::LocalSet;
+    use tsf_policy::capacity::CapacityBudget;
+    use tsf_policy::config::{AutonomyMode, RunnerPool};
+    use tsf_policy::fault::FaultCode;
+    use tsf_policy::triage::BaseCheckResult;
+    use tsf_policy::workitem::WorkItemKind;
+    use tsf_workflows::activities::{
+        ExecuteCheckRunInput, ExecuteCheckRunOutput, LookupBaseCheckCacheInput,
+        PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    };
+    use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+    use tsf_workflows::run::RunWorkflow;
+    use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
+    use tsf_workflows::{
+        COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
+        WorkflowTimingConfig,
+    };
+
+    #[derive(Clone, Default)]
+    struct PublishRecoveryActivities {
+        publish_check_attempts: Arc<AtomicUsize>,
+    }
+
+    #[activities]
+    impl PublishRecoveryActivities {
+        #[activity(definition = tsf_workflows::activities::LookupBaseCheckCache)]
+        async fn lookup_base_check_cache(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            _input: LookupBaseCheckCacheInput,
+        ) -> Result<Option<BaseCheckResult>, ActivityError> {
+            Ok(None)
+        }
+
+        #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
+        async fn execute_check_run(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            input: ExecuteCheckRunInput,
+        ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+            Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: true,
+                check_config_sha: "cfg-p4a-recovery-v1".into(),
+                flaky_reruns_allowed: 0,
+                failing_step: None,
+                exit_code: Some(0),
+                raw_excerpt: "all checks passed".into(),
+                preflight_failure: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                duration_ms: 25,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 1_766_200_000_000,
+                finished_at_ms: 1_766_200_000_025,
+                adversarial_enabled: false,
+                force_human_merge: false,
+                policy_floor_relaxations: Vec::new(),
+                forbidden_path_failure: None,
+                climb_measurement: None,
+                executed_tests: None,
+                perf_guard_results: Vec::new(),
+                perf_evidence: None,
+            })
+        }
+
+        #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
+        async fn publish_check_effects(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            input: PublishCheckEffectsInput,
+        ) -> Result<PublishCheckEffectsOutput, ActivityError> {
+            let attempt_idx = self.publish_check_attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt_idx == 0 {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(
+                        "simulated transient GitHub 503 during publish_check_effects",
+                    )
+                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                    .next_retry_delay(Duration::from_millis(50))
+                    .build(),
+                )));
+            }
+            Ok(PublishCheckEffectsOutput {
+                run_id: input.run_id,
+                check_run_id: Some(102),
+                ledger_recorded: true,
+                base_cache_written: false,
+                pinned_comment_id: Some(56),
+            })
+        }
+    }
+
+    pub async fn assert_publish_recovery_history_metadata(history: WorkflowHistory) {
+        let events = history.into_events().await.expect("decode history events");
+        let publish_sched_ids: Vec<i64> = events
+            .iter()
+            .filter_map(|e| match &e.attributes {
+                Some(history_event::Attributes::ActivityTaskScheduledEventAttributes(attr))
+                    if attr
+                        .activity_type
+                        .as_ref()
+                        .is_some_and(|t| t.name == "publish_check_effects") =>
+                {
+                    Some(e.event_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !publish_sched_ids.is_empty(),
+            "publish-recovery history must schedule publish_check_effects"
+        );
+        let has_retry_started = events.iter().any(|e| match &e.attributes {
+            Some(history_event::Attributes::ActivityTaskStartedEventAttributes(attr)) => {
+                publish_sched_ids.contains(&attr.scheduled_event_id)
+                    && attr.attempt >= 2
+                    && attr.last_failure.is_some()
+            }
+            _ => false,
+        });
+        assert!(
+            has_retry_started,
+            "publish_check_effects ActivityTaskStarted must record attempt >= 2 and non-null last_failure"
+        );
+    }
+
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    pub async fn ensure_p4a_publish_recovery_history_file(filename: &str) {
+        let path = super::p4a_golden_history_path(filename);
+        if path.exists() {
+            return;
+        }
+
+        let env = WorkflowEnvironment::start_local(
+            LocalWorkflowEnvironmentOptions::builder()
+                .client_options(ClientOptions::new("factory").build())
+                .server_executable(EphemeralExe::ExistingPath(
+                    "/opt/homebrew/bin/temporal".into(),
+                ))
+                .build(),
+        )
+        .await
+        .expect("start ephemeral Temporal");
+        let client = env.client().clone();
+        let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+        let acts = PublishRecoveryActivities::default();
+        let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<RunWorkflow>()
+            .unwrap()
+            .register_workflow::<WorkItemWorkflow>()
+            .unwrap()
+            .register_activities(acts.clone())
+            .build();
+        let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+            .register_activities(acts.clone())
+            .build();
+
+        let mut orch_w = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+        let mut runner_w = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+        let orch_sd = orch_w.shutdown_handle();
+        let runner_sd = runner_w.shutdown_handle();
+
+        let local = LocalSet::new();
+        let json_bytes = local
+            .run_until(async move {
+                let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+                let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+                let coord = client
+                    .start_workflow(
+                        CapacityCoordinatorWorkflow::run,
+                        CoordinatorInput {
+                            timing: WorkflowTimingConfig::fast_test(),
+                            budget: CapacityBudget::default(),
+                        },
+                        WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                            .build(),
+                    )
+                    .await
+                    .unwrap();
+
+                let wf_id = "workitem/mikeacjones/demo/pr/12";
+                let handle = client
+                    .signal_with_start_workflow(
+                        WorkItemWorkflow::run,
+                        WorkItemWorkflowInput {
+                            workitem_id: wf_id.into(),
+                            project_id: "demo".into(),
+                            owner: "mikeacjones".into(),
+                            repo: "demo".into(),
+                            kind: WorkItemKind::PrReview,
+                            timing: WorkflowTimingConfig::fast_test(),
+                            coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                            enable_check_execution: true,
+                            enable_implement_execution: false,
+                            enable_rework_execution: false,
+                            autonomy_mode: AutonomyMode::HumanMerge,
+                            default_pool: RunnerPool::LinuxStandard,
+                            max_project_workitems: 2,
+                            operator_login: "mikeacjones".into(),
+                            base_branch: "main".into(),
+                            branch_prefix: "tsf/".into(),
+                            continue_as_new_event_threshold: None,
+                            carried_state: None,
+                            inception: None,
+                            enable_explore_execution: false,
+                            explore_auto_ready: false,
+                        },
+                        WorkItemWorkflow::on_trigger,
+                        WorkItemSignal {
+                            delivery_id: "d-p4a-publish-recovery-1".into(),
+                            event_type: "pull_request".into(),
+                            action: Some("opened".into()),
+                            sender: Some("mikeacjones".into()),
+                            payload_summary: "sha-p4a-publish-recovery".into(),
+                            pr_number: Some(12),
+                            head_sha: Some("sha-p4a-publish-recovery".into()),
+                            base_sha: Some("sha-p4a-base".into()),
+                            head_branch: Some("feat/p4a-publish-recovery".into()),
+                            is_draft: Some(false),
+                            by_human: Some(true),
+                            ..Default::default()
+                        },
+                        WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                    )
+                    .await
+                    .unwrap();
+
+                loop {
+                    let snap = handle
+                        .query(
+                            WorkItemWorkflow::snapshot,
+                            (),
+                            WorkflowQueryOptions::default(),
+                        )
+                        .await
+                        .unwrap();
+                    if snap.completed_check_runs >= 1 && snap.phase_label == "idle" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+
+                handle
+                    .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                    .await
+                    .unwrap();
+                let _ = handle.get_result(Default::default()).await.unwrap();
+                let hist_json = handle
+                    .fetch_history(WorkflowFetchHistoryOptions::default())
+                    .to_json()
+                    .await
+                    .unwrap();
+
+                coord
+                    .signal(
+                        CapacityCoordinatorWorkflow::shutdown,
+                        (),
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                let _ = coord.get_result(Default::default()).await;
+                orch_sd();
+                runner_sd();
+                let _ = h1.await;
+                let _ = h2.await;
+                hist_json
+            })
+            .await;
+
+        env.shutdown().await.unwrap();
+        assert!(
+            acts.publish_check_attempts.load(Ordering::SeqCst) >= 2,
+            "publish_check_effects must have retried after attempt 1 failure"
+        );
+        let parsed = WorkflowHistory::from_json(&json_bytes)
+            .expect("parse captured publish-recovery WorkflowHistory");
+        assert_publish_recovery_history_metadata(parsed).await;
+        std::fs::write(&path, &json_bytes).expect("write golden publish-recovery history");
+    }
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_run_workflow_pre_phase4_history_replays_cleanly() {
+    replay_golden_history_file("p4a-run-workflow-pre-phase4.json").await;
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_capacity_coordinator_pre_phase4_history_replays_cleanly() {
+    replay_golden_history_file("p4a-capacity-coordinator-pre-phase4.json").await;
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_scheduled_trigger_pre_phase4_history_replays_cleanly() {
+    replay_golden_history_file("p4a-scheduled-trigger-pre-phase4.json").await;
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_interactive_turn_pre_phase4_history_replays_cleanly() {
+    replay_golden_history_file("p4a-interactive-turn-pre-phase4.json").await;
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_workitem_pr_check_cancel_pre_phase4_history_replays_cleanly() {
+    replay_golden_history_file("p4a-workitem-pr-check-cancel-pre-phase4.json").await;
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4a_workitem_publish_recovery_pre_phase4_history_replays_cleanly() {
+    let filename = "p4a-workitem-publish-recovery-pre-phase4.json";
+    p4a_publish_recovery_fixture::ensure_p4a_publish_recovery_history_file(filename).await;
+    let history_for_meta = load_p4a_golden_history(filename);
+    p4a_publish_recovery_fixture::assert_publish_recovery_history_metadata(history_for_meta).await;
+    replay_golden_history_file(filename).await;
 }

@@ -140,174 +140,157 @@ pub struct ProtectionEvaluation {
 /// - Under [`AutonomyMode::HumanMerge`]: permits reduced native capabilities **only** when
 ///   `operator_acknowledged_limitations == true`, returning the explicit list of degraded
 ///   guarantees; fails closed whenever unacknowledged limitations exist.
+struct FloorAccumulator {
+    autonomous: bool,
+    degraded: Vec<DegradedProtectionGuarantee>,
+    blocking_reasons: Vec<String>,
+}
+
+impl FloorAccumulator {
+    fn new(autonomous: bool) -> Self {
+        Self {
+            autonomous,
+            degraded: Vec::new(),
+            blocking_reasons: Vec::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        capability: ProtectionCapability,
+        achieved: NativeGuaranteeLevel,
+        reason: String,
+    ) {
+        self.degraded.push(DegradedProtectionGuarantee {
+            capability,
+            achieved,
+            reason: reason.clone(),
+        });
+        if self.autonomous {
+            self.blocking_reasons.push(reason);
+        }
+    }
+
+    fn require_native(
+        &mut self,
+        required: bool,
+        capability: ProtectionCapability,
+        achieved: NativeGuaranteeLevel,
+        subject: &str,
+    ) {
+        if required && achieved != NativeGuaranteeLevel::VerifiedNative {
+            self.record(
+                capability,
+                achieved,
+                format!("{subject} {achieved:?} (expected verified_native)"),
+            );
+        }
+    }
+}
+
 pub fn evaluate_autonomy_protection_floor(
     intent: &ProtectionIntent,
     report: &ProtectionReport,
     autonomy_mode: AutonomyMode,
     operator_acknowledged_limitations: bool,
 ) -> ProtectionEvaluation {
-    let mut degraded = Vec::new();
-    let mut blocking_reasons = Vec::new();
-
     let autonomous = autonomy_mode == AutonomyMode::AutonomousSquash;
+    let mut acc = FloorAccumulator::new(autonomous);
 
     // 1. Default branch protection
-    if (autonomous || intent.default_branch_pr_only || intent.block_force_push || intent.block_deletion)
-        && report.default_branch_protection != NativeGuaranteeLevel::VerifiedNative
-    {
-        let reason = format!(
-            "default branch protection is {:?} (expected verified_native)",
-            report.default_branch_protection
-        );
-        degraded.push(DegradedProtectionGuarantee {
-            capability: ProtectionCapability::DefaultBranchProtection,
-            achieved: report.default_branch_protection,
-            reason: reason.clone(),
-        });
-        if autonomous {
-            blocking_reasons.push(reason);
-        }
-    }
+    acc.require_native(
+        autonomous || intent.default_branch_pr_only || intent.block_force_push || intent.block_deletion,
+        ProtectionCapability::DefaultBranchProtection,
+        report.default_branch_protection,
+        "default branch protection is",
+    );
 
     // 2. Source-pinned required checks (integration_id_verified == true)
     let checks_required = autonomous
         || intent.require_source_pinned_checks
         || !intent.required_check_contexts.is_empty();
-    if checks_required {
-        let source_pin_ok = report.required_checks == NativeGuaranteeLevel::VerifiedNative
-            && report.integration_id_verified;
-        if !source_pin_ok {
-            let achieved = if report.required_checks == NativeGuaranteeLevel::VerifiedNative
-                && !report.integration_id_verified
-            {
-                NativeGuaranteeLevel::SoftwareFallbackOnly
-            } else {
+    if checks_required
+        && (report.required_checks != NativeGuaranteeLevel::VerifiedNative
+            || !report.integration_id_verified)
+    {
+        let achieved = if report.required_checks == NativeGuaranteeLevel::VerifiedNative
+            && !report.integration_id_verified
+        {
+            NativeGuaranteeLevel::SoftwareFallbackOnly
+        } else {
+            report.required_checks
+        };
+        let reason = if !report.integration_id_verified {
+            format!(
+                "required check source-pinning is unverified (integration_id_verified=false, required_checks={:?})",
                 report.required_checks
-            };
-            let reason = if !report.integration_id_verified {
-                format!(
-                    "required check source-pinning is unverified (integration_id_verified=false, required_checks={:?})",
-                    report.required_checks
-                )
-            } else {
-                format!(
-                    "required checks are {:?} (expected verified_native with integration_id_verified=true)",
-                    report.required_checks
-                )
-            };
-            degraded.push(DegradedProtectionGuarantee {
-                capability: ProtectionCapability::SourcePinnedRequiredChecks,
-                achieved,
-                reason: reason.clone(),
-            });
-            if autonomous {
-                blocking_reasons.push(reason);
-            }
-        }
+            )
+        } else {
+            format!(
+                "required checks are {:?} (expected verified_native with integration_id_verified=true)",
+                report.required_checks
+            )
+        };
+        acc.record(
+            ProtectionCapability::SourcePinnedRequiredChecks,
+            achieved,
+            reason,
+        );
     }
 
     // 3. Conditional expected-SHA merge
-    if (autonomous || intent.require_conditional_expected_sha_merge)
-        && report.conditional_expected_sha_merge != NativeGuaranteeLevel::VerifiedNative
-    {
-        let reason = format!(
-            "conditional expected-SHA merge is {:?} (expected verified_native)",
-            report.conditional_expected_sha_merge
-        );
-        degraded.push(DegradedProtectionGuarantee {
-            capability: ProtectionCapability::ConditionalExpectedShaMerge,
-            achieved: report.conditional_expected_sha_merge,
-            reason: reason.clone(),
-        });
-        if autonomous {
-            blocking_reasons.push(reason);
-        }
-    }
+    acc.require_native(
+        autonomous || intent.require_conditional_expected_sha_merge,
+        ProtectionCapability::ConditionalExpectedShaMerge,
+        report.conditional_expected_sha_merge,
+        "conditional expected-SHA merge is",
+    );
 
     // 4. Immutable tags
-    if (autonomous || intent.require_immutable_tags)
-        && report.immutable_tags != NativeGuaranteeLevel::VerifiedNative
-    {
-        let reason = format!(
-            "immutable tags are {:?} (expected verified_native)",
-            report.immutable_tags
-        );
-        degraded.push(DegradedProtectionGuarantee {
-            capability: ProtectionCapability::ImmutableTags,
-            achieved: report.immutable_tags,
-            reason: reason.clone(),
-        });
-        if autonomous {
-            blocking_reasons.push(reason);
-        }
-    }
+    acc.require_native(
+        autonomous || intent.require_immutable_tags,
+        ProtectionCapability::ImmutableTags,
+        report.immutable_tags,
+        "immutable tags are",
+    );
 
     // 5. Immutable releases
-    if (autonomous || intent.require_immutable_releases)
-        && report.immutable_releases != NativeGuaranteeLevel::VerifiedNative
-    {
-        let reason = format!(
-            "immutable releases are {:?} (expected verified_native)",
-            report.immutable_releases
-        );
-        degraded.push(DegradedProtectionGuarantee {
-            capability: ProtectionCapability::ImmutableReleases,
-            achieved: report.immutable_releases,
-            reason: reason.clone(),
-        });
-        if autonomous {
-            blocking_reasons.push(reason);
-        }
-    }
+    acc.require_native(
+        autonomous || intent.require_immutable_releases,
+        ProtectionCapability::ImmutableReleases,
+        report.immutable_releases,
+        "immutable releases are",
+    );
 
     // 6. Required signatures (when requested by intent)
-    if intent.require_signed_commits && report.signed_commits != NativeGuaranteeLevel::VerifiedNative
-    {
-        let reason = format!(
-            "required commit signatures are {:?} (expected verified_native)",
-            report.signed_commits
-        );
-        degraded.push(DegradedProtectionGuarantee {
-            capability: ProtectionCapability::SignedCommits,
-            achieved: report.signed_commits,
-            reason: reason.clone(),
-        });
-        if autonomous {
-            blocking_reasons.push(reason);
-        }
-    }
+    acc.require_native(
+        intent.require_signed_commits,
+        ProtectionCapability::SignedCommits,
+        report.signed_commits,
+        "required commit signatures are",
+    );
 
     // 7. Required review thread resolution (when requested by intent)
-    if intent.require_review_thread_resolution
-        && report.review_thread_resolution != NativeGuaranteeLevel::VerifiedNative
-    {
-        let reason = format!(
-            "review thread resolution is {:?} (expected verified_native)",
-            report.review_thread_resolution
-        );
-        degraded.push(DegradedProtectionGuarantee {
-            capability: ProtectionCapability::ReviewThreadResolution,
-            achieved: report.review_thread_resolution,
-            reason: reason.clone(),
-        });
-        if autonomous {
-            blocking_reasons.push(reason);
-        }
-    }
+    acc.require_native(
+        intent.require_review_thread_resolution,
+        ProtectionCapability::ReviewThreadResolution,
+        report.review_thread_resolution,
+        "review thread resolution is",
+    );
 
-    if !autonomous && !degraded.is_empty() && !operator_acknowledged_limitations {
-        blocking_reasons.push(format!(
+    if !autonomous && !acc.degraded.is_empty() && !operator_acknowledged_limitations {
+        acc.blocking_reasons.push(format!(
             "human_merge with {} degraded native protection guarantee(s) requires operator_acknowledged_limitations=true",
-            degraded.len()
+            acc.degraded.len()
         ));
     }
 
     ProtectionEvaluation {
-        eligible: blocking_reasons.is_empty(),
+        eligible: acc.blocking_reasons.is_empty(),
         autonomy_mode,
         operator_acknowledged_limitations,
-        degraded_guarantees: degraded,
-        blocking_reasons,
+        degraded_guarantees: acc.degraded,
+        blocking_reasons: acc.blocking_reasons,
     }
 }
 

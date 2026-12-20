@@ -3,7 +3,7 @@
 //!
 //! Pure, deterministic, zero I/O, zero `HashMap`/`HashSet`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -408,17 +408,51 @@ pub fn portable_requirements_from_v1_pool(pool: RunnerPool) -> PortableRunnerReq
     }
 }
 
-/// Lossless v1 compatibility mapper from a full v1 [`RunnerConfig`] to [`PortableRunnerRequirements`].
-pub fn portable_requirements_from_v1_runner(runner: &RunnerConfig) -> PortableRunnerRequirements {
-    let mut req = portable_requirements_from_v1_pool(runner.pool);
-    req.timeout_minutes = runner.timeout_minutes;
-    req.caches = runner.caches.iter().copied().collect();
-    req
+/// Lossless mapping of a v1 [`RunnerConfig`] preserving both its default pool and every
+/// per-task pool override in `task_pools` (Spec §3.2, §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PortableRunnerConfigMapping {
+    pub default: PortableRunnerRequirements,
+    #[serde(default)]
+    pub task_overrides: BTreeMap<String, PortableRunnerRequirements>,
+}
+
+impl PortableRunnerConfigMapping {
+    /// Resolve the portable requirements for `task`, falling back to `default`.
+    pub fn for_task(&self, task: &str) -> &PortableRunnerRequirements {
+        self.task_overrides.get(task).unwrap_or(&self.default)
+    }
+}
+
+/// Lossless v1 compatibility mapper from a full v1 [`RunnerConfig`] to
+/// [`PortableRunnerConfigMapping`], preserving every `task_pools` override.
+pub fn portable_requirements_from_v1_runner(runner: &RunnerConfig) -> PortableRunnerConfigMapping {
+    let caches: BTreeSet<RunnerCache> = runner.caches.iter().copied().collect();
+    let map_pool = |pool: RunnerPool| {
+        let mut req = portable_requirements_from_v1_pool(pool);
+        req.timeout_minutes = runner.timeout_minutes;
+        req.caches = caches.clone();
+        req
+    };
+    let default = map_pool(runner.pool);
+    let task_overrides = runner
+        .task_pools
+        .iter()
+        .map(|(task, &pool)| (task.clone(), map_pool(pool)))
+        .collect();
+    PortableRunnerConfigMapping {
+        default,
+        task_overrides,
+    }
 }
 
 /// Reverse mapper recovering canonical v1 [`RunnerPool`] from [`PortableRunnerRequirements`]
-/// when the requirements represent one of the three v1 pool tiers.
+/// when the requirements represent one of the three v1 pool tiers with a compatible architecture.
 pub fn v1_pool_from_portable_requirements(req: &PortableRunnerRequirements) -> Option<RunnerPool> {
+    let arch_compatible = matches!(req.arch.as_deref(), None | Some("arm64") | Some("aarch64"));
+    if !arch_compatible {
+        return None;
+    }
     match (req.os.as_str(), req.resources) {
         ("linux", RunnerResourceTier::Standard)
             if req.requires == BTreeSet::from([RunnerCapability("linux".to_string())]) =>
@@ -466,18 +500,61 @@ mod tests {
             pool: RunnerPool::LinuxHeavy,
             timeout_minutes: 35,
             caches: vec![RunnerCache::Cargo, RunnerCache::Npm],
-            task_pools: Default::default(),
+            task_pools: BTreeMap::from([
+                ("ios-build".into(), RunnerPool::MacosXcode),
+                ("lint".into(), RunnerPool::LinuxStandard),
+            ]),
             lsp_plugins: None,
         };
         let mapped = portable_requirements_from_v1_runner(&cfg);
-        assert_eq!(mapped.timeout_minutes, 35);
+        assert_eq!(mapped.default.timeout_minutes, 35);
         assert_eq!(
-            mapped.caches,
+            mapped.default.caches,
             BTreeSet::from([RunnerCache::Cargo, RunnerCache::Npm])
         );
         assert_eq!(
-            v1_pool_from_portable_requirements(&mapped),
+            v1_pool_from_portable_requirements(&mapped.default),
             Some(RunnerPool::LinuxHeavy)
+        );
+        assert_eq!(mapped.task_overrides.len(), 2);
+        assert_eq!(
+            v1_pool_from_portable_requirements(mapped.for_task("ios-build")),
+            Some(RunnerPool::MacosXcode)
+        );
+        assert_eq!(mapped.for_task("ios-build").timeout_minutes, 35);
+        assert_eq!(
+            mapped.for_task("ios-build").caches,
+            BTreeSet::from([RunnerCache::Cargo, RunnerCache::Npm])
+        );
+        assert_eq!(
+            v1_pool_from_portable_requirements(mapped.for_task("lint")),
+            Some(RunnerPool::LinuxStandard)
+        );
+        assert_eq!(mapped.for_task("unknown-task"), &mapped.default);
+    }
+
+    #[test]
+    fn v1_pool_reverse_mapping_rejects_incompatible_architectures() {
+        let mut macos_x86 = portable_requirements_from_v1_pool(RunnerPool::MacosXcode);
+        macos_x86.arch = Some("x86_64".into());
+        assert_eq!(v1_pool_from_portable_requirements(&macos_x86), None);
+
+        let mut linux_x86 = portable_requirements_from_v1_pool(RunnerPool::LinuxStandard);
+        linux_x86.arch = Some("x86_64".into());
+        assert_eq!(v1_pool_from_portable_requirements(&linux_x86), None);
+
+        let mut linux_arm64 = portable_requirements_from_v1_pool(RunnerPool::LinuxHeavy);
+        linux_arm64.arch = Some("arm64".into());
+        assert_eq!(
+            v1_pool_from_portable_requirements(&linux_arm64),
+            Some(RunnerPool::LinuxHeavy)
+        );
+
+        let mut macos_aarch64 = portable_requirements_from_v1_pool(RunnerPool::MacosXcode);
+        macos_aarch64.arch = Some("aarch64".into());
+        assert_eq!(
+            v1_pool_from_portable_requirements(&macos_aarch64),
+            Some(RunnerPool::MacosXcode)
         );
     }
 

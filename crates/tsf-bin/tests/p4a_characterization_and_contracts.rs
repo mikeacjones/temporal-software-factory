@@ -64,6 +64,10 @@ use zeroize::Zeroizing;
 const FROZEN_CONSOLE_V1_SCHEMA_SHA256: &str =
     "3339b69e4e0f8c53a2faf9ee10c589740daccddfd1ef72e2d26be4f580db1301";
 
+/// Byte-for-byte frozen Phase 3 Console v1 `manifest.json` file SHA-256 digest.
+const FROZEN_CONSOLE_V1_MANIFEST_SHA256: &str =
+    "a7f4d72c331e1765cecff171580252d9953da8445fc66a80d1fc5f223269d354";
+
 const P4A_LOCAL_CAPABILITY: &str = "p4a-local-uds-capability-0123456789abcdef0123456789abcdef";
 const PINNED_BASE_SHA: &str = "1111111111111111111111111111111111111111";
 
@@ -188,10 +192,15 @@ fn p4a_frozen_console_v1_contract_lockstep() {
         v1_dir.display()
     );
 
-    let manifest_raw =
-        fs::read_to_string(v1_dir.join("manifest.json")).expect("read v1 manifest.json");
+    let manifest_bytes =
+        fs::read(v1_dir.join("manifest.json")).expect("read v1 manifest.json bytes");
+    assert_eq!(
+        sha256_hex(&manifest_bytes),
+        FROZEN_CONSOLE_V1_MANIFEST_SHA256,
+        "frozen v1 manifest.json raw-byte SHA-256 must never drift"
+    );
     let manifest: ConsoleContractManifest =
-        serde_json::from_str(&manifest_raw).expect("parse v1 ConsoleContractManifest");
+        serde_json::from_slice(&manifest_bytes).expect("parse v1 ConsoleContractManifest");
 
     assert_eq!(
         manifest.contract_version, 1,
