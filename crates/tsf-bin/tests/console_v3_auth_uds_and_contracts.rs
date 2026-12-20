@@ -7489,3 +7489,97 @@ async fn lazy_temporal_ui_orchestrator_client_fails_closed_when_temporal_unreach
         "expected clear unreachable error mentioning address '{unused_addr}', got: {err}"
     );
 }
+
+#[test]
+fn console_doctor_readiness_uses_shared_evaluate_host_readiness_summary() {
+    use tsf_adapters::host_checks::{CheckStatus, HostCheckResult};
+    use tsf_bin::ui::console_routes::build_doctor_report_from_checks;
+
+    // 1. Codex-only ready (AGY failing) + positive Temporal & Keychain checks ->
+    //    BOTH `infrastructure_ready` and `agent_providers_ready` MUST be `true`!
+    let codex_only = build_doctor_report_from_checks(
+        Ok(vec![
+            HostCheckResult {
+                name: "temporal_grpc_endpoint".into(),
+                status: CheckStatus::Pass,
+                detail: "reachable".into(),
+            },
+            HostCheckResult {
+                name: "keychain_read".into(),
+                status: CheckStatus::Pass,
+                detail: "unlocked".into(),
+            },
+            HostCheckResult {
+                name: "agy_credentials".into(),
+                status: CheckStatus::Fail,
+                detail: "not configured".into(),
+            },
+            HostCheckResult {
+                name: "codex_credentials".into(),
+                status: CheckStatus::Pass,
+                detail: "authenticated".into(),
+            },
+        ]),
+        1_765_500_000_000,
+    );
+    assert!(codex_only.infrastructure_ready);
+    assert!(codex_only.agent_providers_ready);
+
+    // 2. Missing positive `temporal_grpc_endpoint` or `keychain_read` even with zero `Fail`
+    //    checks -> `infrastructure_ready` MUST be `false`!
+    let missing_positive = build_doctor_report_from_checks(
+        Ok(vec![
+            HostCheckResult {
+                name: "ssd_free_space".into(),
+                status: CheckStatus::Pass,
+                detail: "200 GiB".into(),
+            },
+            HostCheckResult {
+                name: "agy_credentials".into(),
+                status: CheckStatus::Pass,
+                detail: "authenticated".into(),
+            },
+        ]),
+        1_765_500_000_000,
+    );
+    assert!(
+        !missing_positive.infrastructure_ready,
+        "infrastructure_ready MUST require positive temporal_grpc_endpoint and keychain_read"
+    );
+    assert!(missing_positive.agent_providers_ready);
+
+    // 3. Both agent providers failing while Temporal & Keychain pass ->
+    //    `infrastructure_ready == true` and `agent_providers_ready == false` (independent!).
+    let no_providers = build_doctor_report_from_checks(
+        Ok(vec![
+            HostCheckResult {
+                name: "temporal_grpc_endpoint".into(),
+                status: CheckStatus::Pass,
+                detail: "reachable".into(),
+            },
+            HostCheckResult {
+                name: "keychain_read".into(),
+                status: CheckStatus::Pass,
+                detail: "unlocked".into(),
+            },
+            HostCheckResult {
+                name: "agy_credentials".into(),
+                status: CheckStatus::Fail,
+                detail: "missing".into(),
+            },
+            HostCheckResult {
+                name: "codex_credentials".into(),
+                status: CheckStatus::Fail,
+                detail: "missing".into(),
+            },
+        ]),
+        1_765_500_000_000,
+    );
+    assert!(no_providers.infrastructure_ready);
+    assert!(!no_providers.agent_providers_ready);
+
+    // 4. Host check collection error fails closed for BOTH readiness flags.
+    let err_rep = build_doctor_report_from_checks(Err("boom".into()), 1_765_500_000_000);
+    assert!(!err_rep.infrastructure_ready);
+    assert!(!err_rep.agent_providers_ready);
+}

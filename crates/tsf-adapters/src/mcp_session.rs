@@ -49,6 +49,10 @@ use crate::time::current_unix_ms;
 /// MCP protocol version advertised during JSON-RPC `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Canonical principal string bound to `RequiredAuthority::LocalUds` approval manifests
+/// (matching `AuthenticatedCaller::local_uds().principal()` = `"device:dev_local_uds"`).
+pub const LOCAL_UDS_OPERATOR_PRINCIPAL: &str = "device:dev_local_uds";
+
 /// Container-visible mount path for the per-turn host-brokered `tsf-mcp-session` Unix domain socket.
 pub const CONTAINER_MCP_BROKER_SOCKET_PATH: &str = "/run/tsf-mcp/broker.sock";
 
@@ -733,7 +737,33 @@ impl McpSessionServer {
     }
 
     fn require_workspace_root(&self) -> Result<PathBuf, ToolCallFailure> {
-        let Some(root) = self.ctx.workspace_root.as_deref() else {
+        let configured = self.ctx.workspace_root.as_deref();
+        if let Some(root) = configured
+            && workspace_has_checked_out_repo(root)
+        {
+            return fs::canonicalize(root).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_PATH_CONFINEMENT,
+                    "workspace_root_invalid",
+                    format!("failed to canonicalize workspace_root: {e}"),
+                )
+            });
+        }
+        // P2 #4: Pre-enrollment `repo_onboarding` sessions without a checked-out repo workspace
+        // fall back to the pinned read-only inspection snapshot persisted under
+        // `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/`.
+        if self.ctx.profile == SessionProfile::RepoOnboarding
+            && let Some(pinned_ws) = self.resolve_onboarding_pinned_workspace()
+        {
+            return fs::canonicalize(&pinned_ws).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_PATH_CONFINEMENT,
+                    "workspace_root_invalid",
+                    format!("failed to canonicalize onboarding pinned workspace: {e}"),
+                )
+            });
+        }
+        let Some(root) = configured else {
             return Err(ToolCallFailure::new(
                 JSONRPC_ERR_PATH_CONFINEMENT,
                 "workspace_not_configured",
@@ -747,6 +777,23 @@ impl McpSessionServer {
                 format!("failed to canonicalize workspace_root: {e}"),
             )
         })
+    }
+
+    fn resolve_onboarding_pinned_workspace(&self) -> Option<PathBuf> {
+        let state_dir = self.ctx.state_dir.as_deref()?;
+        let (session_repo, session_pinned_sha) = {
+            let guard = self.ledger.lock().ok()?;
+            match guard.get_interactive_session(&self.ctx.session_id).ok()? {
+                Some(s) => (s.repo, s.pinned_sha),
+                None => (None, None),
+            }
+        };
+        let repo_slug = self.ctx.repo.as_deref().or(session_repo.as_deref())?;
+        let parsed = ProjectRepoEntry::parse_slug(repo_slug, RepoRole::Primary).ok()?;
+        let pinned_sha = session_pinned_sha.as_deref()?;
+        let candidate =
+            onboarding_pinned_workspace_dir(state_dir, &parsed.owner, &parsed.name, pinned_sha)?;
+        candidate.is_dir().then_some(candidate)
     }
 
     fn tool_read_file(&self, args: &Value) -> Result<Value, ToolCallFailure> {
@@ -1480,17 +1527,36 @@ impl McpSessionServer {
             .policy_revision
             .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}")));
 
+        // P1 #2: Configuration PRs (`onboarding.open_config_pr`, `config.open_pr`,
+        // `pipeline.open_pr`) MUST NEVER target a repository registered with a non-`Primary` role
+        // (especially `public_release`, ADR-0011) even when `canonical_payload` is unstructured or
+        // omits `project_entry`.
+        let is_config_pr_op = matches!(
+            operation.as_str(),
+            "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr"
+        );
+        if is_config_pr_op
+            && !is_structured_config_pr_payload(&scrubbed_payload_val)
+            && let Some(candidate_slug) = self
+                .ctx
+                .repo
+                .as_deref()
+                .or_else(|| extract_repo_slug_from_config_pr_target(&target))
+        {
+            ensure_repo_not_non_primary_in_projects_toml(
+                self.ctx.state_dir.as_deref(),
+                candidate_slug,
+            )?;
+        }
+
         // P1 #2: For structured config PR proposals (`onboarding.open_config_pr`, `config.open_pr`,
         // `pipeline.open_pr`), validate `.tsf.toml`, reject `.tsf.toml` or unsafe paths in
         // `extra_files`, verify the durable disposable Runner dry-run receipt in `state_dir` when
         // modifying `.tsf.toml`, and compute canonical server-verified `validation_evidence_sha256`,
-        // `diff_text` (against workspace), `base_sha`, and `policy_revision` so operator approval
-        // executes cleanly end-to-end! NEVER trust caller-supplied `validation_evidence_sha256`.
-        if matches!(
-            operation.as_str(),
-            "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr"
-        ) && is_structured_config_pr_payload(&scrubbed_payload_val)
-        {
+        // `diff_text` (against workspace or pinned onboarding snapshot), `base_sha`, and
+        // `policy_revision` so operator approval executes cleanly end-to-end! NEVER trust
+        // caller-supplied `validation_evidence_sha256`.
+        if is_config_pr_op && is_structured_config_pr_payload(&scrubbed_payload_val) {
             let synthesized = synthesize_config_pr_proposal_metadata(
                 &operation,
                 &target,
@@ -1510,6 +1576,16 @@ impl McpSessionServer {
 
         let required_authority =
             required_authority_for_proposal(self.ctx.profile, parsed.proposal_kind, &operation);
+        // P2 #3: Operations requiring `LocalUds` authority (`onboarding.open_config_pr`,
+        // `config.open_pr`, `pipeline.open_pr`, `host.*`, `release.*`, etc.) MUST be bound to the
+        // Local Mac UDS operator principal (`"device:dev_local_uds"`) even when proposed inside a
+        // remote-created `pipeline_authoring` session, so the Local Mac UDS operator can approve
+        // and execute them while remote callers remain blocked with `403 local_uds_required`.
+        let authorized_principal = if required_authority == RequiredAuthority::LocalUds {
+            LOCAL_UDS_OPERATOR_PRINCIPAL.to_string()
+        } else {
+            self.ctx.authorized_principal.clone()
+        };
         let now_ms = current_unix_ms();
 
         // NEVER execute host mutations directly — ONLY persist proposal + 15-minute ApprovalManifest!
@@ -1537,7 +1613,7 @@ impl McpSessionServer {
                     registry_revision: parsed.registry_revision,
                     policy_revision: effective_policy_revision,
                     summary: parsed.summary,
-                    authorized_principal: self.ctx.authorized_principal.clone(),
+                    authorized_principal,
                     required_authority,
                     now_ms,
                 })
@@ -1678,6 +1754,7 @@ pub fn required_authority_for_proposal(
         || op.starts_with("onboarding.")
         || op.starts_with("pipeline.")
         || op.starts_with("projects.")
+        || op.starts_with("config.")
         || op.starts_with("config_pr.")
         || op.starts_with("release.setup_")
         || op.starts_with("release.import_")
@@ -1941,19 +2018,130 @@ fn is_valid_40_hex_sha_mcp(s: &str) -> bool {
     trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_safe_git_branch_name_mcp(branch: &str) -> bool {
+/// Deterministic path for a persisted read-only pre-enrollment onboarding checkout snapshot:
+/// `<state_dir>/onboarding-workspaces/<sha256(owner/repo)>/<pinned_sha>/`.
+pub fn onboarding_pinned_workspace_dir(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Option<PathBuf> {
+    let sha = pinned_sha.trim().to_ascii_lowercase();
+    if !is_valid_40_hex_sha_mcp(&sha) {
+        return None;
+    }
+    let owner_norm = owner.trim().to_ascii_lowercase();
+    let repo_norm = repo.trim().to_ascii_lowercase();
+    if owner_norm.is_empty() || repo_norm.is_empty() {
+        return None;
+    }
+    let repo_hash = sha256_hex(format!("{owner_norm}/{repo_norm}").as_bytes());
+    Some(
+        state_dir
+            .join("onboarding-workspaces")
+            .join(repo_hash)
+            .join(sha),
+    )
+}
+
+fn workspace_has_checked_out_repo(root: &Path) -> bool {
+    root.is_dir()
+        && fs::read_dir(root)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+}
+
+fn extract_repo_slug_from_config_pr_target(target: &str) -> Option<&str> {
+    let trimmed = target.trim();
+    let stripped = trimmed.strip_prefix("repo:").unwrap_or(trimmed);
+    let slug = stripped
+        .split_once('@')
+        .map(|(s, _)| s)
+        .or_else(|| stripped.split_once(':').map(|(s, _)| s))
+        .unwrap_or(stripped)
+        .trim();
+    if slug.contains('/') { Some(slug) } else { None }
+}
+
+/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/*`, `AGENTS.md`) MUST NEVER
+/// target any repository registered in `<state_dir>/projects.toml` with a non-`Primary` role
+/// (especially `RepoRole::PublicRelease`), even if the caller omitted `project_entry`.
+fn ensure_repo_not_non_primary_in_projects_toml(
+    state_dir: Option<&Path>,
+    full_slug: &str,
+) -> Result<(), ToolCallFailure> {
+    let Some(sd) = state_dir else {
+        return Ok(());
+    };
+    let projects_path = sd.join("projects.toml");
+    if !projects_path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&projects_path).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INTERNAL,
+            "projects_registry_read_failed",
+            format!(
+                "failed to read '{}' to verify repo role before config PR proposal: {e}",
+                projects_path.display()
+            ),
+        )
+    })?;
+    let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INTERNAL,
+            "projects_registry_invalid",
+            format!(
+                "failed to parse '{}' to verify repo role before config PR proposal: {e}",
+                projects_path.display()
+            ),
+        )
+    })?;
+    for project in &cfg.projects {
+        for repo in &project.repos {
+            if repo.full_name().eq_ignore_ascii_case(full_slug) && repo.role != RepoRole::Primary {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "public_release_repo_forbidden",
+                    format!(
+                        "repository '{full_slug}' is registered with role '{:?}' in project '{}'; ADR-0011 forbids .tsf.toml / configuration PRs in non-primary or public_release repositories",
+                        repo.role, project.project_id
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strict shared Git branch-name validator used identically by both `tsf-mcp-session` and
+/// `onboarding_routes` (P2 #6):
+/// - non-empty, no leading/trailing whitespace, max 128 bytes
+/// - allowed ASCII charset `[A-Za-z0-9._/-]` only (no control chars, whitespace, `~`, `^`, `:`, `\`, etc.)
+/// - no leading `-`, `.`, or `/`
+/// - no trailing `.`, `/`, or `.lock`
+/// - no `..`, `//`, or `@{`
+pub fn is_safe_git_branch_name(branch: &str) -> bool {
     let b = branch.trim();
-    !b.is_empty()
-        && b == branch
-        && !b.starts_with('-')
-        && !b.starts_with('/')
-        && !b.ends_with('/')
-        && !b.ends_with(".lock")
-        && !b.contains("..")
-        && !b.contains("//")
-        && !b.contains('\0')
-        && !b.contains('\\')
-        && !b.chars().any(char::is_whitespace)
+    if b.is_empty()
+        || b != branch
+        || b.len() > 128
+        || b.starts_with('-')
+        || b.starts_with('.')
+        || b.starts_with('/')
+        || b.ends_with('.')
+        || b.ends_with('/')
+        || b.ends_with(".lock")
+        || b.contains("..")
+        || b.contains("//")
+        || b.contains("@{")
+        || b.bytes().any(|ch| ch.is_ascii_control())
+    {
+        return false;
+    }
+    b.bytes()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'/'))
 }
 
 fn validate_mcp_config_pr_extra_path(path: &str) -> Result<PathBuf, String> {
@@ -2304,7 +2492,7 @@ fn synthesize_config_pr_proposal_metadata(
     })?;
     let full_slug = parsed_repo.full_name();
 
-    if !is_safe_git_branch_name_mcp(&parsed.default_branch) {
+    if !is_safe_git_branch_name(&parsed.default_branch) {
         return Err(ToolCallFailure::new(
             JSONRPC_ERR_INVALID_PARAMS,
             "invalid_default_branch",
@@ -2380,12 +2568,28 @@ fn synthesize_config_pr_proposal_metadata(
         ));
     }
 
+    // P1 #2: Check live `<state_dir>/projects.toml` across ALL projects BEFORE trusting the
+    // request (even when `project_entry` is omitted): NEVER allow configuration PRs targeting any
+    // non-`Primary` (especially `public_release`) repository!
+    ensure_repo_not_non_primary_in_projects_toml(state_dir, &full_slug)?;
+
     if let Some(ref entry) = parsed.project_entry {
         if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
             return Err(ToolCallFailure::new(
                 JSONRPC_ERR_PROFILE_DENIED,
                 "autonomy_graduation_cli_only",
                 "autonomy_mode = 'autonomous_squash' is strictly CLI-only and forbidden in session proposals",
+            ));
+        }
+        if entry.repos.iter().any(|r| {
+            r.full_name().eq_ignore_ascii_case(&full_slug) && r.role != RepoRole::Primary
+        }) {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_PROFILE_DENIED,
+                "public_release_repo_forbidden",
+                format!(
+                    "project_entry registers '{full_slug}' as a non-primary/public_release repository; ADR-0011 forbids configuration PRs there"
+                ),
             ));
         }
         let primary = entry
@@ -2509,8 +2713,28 @@ fn synthesize_config_pr_proposal_metadata(
         ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "policy_revision_error", err)
     })?;
 
+    // P2 #4: If `workspace_root` does not have a checked-out repository yet (e.g., pre-enrollment
+    // `repo_onboarding` session), resolve the pinned read-only checkout snapshot persisted by
+    // `POST /local/v1/onboarding/inspect` at `<state_dir>/onboarding-workspaces/<repo_hash>/<base_sha>/`
+    // so diffs accurately reflect existing `.tsf.toml` / `extra_files` at `base_sha`.
+    let effective_workspace: Option<PathBuf> = workspace_root
+        .filter(|ws| workspace_has_checked_out_repo(ws))
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            state_dir.and_then(|sd| {
+                let pinned = onboarding_pinned_workspace_dir(
+                    sd,
+                    &parsed_repo.owner,
+                    &parsed_repo.name,
+                    &base_sha,
+                )?;
+                pinned.is_dir().then_some(pinned)
+            })
+        })
+        .or_else(|| workspace_root.map(Path::to_path_buf));
+
     let mut existing_files: BTreeMap<String, Option<String>> = BTreeMap::new();
-    if let Some(ws) = workspace_root {
+    if let Some(ref ws) = effective_workspace {
         if parsed.tsf_toml.is_some() {
             let existing = read_confined_workspace_file(ws, ".tsf.toml").map_err(|err| {
                 ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
@@ -3215,4 +3439,57 @@ where
         })??;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_branch_name_validator_rejects_unsafe_inputs_and_accepts_valid_refs() {
+        for valid in [
+            "main",
+            "develop",
+            "release/v1.2.3",
+            "feature_123/my-branch.v2",
+            &"a".repeat(128),
+        ] {
+            assert!(
+                is_safe_git_branch_name(valid),
+                "expected valid branch '{valid}' to be accepted"
+            );
+        }
+        let too_long = "a".repeat(129);
+        for invalid in [
+            "",
+            " main",
+            "main ",
+            "-leading-dash",
+            ".leading-dot",
+            "/leading-slash",
+            "trailing-dot.",
+            "trailing-slash/",
+            "refs/heads/main.lock",
+            "a..b",
+            "a//b",
+            "main@{1}",
+            "feat~1",
+            "feat^2",
+            "feat:colon",
+            "feat?q",
+            "feat*star",
+            "feat[0]",
+            "feat\\slash",
+            "feat space",
+            "feat\x07bell",
+            "feat\nnewline",
+            "br\u{00e9}nch",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !is_safe_git_branch_name(invalid),
+                "expected unsafe branch '{invalid:?}' to be rejected"
+            );
+        }
+    }
 }

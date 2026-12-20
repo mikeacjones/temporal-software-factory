@@ -69,7 +69,8 @@ pub const MAX_DRY_RUN_CHECK_OUTPUT_BYTES: usize = 16 * 1024;
 /// Maximum timeout allowed for onboarding dry-runs (hard host ceiling: 40 minutes).
 pub const MAX_DRY_RUN_TIMEOUT_MINUTES: u32 = 40;
 /// Default macOS Tart base image name used for disposable `macos-xcode` onboarding dry-runs.
-pub const DEFAULT_ONBOARDING_TART_BASE_IMAGE: &str = "tsf-macos-xcode";
+pub const DEFAULT_ONBOARDING_TART_BASE_IMAGE: &str =
+    tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 
 /// Ephemeral `0700` scratch directory deleted automatically on drop (used for isolated
 /// read-only inspect clones, dry-run checkouts, and config PR worktrees).
@@ -148,24 +149,55 @@ pub(crate) fn is_valid_40_hex_sha(sha: &str) -> bool {
 }
 
 pub(crate) fn is_safe_git_branch_name(branch: &str) -> bool {
-    let b = branch.trim();
-    if b.is_empty()
-        || b != branch
-        || b.len() > 255
-        || b.starts_with('-')
-        || b.starts_with('/')
-        || b.ends_with('/')
-        || b.ends_with('.')
-        || b.contains("..")
-        || b.contains("//")
-        || b.contains("@{")
-        || b.contains('\\')
-    {
-        return false;
+    tsf_adapters::mcp_session::is_safe_git_branch_name(branch)
+}
+
+/// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/*`, `AGENTS.md`) MUST NEVER
+/// target any repository registered in `<state_dir>/projects.toml` (or the live registry) with a
+/// non-`Primary` role (especially `RepoRole::PublicRelease`), even if `project_entry` is omitted.
+pub(crate) fn ensure_config_pr_repo_not_non_primary(
+    state_dir: Option<&Path>,
+    fallback_projects: Option<&ProjectsConfig>,
+    full_slug: &str,
+) -> Result<(), String> {
+    let check_cfg = |cfg: &ProjectsConfig| -> Result<(), String> {
+        for project in &cfg.projects {
+            for repo in &project.repos {
+                if repo.full_name().eq_ignore_ascii_case(full_slug)
+                    && repo.role != RepoRole::Primary
+                {
+                    return Err(format!(
+                        "repository '{full_slug}' is registered with role '{:?}' in project '{}'; ADR-0011 forbids .tsf.toml / configuration PRs in non-primary or public_release repositories",
+                        repo.role, project.project_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(sd) = state_dir {
+        let projects_path = sd.join("projects.toml");
+        if projects_path.exists() {
+            let raw = fs::read_to_string(&projects_path).map_err(|e| {
+                format!(
+                    "failed to read '{}' to verify repo role before config PR: {e}",
+                    projects_path.display()
+                )
+            })?;
+            let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+                format!(
+                    "failed to parse '{}' to verify repo role before config PR: {e}",
+                    projects_path.display()
+                )
+            })?;
+            check_cfg(&cfg)?;
+        }
     }
-    b.bytes().all(|ch| {
-        ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'/')
-    })
+    if let Some(cfg) = fallback_projects {
+        check_cfg(cfg)?;
+    }
+    Ok(())
 }
 
 /// Validate a relative `extra_files` path permitted in `onboarding.open_config_pr` /
@@ -1528,6 +1560,19 @@ impl OnboardingInspector for LiveOnboardingInspector {
                 let existing_tsf_toml = read_confined_file(&checkout_dir, Path::new(".tsf.toml"))?;
 
                 let detected_stacks = detect_repo_stacks(&checkout_dir);
+                // P2 #4: Persist a bounded read-only pinned checkout snapshot (without `.git`)
+                // under `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/` so
+                // pre-enrollment `repo_onboarding` MCP sessions diff accurately against real
+                // existing files at `pinned_sha` before `scratch` is deleted.
+                if let Some(ref sd) = state_dir_owned {
+                    persist_onboarding_pinned_workspace_from_checkout(
+                        sd,
+                        &owner_owned,
+                        &repo_owned,
+                        &pinned_sha,
+                        &checkout_dir,
+                    )?;
+                }
                 // `scratch` TempDir is dropped and deleted here automatically.
                 Ok(InspectedRepoSnapshot {
                     owner: owner_owned,
@@ -1733,6 +1778,26 @@ pub async fn handle_onboarding_inspect(
         synthesize_draft_project_entry(&parsed_repo.owner, &parsed_repo.name, min_timeout);
 
     let full_slug = parsed_repo.full_name();
+    // P2 #4: Ensure a bounded read-only pinned workspace snapshot exists under
+    // `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/` even when an injectable
+    // `OnboardingInspector` (e.g., mock inspector) did not perform a live git checkout.
+    if let Some(ref sd) = state.state_dir
+        && let Some(pinned_ws) = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+            sd,
+            &parsed_repo.owner,
+            &parsed_repo.name,
+            &pinned_sha,
+        )
+        && !pinned_ws.is_dir()
+    {
+        let _ = persist_onboarding_pinned_workspace_minimal(
+            sd,
+            &parsed_repo.owner,
+            &parsed_repo.name,
+            &pinned_sha,
+            snapshot.existing_tsf_toml.as_deref(),
+        );
+    }
     let already_enrolled = is_repo_already_enrolled(&state, &full_slug, &parsed_repo.name);
 
     json_no_store(
@@ -1748,6 +1813,288 @@ pub async fn handle_onboarding_inspect(
             already_enrolled,
         },
     )
+}
+
+/// Bounds for persisted pre-enrollment read-only onboarding checkout snapshots (P2 #4).
+const ONBOARDING_SNAPSHOT_MAX_FILES: usize = 512;
+const ONBOARDING_SNAPSHOT_MAX_GENERAL_FILE_BYTES: u64 = 256 * 1024;
+const ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+const ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+const ONBOARDING_SNAPSHOT_MAX_DEPTH: usize = 8;
+
+fn is_skipped_snapshot_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".build"
+            | "Pods"
+            | "dist"
+            | "build"
+            | ".venv"
+            | ".cargo"
+            | "DerivedData"
+    )
+}
+
+fn copy_priority_snapshot_files(
+    checkout_dir: &Path,
+    staging_dir: &Path,
+    copied_files: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    for rel in [Path::new(".tsf.toml"), Path::new("AGENTS.md")] {
+        if let Some(content) = read_confined_file(checkout_dir, rel)? {
+            let bytes = content.as_bytes();
+            if bytes.len() as u64 <= ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES {
+                write_confined_file(staging_dir, rel, bytes)?;
+                let dst = staging_dir.join(rel);
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+                *copied_files += 1;
+                *total_bytes += bytes.len() as u64;
+            }
+        }
+    }
+    let tsf_dir = checkout_dir.join(".tsf");
+    if let Ok(meta) = fs::symlink_metadata(&tsf_dir)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        copy_bounded_snapshot_tree(
+            checkout_dir,
+            Path::new(".tsf"),
+            staging_dir,
+            1,
+            ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES,
+            copied_files,
+            total_bytes,
+        )?;
+    }
+    Ok(())
+}
+
+fn copy_bounded_snapshot_tree(
+    checkout_root: &Path,
+    rel_dir: &Path,
+    staging_root: &Path,
+    depth: usize,
+    max_file_bytes: u64,
+    copied_files: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    if depth > ONBOARDING_SNAPSHOT_MAX_DEPTH
+        || *copied_files >= ONBOARDING_SNAPSHOT_MAX_FILES
+        || *total_bytes >= ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+    {
+        return Ok(());
+    }
+    let abs_dir = if rel_dir.as_os_str().is_empty() {
+        checkout_root.to_path_buf()
+    } else {
+        checkout_root.join(rel_dir)
+    };
+    let entries = match fs::read_dir(&abs_dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(()),
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .collect();
+    children.sort();
+
+    for child_abs in children {
+        if *copied_files >= ONBOARDING_SNAPSHOT_MAX_FILES
+            || *total_bytes >= ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+        {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&child_abs) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name_os) = child_abs.file_name() else {
+            continue;
+        };
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let child_rel = if rel_dir.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            rel_dir.join(name)
+        };
+        if meta.is_dir() {
+            if is_skipped_snapshot_dir(name) {
+                continue;
+            }
+            if rel_dir.as_os_str().is_empty() && name == ".tsf" {
+                // Already copied in priority pass.
+                continue;
+            }
+            copy_bounded_snapshot_tree(
+                checkout_root,
+                &child_rel,
+                staging_root,
+                depth + 1,
+                max_file_bytes,
+                copied_files,
+                total_bytes,
+            )?;
+        } else if meta.is_file() {
+            if rel_dir.as_os_str().is_empty() && (name == ".tsf.toml" || name == "AGENTS.md") {
+                continue;
+            }
+            let len = meta.len();
+            if len > max_file_bytes || *total_bytes + len > ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&child_abs) else {
+                continue;
+            };
+            write_confined_file(staging_root, &child_rel, &bytes)?;
+            let dst = staging_root.join(&child_rel);
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+            *copied_files += 1;
+            *total_bytes += bytes.len() as u64;
+        }
+    }
+    Ok(())
+}
+
+fn finalize_onboarding_pinned_workspace_staging(
+    repo_dir: &Path,
+    staging_dir: &Path,
+    target_dir: &Path,
+    pinned_sha: &str,
+) -> Result<PathBuf, String> {
+    if target_dir.exists() {
+        let _ = fs::remove_dir_all(target_dir);
+    }
+    fs::rename(staging_dir, target_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(staging_dir);
+        format!(
+            "failed to promote onboarding snapshot '{}' -> '{}': {e}",
+            staging_dir.display(),
+            target_dir.display()
+        )
+    })?;
+    // Clean up older SHA snapshots for the same repository.
+    if let Ok(entries) = fs::read_dir(repo_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == pinned_sha || name_str.starts_with(".staging-") {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(target_dir.to_path_buf())
+}
+
+/// Persist a bounded read-only pinned checkout snapshot (zero `.git` metadata/hooks, zero
+/// symlinks) under `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/` and clean up
+/// older SHAs for that repository (P2 #4).
+pub(crate) fn persist_onboarding_pinned_workspace_from_checkout(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+    checkout_dir: &Path,
+) -> Result<PathBuf, String> {
+    let target_dir = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        state_dir, owner, repo, pinned_sha,
+    )
+    .ok_or_else(|| format!("invalid onboarding snapshot coordinates '{owner}/{repo}@{pinned_sha}'"))?;
+    let repo_dir = target_dir
+        .parent()
+        .ok_or_else(|| "invalid onboarding workspace parent".to_string())?;
+    fs::create_dir_all(repo_dir)
+        .map_err(|e| format!("failed to create onboarding snapshot root '{}': {e}", repo_dir.display()))?;
+    let _ = fs::set_permissions(repo_dir, fs::Permissions::from_mode(0o700));
+
+    let rand = random_hex(8)
+        .map_err(|e| format!("failed to generate staging suffix for onboarding snapshot: {e}"))?;
+    let staging_dir = repo_dir.join(format!(".staging-{pinned_sha}-{}", rand.as_str()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("failed to create onboarding snapshot staging dir: {e}"))?;
+    let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700));
+
+    let mut copied_files = 0usize;
+    let mut total_bytes = 0u64;
+    if let Err(err) = (|| -> Result<(), String> {
+        copy_priority_snapshot_files(
+            checkout_dir,
+            &staging_dir,
+            &mut copied_files,
+            &mut total_bytes,
+        )?;
+        copy_bounded_snapshot_tree(
+            checkout_dir,
+            Path::new(""),
+            &staging_dir,
+            0,
+            ONBOARDING_SNAPSHOT_MAX_GENERAL_FILE_BYTES,
+            &mut copied_files,
+            &mut total_bytes,
+        )?;
+        Ok(())
+    })() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    finalize_onboarding_pinned_workspace_staging(repo_dir, &staging_dir, &target_dir, pinned_sha)
+}
+
+/// Persist a minimal pinned read-only workspace snapshot (used when an injectable inspector
+/// returned `existing_tsf_toml` without creating a live checkout directory).
+pub(crate) fn persist_onboarding_pinned_workspace_minimal(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+    existing_tsf_toml: Option<&str>,
+) -> Result<PathBuf, String> {
+    let target_dir = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        state_dir, owner, repo, pinned_sha,
+    )
+    .ok_or_else(|| format!("invalid onboarding snapshot coordinates '{owner}/{repo}@{pinned_sha}'"))?;
+    let repo_dir = target_dir
+        .parent()
+        .ok_or_else(|| "invalid onboarding workspace parent".to_string())?;
+    fs::create_dir_all(repo_dir)
+        .map_err(|e| format!("failed to create onboarding snapshot root '{}': {e}", repo_dir.display()))?;
+    let _ = fs::set_permissions(repo_dir, fs::Permissions::from_mode(0o700));
+
+    let rand = random_hex(8)
+        .map_err(|e| format!("failed to generate staging suffix for onboarding snapshot: {e}"))?;
+    let staging_dir = repo_dir.join(format!(".staging-{pinned_sha}-{}", rand.as_str()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("failed to create onboarding snapshot staging dir: {e}"))?;
+    let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700));
+
+    if let Some(raw_toml) = existing_tsf_toml {
+        if let Err(err) = write_confined_file(&staging_dir, Path::new(".tsf.toml"), raw_toml.as_bytes())
+        {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+        let _ = fs::set_permissions(
+            staging_dir.join(".tsf.toml"),
+            fs::Permissions::from_mode(0o444),
+        );
+    }
+
+    finalize_onboarding_pinned_workspace_staging(repo_dir, &staging_dir, &target_dir, pinned_sha)
 }
 
 fn is_repo_already_enrolled(state: &UiConsoleState, full_slug: &str, repo_name: &str) -> bool {
@@ -2996,18 +3343,50 @@ fn run_gh_api_raw(bin: &Path, endpoint: &str) -> Result<String, String> {
         .map_err(|e| format!("non-UTF-8 response from gh api '{endpoint}': {e}"))
 }
 
-fn run_gh_api_json(bin: &Path, endpoint: &str) -> Result<serde_json::Value, String> {
+fn flatten_paginated_json_array(
+    val: serde_json::Value,
+    context: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let top = val
+        .as_array()
+        .ok_or_else(|| format!("{context} API response is not a JSON array"))?;
+    if top.is_empty() {
+        return Ok(Vec::new());
+    }
+    if top.iter().all(serde_json::Value::is_array) {
+        let mut flattened = Vec::new();
+        for page in top {
+            if let Some(items) = page.as_array() {
+                flattened.extend(items.iter().cloned());
+            }
+        }
+        Ok(flattened)
+    } else if top.iter().any(serde_json::Value::is_array) {
+        Err(format!(
+            "{context} API response contains mixed array/non-array elements"
+        ))
+    } else {
+        Ok(top.clone())
+    }
+}
+
+fn run_gh_api_paginated_json_array(
+    bin: &Path,
+    endpoint: &str,
+    context: &str,
+) -> Result<Vec<serde_json::Value>, String> {
     let out = Command::new(bin)
-        .args(["api", endpoint])
+        .args(["api", "--paginate", "--slurp", endpoint])
         .env("GH_PROMPT_DISABLED", "1")
         .output()
-        .map_err(|e| format!("failed to spawn gh api '{endpoint}': {e}"))?;
+        .map_err(|e| format!("failed to spawn gh api --paginate --slurp '{endpoint}': {e}"))?;
     if !out.status.success() {
         let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
         return Err(format!("gh api '{endpoint}' failed: {stderr}"));
     }
-    serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("invalid JSON from gh api '{endpoint}': {e}"))
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid JSON from gh api '{endpoint}': {e}"))?;
+    flatten_paginated_json_array(val, context)
 }
 
 fn verify_candidate_pr_commit_and_diff(
@@ -3015,6 +3394,7 @@ fn verify_candidate_pr_commit_and_diff(
     probe: &ConfigPrReconciliationProbe<'_>,
     pr_number: u64,
     head_sha: &str,
+    expected_changed_files: u64,
 ) -> Result<(), String> {
     if let Some(exp_head) = probe.expected_head_sha
         && !head_sha.eq_ignore_ascii_case(exp_head)
@@ -3029,10 +3409,11 @@ fn verify_candidate_pr_commit_and_diff(
         "repos/{}/{}/pulls/{pr_number}/commits?per_page=100",
         probe.owner, probe.repo
     );
-    let commits_val = run_gh_api_json(bin, &commits_endpoint)?;
-    let commits = commits_val.as_array().ok_or_else(|| {
-        format!("PR #{pr_number} commits API response is not a JSON array")
-    })?;
+    let commits = run_gh_api_paginated_json_array(
+        bin,
+        &commits_endpoint,
+        &format!("PR #{pr_number} commits"),
+    )?;
     if commits.len() != 1 {
         return Err(format!(
             "PR #{pr_number} contains {} commits (expected exactly 1 approved commit off '{}')",
@@ -3084,12 +3465,15 @@ fn verify_candidate_pr_commit_and_diff(
         ));
     }
 
-    // Inspect exact PR changed files: reject any unapproved path or unexpected file status.
+    // Inspect ALL paginated PR changed files: verify count matches PR metadata `changedFiles`
+    // and reject any unapproved path outside `[.tsf.toml] ∪ extra_files.keys()` or unexpected
+    // file status (P1 #1).
     let mut expected_targets: BTreeMap<String, &str> = BTreeMap::new();
     if let Some(tsf) = probe.expected_tsf_toml {
         expected_targets.insert(".tsf.toml".to_string(), tsf);
     }
     for (rel_path, content) in probe.expected_extra_files {
+        validate_config_pr_rel_path(rel_path)?;
         expected_targets.insert(rel_path.clone(), content.as_str());
     }
     if expected_targets.is_empty() {
@@ -3102,16 +3486,23 @@ fn verify_candidate_pr_commit_and_diff(
         "repos/{}/{}/pulls/{pr_number}/files?per_page=100",
         probe.owner, probe.repo
     );
-    let files_val = run_gh_api_json(bin, &files_endpoint)?;
-    let files = files_val
-        .as_array()
-        .ok_or_else(|| format!("PR #{pr_number} files API response is not a JSON array"))?;
-    if files.is_empty() {
+    let all_files = run_gh_api_paginated_json_array(
+        bin,
+        &files_endpoint,
+        &format!("PR #{pr_number} files"),
+    )?;
+    if all_files.is_empty() {
         return Err(format!("PR #{pr_number} has zero changed files"));
+    }
+    if all_files.len() as u64 != expected_changed_files {
+        return Err(format!(
+            "PR #{pr_number} paginated files count ({}) does not match PR metadata changedFiles ({expected_changed_files})",
+            all_files.len()
+        ));
     }
 
     let mut pr_file_statuses: BTreeMap<String, String> = BTreeMap::new();
-    for entry in files {
+    for entry in &all_files {
         let filename = entry
             .get("filename")
             .and_then(serde_json::Value::as_str)
@@ -3233,7 +3624,7 @@ pub fn probe_config_pr_for_reconciliation(
             "--state",
             "all",
             "--json",
-            "number,url,state,body,headRefName,baseRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner",
+            "number,url,state,body,headRefName,baseRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,changedFiles",
         ])
         .env("GH_PROMPT_DISABLED", "1")
         .output()
@@ -3327,7 +3718,23 @@ pub fn probe_config_pr_for_reconciliation(
             rejection_reasons.push(format!("PR #{pr_number} rejected: {err}"));
             continue;
         }
-        if let Err(err) = verify_candidate_pr_commit_and_diff(&bin, probe, pr_number, &head_sha) {
+        let Some(pr_changed_files) = item
+            .get("changedFiles")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)
+        else {
+            rejection_reasons.push(format!(
+                "PR #{pr_number} metadata missing positive 'changedFiles' count; refusing unverified file list"
+            ));
+            continue;
+        };
+        if let Err(err) = verify_candidate_pr_commit_and_diff(
+            &bin,
+            probe,
+            pr_number,
+            &head_sha,
+            pr_changed_files,
+        ) {
             rejection_reasons.push(format!("PR #{pr_number} integrity check failed: {err}"));
             continue;
         }
@@ -3813,6 +4220,26 @@ pub async fn handle_onboarding_open_config_pr(
         }
     }
     let full_slug = parsed_repo.full_name();
+    // P1 #2: Check live `<state_dir>/projects.toml` (and in-memory registry) across ALL projects:
+    // ADR-0011 strictly forbids `.tsf.toml` / config PRs in `public_release` (non-`Primary`) repos.
+    let fallback_projects = state.projects.load_projects().ok();
+    if let Err(err) = ensure_config_pr_repo_not_non_primary(
+        state.state_dir.as_deref(),
+        fallback_projects.as_ref(),
+        &full_slug,
+    ) {
+        return forbidden_response(err, "public_release_repo_forbidden");
+    }
+    if req.project_entry.repos.iter().any(|r| {
+        r.full_name().eq_ignore_ascii_case(&full_slug) && r.role != RepoRole::Primary
+    }) {
+        return forbidden_response(
+            format!(
+                "project_entry registers '{full_slug}' with a non-primary/public_release role; ADR-0011 forbids configuration PRs there"
+            ),
+            "public_release_repo_forbidden",
+        );
+    }
     let Some(primary_repo) = req
         .project_entry
         .repos
@@ -4756,6 +5183,26 @@ pub async fn handle_onboarding_enroll(
     }
 
     let full_slug = parsed_repo.full_name();
+    // P1 #2: Check live `<state_dir>/projects.toml` (and in-memory registry) across ALL projects:
+    // ADR-0011 strictly forbids `.tsf.toml` / config PRs in `public_release` (non-`Primary`) repos.
+    let fallback_projects = state.projects.load_projects().ok();
+    if let Err(err) = ensure_config_pr_repo_not_non_primary(
+        state.state_dir.as_deref(),
+        fallback_projects.as_ref(),
+        &full_slug,
+    ) {
+        return forbidden_response(err, "public_release_repo_forbidden");
+    }
+    if req.project_entry.repos.iter().any(|r| {
+        r.full_name().eq_ignore_ascii_case(&full_slug) && r.role != RepoRole::Primary
+    }) {
+        return forbidden_response(
+            format!(
+                "project_entry registers '{full_slug}' with a non-primary/public_release role; ADR-0011 forbids configuration PRs there"
+            ),
+            "public_release_repo_forbidden",
+        );
+    }
     let Some(primary_repo) = req
         .project_entry
         .repos

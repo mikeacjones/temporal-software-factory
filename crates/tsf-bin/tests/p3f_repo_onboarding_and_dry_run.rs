@@ -2496,6 +2496,7 @@ async fn p3f_finding12_post_mutation_failure_and_evidence_write_failure_enter_un
             "isCrossRepository": false,
             "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
             "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
         }]),
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
@@ -3578,6 +3579,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
             "isCrossRepository": true,
             "headRepository": { "name": "sample-rust", "nameWithOwner": "attacker/sample-rust" },
             "headRepositoryOwner": { "login": "attacker" },
+            "changedFiles": 1,
         }]),
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
@@ -3615,6 +3617,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
             "isCrossRepository": false,
             "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
             "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
         }]),
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
@@ -3651,6 +3654,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
             "isCrossRepository": false,
             "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
             "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 2,
         }]),
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
@@ -3690,6 +3694,7 @@ async fn p3f_round2_finding3_reconciliation_rejects_fork_and_tampered_pr_commits
             "isCrossRepository": false,
             "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
             "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
         }]),
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
@@ -3791,6 +3796,7 @@ async fn p3f_round2_finding7_reconciliation_evidence_write_failure_stays_still_u
             "isCrossRepository": false,
             "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
             "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
         }]),
         &json!([{
             "sha": MOCK_PR_HEAD_SHA,
@@ -3970,6 +3976,1145 @@ async fn p3f_round2_finding8_onboarding_proposals_reject_unrelated_and_closed_se
             proposals.is_empty(),
             "rejected session '{sid}' must receive zero proposals, got {}",
             proposals.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn p3f_round3_finding1_pr_reconciliation_paginates_all_files_and_verifies_changed_files() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    let (st_c, body_c) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK);
+    let card: OnboardingProposalResponse = serde_json::from_value(body_c).unwrap();
+    pr_opener.set_forced_error(Some(OpenConfigPrError::PostMutationUncertain(
+        "network dropped after push".into(),
+    )));
+    let (st_dec, body_dec) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card.approval.approval_id),
+        &approve_body_for_rev(&card.approval, card.writer_revision),
+        Some("idem-r3-f1"),
+    )
+    .await;
+    assert_eq!(st_dec, StatusCode::ACCEPTED);
+    let dec: ApprovalDecisionResponse = serde_json::from_value(body_dec).unwrap();
+    let op_id = dec.operation_id.unwrap();
+    let expected_branch = generate_config_pr_branch_name("onboarding.open_config_pr", &op_id);
+    let (manifest, payload) = {
+        let guard = state.ledger.lock().unwrap();
+        let rec = guard.get_approval(&card.approval.approval_id).unwrap().unwrap();
+        let payload = guard
+            .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+            .unwrap()
+            .unwrap();
+        (rec.manifest, payload)
+    };
+
+    // Subcase A: Paginated `--slurp` output (`[[page1...], [page2_unapproved]]`) with >100 files
+    // where an unapproved file hides on page 2 -> MUST stay StillUncertain!
+    let mut page1: Vec<Value> = vec![json!({ "filename": ".tsf.toml", "status": "added" })];
+    for idx in 1..100 {
+        page1.push(json!({ "filename": format!("src/generated_{idx}.rs"), "status": "added" }));
+    }
+    let page2 = vec![json!({ "filename": ".github/workflows/evil.yml", "status": "added" })];
+    let gh_page2_evil = tmp.path().join("gh-r3-f1-page2-evil");
+    write_reconciliation_fake_gh(
+        &gh_page2_evil,
+        &json!([{
+            "number": 101,
+            "url": "https://github.com/mikeacjones/sample-rust/pull/101",
+            "state": "OPEN",
+            "body": format!("Operation-Id: {op_id}"),
+            "headRefName": expected_branch,
+            "baseRefName": "main",
+            "headRefOid": MOCK_PR_HEAD_SHA,
+            "isCrossRepository": false,
+            "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
+            "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 101,
+        }]),
+        &json!([[{
+            "sha": MOCK_PR_HEAD_SHA,
+            "parents": [{ "sha": INITIAL_PINNED_SHA }],
+            "commit": { "message": format!("Operation-Id: {op_id}") },
+        }]]),
+        &json!([page1, page2]),
+        &draft_toml,
+    );
+    let res_page2 = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &payload,
+        Some(tmp.path()),
+        Some(&gh_page2_evil),
+    );
+    assert!(
+        matches!(&res_page2, ApprovalReconciliationOutcome::StillUncertain { diagnostic } if diagnostic.contains("unapproved file")),
+        "paginated PR with >100 files / page-2 unapproved file MUST stay StillUncertain, got: {res_page2:?}"
+    );
+
+    // Subcase B: PR metadata reports `changedFiles: 105` while files API only returned 1 entry
+    // (truncated page) -> MUST stay StillUncertain!
+    let gh_truncated = tmp.path().join("gh-r3-f1-truncated");
+    write_reconciliation_fake_gh(
+        &gh_truncated,
+        &json!([{
+            "number": 102,
+            "url": "https://github.com/mikeacjones/sample-rust/pull/102",
+            "state": "OPEN",
+            "body": format!("Operation-Id: {op_id}"),
+            "headRefName": expected_branch,
+            "baseRefName": "main",
+            "headRefOid": MOCK_PR_HEAD_SHA,
+            "isCrossRepository": false,
+            "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
+            "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 105,
+        }]),
+        &json!([[{
+            "sha": MOCK_PR_HEAD_SHA,
+            "parents": [{ "sha": INITIAL_PINNED_SHA }],
+            "commit": { "message": format!("Operation-Id: {op_id}") },
+        }]]),
+        &json!([[{ "filename": ".tsf.toml", "status": "added" }]]),
+        &draft_toml,
+    );
+    let res_trunc = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &payload,
+        Some(tmp.path()),
+        Some(&gh_truncated),
+    );
+    assert!(
+        matches!(&res_trunc, ApprovalReconciliationOutcome::StillUncertain { diagnostic } if diagnostic.contains("changedFiles")),
+        "changedFiles count mismatch MUST stay StillUncertain, got: {res_trunc:?}"
+    );
+
+    // Subcase C: Valid `--slurp` nested JSON array matching `changedFiles: 1` -> reconciles cleanly!
+    let gh_slurp_ok = tmp.path().join("gh-r3-f1-slurp-ok");
+    write_reconciliation_fake_gh(
+        &gh_slurp_ok,
+        &json!([{
+            "number": 103,
+            "url": "https://github.com/mikeacjones/sample-rust/pull/103",
+            "state": "OPEN",
+            "body": format!("Operation-Id: {op_id}"),
+            "headRefName": expected_branch,
+            "baseRefName": "main",
+            "headRefOid": MOCK_PR_HEAD_SHA,
+            "isCrossRepository": false,
+            "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
+            "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
+        }]),
+        &json!([[{
+            "sha": MOCK_PR_HEAD_SHA,
+            "parents": [{ "sha": INITIAL_PINNED_SHA }],
+            "commit": { "message": format!("Operation-Id: {op_id}") },
+        }]]),
+        &json!([[{ "filename": ".tsf.toml", "status": "added" }]]),
+        &draft_toml,
+    );
+    let res_ok = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &payload,
+        Some(tmp.path()),
+        Some(&gh_slurp_ok),
+    );
+    assert!(
+        matches!(&res_ok, ApprovalReconciliationOutcome::Executed { summary } if summary.contains("PR #103")),
+        "valid --slurp paginated PR must reconcile to Executed, got: {res_ok:?}"
+    );
+}
+
+async fn call_mcp_tool(server: &McpSessionServer, tool_name: &str, args: Value) -> Value {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": args,
+        }
+    });
+    let input = format!("{}\n", serde_json::to_string(&req).unwrap());
+    let mut out = Vec::new();
+    server
+        .serve_stdio(input.as_bytes(), &mut out)
+        .await
+        .expect("mcp stdio exchange");
+    let line = String::from_utf8(out).unwrap();
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+#[tokio::test]
+async fn p3f_round3_finding2_config_pr_forbids_public_release_repo_at_proposal_and_execution() {
+    use tsf_adapters::mcp_session::JSONRPC_ERR_PROFILE_DENIED;
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+    };
+    use tsf_policy::config::{ProjectRepoEntry, PublicSanitizationConfig, RepoRole};
+
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // Register a project in `<state_dir>/projects.toml` with a paired `public_release` repo.
+    let mut entry = synthesize_draft_project_entry("mikeacjones", "app-internal", 30);
+    entry.repos.push(ProjectRepoEntry {
+        owner: "mikeacjones".into(),
+        name: "app-public".into(),
+        role: RepoRole::PublicRelease,
+    });
+    entry.public_sanitization = Some(PublicSanitizationConfig {
+        include_paths: vec!["README.md".into()],
+        public_owned_paths: vec!["LICENSE".into()],
+        forbidden_patterns: vec!["INTERNAL_ONLY".into()],
+        public_pages_urls: Vec::new(),
+        ingest_public_issues: false,
+        asset_copies: Vec::new(),
+    });
+    let projects_toml = (ProjectsConfig {
+        version: 1,
+        projects: vec![entry],
+    })
+    .to_toml_string()
+    .unwrap();
+    fs::write(tmp.path().join("projects.toml"), &projects_toml).unwrap();
+
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let workspace = tmp.path().join("pub-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let now_ms = current_unix_ms();
+
+    let (pa_sid, pa_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("app-internal".into()),
+                repo: Some("mikeacjones/app-public".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Pipeline authoring targeting public_release".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r3-f2-pa".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r3-f2-pa-t1".into(),
+                prompt: "Write .tsf.toml to public_release repo".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+
+    // 1. MCP proposal creation targeting `mikeacjones/app-public` WITH `project_entry` OMITTED
+    //    MUST be rejected with `public_release_repo_forbidden`!
+    let mcp_server = McpSessionServer::new(
+        McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&pa_tid)
+            .with_project_id("app-internal")
+            .with_repo("mikeacjones/app-public")
+            .with_workspace_root(&workspace)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let err_mcp = call_mcp_tool(
+        &mcp_server,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/app-public@main",
+            "summary": "Attempt .tsf.toml in public_release repo",
+            "canonical_payload": {
+                "repo": "mikeacjones/app-public",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(err_mcp["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+    assert_eq!(
+        err_mcp["error"]["data"]["code"], "public_release_repo_forbidden",
+        "MCP proposal MUST reject public_release repo even without project_entry: {err_mcp}"
+    );
+
+    // 2. HTTP `POST /local/v1/onboarding/open-config-pr` targeting `mikeacjones/app-public` MUST
+    //    return `403 public_release_repo_forbidden`!
+    let fake_pub_entry = synthesize_draft_project_entry("mikeacjones", "app-public", 30);
+    let (st_http, body_http) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/app-public",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": fake_pub_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_http, StatusCode::FORBIDDEN, "body: {body_http}");
+    assert_eq!(body_http["code"], "public_release_repo_forbidden");
+
+    // 3. Direct execution via `DefaultApprovalOperationExecutor` targeting `mikeacjones/app-public`
+    //    with `project_entry` OMITTED MUST fail with `public_release_repo_forbidden` and ZERO PRs!
+    let canonical_payload = serde_json::to_string(&OpenConfigPrPayload {
+        repo: "mikeacjones/app-public".into(),
+        default_branch: "main".into(),
+        base_sha: INITIAL_PINNED_SHA.into(),
+        branch_name: "tsf/config-pub".into(),
+        tsf_toml: Some(draft_toml.clone()),
+        tsf_toml_sha256: Some(sha256_hex(draft_toml.as_bytes())),
+        project_entry: None,
+        title: Some("Sneaky public_release PR".into()),
+        body: None,
+        extra_files: BTreeMap::new(),
+    })
+    .unwrap();
+    let (manifest, stored_payload) = {
+        let guard = state.ledger.lock().unwrap();
+        let (_, m) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: pa_sid.clone(),
+                turn_id: Some(pa_tid.clone()),
+                origin: ProposalOrigin::AgentTurn,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "pipeline.open_pr".into(),
+                target: "mikeacjones/app-public@main".into(),
+                base_sha: Some(INITIAL_PINNED_SHA.into()),
+                diff_text: Some("+version = 1\n".into()),
+                canonical_payload: canonical_payload.clone(),
+                validation_evidence_sha256: Some("ev_dummy".into()),
+                registry_revision: None,
+                policy_revision: Some("pol_dummy".into()),
+                summary: "Direct execution test against public_release".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        let stored = guard
+            .get_proposal_canonical_payload(&m.proposal_id)
+            .unwrap()
+            .unwrap();
+        (m, stored)
+    };
+    let executor = DefaultApprovalOperationExecutor;
+    let local_caller = AuthenticatedCaller::local_uds();
+    let outcome = executor
+        .execute(ApprovalExecutionContext {
+            operation_id: "op_r3_f2_pub_release",
+            manifest: &manifest,
+            canonical_payload: &stored_payload,
+            caller: &local_caller,
+            state: &state,
+        })
+        .await;
+    assert!(
+        matches!(&outcome, ApprovalExecutionOutcome::Failed { reason } if reason.contains("public_release_repo_forbidden")),
+        "executor MUST reject public_release repo even without project_entry, got: {outcome:?}"
+    );
+    assert!(
+        pr_opener.captured().is_empty(),
+        "public_release rejection MUST happen before any PR open attempt"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round3_finding3_remote_pipeline_authoring_config_pr_rejected_remote_and_executes_on_local_uds()
+{
+    use tsf_adapters::mcp_session::LOCAL_UDS_OPERATOR_PRINCIPAL;
+    use tsf_policy::console_contracts::ApprovalManifest;
+
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let local_router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // Pair a real remote iOS device (`dev_ios_1`) on `:7334`.
+    let now_ms = current_unix_ms();
+    let (remote_device_id, remote_token) = {
+        let guard = state.ledger.lock().unwrap();
+        let dev = guard
+            .provision_console_device(
+                "iPhone Field Operator",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                now_ms,
+            )
+            .unwrap();
+        (dev.device.device_id, dev.raw_token.to_string())
+    };
+    let remote_router = build_console_router(Arc::clone(&state));
+
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    // Produce valid disposable dry-run receipt for `mikeacjones/sample-rust`.
+    let (st_dry, _) = post_local_json(
+        &local_router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    // 1. Remote device (`remote_device_id`) creates a `pipeline_authoring` session and submits a turn!
+    let (pa_sid, pa_tid, remote_rev) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Remote iOS Pipeline Authoring".into(),
+                created_by_device: remote_device_id.clone(),
+                caller_authority: CallerAuthority::RemotePairedDevice,
+                idempotency_key: Some("r3-f3-remote-pa".into()),
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: remote_device_id.clone(),
+                idempotency_key: "r3-f3-remote-pa-t1".into(),
+                prompt: "Update .tsf.toml and open PR".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 30,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id, a.writer_revision)
+    };
+
+    // 2. MCP turn executes with the remote session creator's principal (`device:<remote_device_id>`)
+    //    and proposes `pipeline.open_pr`!
+    let workspace = tmp.path().join("remote-pa-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let pa_mcp = McpSessionServer::new(
+        McpSessionContext::new(
+            &pa_sid,
+            SessionProfile::PipelineAuthoring,
+            format!("device:{remote_device_id}"),
+        )
+        .with_turn_id(&pa_tid)
+        .with_project_id("sample-rust")
+        .with_repo("mikeacjones/sample-rust")
+        .with_workspace_root(&workspace)
+        .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let ok_prop = call_mcp_tool(
+        &pa_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Remote-proposed pipeline.open_pr card",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        ok_prop["result"]["structuredContent"]["status"],
+        "pending_approval",
+        "MCP pipeline.open_pr proposal failed: {ok_prop}"
+    );
+    let approval: ApprovalManifest = serde_json::from_value(
+        ok_prop["result"]["structuredContent"]["approval"].clone(),
+    )
+    .unwrap();
+    assert_eq!(approval.required_authority, RequiredAuthority::LocalUds);
+    assert_eq!(
+        approval.authorized_principal, LOCAL_UDS_OPERATOR_PRINCIPAL,
+        "LocalUds operations MUST bind authorized_principal to the Local Mac UDS operator"
+    );
+
+    // 3. Remote device (`:7334`) attempting to approve the card MUST be rejected with `403 local_uds_required`!
+    let remote_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/api/v1/sessions/{pa_sid}/approvals/{}",
+            approval.approval_id
+        ))
+        .header("host", "127.0.0.1:7334")
+        .header("authorization", format!("Bearer {remote_token}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "r3-f3-remote-deny-attempt")
+        .body(Body::from(
+            serde_json::to_vec(&approve_body_for_rev(&approval, remote_rev)).unwrap(),
+        ))
+        .unwrap();
+    let remote_resp = remote_router.clone().oneshot(remote_req).await.unwrap();
+    assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+    let remote_bytes = axum::body::to_bytes(remote_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let remote_body: Value = serde_json::from_slice(&remote_bytes).unwrap();
+    assert_eq!(remote_body["code"], ERROR_CODE_LOCAL_UDS_REQUIRED);
+    assert!(pr_opener.captured().is_empty());
+
+    // 4. Local Mac UDS operator (`dev_local_uds`) takes writer control and resolves the card ->
+    //    MUST execute cleanly (`200 OK`, `status == Executed`, PR opened)!
+    let (st_att, body_att) = post_local_json(
+        &local_router,
+        &format!("/local/v1/sessions/{pa_sid}/attach"),
+        &json!({ "mode": "writer", "takeover": true, "expected_writer_revision": remote_rev }),
+        None,
+    )
+    .await;
+    assert_eq!(st_att, StatusCode::OK, "local UDS attach failed: {body_att}");
+    let local_rev = body_att["writer_revision"].as_i64().unwrap();
+
+    let (st_exec, body_exec) = post_local_json(
+        &local_router,
+        &format!("/local/v1/sessions/{pa_sid}/approvals/{}", approval.approval_id),
+        &approve_body_for_rev(&approval, local_rev),
+        Some("r3-f3-local-exec"),
+    )
+    .await;
+    assert_eq!(
+        st_exec,
+        StatusCode::OK,
+        "Local Mac UDS approval of remote-created pipeline_authoring card MUST succeed: {body_exec}"
+    );
+    assert_eq!(body_exec["status"], "executed", "body: {body_exec}");
+    assert_eq!(pr_opener.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn p3f_round3_finding4_pre_enrollment_inspect_persists_pinned_snapshot_for_accurate_mcp_diff_and_execution()
+{
+    use tsf_adapters::mcp_session::{
+        TOOL_SESSION_READ_FILE, onboarding_pinned_workspace_dir,
+    };
+    use tsf_policy::console_contracts::ApprovalManifest;
+
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run_seed = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&seed)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_seed(&["init", "--initial-branch=main"]);
+    run_seed(&["config", "user.name", "TSF Test"]);
+    run_seed(&["config", "user.email", "tsf-test@example.com"]);
+    let existing_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    fs::write(seed.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(seed.join(".tsf.toml"), &existing_toml).unwrap();
+    run_seed(&["add", "Cargo.toml", ".tsf.toml"]);
+    run_seed(&["commit", "-m", "initial commit with existing .tsf.toml"]);
+    run_seed(&["remote", "add", "origin", bare.to_str().unwrap()]);
+    run_seed(&["push", "origin", "main"]);
+    let pinned_sha = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&seed)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_ascii_lowercase();
+
+    // Wire a live `LiveOnboardingInspector` pointing at the bare repo (with `state_dir = tmp.path()`).
+    let live_inspector = Arc::new(
+        LiveOnboardingInspector::new(None)
+            .with_remote_url_override(bare.to_string_lossy().to_string()),
+    );
+    let pr_opener = Arc::new(MockPrOpener::new(77));
+    let dry_run = Arc::new(MockDryRunExecutor::passing());
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(empty_projects_config())),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_onboarding_inspector(live_inspector)
+        .with_onboarding_dry_run_executor(dry_run)
+        .with_onboarding_pr_opener(pr_opener.clone()),
+    );
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // 1. `POST /local/v1/onboarding/inspect` MUST persist a read-only pinned snapshot without `.git`!
+    let (st_ins, body_ins) = post_local_json(
+        &router,
+        "/local/v1/onboarding/inspect",
+        &json!({ "repo": "mikeacjones/unenrolled-demo" }),
+        None,
+    )
+    .await;
+    assert_eq!(st_ins, StatusCode::OK, "inspect failed: {body_ins}");
+    assert_eq!(body_ins["pinned_sha"], pinned_sha);
+
+    let snapshot_dir = onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "mikeacjones",
+        "unenrolled-demo",
+        &pinned_sha,
+    )
+    .unwrap();
+    assert!(
+        snapshot_dir.join(".tsf.toml").is_file(),
+        "pinned inspection snapshot must persist existing .tsf.toml at {}",
+        snapshot_dir.display()
+    );
+    assert!(
+        !snapshot_dir.join(".git").exists(),
+        "pinned inspection snapshot MUST NOT copy .git or hooks"
+    );
+    let mode = fs::metadata(snapshot_dir.join(".tsf.toml"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o444, "snapshot files must be read-only (0444)");
+
+    // 2. Run dry-run for a MODIFIED `.tsf.toml` (bump `timeout_minutes`).
+    let updated_toml = existing_toml.replace("timeout_minutes = 25", "timeout_minutes = 35");
+    assert_ne!(updated_toml, existing_toml);
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/unenrolled-demo",
+            "base_sha": pinned_sha,
+            "tsf_toml": updated_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    // 3. Create a pre-enrollment `repo_onboarding` session with NO `workspace_root` (`None`)!
+    let now_ms = current_unix_ms();
+    let (onb_sid, onb_tid, onb_rev) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/unenrolled-demo".into()),
+                workitem_id: None,
+                pinned_sha: Some(pinned_sha.clone()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Pre-enrollment onboarding".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r3-f4-onb".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r3-f4-onb-t1".into(),
+                prompt: "Update existing .tsf.toml".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id, a.writer_revision)
+    };
+
+    let onb_mcp = McpSessionServer::new(
+        McpSessionContext::new(&onb_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&onb_tid)
+            .with_repo("mikeacjones/unenrolled-demo")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    // Verify `session_read_file` reads from the pinned snapshot even without `workspace_root`!
+    let read_resp = call_mcp_tool(
+        &onb_mcp,
+        TOOL_SESSION_READ_FILE,
+        json!({ "path": ".tsf.toml" }),
+    )
+    .await;
+    assert_eq!(
+        read_resp["result"]["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .trim_end(),
+        existing_toml.trim_end()
+    );
+
+    // 4. Propose the edit to existing `.tsf.toml`: MCP MUST diff against the pinned snapshot
+    //    (showing `-timeout_minutes = 25` and `+timeout_minutes = 35`, NOT an all-`+` addition!)
+    //    and execution-time diff verification MUST pass cleanly!
+    let prop_resp = call_mcp_tool(
+        &onb_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "onboarding.open_config_pr",
+            "target": "mikeacjones/unenrolled-demo@main",
+            "summary": "Bump timeout_minutes in existing .tsf.toml",
+            "canonical_payload": {
+                "repo": "mikeacjones/unenrolled-demo",
+                "default_branch": "main",
+                "base_sha": pinned_sha,
+                "tsf_toml": updated_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        prop_resp["result"]["structuredContent"]["status"],
+        "pending_approval",
+        "MCP onboarding proposal failed: {prop_resp}"
+    );
+    let diff_text = prop_resp["result"]["structuredContent"]["proposal"]["diff_text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        diff_text.contains("-timeout_minutes = 25") && diff_text.contains("+timeout_minutes = 35"),
+        "diff MUST reflect modification against pinned existing .tsf.toml, got:\n{diff_text}"
+    );
+    let approval: ApprovalManifest = serde_json::from_value(
+        prop_resp["result"]["structuredContent"]["approval"].clone(),
+    )
+    .unwrap();
+
+    // 5. Approve over Local Mac UDS -> execution reads real pinned `.tsf.toml` from `bare` repo
+    //    and verifies `diff_sha256` matches byte-for-byte!
+    let (st_exec, body_exec) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", approval.approval_id),
+        &approve_body_for_rev(&approval, onb_rev),
+        Some("r3-f4-exec"),
+    )
+    .await;
+    assert_eq!(
+        st_exec,
+        StatusCode::OK,
+        "execution-time diff verification against real pinned checkout MUST pass: {body_exec}"
+    );
+    assert_eq!(body_exec["status"], "executed", "body: {body_exec}");
+    assert_eq!(pr_opener.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn p3f_round3_finding5_partial_pr_evidence_does_not_bypass_reconciliation() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let pr_opener = Arc::clone(&h.pr_opener);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    let (st_c, body_c) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK);
+    let card: OnboardingProposalResponse = serde_json::from_value(body_c).unwrap();
+    pr_opener.set_forced_error(Some(OpenConfigPrError::PostMutationUncertain(
+        "crash mid-evidence write".into(),
+    )));
+    let (st_dec, body_dec) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card.approval.approval_id),
+        &approve_body_for_rev(&card.approval, card.writer_revision),
+        Some("idem-r3-f5"),
+    )
+    .await;
+    assert_eq!(st_dec, StatusCode::ACCEPTED);
+    let dec: ApprovalDecisionResponse = serde_json::from_value(body_dec).unwrap();
+    let op_id = dec.operation_id.unwrap();
+    let expected_branch = generate_config_pr_branch_name("onboarding.open_config_pr", &op_id);
+    let (manifest, payload) = {
+        let guard = state.ledger.lock().unwrap();
+        let rec = guard.get_approval(&card.approval.approval_id).unwrap().unwrap();
+        let payload = guard
+            .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+            .unwrap()
+            .unwrap();
+        (rec.manifest, payload)
+    };
+
+    // Subcase A: ONLY `<op_id>.json` exists (without `<op_id>.config-pr.json`)!
+    let ev_dir = tmp.path().join("approval-evidence");
+    fs::create_dir_all(&ev_dir).unwrap();
+    let base_ev_path = ev_dir.join(format!("{op_id}.json"));
+    let config_pr_ev_path = ev_dir.join(format!("{op_id}.config-pr.json"));
+    fs::write(
+        &base_ev_path,
+        serde_json::to_vec_pretty(&json!({
+            "operation_id": op_id,
+            "approval_id": manifest.approval_id,
+            "operation": manifest.operation,
+            "target": manifest.target,
+            "payload_sha256": manifest.payload_sha256,
+            "diff_sha256": manifest.diff_sha256,
+            "project_id": "sample-rust",
+            "previous_registry_revision": "",
+            "resulting_registry_revision": format!("pr#91@{MOCK_PR_HEAD_SHA}"),
+            "reconciled_repos": ["mikeacjones/sample-rust"],
+            "recorded_at_ms": current_unix_ms(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(base_ev_path.is_file());
+    assert!(!config_pr_ev_path.exists());
+
+    // With empty `gh` (live PR probe finds nothing), reconciliation MUST NOT return `Executed`!
+    let fake_gh_empty = tmp.path().join("gh-r3-f5-empty");
+    write_executable_script(&fake_gh_empty, "#!/bin/sh\necho '[]'\n");
+    let rec_partial_only = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &payload,
+        Some(tmp.path()),
+        Some(&fake_gh_empty),
+    );
+    assert!(
+        matches!(rec_partial_only, ApprovalReconciliationOutcome::StillUncertain { .. }),
+        "partial `<op_id>.json` without `<op_id>.config-pr.json` MUST NOT bypass reconciliation, got: {rec_partial_only:?}"
+    );
+
+    // With live matching `gh` PR, reconciliation verifies PR, reconstructs and persists
+    // `<op_id>.config-pr.json`, and ONLY THEN returns `Executed`!
+    let gh_valid = tmp.path().join("gh-r3-f5-valid");
+    write_reconciliation_fake_gh(
+        &gh_valid,
+        &json!([{
+            "number": 91,
+            "url": "https://github.com/mikeacjones/sample-rust/pull/91",
+            "state": "OPEN",
+            "body": format!("Operation-Id: {op_id}"),
+            "headRefName": expected_branch,
+            "baseRefName": "main",
+            "headRefOid": MOCK_PR_HEAD_SHA,
+            "isCrossRepository": false,
+            "headRepository": { "name": "sample-rust", "nameWithOwner": "mikeacjones/sample-rust" },
+            "headRepositoryOwner": { "login": "mikeacjones" },
+            "changedFiles": 1,
+        }]),
+        &json!([[{
+            "sha": MOCK_PR_HEAD_SHA,
+            "parents": [{ "sha": INITIAL_PINNED_SHA }],
+            "commit": { "message": format!("Operation-Id: {op_id}") },
+        }]]),
+        &json!([[{ "filename": ".tsf.toml", "status": "added" }]]),
+        &draft_toml,
+    );
+    let rec_reconstructed = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &payload,
+        Some(tmp.path()),
+        Some(&gh_valid),
+    );
+    assert!(
+        matches!(&rec_reconstructed, ApprovalReconciliationOutcome::Executed { summary } if summary.contains("PR #91")),
+        "expected Executed after reconstructing config-pr.json, got: {rec_reconstructed:?}"
+    );
+    assert!(
+        config_pr_ev_path.is_file(),
+        "config-pr.json MUST be persisted after reconciliation"
+    );
+
+    // Subcase B: Delete `<op_id>.json` while `<op_id>.config-pr.json` remains, and block repair
+    // with a non-empty directory -> MUST return `StillUncertain`! Once unblocked, repairs `<op_id>.json`
+    // and returns `Executed`.
+    fs::remove_file(&base_ev_path).unwrap();
+    fs::create_dir_all(&base_ev_path).unwrap();
+    fs::write(base_ev_path.join("blocker"), "block repair").unwrap();
+    let rec_repair_blocked = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &payload,
+        Some(tmp.path()),
+        Some(&fake_gh_empty),
+    );
+    assert!(
+        matches!(&rec_repair_blocked, ApprovalReconciliationOutcome::StillUncertain { diagnostic } if diagnostic.contains("repair missing durable approval evidence")),
+        "failed repair of missing <op_id>.json MUST stay StillUncertain, got: {rec_repair_blocked:?}"
+    );
+    fs::remove_dir_all(&base_ev_path).unwrap();
+    let rec_repaired = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id,
+        &manifest,
+        &payload,
+        Some(tmp.path()),
+        Some(&fake_gh_empty),
+    );
+    assert!(
+        matches!(rec_repaired, ApprovalReconciliationOutcome::Executed { .. }),
+        "reconciliation MUST repair missing <op_id>.json and return Executed, got: {rec_repaired:?}"
+    );
+    assert!(
+        base_ev_path.is_file(),
+        "repaired <op_id>.json MUST exist on disk"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round3_finding6_and_10_branch_validation_parity_and_tart_image_default() {
+    use tsf_adapters::mcp_session::is_safe_git_branch_name;
+    use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
+    use tsf_bin::ui::onboarding_routes::DEFAULT_ONBOARDING_TART_BASE_IMAGE;
+
+    // P2 #10: Onboarding Tart default image matches `tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE`.
+    assert_eq!(DEFAULT_ONBOARDING_TART_BASE_IMAGE, DEFAULT_TART_BASE_IMAGE);
+    assert_eq!(DEFAULT_ONBOARDING_TART_BASE_IMAGE, "tsf-macos-xcode-27.2");
+    assert_eq!(
+        LiveDisposableOnboardingDryRunExecutor::default().tart_base_image,
+        DEFAULT_TART_BASE_IMAGE
+    );
+
+    // P2 #6: Invalid branch names rejected by `onboarding_routes` are equally rejected by `mcp_session.rs`.
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+    let now_ms = current_unix_ms();
+
+    let (pa_sid, pa_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Branch parity test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r3-f6-pa".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r3-f6-pa-t1".into(),
+                prompt: "Validate branch names".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let mcp = McpSessionServer::new(
+        McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&pa_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+
+    let too_long = "b".repeat(129);
+    for bad_branch in [
+        "feat~1",
+        "feat^2",
+        "feat:colon",
+        "feat*glob",
+        "feat?q",
+        ".leading-dot",
+        "-leading-dash",
+        "main.lock",
+        "a..b",
+        "a//b",
+        "main@{0}",
+        "bad\x07ctrl",
+        too_long.as_str(),
+    ] {
+        assert!(!is_safe_git_branch_name(bad_branch));
+        let (st_http, body_http) = post_local_json(
+            &router,
+            "/local/v1/onboarding/open-config-pr",
+            &json!({
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": bad_branch,
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": draft_entry,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_http,
+            StatusCode::BAD_REQUEST,
+            "onboarding_routes must reject '{bad_branch}': {body_http}"
+        );
+        assert_eq!(body_http["code"], "invalid_default_branch");
+
+        let mcp_resp = call_mcp_tool(
+            &mcp,
+            TOOL_SESSION_PROPOSE_ACTION,
+            json!({
+                "proposal_kind": "config_change",
+                "operation": "pipeline.open_pr",
+                "target": "mikeacjones/sample-rust",
+                "summary": "Invalid branch test",
+                "canonical_payload": {
+                    "repo": "mikeacjones/sample-rust",
+                    "default_branch": bad_branch,
+                    "base_sha": INITIAL_PINNED_SHA,
+                    "tsf_toml": draft_toml,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(
+            mcp_resp["error"]["data"]["code"], "invalid_default_branch",
+            "mcp_session.rs must equally reject '{bad_branch}': {mcp_resp}"
         );
     }
 }

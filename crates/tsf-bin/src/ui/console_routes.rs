@@ -32,7 +32,10 @@ use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
-use tsf_adapters::host_checks::{CheckStatus, DEFAULT_SWAG_WEBHOOK_URL};
+use tsf_adapters::host_checks::{
+    CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult, evaluate_host_readiness_summary,
+    is_agent_provider_check_name,
+};
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
     CreateProposalAndApprovalParams, SessionLedgerError, SessionListFilter, SubmitTurnParams,
@@ -61,7 +64,8 @@ use tsf_policy::console_contracts::{
     ForbiddenErrorResponse, InterruptSessionRequest,
     InterruptSessionResponse, OnboardingValidateRequest, OnboardingValidateResponse,
     OpsStatusResponse, PairExchangeRequest, PairExchangeResponse, ReleaseActionResponse,
-    ReleaseCandidateDto, ReleasesResponse, ResolveBlockerRequest, ResolveBlockerResponse,
+    ReleaseCandidateDto, ReleasesResponse, RequiredAuthority, ResolveBlockerRequest,
+    ResolveBlockerResponse,
     RestageReleaseRequest, RevokeDeviceRequest, SSE_CATCHUP_POLL_INTERVAL_MS,
     SSE_HEARTBEAT_INTERVAL_MS, SessionDetailResponse, SessionEventsResponse, SessionExecutionMode,
     SessionProfile, SessionState, SessionsListResponse, SkillDetailResponse, SkillEntryDto,
@@ -264,6 +268,89 @@ pub async fn handle_get_meta(
 // GET /api/v1/doctor & POST /api/v1/doctor/run
 // ---------------------------------------------------------------------------
 
+/// Build a [`DoctorReportResponse`] using the single shared host readiness evaluator
+/// (`tsf_adapters::host_checks::evaluate_host_readiness_summary`, P2 #12) so Console `/api/v1/doctor`
+/// matches `tsf doctor` and Clean-Host Bootstrap identically:
+/// - `infrastructure_ready` requires positive `temporal_grpc_endpoint` (`temporal_endpoint`) and
+///   `keychain_read` pass checks PLUS zero failing non-provider infrastructure checks.
+/// - `agent_providers_ready` is true when at least one active provider (`agy` or `codex`) passes.
+pub fn build_doctor_report_from_checks(
+    raw_checks: Result<Vec<HostCheckResult>, String>,
+    checked_at_ms: i64,
+) -> DoctorReportResponse {
+    let mut checks = Vec::new();
+    let (infrastructure_ready, agent_providers_ready) = match raw_checks {
+        Ok(raw_checks) => {
+            let summary = evaluate_host_readiness_summary(&raw_checks);
+            if raw_checks.is_empty() {
+                checks.push(DoctorCheckItemDto {
+                    name: "host-checks-empty".to_string(),
+                    category: "infrastructure".to_string(),
+                    status: "fail".to_string(),
+                    detail: "host doctor returned no infrastructure checks".to_string(),
+                    informational_only: false,
+                });
+            }
+            for c in raw_checks {
+                let lower_name = c.name.to_ascii_lowercase();
+                let is_claude = lower_name.contains("claude");
+                let category = if is_agent_provider_check_name(&c.name) {
+                    "agent_provider"
+                } else {
+                    "infrastructure"
+                };
+                let status_str = match c.status {
+                    CheckStatus::Pass => "pass",
+                    CheckStatus::Fail => "fail",
+                    CheckStatus::Warn => "warn",
+                    CheckStatus::Skip => "skip",
+                };
+                checks.push(DoctorCheckItemDto {
+                    name: c.name,
+                    category: category.to_string(),
+                    status: status_str.to_string(),
+                    detail: c.detail,
+                    informational_only: is_claude,
+                });
+            }
+            (summary.infrastructure_ready, summary.agent_providers_ready)
+        }
+        Err(err) => {
+            checks.push(DoctorCheckItemDto {
+                name: "host-checks-collection".to_string(),
+                category: "infrastructure".to_string(),
+                status: "fail".to_string(),
+                detail: format!("failed to collect host doctor checks: {err}"),
+                informational_only: false,
+            });
+            (false, false)
+        }
+    };
+
+    // Explicitly surface Claude auth as informational-only under NeonAstraHighV2 (Spec §0.2).
+    if !checks
+        .iter()
+        .any(|c| c.name.to_ascii_lowercase().contains("claude"))
+    {
+        checks.push(DoctorCheckItemDto {
+            name: "claude-cli-optional".to_string(),
+            category: "agent_provider".to_string(),
+            status: "skip".to_string(),
+            detail: "Claude CLI is retired from default NeonAstraHighV2 routing (optional opt-in only)"
+                .to_string(),
+            informational_only: true,
+        });
+    }
+
+    DoctorReportResponse {
+        infrastructure_ready,
+        agent_providers_ready,
+        routing_policy_version: ACTIVE_ROUTING_POLICY_VERSION.to_string(),
+        checks,
+        checked_at_ms,
+    }
+}
+
 pub async fn handle_get_doctor(State(state): State<Arc<UiConsoleState>>) -> Response {
     let now_ms = current_unix_ms();
     let opts = HostDoctorOptions {
@@ -281,88 +368,8 @@ pub async fn handle_get_doctor(State(state): State<Arc<UiConsoleState>>) -> Resp
         json: true,
     };
 
-    let mut checks = Vec::new();
-    let mut infrastructure_ready = true;
-    let mut agy_ready = false;
-    let mut codex_ready = false;
-
-    match collect_host_checks(&opts).await {
-        Ok(raw_checks) => {
-            if raw_checks.is_empty() {
-                infrastructure_ready = false;
-                checks.push(DoctorCheckItemDto {
-                    name: "host-checks-empty".to_string(),
-                    category: "infrastructure".to_string(),
-                    status: "fail".to_string(),
-                    detail: "host doctor returned no infrastructure checks".to_string(),
-                    informational_only: false,
-                });
-            }
-            for c in raw_checks {
-                let lower_name = c.name.to_ascii_lowercase();
-                let is_claude = lower_name.contains("claude");
-                let is_agent_provider =
-                    lower_name.contains("agy") || lower_name.contains("codex") || is_claude;
-                let category = if is_agent_provider {
-                    "agent_provider"
-                } else {
-                    "infrastructure"
-                };
-                let status_str = match c.status {
-                    CheckStatus::Pass => "pass",
-                    CheckStatus::Fail => "fail",
-                    CheckStatus::Warn => "warn",
-                    CheckStatus::Skip => "skip",
-                };
-                if is_agent_provider {
-                    if lower_name.contains("agy") && c.status == CheckStatus::Pass {
-                        agy_ready = true;
-                    }
-                    if lower_name.contains("codex") && c.status == CheckStatus::Pass {
-                        codex_ready = true;
-                    }
-                } else if c.status == CheckStatus::Fail {
-                    infrastructure_ready = false;
-                }
-                checks.push(DoctorCheckItemDto {
-                    name: c.name,
-                    category: category.to_string(),
-                    status: status_str.to_string(),
-                    detail: c.detail,
-                    informational_only: is_claude,
-                });
-            }
-        }
-        Err(err) => {
-            infrastructure_ready = false;
-            checks.push(DoctorCheckItemDto {
-                name: "host-checks-collection".to_string(),
-                category: "infrastructure".to_string(),
-                status: "fail".to_string(),
-                detail: format!("failed to collect host doctor checks: {err}"),
-                informational_only: false,
-            });
-        }
-    }
-
-    // Explicitly surface Claude auth as informational-only under NeonAstraHighV2 (Spec §0.2).
-    if !checks.iter().any(|c| c.name.to_ascii_lowercase().contains("claude")) {
-        checks.push(DoctorCheckItemDto {
-            name: "claude-cli-optional".to_string(),
-            category: "agent_provider".to_string(),
-            status: "skip".to_string(),
-            detail: "Claude CLI is retired from default NeonAstraHighV2 routing (optional opt-in only)".to_string(),
-            informational_only: true,
-        });
-    }
-
-    let report = DoctorReportResponse {
-        infrastructure_ready,
-        agent_providers_ready: agy_ready && codex_ready,
-        routing_policy_version: ACTIVE_ROUTING_POLICY_VERSION.to_string(),
-        checks,
-        checked_at_ms: now_ms,
-    };
+    let raw_checks = collect_host_checks(&opts).await.map_err(|e| e.to_string());
+    let report = build_doctor_report_from_checks(raw_checks, now_ms);
     json_no_store(StatusCode::OK, &report)
 }
 
@@ -4412,43 +4419,104 @@ impl DefaultApprovalOperationExecutor {
             };
         };
 
-        // 1. Check structured durable config PR evidence first for config PR operations.
+        // 1. Check structured durable config PR evidence first for config PR operations (P2 #5):
+        //    BOTH `<op_id>.config-pr.json` AND `<op_id>.json` must exist and pass strict manifest
+        //    binding! If `<op_id>.config-pr.json` exists and binds cleanly but `<op_id>.json` is
+        //    missing, atomically repair `<op_id>.json` (returning `StillUncertain` if repair fails).
         if is_config_pr_op && let Some(ev) = read_config_pr_evidence(state_dir, operation_id) {
-            if ev.operation_id == operation_id
+            if !(ev.operation_id == operation_id
                 && ev.approval_id == manifest.approval_id
                 && ev.operation == manifest.operation
                 && ev.target == manifest.target
                 && ev.payload_sha256 == manifest.payload_sha256
-                && ev.diff_sha256 == manifest.diff_sha256
+                && ev.diff_sha256 == manifest.diff_sha256)
             {
-                return ApprovalReconciliationOutcome::Executed {
-                    summary: format!(
-                        "reconciled on startup from durable config PR evidence: op={} opened PR #{} ({}) on branch '{}' for '{}' (head {})",
-                        ev.operation_id,
-                        ev.config_pr.pr_number,
-                        ev.config_pr.pr_url,
-                        ev.config_pr.branch_name,
-                        ev.config_pr.repo,
-                        ev.config_pr.head_sha
+                return ApprovalReconciliationOutcome::StillUncertain {
+                    diagnostic: format!(
+                        "durable config PR evidence for op={operation_id} failed strict manifest binding check"
                     ),
                 };
             }
-            return ApprovalReconciliationOutcome::StillUncertain {
-                diagnostic: format!(
-                    "durable config PR evidence for op={operation_id} failed strict manifest binding check"
+            if let Some(base_ev) = read_approval_evidence(state_dir, operation_id) {
+                if !(base_ev.operation_id == operation_id
+                    && base_ev.approval_id == manifest.approval_id
+                    && base_ev.operation == manifest.operation
+                    && base_ev.target == manifest.target
+                    && base_ev.payload_sha256 == manifest.payload_sha256
+                    && base_ev.diff_sha256 == manifest.diff_sha256)
+                {
+                    return ApprovalReconciliationOutcome::StillUncertain {
+                        diagnostic: format!(
+                            "durable approval evidence for op={operation_id} failed strict manifest binding check"
+                        ),
+                    };
+                }
+            } else {
+                let project_id = ev
+                    .config_pr
+                    .repo
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ev.config_pr.repo)
+                    .to_string();
+                let repaired_base = ApprovalExecutionEvidence {
+                    operation_id: operation_id.to_string(),
+                    approval_id: manifest.approval_id.clone(),
+                    operation: manifest.operation.clone(),
+                    target: manifest.target.clone(),
+                    payload_sha256: manifest.payload_sha256.clone(),
+                    diff_sha256: manifest.diff_sha256.clone(),
+                    project_id,
+                    previous_registry_revision: String::new(),
+                    resulting_registry_revision: format!(
+                        "pr#{}@{}",
+                        ev.config_pr.pr_number, ev.config_pr.head_sha
+                    ),
+                    reconciled_repos: vec![ev.config_pr.repo.clone()],
+                    recorded_at_ms: ev.recorded_at_ms,
+                };
+                if let Err(err) = write_approval_evidence_atomic(state_dir, &repaired_base) {
+                    return ApprovalReconciliationOutcome::StillUncertain {
+                        diagnostic: format!(
+                            "durable config PR evidence matched op={operation_id} but failed to repair missing durable approval evidence: {err}"
+                        ),
+                    };
+                }
+            }
+            return ApprovalReconciliationOutcome::Executed {
+                summary: format!(
+                    "reconciled on startup from durable config PR evidence: op={} opened PR #{} ({}) on branch '{}' for '{}' (head {})",
+                    ev.operation_id,
+                    ev.config_pr.pr_number,
+                    ev.config_pr.pr_url,
+                    ev.config_pr.branch_name,
+                    ev.config_pr.repo,
+                    ev.config_pr.head_sha
                 ),
             };
         }
 
         // 2. Check general durable approval evidence (`approval-evidence/<operation_id>.json`).
+        //    For `is_config_pr_op`, `<op_id>.json` WITHOUT `<op_id>.config-pr.json` MUST NOT
+        //    short-circuit to `Executed` (P2 #5): validate binding if present (failing closed on
+        //    tampering), then fall through to the live PR verification probe to reconstruct and
+        //    atomically persist `<op_id>.config-pr.json`!
         if let Some(ev) = read_approval_evidence(state_dir, operation_id) {
-            if ev.operation_id == operation_id
+            let binding_ok = ev.operation_id == operation_id
                 && ev.approval_id == manifest.approval_id
                 && ev.operation == manifest.operation
                 && ev.target == manifest.target
                 && ev.payload_sha256 == manifest.payload_sha256
-                && ev.diff_sha256 == manifest.diff_sha256
-            {
+                && ev.diff_sha256 == manifest.diff_sha256;
+            if !binding_ok {
+                return ApprovalReconciliationOutcome::StillUncertain {
+                    diagnostic: format!(
+                        "durable evidence for op={operation_id} failed strict manifest binding check"
+                    ),
+                };
+            }
+            if !is_config_pr_op {
                 return ApprovalReconciliationOutcome::Executed {
                     summary: format!(
                         "reconciled on startup from durable evidence: op={} updated '{}' ({})",
@@ -4456,11 +4524,6 @@ impl DefaultApprovalOperationExecutor {
                     ),
                 };
             }
-            return ApprovalReconciliationOutcome::StillUncertain {
-                diagnostic: format!(
-                    "durable evidence for op={operation_id} failed strict manifest binding check"
-                ),
-            };
         }
 
         // 3. P1 #12 + P1 #3 + P2 #7: If durable evidence is missing for a config PR operation
@@ -4612,6 +4675,30 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
             {
                 return ApprovalExecutionOutcome::Failed {
                     reason: format!("op={}: {err}", ctx.operation_id),
+                };
+            }
+            if !ctx
+                .manifest
+                .required_authority
+                .is_satisfied_by(ctx.caller.authority)
+            {
+                return ApprovalExecutionOutcome::Failed {
+                    reason: format!(
+                        "op={}: caller authority {:?} does not satisfy manifest required_authority {:?}",
+                        ctx.operation_id, ctx.caller.authority, ctx.manifest.required_authority
+                    ),
+                };
+            }
+            if ctx.manifest.required_authority == RequiredAuthority::LocalUds
+                && ctx.manifest.authorized_principal.trim() != ctx.caller.principal()
+            {
+                return ApprovalExecutionOutcome::Failed {
+                    reason: format!(
+                        "op={}: LocalUds manifest authorized_principal '{}' does not match caller principal '{}'",
+                        ctx.operation_id,
+                        ctx.manifest.authorized_principal,
+                        ctx.caller.principal()
+                    ),
                 };
             }
 
@@ -5308,6 +5395,25 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         };
                     }
                     let full_slug = parsed_repo.full_name();
+                    // P1 #2: Check live `<state_dir>/projects.toml` (and in-memory registry)
+                    // across ALL projects BEFORE trusting the request (even if `project_entry`
+                    // is omitted): ADR-0011 forbids `.tsf.toml` / config PRs in `public_release`
+                    // (non-`Primary`) repositories.
+                    let fallback_projects = ctx.state.projects.load_projects().ok();
+                    if let Err(err) =
+                        crate::ui::onboarding_routes::ensure_config_pr_repo_not_non_primary(
+                            Some(&state_dir),
+                            fallback_projects.as_ref(),
+                            &full_slug,
+                        )
+                    {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: public_release_repo_forbidden: {err}",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
                     if !crate::ui::onboarding_routes::manifest_target_matches_config_pr(
                         &ctx.manifest.target,
                         &full_slug,
@@ -5353,6 +5459,17 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             return ApprovalExecutionOutcome::Failed {
                                 reason: format!(
                                     "op={}: graduation into autonomous_squash is CLI-only",
+                                    ctx.operation_id
+                                ),
+                            };
+                        }
+                        if entry.repos.iter().any(|r| {
+                            r.full_name().eq_ignore_ascii_case(&full_slug)
+                                && r.role != RepoRole::Primary
+                        }) {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: public_release_repo_forbidden: project_entry registers '{full_slug}' as a non-primary/public_release repository",
                                     ctx.operation_id
                                 ),
                             };
@@ -7359,10 +7476,20 @@ pub(crate) async fn resolve_approval_core(
     };
     if let Some(rec) = preflight_op
         && rec.manifest.session_id == session_id
-        && let Some(required_op) = required_console_operation_for_approval(&rec.manifest.operation)
-        && let Err(resp) = require_authority(&caller, required_op)
     {
-        return resp;
+        if let Some(required_op) = required_console_operation_for_approval(&rec.manifest.operation)
+            && let Err(resp) = require_authority(&caller, required_op)
+        {
+            return resp;
+        }
+        if rec.manifest.required_authority == RequiredAuthority::LocalUds
+            && caller.authority != CallerAuthority::LocalMacUds
+        {
+            return forbidden_response(
+                "approval operation requires Local Mac UDS authority",
+                ERROR_CODE_LOCAL_UDS_REQUIRED,
+            );
+        }
     }
 
     let idemp = match require_session_idempotency_key(&headers) {
