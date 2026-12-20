@@ -5227,6 +5227,139 @@ role = "companion_working"
     assert!(format!("{dup_err:?}").contains("duplicate"));
     assert_eq!(git_host.requests.lock().unwrap().len(), 0);
 
+    // 1d. Setting is_base_check=true on a PullRequest intent MUST fail closed with 0 external calls!
+    let base_flag_err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: "multi".into(),
+            owner: "mikeacjones".into(),
+            repo: "multi-primary".into(),
+            git_host: None,
+            head_sha: "sha-primary-501".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            title: "Check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: true,
+            pr_number: Some(501),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: Vec::new(),
+        })
+        .await
+        .expect_err("R6 P1 #1: is_base_check=true on PullRequest intent MUST fail closed");
+    assert!(format!("{base_flag_err:?}").contains("inconsistent with persisted policy"));
+    assert_eq!(git_host.requests.lock().unwrap().len(), 0);
+
+    // 1e. Supplying a different run_id alongside original external_id MUST fail closed with 0 calls!
+    let wrong_run_err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: RunId::from_parts(1_766_999_999_000, 9999),
+            workitem_id: effects.workitem_id.clone(),
+            project_id: "multi".into(),
+            owner: "mikeacjones".into(),
+            repo: "multi-primary".into(),
+            git_host: None,
+            head_sha: "sha-primary-501".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            title: "Check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(501),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: Vec::new(),
+        })
+        .await
+        .expect_err("R6 P1 #1: mismatched run_id on publish_brake MUST fail closed");
+    assert!(format!("{wrong_run_err:?}").contains("run_id expected"));
+    assert_eq!(git_host.requests.lock().unwrap().len(), 0);
+
+    // 1f. Case-variant duplicate companion (`Mikeacjones/multi-comp-a` + `mikeacjones/multi-comp-a`)
+    //     MUST canonicalize to the same external_id and fail closed as duplicate!
+    let case_dup_err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: "multi".into(),
+            owner: "mikeacjones".into(),
+            repo: "multi-primary".into(),
+            git_host: None,
+            head_sha: "sha-primary-501".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            title: "Check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(501),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: vec![
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-a".into(),
+                    head_sha: "sha-comp-a-501".into(),
+                    git_host: None,
+                },
+                VerifiedCompanionRepo {
+                    owner: "Mikeacjones".into(),
+                    repo: "multi-comp-a".into(),
+                    head_sha: "sha-comp-a-501".into(),
+                    git_host: None,
+                },
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-b".into(),
+                    head_sha: "sha-comp-b-501".into(),
+                    git_host: None,
+                },
+            ],
+        })
+        .await
+        .expect_err("R6 P2: case-variant duplicate companion MUST fail closed");
+    assert!(format!("{case_dup_err:?}").contains("duplicate"));
+    assert_eq!(git_host.requests.lock().unwrap().len(), 0);
+
+    // 2a. R6 P1 #2: Case-only repository re-persistence (`Mikeacjones/multi-primary`) MUST fail
+    //     inside the SQLite transaction and roll back (NEVER mutating the stored Run row!).
+    let mut case_variant_effects = effects.clone();
+    case_variant_effects.owner = "Mikeacjones".into();
+    let case_conflict_err = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: case_variant_effects,
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect_err("R6 P1 #2: case-only repository change MUST roll back inside SQLite tx");
+    assert!(
+        format!("{case_conflict_err:?}").contains("conflicts with existing persisted intent"),
+        "expected transactional intent conflict error, got: {case_conflict_err:?}"
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        let stored_run = guard.get_run(&effects.run_id.to_string()).unwrap().unwrap();
+        assert_eq!(
+            stored_run.run.repo, "mikeacjones/multi-primary",
+            "R6 P1 #2: transactional rollback MUST preserve original Run.repo untouched"
+        );
+    }
+
     // 2. R5 P1 #2: Mark primary Published, then attempt to re-persist conflicting SHA B + Failure
     //    under the same external_id — MUST fail closed inside SQLite tx (NEVER return already_published!).
     {

@@ -3541,10 +3541,10 @@ fn upsert_brake_publication_intent_conn(
         if ex_run != intent.run_id {
             mismatches.push(format!("run_id persisted='{ex_run}' vs requested='{}'", intent.run_id));
         }
-        if !ex_host.eq_ignore_ascii_case(intent.repository.git_host.as_str()) {
+        if ex_host != intent.repository.git_host.as_str() {
             mismatches.push(format!("git_host persisted='{ex_host}' vs requested='{}'", intent.repository.git_host.as_str()));
         }
-        if !ex_repo.eq_ignore_ascii_case(&intent.repository.repository) {
+        if ex_repo != intent.repository.repository {
             mismatches.push(format!("repository persisted='{ex_repo}' vs requested='{}'", intent.repository.repository));
         }
         if ex_sha != intent.head_sha {

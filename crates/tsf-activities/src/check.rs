@@ -2579,15 +2579,22 @@ pub fn companion_brake_external_id(
     comp_repo: &str,
     run_id: &str,
 ) -> String {
+    let canonical_host = git_host.to_ascii_lowercase();
+    let canonical_owner = comp_owner.to_ascii_lowercase();
+    let canonical_repo = comp_repo.to_ascii_lowercase();
     deterministic_brake_external_id(
         project_id,
-        &format!("{workitem_id}/companion/{git_host}/{comp_owner}/{comp_repo}"),
+        &format!("{workitem_id}/companion/{canonical_host}/{canonical_owner}/{canonical_repo}"),
         run_id,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_persisted_brake_intent(
     row: &tsf_policy::trigger::BrakePublicationRecord,
+    expected_project_id: &str,
+    expected_workitem_id: &str,
+    expected_run_id: &str,
     expected_git_host: &GitHostId,
     expected_repo_slug: &str,
     expected_head_sha: &str,
@@ -2596,6 +2603,24 @@ fn validate_persisted_brake_intent(
     label: &str,
 ) -> Result<(), ActivityError> {
     let mut mismatches = Vec::new();
+    if row.project_id != expected_project_id {
+        mismatches.push(format!(
+            "project_id expected '{}' got '{}'",
+            expected_project_id, row.project_id
+        ));
+    }
+    if row.workitem_id != expected_workitem_id {
+        mismatches.push(format!(
+            "workitem_id expected '{}' got '{}'",
+            expected_workitem_id, row.workitem_id
+        ));
+    }
+    if row.run_id != expected_run_id {
+        mismatches.push(format!(
+            "run_id expected '{}' got '{}'",
+            expected_run_id, row.run_id
+        ));
+    }
     if row.repository.git_host != *expected_git_host {
         mismatches.push(format!(
             "git_host expected '{}' got '{}'",
@@ -3408,9 +3433,13 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 &companion_intents,
             )?;
 
+            let effects_run_id = effects.run_id.to_string();
             if let Some(ref rec) = pub_record {
                 validate_persisted_brake_intent(
                     rec,
+                    &effects.project_id,
+                    &effects.workitem_id,
+                    &effects_run_id,
                     &binding.git_host,
                     &repo_slug,
                     &effects.head_sha,
@@ -3436,6 +3465,9 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     };
                     validate_persisted_brake_intent(
                         &rec,
+                        &ci.project_id,
+                        &ci.workitem_id,
+                        &ci.run_id,
                         &ci.repository.git_host,
                         &ci.repository.repository,
                         &ci.head_sha,
@@ -3551,8 +3583,12 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     input.external_id
                 ))))
             })?;
+            let input_run_id = input.run_id.to_string();
             validate_persisted_brake_intent(
                 &primary_row,
+                &input.project_id,
+                &input.workitem_id,
+                &input_run_id,
                 &primary_binding.git_host,
                 &repo_slug,
                 &input.head_sha,
@@ -3560,6 +3596,16 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 input.policy,
                 "primary",
             )?;
+            if (input.is_base_check && primary_row.policy == BrakePublicationPolicy::PullRequest)
+                || (!input.is_base_check && primary_row.policy == BrakePublicationPolicy::BaseBranch)
+            {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "refusing primary brake publication for '{}': is_base_check={} is inconsistent with persisted policy {:?}",
+                        input.external_id, input.is_base_check, primary_row.policy
+                    )),
+                )));
+            }
 
             struct PreflightedCompanion<'a> {
                 owner: &'a str,
@@ -3633,6 +3679,9 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     })?;
                     validate_persisted_brake_intent(
                         &comp_row,
+                        &input.project_id,
+                        &input.workitem_id,
+                        &input_run_id,
                         &comp_binding.git_host,
                         &comp_slug,
                         &comp.head_sha,
@@ -3659,34 +3708,33 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         publisher: comp_publisher,
                     });
                 }
+            }
 
-                // Completeness check: verify EVERY durable non-primary required companion intent
-                // persisted for this Run is accounted for in `seen_companion_ids` BEFORE dispatching
-                // any external publication call (prevents partial publication when a companion is
-                // omitted from the activity input).
-                let durable_run_rows = {
-                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                    guard
-                        .list_brake_publications_for_run(&input.run_id.to_string())
-                        .map_err(|e| ledger_activity_err("list_brake_publications_for_run", e))?
-                };
-                for row in durable_run_rows {
-                    if row.external_id == input.external_id {
-                        continue;
-                    }
-                    if row.policy == BrakePublicationPolicy::LedgerOnly
-                        || row.status == BrakePublicationStatus::NotRequired
-                    {
-                        continue;
-                    }
-                    if !seen_companion_ids.contains(&row.external_id) {
-                        return Err(ActivityError::Application(Box::new(
-                            ApplicationFailure::non_retryable(format!(
-                                "refusing external brake publication for run {}: durable companion intent '{}' ({}) is omitted from publish_brake input",
-                                input.run_id, row.external_id, row.repository.repository
-                            )),
-                        )));
-                    }
+            // Completeness check: ALWAYS verify EVERY durable non-primary required companion intent
+            // persisted for `primary_row.run_id` is accounted for in `seen_companion_ids` BEFORE
+            // dispatching ANY external publication call (independent of caller-supplied `is_base_check`).
+            let durable_run_rows = {
+                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                guard
+                    .list_brake_publications_for_run(&primary_row.run_id)
+                    .map_err(|e| ledger_activity_err("list_brake_publications_for_run", e))?
+            };
+            for row in durable_run_rows {
+                if row.external_id == input.external_id {
+                    continue;
+                }
+                if row.policy == BrakePublicationPolicy::LedgerOnly
+                    || row.status == BrakePublicationStatus::NotRequired
+                {
+                    continue;
+                }
+                if !seen_companion_ids.contains(&row.external_id) {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "refusing external brake publication for run {}: durable companion intent '{}' ({}) is omitted from publish_brake input",
+                            primary_row.run_id, row.external_id, row.repository.repository
+                        )),
+                    )));
                 }
             }
 
