@@ -4228,12 +4228,14 @@ impl RunsLedger {
 
     /// Single-shot, decision-bound restoration of a `revision_requested` / `uncertain_revision`
     /// checkpoint on `(feature_id, planning_revision)` back to `pending` when a verified
-    /// `ReplanCapExceeded` blocker is resolved.
+    /// `ReplanCapExceeded` blocker is authoritatively resolved.
     ///
-    /// Strictly requires `blocker.kind == 'replan_cap_exceeded'`, `blocker.checkpoint_restored == 0`,
+    /// Strictly requires `blocker.kind == 'replan_cap_exceeded'`, `blocker.status == 'resolved'`,
+    /// `blocker.resolved_at_ms IS NOT NULL`, `blocker.checkpoint_restored == 0`,
     /// `feature_checkpoints.status IN ('revision_requested', 'uncertain_revision')`, AND
     /// `feature_checkpoints.decision_id == blocker.triggered_checkpoint_claim_id`.
-    /// Any stale replay or subsequent decision with a new `decision_id` is a guaranteed NO-OP.
+    /// Calling while the blocker is `'open'` or `'verifying'`, or on any stale replay / newer
+    /// decision with a new `decision_id`, is a guaranteed NO-OP.
     pub fn restore_feature_checkpoint_pending_for_blocker(
         &self,
         feature_id: &str,
@@ -5152,7 +5154,8 @@ fn table_exists_conn(conn: &Connection, table: &str) -> Result<bool, rusqlite::E
 
 fn ensure_feature_checkpoints_columns_only_conn(
     conn: &Connection,
-) -> Result<(), rusqlite::Error> {
+) -> Result<bool, rusqlite::Error> {
+    let existed_before = table_exists_conn(conn, "feature_checkpoints")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS feature_checkpoints (
             feature_id                     TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
@@ -5177,6 +5180,7 @@ fn ensure_feature_checkpoints_columns_only_conn(
         cols.push(col?);
     }
     drop(stmt);
+    let added_decision_id_col = existed_before && !cols.iter().any(|c| c == "decision_id");
     if !cols.iter().any(|c| c == "status") {
         conn.execute(
             "ALTER TABLE feature_checkpoints ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
@@ -5219,7 +5223,7 @@ fn ensure_feature_checkpoints_columns_only_conn(
             [],
         )?;
     }
-    Ok(())
+    Ok(added_decision_id_col)
 }
 
 fn ensure_human_only_blockers_columns_only_conn(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -5250,14 +5254,23 @@ fn ensure_human_only_blockers_columns_only_conn(conn: &Connection) -> Result<(),
 
 /// One-time legacy migration backfill (`checkpoint_blocker_backfill_v1`), executed AT MOST ONCE
 /// per database inside `RunsLedger::migrate()`!
-fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), rusqlite::Error> {
+fn run_one_time_checkpoint_blocker_backfill_v1(
+    conn: &Connection,
+    added_decision_id_col: bool,
+) -> Result<(), rusqlite::Error> {
     let has_blockers = table_exists_conn(conn, "human_only_blockers")?;
     let has_checkpoints = table_exists_conn(conn, "feature_checkpoints")?;
 
-    // 1. Prevent consumed historical `f359c04` overrides from ever reopening future decisions:
-    //    any already-resolved legacy `ReplanCapExceeded` blocker whose `(feature_id, planning_revision)`
-    //    checkpoint is NOT currently in `('dispatching_revision', 'uncertain_revision', 'revision_requested')`
-    //    (e.g. already `pending`, `approved`, or missing) is marked `checkpoint_restored = 1` immediately!
+    // 1. Exclude demonstrably historical or ambiguous `f359c04` overrides fail-closed:
+    //    any unbound (`triggered_checkpoint_claim_id IS NULL`) already-resolved `ReplanCapExceeded`
+    //    blocker where EITHER:
+    //      (a) no active revision checkpoint (`dispatching_revision` / `uncertain_revision` /
+    //          `revision_requested`) exists at `(feature_id, planning_revision)`, OR
+    //      (b) `blocker.resolved_at_ms IS NULL` (ambiguous), OR
+    //      (c) `checkpoint.claimed_at_ms IS NOT NULL` and `blocker.resolved_at_ms < checkpoint.claimed_at_ms`
+    //          (or `blocker.created_at_ms < checkpoint.claimed_at_ms`, proving it predates D2), OR
+    //      (d) `checkpoint.claimed_at_ms IS NULL` (ambiguous attribution — preserve the decision lock)
+    //    is marked `checkpoint_restored = 1` IMMEDIATELY and NEVER attached to a newer decision D2!
     if has_blockers {
         if has_checkpoints {
             conn.execute(
@@ -5267,12 +5280,18 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
                    AND (triggered_checkpoint_claim_id IS NULL OR trim(triggered_checkpoint_claim_id) = '')
                    AND checkpoint_restored = 0
                    AND (status = 'resolved' OR resolved_at_ms IS NOT NULL)
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM feature_checkpoints fc
-                       WHERE fc.feature_id = human_only_blockers.feature_id
-                         AND fc.planning_revision = human_only_blockers.planning_revision
-                         AND fc.status IN ('dispatching_revision', 'uncertain_revision', 'revision_requested')
+                   AND (
+                       resolved_at_ms IS NULL
+                       OR NOT EXISTS (
+                           SELECT 1
+                           FROM feature_checkpoints fc
+                           WHERE fc.feature_id = human_only_blockers.feature_id
+                             AND fc.planning_revision = human_only_blockers.planning_revision
+                             AND fc.status IN ('dispatching_revision', 'uncertain_revision', 'revision_requested')
+                             AND fc.claimed_at_ms IS NOT NULL
+                             AND human_only_blockers.created_at_ms >= fc.claimed_at_ms
+                             AND human_only_blockers.resolved_at_ms >= fc.claimed_at_ms
+                       )
                    )",
                 [],
             )?;
@@ -5310,21 +5329,34 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
         return Ok(());
     }
 
-    // 3. For any `(feature_id, planning_revision)` whose checkpoint IS currently in
-    //    `('dispatching_revision', 'uncertain_revision', 'revision_requested')`, bind
-    //    `triggered_checkpoint_claim_id = checkpoint.decision_id` ONLY to the single most recent
-    //    unconsumed legacy `ReplanCapExceeded` blocker, and mark any older superseded resolved
-    //    blockers for that `(feature_id, planning_revision)` as `checkpoint_restored = 1`.
-    let active_rev_checkpoints: Vec<(String, i64, String, String, i64)> = {
+    struct ActiveRevCheckpoint {
+        feature_id: String,
+        planning_revision: i64,
+        decision_id: String,
+        claim_id: Option<String>,
+        status: String,
+        claimed_at_ms: Option<i64>,
+        updated_at_ms: i64,
+    }
+
+    let active_rev_checkpoints: Vec<ActiveRevCheckpoint> = {
         let mut stmt = conn.prepare(
-            "SELECT feature_id, planning_revision, decision_id, status, updated_at_ms
+            "SELECT feature_id, planning_revision, decision_id, claim_id, status, claimed_at_ms, updated_at_ms
              FROM feature_checkpoints
              WHERE status IN ('dispatching_revision', 'uncertain_revision', 'revision_requested')
                AND decision_id IS NOT NULL
                AND trim(decision_id) != ''",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok(ActiveRevCheckpoint {
+                feature_id: r.get(0)?,
+                planning_revision: r.get(1)?,
+                decision_id: r.get(2)?,
+                claim_id: r.get(3)?,
+                status: r.get(4)?,
+                claimed_at_ms: r.get(5)?,
+                updated_at_ms: r.get(6)?,
+            })
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -5333,7 +5365,15 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
         out
     };
 
-    for (feature_id, planning_revision, decision_id, _, _) in &active_rev_checkpoints {
+    // 3. Bind provably attributable `f359c04` unbound `ReplanCapExceeded` blockers ONLY when
+    //    `checkpoint.claimed_at_ms IS NOT NULL` AND `blocker.created_at_ms >= checkpoint.claimed_at_ms`
+    //    (and if resolved, `blocker.resolved_at_ms >= checkpoint.claimed_at_ms`).
+    //    Bind ONLY the single most recent such blocker to `checkpoint.decision_id` and mark any
+    //    older superseded resolved ones `checkpoint_restored = 1`.
+    for cp in &active_rev_checkpoints {
+        let Some(cp_claimed_at_ms) = cp.claimed_at_ms else {
+            continue;
+        };
         let legacy_blockers: Vec<(String, String, Option<i64>)> = {
             let mut stmt = conn.prepare(
                 "SELECT blocker_id, status, resolved_at_ms
@@ -5343,11 +5383,14 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
                    AND kind = 'replan_cap_exceeded'
                    AND (triggered_checkpoint_claim_id IS NULL OR trim(triggered_checkpoint_claim_id) = '')
                    AND checkpoint_restored = 0
+                   AND created_at_ms >= ?3
+                   AND (status != 'resolved' OR (resolved_at_ms IS NOT NULL AND resolved_at_ms >= ?3))
                  ORDER BY created_at_ms DESC, COALESCE(resolved_at_ms, 0) DESC, blocker_id DESC",
             )?;
-            let rows = stmt.query_map(params![feature_id, planning_revision], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
+            let rows = stmt.query_map(
+                params![cp.feature_id, cp.planning_revision, cp_claimed_at_ms],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
@@ -5361,7 +5404,7 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
                  WHERE blocker_id = ?1
                    AND feature_id = ?2
                    AND (triggered_checkpoint_claim_id IS NULL OR trim(triggered_checkpoint_claim_id) = '')",
-                params![latest_blk_id, feature_id, decision_id],
+                params![latest_blk_id, cp.feature_id, cp.decision_id],
             )?;
         }
         for (older_blk_id, older_status, older_resolved_at) in legacy_blockers.iter().skip(1) {
@@ -5372,7 +5415,68 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
                      WHERE blocker_id = ?1
                        AND feature_id = ?2
                        AND checkpoint_restored = 0",
-                    params![older_blk_id, feature_id],
+                    params![older_blk_id, cp.feature_id],
+                )?;
+            }
+        }
+    }
+
+    // 3b. Reconcile legacy `a5a560d` rotated-claim stranded blockers:
+    //     when upgrading a DB that did NOT have `feature_checkpoints.decision_id` prior to this
+    //     migration (`added_decision_id_col == true`), a resolved unconsumed `ReplanCapExceeded`
+    //     blocker bound to old rotated `claim_id = A` while the matching checkpoint finalized on
+    //     retry `claim_id = B` (`A != B`) with `checkpoint.claimed_at_ms IS NOT NULL` AND
+    //     `blocker.resolved_at_ms >= checkpoint.claimed_at_ms` is rebound to `checkpoint.decision_id`
+    //     so step 4 immediately reconciles that stranded checkpoint to `pending` (`checkpoint_restored = 1`).
+    if added_decision_id_col {
+        for cp in &active_rev_checkpoints {
+            if cp.status != "revision_requested" && cp.status != "uncertain_revision" {
+                continue;
+            }
+            let Some(cp_claimed_at_ms) = cp.claimed_at_ms else {
+                continue;
+            };
+            let has_claim_b = cp
+                .claim_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|c| !c.is_empty());
+            if !has_claim_b {
+                continue;
+            }
+            let rotated_blocker: Option<String> = conn
+                .query_row(
+                    "SELECT blocker_id
+                     FROM human_only_blockers
+                     WHERE feature_id = ?1
+                       AND planning_revision = ?2
+                       AND kind = 'replan_cap_exceeded'
+                       AND status = 'resolved'
+                       AND resolved_at_ms IS NOT NULL
+                       AND resolved_at_ms >= ?3
+                       AND checkpoint_restored = 0
+                       AND triggered_checkpoint_claim_id IS NOT NULL
+                       AND trim(triggered_checkpoint_claim_id) != ''
+                       AND triggered_checkpoint_claim_id != ?4
+                     ORDER BY resolved_at_ms DESC, created_at_ms DESC, blocker_id DESC
+                     LIMIT 1",
+                    params![
+                        cp.feature_id,
+                        cp.planning_revision,
+                        cp_claimed_at_ms,
+                        cp.decision_id,
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(rotated_blk_id) = rotated_blocker {
+                conn.execute(
+                    "UPDATE human_only_blockers
+                     SET triggered_checkpoint_claim_id = ?3
+                     WHERE blocker_id = ?1
+                       AND feature_id = ?2
+                       AND checkpoint_restored = 0",
+                    params![rotated_blk_id, cp.feature_id, cp.decision_id],
                 )?;
             }
         }
@@ -5382,9 +5486,8 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
     //    for any checkpoint in `('revision_requested', 'uncertain_revision')` that has a matching
     //    resolved unconsumed `ReplanCapExceeded` blocker bound to `checkpoint.decision_id`,
     //    immediately restore it to `status = 'pending'` and mark `checkpoint_restored = 1`!
-    for (feature_id, planning_revision, decision_id, status, updated_at_ms) in &active_rev_checkpoints
-    {
-        if status != "revision_requested" && status != "uncertain_revision" {
+    for cp in &active_rev_checkpoints {
+        if cp.status != "revision_requested" && cp.status != "uncertain_revision" {
             continue;
         }
         let matching_resolved: Option<(String, Option<i64>)> = conn
@@ -5395,16 +5498,19 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
                    AND planning_revision = ?2
                    AND kind = 'replan_cap_exceeded'
                    AND status = 'resolved'
+                   AND resolved_at_ms IS NOT NULL
                    AND checkpoint_restored = 0
                    AND triggered_checkpoint_claim_id = ?3
                  ORDER BY resolved_at_ms DESC, created_at_ms DESC
                  LIMIT 1",
-                params![feature_id, planning_revision, decision_id],
+                params![cp.feature_id, cp.planning_revision, cp.decision_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         if let Some((blk_id, resolved_at_ms)) = matching_resolved {
-            let restore_ts = resolved_at_ms.unwrap_or(*updated_at_ms).max(*updated_at_ms);
+            let restore_ts = resolved_at_ms
+                .unwrap_or(cp.updated_at_ms)
+                .max(cp.updated_at_ms);
             let changed = conn.execute(
                 "UPDATE feature_checkpoints
                  SET status = 'pending',
@@ -5419,7 +5525,7 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
                    AND planning_revision = ?2
                    AND decision_id = ?3
                    AND status IN ('revision_requested', 'uncertain_revision')",
-                params![feature_id, planning_revision, decision_id, restore_ts],
+                params![cp.feature_id, cp.planning_revision, cp.decision_id, restore_ts],
             )?;
             if changed > 0 {
                 conn.execute(
@@ -5428,7 +5534,7 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
                      WHERE blocker_id = ?1
                        AND feature_id = ?2
                        AND checkpoint_restored = 0",
-                    params![blk_id, feature_id],
+                    params![blk_id, cp.feature_id],
                 )?;
             }
         }
@@ -5438,16 +5544,18 @@ fn run_one_time_checkpoint_blocker_backfill_v1(conn: &Connection) -> Result<(), 
 }
 
 /// Called from `RunsLedger::migrate()` during `RunsLedger::open` to upgrade pre-column legacy
-/// `f359c04`-era `feature_checkpoints` and `human_only_blockers` tables in place and run the
-/// one-time `checkpoint_blocker_backfill_v1` migration AT MOST ONCE per database without eagerly
-/// creating `feature_checkpoints` on brand-new databases.
+/// `f359c04`/`a5a560d`-era `feature_checkpoints` and `human_only_blockers` tables in place and run
+/// the one-time `checkpoint_blocker_backfill_v1` migration AT MOST ONCE per database without
+/// eagerly creating `feature_checkpoints` on brand-new databases.
 pub(crate) fn migrate_checkpoint_and_blocker_schemas_if_present(
     conn: &Connection,
 ) -> Result<(), rusqlite::Error> {
     ensure_human_only_blockers_columns_only_conn(conn)?;
-    if table_exists_conn(conn, "feature_checkpoints")? {
-        ensure_feature_checkpoints_columns_only_conn(conn)?;
-    }
+    let added_decision_id_col = if table_exists_conn(conn, "feature_checkpoints")? {
+        ensure_feature_checkpoints_columns_only_conn(conn)?
+    } else {
+        false
+    };
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS ledger_meta (
             key   TEXT PRIMARY KEY,
@@ -5460,7 +5568,7 @@ pub(crate) fn migrate_checkpoint_and_blocker_schemas_if_present(
         |r| Ok(r.get::<_, i64>(0)? != 0),
     )?;
     if !already_applied {
-        run_one_time_checkpoint_blocker_backfill_v1(conn)?;
+        run_one_time_checkpoint_blocker_backfill_v1(conn, added_decision_id_col)?;
         conn.execute(
             "INSERT INTO ledger_meta (key, value) VALUES ('checkpoint_blocker_backfill_v1', 'applied')",
             [],
@@ -5470,7 +5578,7 @@ pub(crate) fn migrate_checkpoint_and_blocker_schemas_if_present(
 }
 
 fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
-    ensure_feature_checkpoints_columns_only_conn(conn)?;
+    let _ = ensure_feature_checkpoints_columns_only_conn(conn)?;
     ensure_human_only_blockers_columns_only_conn(conn)?;
     Ok(())
 }
@@ -5565,20 +5673,47 @@ fn restore_checkpoint_pending_for_blocker_in_tx(
     ensure_feature_checkpoints_table_conn(conn)?;
     ensure_human_only_blockers_columns_conn(conn)?;
 
-    let blocker_row: Option<(String, i64, Option<String>, i64)> = conn
+    struct BlockerRestoreRow {
+        kind: String,
+        planning_revision: i64,
+        status: String,
+        resolved_at_ms: Option<i64>,
+        triggered_checkpoint_claim_id: Option<String>,
+        checkpoint_restored: i64,
+    }
+    let blocker_row: Option<BlockerRestoreRow> = conn
         .query_row(
-            "SELECT kind, planning_revision, triggered_checkpoint_claim_id, checkpoint_restored
+            "SELECT kind, planning_revision, status, resolved_at_ms, triggered_checkpoint_claim_id, checkpoint_restored
              FROM human_only_blockers
              WHERE blocker_id = ?1 AND feature_id = ?2",
             params![blocker_id, feature_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(BlockerRestoreRow {
+                    kind: r.get(0)?,
+                    planning_revision: r.get(1)?,
+                    status: r.get(2)?,
+                    resolved_at_ms: r.get(3)?,
+                    triggered_checkpoint_claim_id: r.get(4)?,
+                    checkpoint_restored: r.get(5)?,
+                })
+            },
         )
         .optional()?;
-    let Some((kind, blocker_rev, triggered_decision_id, checkpoint_restored)) = blocker_row else {
+    let Some(BlockerRestoreRow {
+        kind,
+        planning_revision: blocker_rev,
+        status,
+        resolved_at_ms,
+        triggered_checkpoint_claim_id: triggered_decision_id,
+        checkpoint_restored,
+    }) = blocker_row
+    else {
         return Ok(false);
     };
     if kind != "replan_cap_exceeded"
         || blocker_rev != planning_revision as i64
+        || status != "resolved"
+        || resolved_at_ms.is_none()
         || checkpoint_restored != 0
     {
         return Ok(false);
@@ -5629,7 +5764,7 @@ fn reject_if_replan_cap_revision_dispatch_in_flight_in_tx(
     if !table_exists_conn(conn, "feature_checkpoints")? {
         return Ok(());
     }
-    ensure_feature_checkpoints_columns_only_conn(conn)?;
+    let _ = ensure_feature_checkpoints_columns_only_conn(conn)?;
     struct InFlightRevisionRow {
         status: String,
         decision_id: Option<String>,

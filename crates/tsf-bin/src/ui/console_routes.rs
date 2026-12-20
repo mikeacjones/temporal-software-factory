@@ -67,7 +67,7 @@ use tsf_policy::console_contracts::{
     AttachSessionRequest, AttachSessionResponse, AttachmentMode, CONSOLE_CONTRACT_VERSION,
     CallerAuthority, CliInventoryResponse, CliToolStatusDto, CloseSessionRequest,
     CloseSessionResponse, ConflictErrorResponse, ConsoleFeatureInvolvement,
-    ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus,
+    ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerStatus,
     ConsoleMetaResponse,
     ConsoleOperation, CreateFeatureRequestBody, CreatePairChallengeRequest, CreateSessionRequest,
     CreateSessionResponse, DetachSessionRequest, DetachSessionResponse, DevicesListResponse,
@@ -1693,6 +1693,7 @@ pub async fn handle_request_feature_plan_changes(
         let sig = RequestFeaturePlanChangesSignal {
             planning_revision: req.expected_planning_revision,
             feedback: trimmed_feedback.to_string(),
+            decision_id: Some(claimed.decision_id.clone()),
         };
         if let Err(err) = orch
             .signal_request_feature_plan_changes(claimed.feature.workitem_id.clone(), sig)
@@ -1968,16 +1969,9 @@ pub async fn handle_resolve_feature_blocker(
             }
         }
 
-        if blocker.kind == ConsoleHumanOnlyBlockerKind::ReplanCapExceeded {
-            let guard = state.ledger.lock().expect("runs-ledger mutex");
-            let _ = guard.restore_feature_checkpoint_pending_for_blocker(
-                &feature_id,
-                blocker.planning_revision,
-                &blocker_id,
-                current_unix_ms(),
-            );
-        }
-
+        // In live Temporal mode (`state.orchestrator.is_some()`), HTTP only marks the blocker
+        // `verifying` and signals the workflow; checkpoint restoration for `ReplanCapExceeded`
+        // MUST wait for authoritative worker-side `resolve_human_only_blocker` (`status = 'resolved'`).
         return json_no_store(
             StatusCode::OK,
             &ResolveBlockerResponse {

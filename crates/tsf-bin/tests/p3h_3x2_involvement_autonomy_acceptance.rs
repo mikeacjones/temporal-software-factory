@@ -463,6 +463,11 @@ struct P3hActivityState {
     verified_merged_prs: BTreeSet<u64>,
     merged_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
     promoted_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
+    /// Per-parent child DAG `(child_issue_number, blocked_by_issue_numbers)` created by `Decompose`.
+    children_by_parent: BTreeMap<u64, Vec<(u64, Vec<u64>)>>,
+    /// Exact `(WorkItemWorkflowInput, WorkItemSignal)` kickoffs emitted by production
+    /// `kickoff_frontier_children_with_trigger` directly inside `P3hDecomposeExecutor`.
+    captured_kickoffs: Vec<(WorkItemWorkflowInput, WorkItemSignal)>,
     /// Exact `VerificationContract` propagated from `Decompose` -> `PublishDecomposeEffects`
     /// keyed by `(repo, child_issue_number)`.
     propagated_child_contracts: BTreeMap<(String, u64), VerificationContract>,
@@ -483,6 +488,44 @@ struct P3hActivityState {
     delivery_adversarial_stage2_runs: BTreeMap<String, u32>,
     delivery_review_runs: BTreeMap<String, u32>,
     delivery_automerge_calls: BTreeMap<String, Vec<ExecuteAutonomousMergeInput>>,
+}
+
+/// Forwarding `WebhookTriggerClient` wired directly into `P3hDecomposeExecutor` so production
+/// `kickoff_frontier_children_with_trigger` starts real child `WorkItemWorkflow`s on the local
+/// Temporal test server directly from the parent workflow's `PromoteReadyTickets` activities!
+struct TemporalChildKickoffTrigger {
+    client: Client,
+    state: Arc<Mutex<P3hActivityState>>,
+}
+
+impl WebhookTriggerClient for TemporalChildKickoffTrigger {
+    fn signal_with_start_workitem<'a>(
+        &'a self,
+        input: WorkItemWorkflowInput,
+        signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let client = self.client.clone();
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            state
+                .lock()
+                .unwrap()
+                .captured_kickoffs
+                .push((input.clone(), signal.clone()));
+            let wf_id = input.workitem_id.clone();
+            client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    input,
+                    WorkItemWorkflow::on_trigger,
+                    signal,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("signal_with_start_workflow failed: {err}"))
+        })
+    }
 }
 
 struct P3hAgentExecutor {
@@ -1304,84 +1347,44 @@ impl AutonomousMergeExecutor for P3hDeliveryExecutor {
     }
 }
 
-/// Drive a real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) for an actual promoted child
-/// ticket through Implement, propagated `VerificationContract`, Check, Adversarial (Stage 1 & 2),
-/// AutomatedReview, and Merge Eligibility, proving end-to-end merge governance for the cell's
-/// `AutonomyMode` and returning the completed child `WorkItemWorkflowSnapshot` (including real
-/// `pr_number` and `merged_commit_sha`).
+/// Observe a real child `WorkItemWorkflow` (`WorkItemKind::Delivery`) ALREADY STARTED directly by
+/// the parent workflow's `PromoteReadyTickets` activity (`approve_decompose_plan` /
+/// `reconcile_feature_frontier` -> production `kickoff_frontier_children_with_trigger`).
+///
+/// Verifies:
+/// 1. The parent-emitted `(WorkItemWorkflowInput, WorkItemSignal)` carries the exact parent
+///    `project_id`, `repo`, `autonomy_mode`, `WorkItemKind::Delivery`, `tsf:ready` label, and
+///    production-rendered `issue_body_sha256` (zero test-side kickoff or hand-supplied autonomy!).
+/// 2. The running child workflow executes Implement, propagated `VerificationContract`, Check,
+///    Adversarial (Stage 1 & 2), AutomatedReview, and Merge Eligibility / `ExecuteAutonomousMerge`
+///    matching `expected_autonomy_mode` and `expect_failing_check_brake`, then closes cleanly.
 #[allow(clippy::too_many_arguments)]
-async fn verify_real_child_delivery_workflow(
+async fn observe_parent_started_child_delivery_workflow(
     client: &Client,
     act_state: &Arc<Mutex<P3hActivityState>>,
     project_id: &str,
     repo: &str,
     issue_number: u64,
     expected_contract: &VerificationContract,
-    autonomy_mode: AutonomyMode,
-    inject_failing_check_brake: bool,
+    expected_autonomy_mode: AutonomyMode,
+    expect_failing_check_brake: bool,
 ) -> WorkItemWorkflowSnapshot {
     let wf_id = workitem_issue_workflow_id("mikeacjones", repo, issue_number);
     let expected_contract_sha = compute_contract_sha256(expected_contract);
-    let (
-        prev_check_runs,
-        prev_adv1_runs,
-        prev_adv2_runs,
-        prev_review_runs,
-        prev_merge_calls,
-        prev_check_contracts_len,
-        prev_adv1_contracts_len,
-    ) = {
-        let mut st = act_state.lock().unwrap();
-        if inject_failing_check_brake {
-            st.delivery_fail_check_workitems.insert(wf_id.clone());
-        } else {
-            st.delivery_fail_check_workitems.remove(&wf_id);
-        }
-        (
-            st.delivery_check_runs.get(&wf_id).copied().unwrap_or(0),
-            st.delivery_adversarial_stage1_runs
-                .get(&wf_id)
-                .copied()
-                .unwrap_or(0),
-            st.delivery_adversarial_stage2_runs
-                .get(&wf_id)
-                .copied()
-                .unwrap_or(0),
-            st.delivery_review_runs.get(&wf_id).copied().unwrap_or(0),
-            st.delivery_automerge_calls
-                .get(&wf_id)
-                .map(Vec::len)
-                .unwrap_or(0),
-            st.delivery_check_contracts
-                .get(&wf_id)
-                .map(Vec::len)
-                .unwrap_or(0),
-            st.delivery_adversarial_stage1_contracts
-                .get(&wf_id)
-                .map(Vec::len)
-                .unwrap_or(0),
-        )
-    };
 
-    // Verify production GitHub issue body serialization -> contract parser round-trip
-    // matching `crates/tsf-activities/src/decompose.rs::kickoff_frontier_children`!
-    let (rendered_issue_body, node_slug) = {
+    // 1. Verify production GitHub issue body serialization -> contract parser round-trip AND
+    //    assert the parent's `PromoteReadyTickets` activity ALREADY emitted the exact kickoff via
+    //    production `kickoff_frontier_children_with_trigger`!
+    let rendered_issue_body = {
         let st = act_state.lock().unwrap();
-        let body = st
-            .rendered_child_issue_bodies
+        st.rendered_child_issue_bodies
             .get(&(repo.to_string(), issue_number))
             .cloned()
             .unwrap_or_else(|| {
                 panic!(
                     "promoted child {repo}/#{issue_number} MUST have a production-rendered GitHub issue body from Decompose"
                 )
-            });
-        let slug = st
-            .child_node_slugs
-            .get(&(repo.to_string(), issue_number))
-            .cloned()
-            .unwrap_or_else(|| "child".to_string());
-        (body, slug)
+            })
     };
     let parsed_contract = parse_verification_contract(&rendered_issue_body)
         .expect("production parser MUST parse serialized child VerificationContract markdown block")
@@ -1396,84 +1399,27 @@ async fn verify_real_child_delivery_workflow(
     );
     let issue_body_sha256 = compute_issue_body_sha256(&rendered_issue_body);
 
-    // Invoke the ACTUAL production `tsf_activities::decompose::kickoff_frontier_children_with_trigger`
-    // code path via a forwarding `WebhookTriggerClient` test double that starts the real child
-    // `WorkItemWorkflow` on the local Temporal test server with the exact `WorkItemWorkflowInput`
-    // and `WorkItemSignal` constructed by production `kickoff_frontier_children`!
-    struct TemporalChildKickoffTrigger {
-        client: Client,
-        captured: Arc<Mutex<Vec<(WorkItemWorkflowInput, WorkItemSignal)>>>,
-    }
-
-    impl WebhookTriggerClient for TemporalChildKickoffTrigger {
-        fn signal_with_start_workitem<'a>(
-            &'a self,
-            input: WorkItemWorkflowInput,
-            signal: WorkItemSignal,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-            let client = self.client.clone();
-            let captured = Arc::clone(&self.captured);
-            Box::pin(async move {
-                captured.lock().unwrap().push((input.clone(), signal.clone()));
-                let wf_id = input.workitem_id.clone();
-                client
-                    .signal_with_start_workflow(
-                        WorkItemWorkflow::run,
-                        input,
-                        WorkItemWorkflow::on_trigger,
-                        signal,
-                        WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| format!("signal_with_start_workflow failed: {err}"))
-            })
-        }
-    }
-
-    let captured_kickoffs = Arc::new(Mutex::new(Vec::new()));
-    let kickoff_trigger = TemporalChildKickoffTrigger {
-        client: client.clone(),
-        captured: Arc::clone(&captured_kickoffs),
-    };
-    let delivery_prefix = format!("del-p3h-{repo}-{issue_number}-{prev_check_runs}");
-    let frontier = vec![PromotedFrontierChild {
-        issue_number,
-        node_slug: Some(node_slug.clone()),
-        issue_body_sha256: issue_body_sha256.clone(),
-    }];
-    let started_issues = kickoff_frontier_children_with_trigger(
-        &kickoff_trigger,
-        &delivery_prefix,
-        project_id,
-        "mikeacjones",
-        repo,
-        autonomy_mode,
-        RunnerPool::LinuxStandard,
-        4,
-        "mikeacjones",
-        "main",
-        "tsf/",
-        &frontier,
-    )
-    .await
-    .expect("production kickoff_frontier_children_with_trigger must start real child WorkItemWorkflow");
-    assert_eq!(started_issues, vec![issue_number]);
-
     {
-        let recorded = captured_kickoffs.lock().unwrap();
-        assert_eq!(
-            recorded.len(),
-            1,
-            "production kickoff_frontier_children_with_trigger must emit exactly one child kickoff"
+        let st = act_state.lock().unwrap();
+        let matching_kickoffs: Vec<&(WorkItemWorkflowInput, WorkItemSignal)> = st
+            .captured_kickoffs
+            .iter()
+            .filter(|(wf_input, _)| wf_input.workitem_id == wf_id)
+            .collect();
+        assert!(
+            !matching_kickoffs.is_empty(),
+            "parent PromoteReadyTickets activity MUST have directly started child '{wf_id}' via kickoff_frontier_children_with_trigger"
         );
-        let (wf_input, wf_sig) = &recorded[0];
+        let (wf_input, wf_sig) = matching_kickoffs.last().unwrap();
         assert_eq!(wf_input.workitem_id, wf_id);
         assert_eq!(wf_input.project_id, project_id);
         assert_eq!(wf_input.owner, "mikeacjones");
         assert_eq!(wf_input.repo, repo);
         assert_eq!(wf_input.kind, WorkItemKind::Delivery);
-        assert_eq!(wf_input.autonomy_mode, autonomy_mode);
+        assert_eq!(
+            wf_input.autonomy_mode, expected_autonomy_mode,
+            "parent-launched child '{wf_id}' MUST inherit parent's exact AutonomyMode"
+        );
         assert_eq!(wf_input.base_branch, "main");
         assert_eq!(wf_input.branch_prefix, "tsf/");
         assert!(wf_input.enable_check_execution);
@@ -1505,10 +1451,10 @@ async fn verify_real_child_delivery_workflow(
             )
             .await
         {
-            let done = if inject_failing_check_brake {
+            let done = if expect_failing_check_brake {
                 snap.completed_check_runs >= 1
                     && snap.last_check_conclusion == Some(CheckRunConclusion::Failure)
-            } else if autonomy_mode == AutonomyMode::HumanMerge {
+            } else if expected_autonomy_mode == AutonomyMode::HumanMerge {
                 snap.phase_label == "awaiting_human_review"
             } else {
                 snap.phase_label == "merged"
@@ -1522,48 +1468,35 @@ async fn verify_real_child_delivery_workflow(
     }
     let snap = final_snap.unwrap_or_else(|| {
         panic!(
-            "child delivery workflow '{wf_id}' (autonomy={autonomy_mode:?}, fail_brake={inject_failing_check_brake}) timed out"
+            "parent-launched child delivery workflow '{wf_id}' (autonomy={expected_autonomy_mode:?}, fail_brake={expect_failing_check_brake}) timed out"
         )
     });
 
     {
         let mut st = act_state.lock().unwrap();
         st.delivery_fail_check_workitems.remove(&wf_id);
-        let check_runs = st
-            .delivery_check_runs
-            .get(&wf_id)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(prev_check_runs);
+        let check_runs = st.delivery_check_runs.get(&wf_id).copied().unwrap_or(0);
         let adv1_runs = st
             .delivery_adversarial_stage1_runs
             .get(&wf_id)
             .copied()
-            .unwrap_or(0)
-            .saturating_sub(prev_adv1_runs);
+            .unwrap_or(0);
         let adv2_runs = st
             .delivery_adversarial_stage2_runs
             .get(&wf_id)
             .copied()
-            .unwrap_or(0)
-            .saturating_sub(prev_adv2_runs);
-        let review_runs = st
-            .delivery_review_runs
-            .get(&wf_id)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(prev_review_runs);
+            .unwrap_or(0);
+        let review_runs = st.delivery_review_runs.get(&wf_id).copied().unwrap_or(0);
         let merge_calls = st
             .delivery_automerge_calls
             .get(&wf_id)
             .map(Vec::len)
-            .unwrap_or(0)
-            .saturating_sub(prev_merge_calls);
+            .unwrap_or(0);
 
         let observed_check_contracts = st
             .delivery_check_contracts
             .get(&wf_id)
-            .map(|v| &v[prev_check_contracts_len..])
+            .map(Vec::as_slice)
             .unwrap_or(&[]);
         assert!(
             observed_check_contracts
@@ -1576,12 +1509,12 @@ async fn verify_real_child_delivery_workflow(
             check_runs >= 1,
             "child '{wf_id}' MUST execute Check Brake (got {check_runs})"
         );
-        if inject_failing_check_brake {
+        if expect_failing_check_brake {
             assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Failure));
             assert!(snap.merged_commit_sha.is_none());
             assert_eq!(
                 merge_calls, 0,
-                "failing Brake MUST prevent ExecuteAutonomousMerge on '{wf_id}' even under {autonomy_mode:?}"
+                "failing Brake MUST prevent ExecuteAutonomousMerge on '{wf_id}' even under {expected_autonomy_mode:?}"
             );
         } else {
             assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Success));
@@ -1600,7 +1533,7 @@ async fn verify_real_child_delivery_workflow(
             let observed_adv1_contracts = st
                 .delivery_adversarial_stage1_contracts
                 .get(&wf_id)
-                .map(|v| &v[prev_adv1_contracts_len..])
+                .map(Vec::as_slice)
                 .unwrap_or(&[]);
             assert!(
                 observed_adv1_contracts.iter().any(|(c, sha)| {
@@ -1610,7 +1543,7 @@ async fn verify_real_child_delivery_workflow(
                 "child '{wf_id}' Stage-1 Adversarial Brake MUST receive exact propagated VerificationContract & SHA"
             );
 
-            match autonomy_mode {
+            match expected_autonomy_mode {
                 AutonomyMode::HumanMerge => {
                     assert_eq!(snap.phase_label, "awaiting_human_review");
                     assert!(
@@ -1657,6 +1590,41 @@ struct P3hDecomposeExecutor {
     ledger: Arc<Mutex<RunsLedger>>,
     secret_store: Arc<dyn SecretStore>,
     state_dir: std::path::PathBuf,
+    kickoff_trigger: Arc<dyn WebhookTriggerClient>,
+    /// Optional one-shot synchronization gate pausing `RecordHumanOnlyBlocker(ReplanCapExceeded)`
+    /// BEFORE writing to SQLite so live regression tests can deterministically reproduce in-flight
+    /// duplicate retries!
+    blocker_sync_gate: Option<(Arc<AtomicBool>, Arc<Notify>, Arc<Notify>)>,
+}
+
+impl P3hDecomposeExecutor {
+    fn build_promoted_frontier_children(
+        st: &P3hActivityState,
+        repo: &str,
+        issue_numbers: &[u64],
+    ) -> Vec<PromotedFrontierChild> {
+        issue_numbers
+            .iter()
+            .map(|&issue_number| {
+                let body = st
+                    .rendered_child_issue_bodies
+                    .get(&(repo.to_string(), issue_number))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!("missing rendered child issue body for {repo}/#{issue_number}")
+                    });
+                let node_slug = st
+                    .child_node_slugs
+                    .get(&(repo.to_string(), issue_number))
+                    .cloned();
+                PromotedFrontierChild {
+                    issue_number,
+                    node_slug,
+                    issue_body_sha256: compute_issue_body_sha256(&body),
+                }
+            })
+            .collect()
+    }
 }
 
 impl DecomposeExecutor for P3hDecomposeExecutor {
@@ -1691,81 +1659,145 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
         Box<dyn Future<Output = Result<PublishDecomposeEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut st = self.state.lock().unwrap();
-            let (nodes, frontier_started) = match &input.effect {
-                DecomposeEffectKind::Plan {
-                    plan,
-                    autonomy_mode,
-                    plan_authorization,
-                    ..
-                } => {
-                    let lbl = initial_decompose_child_label_with_plan_auth(
-                        *autonomy_mode,
-                        plan_authorization.clone(),
-                    );
-                    let mut nodes = Vec::with_capacity(plan.children.len());
-                    for (idx, c) in plan.children.iter().enumerate() {
-                        let num = 101 + idx as u64;
-                        let blocked_by = if c.depends_on.is_empty() {
-                            vec![]
-                        } else {
-                            vec![101]
-                        };
-                        let contract = c.contract.clone().expect(
-                            "Decompose child ticket MUST carry an immutable VerificationContract",
+            struct PublishKickoffJob {
+                delivery_prefix: String,
+                project_id: String,
+                owner: String,
+                repo: String,
+                autonomy_mode: AutonomyMode,
+                default_pool: RunnerPool,
+                max_project_workitems: u32,
+                operator_login: String,
+                base_branch: String,
+                branch_prefix: String,
+                frontier: Vec<PromotedFrontierChild>,
+            }
+            let mut kickoff_job: Option<PublishKickoffJob> = None;
+            let (run_id, nodes) = {
+                let mut st = self.state.lock().unwrap();
+                let nodes = match &input.effect {
+                    DecomposeEffectKind::Plan {
+                        plan,
+                        autonomy_mode,
+                        max_project_workitems,
+                        default_pool,
+                        base_branch,
+                        branch_prefix,
+                        operator_login,
+                        plan_authorization,
+                        ..
+                    } => {
+                        let lbl = initial_decompose_child_label_with_plan_auth(
+                            *autonomy_mode,
+                            plan_authorization.clone(),
                         );
-                        let contract_sha256 = compute_contract_sha256(&contract);
-                        let rendered_body = render_decomposed_child_issue_body(
-                            input.parent_issue_number,
-                            c,
-                            &contract,
-                            &blocked_by,
-                        );
-                        let parsed_roundtrip = parse_verification_contract(&rendered_body)
-                            .expect("rendered child issue body must contain valid VerificationContract")
-                            .expect("rendered child issue body must embed VerificationContract");
-                        assert_eq!(parsed_roundtrip.contract, contract);
-                        assert_eq!(parsed_roundtrip.contract_sha256, contract_sha256);
-                        st.rendered_child_issue_bodies
-                            .insert((input.repo.clone(), num), rendered_body);
-                        st.child_node_slugs
-                            .insert((input.repo.clone(), num), c.id.clone());
-                        st.propagated_child_contracts
-                            .insert((input.repo.clone(), num), contract);
-                        nodes.push(ReconciledDecomposeNodeSummary {
-                            node_slug: c.id.clone(),
-                            issue_number: num,
-                            issue_database_id: 900_000 + num,
-                            title: c.title.clone(),
-                            created: true,
-                            blocked_by_issue_numbers: blocked_by,
-                            initial_label: lbl.into(),
-                            contract_sha256,
-                        });
-                    }
-                    let started: Vec<u64> = if lbl == "tsf:ready" {
-                        let ready: Vec<u64> = nodes
-                            .iter()
-                            .filter(|n| n.blocked_by_issue_numbers.is_empty())
-                            .map(|n| n.issue_number)
-                            .collect();
-                        let promoted = st
-                            .promoted_children_by_parent
-                            .entry(input.parent_issue_number)
-                            .or_default();
-                        for &issue_num in &ready {
-                            promoted.insert(issue_num);
+                        let base_child = input.parent_issue_number * 10;
+                        let first_child = base_child + 1;
+                        let mut nodes = Vec::with_capacity(plan.children.len());
+                        let mut dag_edges = Vec::with_capacity(plan.children.len());
+                        for (idx, c) in plan.children.iter().enumerate() {
+                            let num = base_child + 1 + idx as u64;
+                            let blocked_by = if c.depends_on.is_empty() {
+                                vec![]
+                            } else {
+                                vec![first_child]
+                            };
+                            let contract = c.contract.clone().expect(
+                                "Decompose child ticket MUST carry an immutable VerificationContract",
+                            );
+                            let contract_sha256 = compute_contract_sha256(&contract);
+                            let rendered_body = render_decomposed_child_issue_body(
+                                input.parent_issue_number,
+                                c,
+                                &contract,
+                                &blocked_by,
+                            );
+                            let parsed_roundtrip = parse_verification_contract(&rendered_body)
+                                .expect("rendered child issue body must contain valid VerificationContract")
+                                .expect("rendered child issue body must embed VerificationContract");
+                            assert_eq!(parsed_roundtrip.contract, contract);
+                            assert_eq!(parsed_roundtrip.contract_sha256, contract_sha256);
+                            st.rendered_child_issue_bodies
+                                .insert((input.repo.clone(), num), rendered_body);
+                            st.child_node_slugs
+                                .insert((input.repo.clone(), num), c.id.clone());
+                            st.propagated_child_contracts
+                                .insert((input.repo.clone(), num), contract);
+                            dag_edges.push((num, blocked_by.clone()));
+                            nodes.push(ReconciledDecomposeNodeSummary {
+                                node_slug: c.id.clone(),
+                                issue_number: num,
+                                issue_database_id: 900_000 + num,
+                                title: c.title.clone(),
+                                created: true,
+                                blocked_by_issue_numbers: blocked_by,
+                                initial_label: lbl.into(),
+                                contract_sha256,
+                            });
                         }
-                        ready
-                    } else {
-                        vec![]
-                    };
-                    (nodes, started)
-                }
-                _ => (vec![], vec![]),
+                        st.children_by_parent
+                            .insert(input.parent_issue_number, dag_edges);
+                        if lbl == "tsf:ready" {
+                            let ready: Vec<u64> = nodes
+                                .iter()
+                                .filter(|n| n.blocked_by_issue_numbers.is_empty())
+                                .map(|n| n.issue_number)
+                                .collect();
+                            let frontier = Self::build_promoted_frontier_children(
+                                &st,
+                                &input.repo,
+                                &ready,
+                            );
+                            let promoted = st
+                                .promoted_children_by_parent
+                                .entry(input.parent_issue_number)
+                                .or_default();
+                            for &issue_num in &ready {
+                                promoted.insert(issue_num);
+                            }
+                            kickoff_job = Some(PublishKickoffJob {
+                                delivery_prefix: format!("decompose-auto-{}", input.run_id),
+                                project_id: input.project_id.clone(),
+                                owner: input.owner.clone(),
+                                repo: input.repo.clone(),
+                                autonomy_mode: *autonomy_mode,
+                                default_pool: *default_pool,
+                                max_project_workitems: *max_project_workitems,
+                                operator_login: operator_login.clone(),
+                                base_branch: base_branch.clone(),
+                                branch_prefix: branch_prefix.clone(),
+                                frontier,
+                            });
+                        }
+                        nodes
+                    }
+                    _ => vec![],
+                };
+                let run_id = input.run_id;
+                st.publish_calls.push(input);
+                (run_id, nodes)
             };
-            let run_id = input.run_id;
-            st.publish_calls.push(input);
+
+            let frontier_started = if let Some(job) = kickoff_job {
+                kickoff_frontier_children_with_trigger(
+                    self.kickoff_trigger.as_ref(),
+                    &job.delivery_prefix,
+                    &job.project_id,
+                    &job.owner,
+                    &job.repo,
+                    job.autonomy_mode,
+                    job.default_pool,
+                    job.max_project_workitems,
+                    &job.operator_login,
+                    &job.base_branch,
+                    &job.branch_prefix,
+                    &job.frontier,
+                )
+                .await?
+            } else {
+                vec![]
+            };
+
             Ok(PublishDecomposeEffectsOutput {
                 run_id,
                 reconciled_nodes: nodes,
@@ -1785,19 +1817,91 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
     {
         Box::pin(async move {
             let parent_issue_number = input.parent_issue_number;
-            let mut st = self.state.lock().unwrap();
-            st.approve_calls.push(input);
-            let promoted = st
-                .promoted_children_by_parent
-                .entry(parent_issue_number)
-                .or_default();
-            promoted.insert(101);
-            promoted.insert(103);
+            let (promoted_issue_numbers, blocked_issue_numbers, frontier) = {
+                let mut st = self.state.lock().unwrap();
+                st.approve_calls.push(input.clone());
+                let dag = st
+                    .children_by_parent
+                    .get(&parent_issue_number)
+                    .cloned()
+                    .unwrap_or_default();
+                let approved: BTreeSet<u64> = match &input.plan_authorization {
+                    Some(
+                        PlanAuthorization::OperatorApproved {
+                            approved_child_issue_numbers,
+                            ..
+                        }
+                        | PlanAuthorization::PolicyAuthorized {
+                            approved_child_issue_numbers,
+                            ..
+                        },
+                    ) => approved_child_issue_numbers.iter().copied().collect(),
+                    Some(PlanAuthorization::AwaitingOperator) => BTreeSet::new(),
+                    None => dag.iter().map(|(n, _)| *n).collect(),
+                };
+                let already_dispatched: BTreeSet<u64> = input
+                    .already_dispatched_issue_numbers
+                    .iter()
+                    .copied()
+                    .collect();
+                let parked: BTreeSet<u64> =
+                    input.parked_branch_issue_numbers.iter().copied().collect();
+                let merged: BTreeSet<u64> =
+                    input.verified_merged_issue_numbers.iter().copied().collect();
+
+                let mut promoted_all = Vec::new();
+                let mut ready_to_launch = Vec::new();
+                let mut blocked = Vec::new();
+                for (num, deps) in &dag {
+                    if !approved.contains(num) || merged.contains(num) {
+                        continue;
+                    }
+                    promoted_all.push(*num);
+                    let unblocked = deps.iter().all(|dep| merged.contains(dep));
+                    if unblocked && !parked.contains(num) {
+                        if !already_dispatched.contains(num) {
+                            ready_to_launch.push(*num);
+                        }
+                    } else {
+                        blocked.push(*num);
+                    }
+                }
+                let frontier =
+                    Self::build_promoted_frontier_children(&st, &input.repo, &ready_to_launch);
+                let promoted_set = st
+                    .promoted_children_by_parent
+                    .entry(parent_issue_number)
+                    .or_default();
+                for &num in &ready_to_launch {
+                    promoted_set.insert(num);
+                }
+                (promoted_all, blocked, frontier)
+            };
+
+            // Directly invoke production `kickoff_frontier_children_with_trigger` inside the
+            // parent workflow's PromoteReadyTickets (`approve_decompose_plan`) activity using the
+            // parent-supplied `autonomy_mode` and project config!
+            let started_frontier_issue_numbers = kickoff_frontier_children_with_trigger(
+                self.kickoff_trigger.as_ref(),
+                &format!("approve-plan-{}", input.run_id),
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                input.autonomy_mode,
+                input.default_pool,
+                input.max_project_workitems,
+                &input.operator_login,
+                &input.base_branch,
+                &input.branch_prefix,
+                &frontier,
+            )
+            .await?;
+
             Ok(ApproveDecomposePlanOutput {
                 parent_issue_number,
-                promoted_issue_numbers: vec![101, 102, 103],
-                started_frontier_issue_numbers: vec![101, 103],
-                blocked_issue_numbers: vec![102],
+                promoted_issue_numbers,
+                started_frontier_issue_numbers,
+                blocked_issue_numbers,
                 pinned_comment_id: Some(7102),
                 failure_code: None,
             })
@@ -1813,82 +1917,150 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
         >,
     > {
         Box::pin(async move {
-            let mut st = self.state.lock().unwrap();
-            st.reconcile_calls.push(input.clone());
+            let (
+                verified_merged,
+                merged_closed,
+                newly_unblocked_frontier,
+                blocked,
+                unverified_detail,
+            ) = {
+                let mut st = self.state.lock().unwrap();
+                st.reconcile_calls.push(input.clone());
 
-            if let Some(pr_num) = input.merged_pr_number
-                && !st.verified_merged_prs.contains(&pr_num)
-            {
+                let dag = st
+                    .children_by_parent
+                    .get(&input.parent_issue_number)
+                    .cloned()
+                    .unwrap_or_default();
+                let blocked_default: Vec<u64> = dag
+                    .iter()
+                    .filter(|(_, deps)| !deps.is_empty())
+                    .map(|(n, _)| *n)
+                    .collect();
+
+                if let Some(pr_num) = input.merged_pr_number
+                    && !st.verified_merged_prs.contains(&pr_num)
+                {
+                    (
+                        vec![],
+                        vec![],
+                        vec![],
+                        blocked_default,
+                        Some(format!("PR #{pr_num} is NOT verified merged on main")),
+                    )
+                } else {
+                    let mut verified_merged = Vec::new();
+                    if let Some(child_num) = input.merged_child_issue_number {
+                        st.merged_children_by_parent
+                            .entry(input.parent_issue_number)
+                            .or_default()
+                            .insert(child_num);
+                        verified_merged.push(child_num);
+                    }
+
+                    let merged_set = st
+                        .merged_children_by_parent
+                        .get(&input.parent_issue_number)
+                        .cloned()
+                        .unwrap_or_default();
+                    let parked: BTreeSet<u64> = input
+                        .parked_branch_issue_numbers
+                        .iter()
+                        .copied()
+                        .collect();
+                    let approved: BTreeSet<u64> = match &input.plan_authorization {
+                        PlanAuthorization::OperatorApproved {
+                            approved_child_issue_numbers,
+                            ..
+                        }
+                        | PlanAuthorization::PolicyAuthorized {
+                            approved_child_issue_numbers,
+                            ..
+                        } => approved_child_issue_numbers.iter().copied().collect(),
+                        PlanAuthorization::AwaitingOperator => BTreeSet::new(),
+                    };
+
+                    let mut newly_started = Vec::new();
+                    let mut blocked = Vec::new();
+                    {
+                        let promoted_set = st
+                            .promoted_children_by_parent
+                            .entry(input.parent_issue_number)
+                            .or_default();
+                        for (num, deps) in &dag {
+                            if !approved.contains(num) || merged_set.contains(num) {
+                                continue;
+                            }
+                            let deps_merged = deps.iter().all(|d| merged_set.contains(d));
+                            if deps_merged && !parked.contains(num) {
+                                if promoted_set.insert(*num) {
+                                    newly_started.push(*num);
+                                }
+                            } else if !deps.is_empty() || parked.contains(num) {
+                                blocked.push(*num);
+                            }
+                        }
+                    }
+                    let frontier = Self::build_promoted_frontier_children(
+                        &st,
+                        &input.repo,
+                        &newly_started,
+                    );
+                    (
+                        verified_merged,
+                        merged_set.into_iter().collect(),
+                        frontier,
+                        blocked,
+                        None,
+                    )
+                }
+            };
+
+            if let Some(detail) = unverified_detail {
                 return Ok(ReconcileFeatureFrontierOutput {
                     parent_issue_number: input.parent_issue_number,
                     merge_verified: false,
-                    verification_detail: Some(format!("PR #{pr_num} is NOT verified merged on main")),
+                    verification_detail: Some(detail),
                     failure_code: None,
                     promoted_issue_numbers: vec![],
                     started_frontier_issue_numbers: vec![],
-                    blocked_issue_numbers: vec![102],
+                    blocked_issue_numbers: blocked,
                     closed_issue_numbers: vec![],
                     verified_merged_child_issues: vec![],
                 });
             }
 
-            let mut verified_merged = Vec::new();
-            if let Some(child_num) = input.merged_child_issue_number {
-                st.merged_children_by_parent
-                    .entry(input.parent_issue_number)
-                    .or_default()
-                    .insert(child_num);
-                verified_merged.push(child_num);
-            }
-
-            let merged_set = st
-                .merged_children_by_parent
-                .get(&input.parent_issue_number)
-                .cloned()
-                .unwrap_or_default();
-            let parked: BTreeSet<u64> = input
-                .parked_branch_issue_numbers
-                .iter()
-                .copied()
-                .collect();
-            let approved: BTreeSet<u64> = match &input.plan_authorization {
-                PlanAuthorization::OperatorApproved {
-                    approved_child_issue_numbers,
-                    ..
-                }
-                | PlanAuthorization::PolicyAuthorized {
-                    approved_child_issue_numbers,
-                    ..
-                } => approved_child_issue_numbers.iter().copied().collect(),
-                PlanAuthorization::AwaitingOperator => BTreeSet::new(),
+            // Directly invoke production `kickoff_frontier_children_with_trigger` inside the
+            // parent workflow's frontier reconciliation activity using parent-supplied config!
+            let started_frontier_issue_numbers = if newly_unblocked_frontier.is_empty() {
+                vec![]
+            } else {
+                kickoff_frontier_children_with_trigger(
+                    self.kickoff_trigger.as_ref(),
+                    &format!("reconcile-frontier-{}", input.run_id),
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                    input.autonomy_mode,
+                    input.default_pool,
+                    input.max_project_workitems,
+                    &input.operator_login,
+                    &input.base_branch,
+                    &input.branch_prefix,
+                    &newly_unblocked_frontier,
+                )
+                .await?
             };
-
-            let promoted_set = st
-                .promoted_children_by_parent
-                .entry(input.parent_issue_number)
-                .or_default();
-            let mut newly_started = Vec::new();
-            let mut blocked = Vec::new();
-            // #102 depends on #101 via native blocked_by edge.
-            if approved.contains(&102) && !merged_set.contains(&102) {
-                if merged_set.contains(&101) && !parked.contains(&102) {
-                    if promoted_set.insert(102) {
-                        newly_started.push(102);
-                    }
-                } else {
-                    blocked.push(102);
-                }
-            }
 
             Ok(ReconcileFeatureFrontierOutput {
                 parent_issue_number: input.parent_issue_number,
                 merge_verified: true,
                 verification_detail: Some("verified default-branch merge".into()),
                 failure_code: None,
-                promoted_issue_numbers: newly_started.clone(),
-                started_frontier_issue_numbers: newly_started,
+                promoted_issue_numbers: started_frontier_issue_numbers.clone(),
+                started_frontier_issue_numbers,
                 blocked_issue_numbers: blocked,
-                closed_issue_numbers: merged_set.into_iter().collect(),
+                closed_issue_numbers: merged_closed,
                 verified_merged_child_issues: verified_merged,
             })
         })
@@ -1943,7 +2115,19 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
     ) -> Pin<
         Box<dyn Future<Output = Result<SyncFeatureLedgerStateOutput, ActivityError>> + Send + 'a>,
     > {
+        let gate = self.blocker_sync_gate.clone();
         Box::pin(async move {
+            if let Some((armed, entered, release)) = gate
+                && matches!(
+                    &input,
+                    SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker { blocker, .. }
+                        if blocker.kind == HumanOnlyBlockerKind::ReplanCapExceeded
+                )
+                && armed.swap(false, Ordering::SeqCst)
+            {
+                entered.notify_one();
+                release.notified().await;
+            }
             sync_feature_ledger_state_with_ledger(&self.ledger, Some(&self.state_dir), input)
         })
     }
@@ -2249,6 +2433,10 @@ max_replans = 2
     let delivery_exec = Arc::new(P3hDeliveryExecutor {
         state: Arc::clone(&act_state),
     });
+    let kickoff_trigger = Arc::new(TemporalChildKickoffTrigger {
+        client: client.clone(),
+        state: Arc::clone(&act_state),
+    });
 
     let orch_activities = OrchestratorActivitiesImpl::default()
         .with_ledger(Arc::clone(&ledger))
@@ -2257,6 +2445,8 @@ max_replans = 2
             ledger: Arc::clone(&ledger),
             secret_store: Arc::clone(&secret_store),
             state_dir: state_dir.clone(),
+            kickoff_trigger,
+            blocker_sync_gate: None,
         }))
         .with_human_blocker_verifier(Arc::new(P3hBlockerVerifier {
             secret_store: Arc::clone(&secret_store),
@@ -2471,7 +2661,7 @@ max_replans = 2
                 Some(json!({
                     "expected_planning_revision": 1,
                     "expected_plan_sha256": cp1_pkg.plan_sha256,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [6011, 6012, 6013]
                 })),
             )
             .await;
@@ -2489,30 +2679,47 @@ max_replans = 2
                     ..
                 }
             ));
-            assert_eq!(st1_active.dispatched_child_issues, vec![101, 103]);
-            assert_eq!(st1_active.blocked_child_issues, vec![102]);
-            // Cell 1 invariant: real child delivery WorkItemWorkflow for actual promoted child #101
-            // with its propagated VerificationContract under `human_merge` runs ALL Brakes
-            // (Check + Stage 1/2 Adversarial + AutomatedReview) and NEVER calls auto_squash_merge!
-            let cell1_child_101 = st1_active.dispatched_child_issues[0];
-            assert_eq!(cell1_child_101, 101);
-            let cell1_contract_101 = act_state
-                .lock()
-                .unwrap()
-                .propagated_child_contracts
-                .get(&("demo-human-merge".into(), cell1_child_101))
-                .cloned()
-                .expect("propagated VerificationContract for promoted child #101");
-            assert_eq!(cell1_contract_101, sample_contract("cargo test child_a"));
+            assert_eq!(st1_active.dispatched_child_issues, vec![6011, 6013]);
+            assert_eq!(st1_active.blocked_child_issues, vec![6012]);
+            // Cell 1 invariant: parent `PromoteReadyTickets` (`approve_decompose_plan`) directly
+            // invoked production `kickoff_frontier_children_with_trigger` to launch real child
+            // `WorkItemWorkflow`s #6011 and #6013 under `human_merge` -> BOTH run ALL Brakes and
+            // NEVER call `ExecuteAutonomousMerge`!
+            let (cell1_contract_a, cell1_contract_c) = {
+                let st = act_state.lock().unwrap();
+                (
+                    st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 6011))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #6011"),
+                    st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 6013))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #6013"),
+                )
+            };
+            assert_eq!(cell1_contract_a, sample_contract("cargo test child_a"));
+            assert_eq!(cell1_contract_c, sample_contract("cargo test child_c"));
             assert_merge_eligibility_matrix(st1_active.project_autonomy_mode, false);
-            let _snap_cell1_101 = verify_real_child_delivery_workflow(
+            let _snap_cell1_a = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                cell1_child_101,
-                &cell1_contract_101,
-                st1_active.project_autonomy_mode,
+                6011,
+                &cell1_contract_a,
+                AutonomyMode::HumanMerge,
+                false,
+            )
+            .await;
+            let _snap_cell1_c = observe_parent_started_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                6013,
+                &cell1_contract_c,
+                AutonomyMode::HumanMerge,
                 false,
             )
             .await;
@@ -2609,6 +2816,19 @@ max_replans = 2
             })
             .await;
 
+            // Pre-arm synthetic failing Check Brake on #6023 BEFORE approving so the parent's
+            // `PromoteReadyTickets` launches BOTH #6021 (green -> auto-merge) and #6023 (failing
+            // Check Brake -> 0 auto-merges) directly via `kickoff_frontier_children_with_trigger`!
+            act_state
+                .lock()
+                .unwrap()
+                .delivery_fail_check_workitems
+                .insert(workitem_issue_workflow_id(
+                    "mikeacjones",
+                    "demo-auto-squash",
+                    6023,
+                ));
+
             let (st, body) = api_json_request(
                 &router,
                 &remote_token,
@@ -2617,7 +2837,7 @@ max_replans = 2
                 Some(json!({
                     "expected_planning_revision": 1,
                     "expected_plan_sha256": cp2_sha,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [6021, 6022, 6023]
                 })),
             )
             .await;
@@ -2631,45 +2851,42 @@ max_replans = 2
                 PlanAuthorization::OperatorApproved { .. }
             ));
             assert_eq!(st2_active.project_autonomy_mode, AutonomyMode::AutonomousSquash);
-            assert_eq!(st2_active.dispatched_child_issues, vec![101, 103]);
-            // Cell 2 invariant: real child delivery WorkItemWorkflows for actual promoted children
-            // #103 (failing Brake -> 0 auto-merges) and #101 (all Brakes green -> 1 auto-merge)
-            // with their exact propagated VerificationContracts!
-            let (cell2_contract_101, cell2_contract_103) = {
+            assert_eq!(st2_active.dispatched_child_issues, vec![6021, 6023]);
+            let (cell2_contract_a, cell2_contract_c) = {
                 let st = act_state.lock().unwrap();
                 (
                     st.propagated_child_contracts
-                        .get(&("demo-auto-squash".into(), 101))
+                        .get(&("demo-auto-squash".into(), 6021))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #101"),
+                        .expect("propagated VerificationContract for promoted child #6021"),
                     st.propagated_child_contracts
-                        .get(&("demo-auto-squash".into(), 103))
+                        .get(&("demo-auto-squash".into(), 6023))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #103"),
+                        .expect("propagated VerificationContract for promoted child #6023"),
                 )
             };
-            assert_eq!(cell2_contract_101, sample_contract("cargo test child_a"));
-            assert_eq!(cell2_contract_103, sample_contract("cargo test child_c"));
+            assert_eq!(cell2_contract_a, sample_contract("cargo test child_a"));
+            assert_eq!(cell2_contract_c, sample_contract("cargo test child_c"));
             assert_merge_eligibility_matrix(st2_active.project_autonomy_mode, true);
-            let _snap_cell2_103_fail = verify_real_child_delivery_workflow(
+            let _snap_cell2_c_fail = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                st2_active.dispatched_child_issues[1],
-                &cell2_contract_103,
-                st2_active.project_autonomy_mode,
+                6023,
+                &cell2_contract_c,
+                AutonomyMode::AutonomousSquash,
                 true,
             )
             .await;
-            let _snap_cell2_101_ok = verify_real_child_delivery_workflow(
+            let _snap_cell2_a_ok = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                st2_active.dispatched_child_issues[0],
-                &cell2_contract_101,
-                st2_active.project_autonomy_mode,
+                6021,
+                &cell2_contract_a,
+                AutonomyMode::AutonomousSquash,
                 false,
             )
             .await;
@@ -2804,7 +3021,7 @@ max_replans = 2
                 Some(json!({
                     "expected_planning_revision": 1,
                     "expected_plan_sha256": sha3_rev1,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [6031, 6032, 6033]
                 })),
             )
             .await;
@@ -2863,7 +3080,7 @@ max_replans = 2
                 Some(json!({
                     "expected_planning_revision": 1,
                     "expected_plan_sha256": sha3_rev1,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [6031, 6032, 6033]
                 })),
             )
             .await;
@@ -2878,7 +3095,7 @@ max_replans = 2
                 Some(json!({
                     "expected_planning_revision": 2,
                     "expected_plan_sha256": sha3_rev2,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [6031, 6032, 6033]
                 })),
             )
             .await;
@@ -2891,24 +3108,42 @@ max_replans = 2
             })
             .await;
             assert_eq!(st3_active.planning_revision, 2);
-            assert_eq!(st3_active.dispatched_child_issues, vec![101, 103]);
-            let cell3_contract_101 = act_state
-                .lock()
-                .unwrap()
-                .propagated_child_contracts
-                .get(&("demo-human-merge".into(), 101))
-                .cloned()
-                .expect("propagated VerificationContract for promoted child #101");
-            assert_eq!(cell3_contract_101, sample_contract("cargo test child_a"));
+            assert_eq!(st3_active.dispatched_child_issues, vec![6031, 6033]);
+            let (cell3_contract_a, cell3_contract_c) = {
+                let st = act_state.lock().unwrap();
+                (
+                    st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 6031))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #6031"),
+                    st.propagated_child_contracts
+                        .get(&("demo-human-merge".into(), 6033))
+                        .cloned()
+                        .expect("propagated VerificationContract for promoted child #6033"),
+                )
+            };
+            assert_eq!(cell3_contract_a, sample_contract("cargo test child_a"));
+            assert_eq!(cell3_contract_c, sample_contract("cargo test child_c"));
             assert_merge_eligibility_matrix(st3_active.project_autonomy_mode, false);
-            let _snap_cell3_101 = verify_real_child_delivery_workflow(
+            let _snap_cell3_a = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                st3_active.dispatched_child_issues[0],
-                &cell3_contract_101,
-                st3_active.project_autonomy_mode,
+                6031,
+                &cell3_contract_a,
+                AutonomyMode::HumanMerge,
+                false,
+            )
+            .await;
+            let _snap_cell3_c = observe_parent_started_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-human-merge",
+                "demo-human-merge",
+                6033,
+                &cell3_contract_c,
+                AutonomyMode::HumanMerge,
                 false,
             )
             .await;
@@ -2955,6 +3190,17 @@ max_replans = 2
             })
             .await;
 
+            // Pre-arm failing Check Brake on #6043 BEFORE approving Cell 4.
+            act_state
+                .lock()
+                .unwrap()
+                .delivery_fail_check_workitems
+                .insert(workitem_issue_workflow_id(
+                    "mikeacjones",
+                    "demo-auto-squash",
+                    6043,
+                ));
+
             let (st_app4, _) = api_json_request(
                 &router,
                 &remote_token,
@@ -2963,7 +3209,7 @@ max_replans = 2
                 Some(json!({
                     "expected_planning_revision": 1,
                     "expected_plan_sha256": sha4,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [6041, 6042, 6043]
                 })),
             )
             .await;
@@ -2976,40 +3222,40 @@ max_replans = 2
                 st4_active.plan_authorization,
                 PlanAuthorization::OperatorApproved { .. }
             ));
-            assert_eq!(st4_active.dispatched_child_issues, vec![101, 103]);
-            let (cell4_contract_101, cell4_contract_103) = {
+            assert_eq!(st4_active.dispatched_child_issues, vec![6041, 6043]);
+            let (cell4_contract_a, cell4_contract_c) = {
                 let st = act_state.lock().unwrap();
                 (
                     st.propagated_child_contracts
-                        .get(&("demo-auto-squash".into(), 101))
+                        .get(&("demo-auto-squash".into(), 6041))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #101"),
+                        .expect("propagated VerificationContract for promoted child #6041"),
                     st.propagated_child_contracts
-                        .get(&("demo-auto-squash".into(), 103))
+                        .get(&("demo-auto-squash".into(), 6043))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #103"),
+                        .expect("propagated VerificationContract for promoted child #6043"),
                 )
             };
             assert_merge_eligibility_matrix(st4_active.project_autonomy_mode, true);
-            let _snap_cell4_103_fail = verify_real_child_delivery_workflow(
+            let _snap_cell4_c_fail = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                st4_active.dispatched_child_issues[1],
-                &cell4_contract_103,
-                st4_active.project_autonomy_mode,
+                6043,
+                &cell4_contract_c,
+                AutonomyMode::AutonomousSquash,
                 true,
             )
             .await;
-            let _snap_cell4_101_ok = verify_real_child_delivery_workflow(
+            let _snap_cell4_a_ok = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                st4_active.dispatched_child_issues[0],
-                &cell4_contract_101,
-                st4_active.project_autonomy_mode,
+                6041,
+                &cell4_contract_a,
+                AutonomyMode::AutonomousSquash,
                 false,
             )
             .await;
@@ -3035,7 +3281,7 @@ max_replans = 2
             let wf5_id = feat5["workitem_id"].as_str().unwrap().to_string();
 
             // Zero human intervention: auto-runs Wayfinder -> DecisionArbiter (<=3 rounds) -> Spec
-            // -> Decompose -> PolicyAuthorized -> FrontierActive!
+            // -> Decompose -> PolicyAuthorized -> FrontierActive, launching #6051 and #6053 directly!
             let st5_active = poll_feature_status(&client, &wf5_id, Duration::from_secs(20), |s| {
                 s.stage == FeaturePlanningStage::FrontierActive
             })
@@ -3050,77 +3296,77 @@ max_replans = 2
             ));
             assert_eq!(st5_active.arbiter_summaries.len(), 1);
             assert!(st5_active.arbiter_summaries[0].rounds.len() <= 3);
-            assert_eq!(st5_active.dispatched_child_issues, vec![101, 103]);
-            assert_eq!(st5_active.blocked_child_issues, vec![102]);
+            assert_eq!(st5_active.dispatched_child_issues, vec![6051, 6053]);
+            assert_eq!(st5_active.blocked_child_issues, vec![6052]);
             // NON-NEGOTIABLE: autonomous planning on human_merge grants STRICTLY ZERO merge authority!
-            // Drive BOTH actual promoted children #101 and #103 emitted by `PromoteReadyTickets`
-            // with their exact propagated VerificationContracts where EVERY Brake passes!
+            // Observe BOTH real child WorkItemWorkflows #6051 and #6053 launched directly by parent's
+            // `PromoteReadyTickets` activity where EVERY Brake passes!
             assert_eq!(st5_active.project_autonomy_mode, AutonomyMode::HumanMerge);
             assert_merge_eligibility_matrix(st5_active.project_autonomy_mode, false);
-            let (cell5_contract_101, cell5_contract_102, cell5_contract_103) = {
+            let (cell5_contract_a, cell5_contract_b, cell5_contract_c) = {
                 let st = act_state.lock().unwrap();
                 (
                     st.propagated_child_contracts
-                        .get(&("demo-human-merge".into(), 101))
+                        .get(&("demo-human-merge".into(), 6051))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #101"),
+                        .expect("propagated VerificationContract for promoted child #6051"),
                     st.propagated_child_contracts
-                        .get(&("demo-human-merge".into(), 102))
+                        .get(&("demo-human-merge".into(), 6052))
                         .cloned()
-                        .expect("propagated VerificationContract for child #102"),
+                        .expect("propagated VerificationContract for child #6052"),
                     st.propagated_child_contracts
-                        .get(&("demo-human-merge".into(), 103))
+                        .get(&("demo-human-merge".into(), 6053))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #103"),
+                        .expect("propagated VerificationContract for promoted child #6053"),
                 )
             };
-            assert_eq!(cell5_contract_101, sample_contract("cargo test child_a"));
-            assert_eq!(cell5_contract_102, sample_contract("cargo test child_b"));
-            assert_eq!(cell5_contract_103, sample_contract("cargo test child_c"));
-            let snap_cell5_101 = verify_real_child_delivery_workflow(
+            assert_eq!(cell5_contract_a, sample_contract("cargo test child_a"));
+            assert_eq!(cell5_contract_b, sample_contract("cargo test child_b"));
+            assert_eq!(cell5_contract_c, sample_contract("cargo test child_c"));
+            let snap_cell5_a = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                st5_active.dispatched_child_issues[0],
-                &cell5_contract_101,
-                st5_active.project_autonomy_mode,
+                6051,
+                &cell5_contract_a,
+                AutonomyMode::HumanMerge,
                 false,
             )
             .await;
-            let snap_cell5_103 = verify_real_child_delivery_workflow(
+            let snap_cell5_c = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                st5_active.dispatched_child_issues[1],
-                &cell5_contract_103,
-                st5_active.project_autonomy_mode,
+                6053,
+                &cell5_contract_c,
+                AutonomyMode::HumanMerge,
                 false,
             )
             .await;
-            let pr_cell5_101 = snap_cell5_101
+            let pr_cell5_a = snap_cell5_a
                 .pr_number
-                .expect("real child #101 delivery workflow must publish a PR");
-            let pr_cell5_103 = snap_cell5_103
+                .expect("real child #6051 delivery workflow must publish a PR");
+            let pr_cell5_c = snap_cell5_c
                 .pr_number
-                .expect("real child #103 delivery workflow must publish a PR");
+                .expect("real child #6053 delivery workflow must publish a PR");
 
-            // Park branch #102 on a typed HumanOnlyBlocker (MissingCredential) while keeping
-            // independent parallel branch #103 running at 0 idle capacity leases!
+            // Park branch #6052 on a typed HumanOnlyBlocker (MissingCredential) while keeping
+            // independent parallel branch #6053 running at 0 idle capacity leases!
             let wf5_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf5_id);
             wf5_handle
                 .signal(
                     WorkItemWorkflow::park_feature_branch_blocker,
                     ParkBranchBlockerSignal {
-                        branch_issue_number: 102,
+                        branch_issue_number: 6052,
                         blocker: HumanOnlyBlocker {
-                            blocker_id: "blk-raw-cell5-102".into(),
+                            blocker_id: "blk-raw-cell5-6052".into(),
                             feature_id: feat5_id.clone(),
                             workitem_id: workitem_issue_workflow_id(
                                 "mikeacjones",
                                 "demo-human-merge",
-                                102,
+                                6052,
                             ),
                             kind: HumanOnlyBlockerKind::MissingCredential,
                             summary: "Stripe webhook secret required for Child B".into(),
@@ -3135,10 +3381,10 @@ max_replans = 2
                     WorkflowSignalOptions::default(),
                 )
                 .await
-                .expect("signal park branch 102");
+                .expect("signal park branch 6052");
 
             let st5_parked = poll_feature_status(&client, &wf5_id, Duration::from_secs(15), |s| {
-                s.parked_branch_issues == vec![102] && !s.active_blockers.is_empty()
+                s.parked_branch_issues == vec![6052] && !s.active_blockers.is_empty()
             })
             .await;
             let canonical_blocker_id = st5_parked.active_blockers[0].blocker_id.clone();
@@ -3162,42 +3408,42 @@ max_replans = 2
                 coord_status.active_leases
             );
 
-            // Independent parallel branch #103 delivers & human-merges cleanly while #102 stays parked!
-            act_state.lock().unwrap().verified_merged_prs.insert(pr_cell5_103);
+            // Independent parallel branch #6053 delivers & human-merges cleanly while #6052 stays parked!
+            act_state.lock().unwrap().verified_merged_prs.insert(pr_cell5_c);
             wf5_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
-                        child_issue_number: 103,
-                        pr_number: pr_cell5_103,
-                        merged_commit_sha: Some(format!("sha-human-merged-{pr_cell5_103}")),
+                        child_issue_number: 6053,
+                        pr_number: pr_cell5_c,
+                        merged_commit_sha: Some(format!("sha-human-merged-{pr_cell5_c}")),
                         target_branch: Some("main".into()),
                     },
                     WorkflowSignalOptions::default(),
                 )
                 .await
-                .expect("notify child 103 merged");
+                .expect("notify child 6053 merged");
             let st5_parallel_done =
                 poll_feature_status(&client, &wf5_id, Duration::from_secs(15), |s| {
-                    s.merged_child_issues.contains(&103)
+                    s.merged_child_issues.contains(&6053)
                 })
                 .await;
-            assert_eq!(st5_parallel_done.parked_branch_issues, vec![102]);
+            assert_eq!(st5_parallel_done.parked_branch_issues, vec![6052]);
 
-            // Unverified PR for #101 merge MUST fail closed and NOT unblock #102.
+            // Unverified PR for #6051 merge MUST fail closed and NOT unblock #6052.
             wf5_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
-                        child_issue_number: 101,
-                        pr_number: pr_cell5_101,
+                        child_issue_number: 6051,
+                        pr_number: pr_cell5_a,
                         merged_commit_sha: None,
                         target_branch: Some("main".into()),
                     },
                     WorkflowSignalOptions::default(),
                 )
                 .await
-                .expect("notify unverified child 101");
+                .expect("notify unverified child 6051");
             poll_feature_status(&client, &wf5_id, Duration::from_secs(15), |s| {
                 s.last_frontier_note
                     .as_deref()
@@ -3205,29 +3451,29 @@ max_replans = 2
             })
             .await;
 
-            // Now verify human merge of PR for #101 on main -> #101 recorded merged, #102 STILL parked by blocker!
-            act_state.lock().unwrap().verified_merged_prs.insert(pr_cell5_101);
+            // Now verify human merge of PR for #6051 on main -> #6051 recorded merged, #6052 STILL parked!
+            act_state.lock().unwrap().verified_merged_prs.insert(pr_cell5_a);
             wf5_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
-                        child_issue_number: 101,
-                        pr_number: pr_cell5_101,
-                        merged_commit_sha: Some(format!("sha-human-merged-{pr_cell5_101}")),
+                        child_issue_number: 6051,
+                        pr_number: pr_cell5_a,
+                        merged_commit_sha: Some(format!("sha-human-merged-{pr_cell5_a}")),
                         target_branch: Some("main".into()),
                     },
                     WorkflowSignalOptions::default(),
                 )
                 .await
-                .expect("notify verified child 101");
-            let st5_101_merged =
+                .expect("notify verified child 6051");
+            let st5_a_merged =
                 poll_feature_status(&client, &wf5_id, Duration::from_secs(15), |s| {
-                    s.merged_child_issues.contains(&101)
+                    s.merged_child_issues.contains(&6051)
                 })
                 .await;
             assert!(
-                !st5_101_merged.dispatched_child_issues.contains(&102),
-                "#102 must remain parked until its HumanOnlyBlocker is deterministically verified"
+                !st5_a_merged.dispatched_child_issues.contains(&6052),
+                "#6052 must remain parked until its HumanOnlyBlocker is deterministically verified"
             );
 
             // Attempting to resolve blocker BEFORE credential exists MUST fail closed (409)!
@@ -3243,7 +3489,8 @@ max_replans = 2
             assert_eq!(body_blk_fail["code"], "blocker_verification_failed");
 
             // Provision the required secret in Keychain/SecretStore -> resolve succeeds ->
-            // workflow deterministically verifies, unparks #102, and promotes #102!
+            // workflow deterministically verifies, unparks #6052, and its `reconcile_feature_frontier`
+            // activity ITSELF launches #6052 via production `kickoff_frontier_children_with_trigger`!
             secret_store
                 .set_secret("stripe-live-secret", b"whsec_verified_test_value")
                 .unwrap();
@@ -3261,20 +3508,20 @@ max_replans = 2
                 poll_feature_status(&client, &wf5_id, Duration::from_secs(15), |s| {
                     s.resolved_blocker_ids.contains(&canonical_blocker_id)
                         && s.parked_branch_issues.is_empty()
-                        && s.dispatched_child_issues.contains(&102)
+                        && s.dispatched_child_issues.contains(&6052)
                 })
                 .await;
             assert!(st5_resumed.active_blockers.is_empty());
-            // Drive newly promoted child #102 under `human_merge` with its propagated VerificationContract:
-            // passes ALL Brakes and parks at `awaiting_human_review` (0 ExecuteAutonomousMerge calls)!
-            let _snap_cell5_102 = verify_real_child_delivery_workflow(
+            // Observe newly parent-launched child #6052 under `human_merge` with its propagated
+            // VerificationContract: passes ALL Brakes and parks at `awaiting_human_review` (0 auto-merges)!
+            let _snap_cell5_b = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-human-merge",
                 "demo-human-merge",
-                102,
-                &cell5_contract_102,
-                st5_active.project_autonomy_mode,
+                6052,
+                &cell5_contract_b,
+                AutonomyMode::HumanMerge,
                 false,
             )
             .await;
@@ -3292,6 +3539,19 @@ max_replans = 2
             // =========================================================================
             // CELL 6: autonomous × autonomous_squash + live emergency demote-autonomy
             // =========================================================================
+            // Pre-arm failing Check Brake on #6063 BEFORE creating Cell 6 so the parent's
+            // `PromoteReadyTickets` directly launches #6061 (green -> auto-merge) and #6063
+            // (failing Check Brake -> 0 auto-merges)!
+            act_state
+                .lock()
+                .unwrap()
+                .delivery_fail_check_workitems
+                .insert(workitem_issue_workflow_id(
+                    "mikeacjones",
+                    "demo-auto-squash",
+                    6063,
+                ));
+
             let (st, feat6) = api_json_request(
                 &router,
                 &remote_token,
@@ -3317,99 +3577,99 @@ max_replans = 2
                 st6_active.plan_authorization,
                 PlanAuthorization::PolicyAuthorized { .. }
             ));
-            assert_eq!(st6_active.dispatched_child_issues, vec![101, 103]);
-            assert_eq!(st6_active.blocked_child_issues, vec![102]);
-            let (cell6_contract_101, cell6_contract_102, cell6_contract_103) = {
+            assert_eq!(st6_active.dispatched_child_issues, vec![6061, 6063]);
+            assert_eq!(st6_active.blocked_child_issues, vec![6062]);
+            let (cell6_contract_a, cell6_contract_b, cell6_contract_c) = {
                 let st = act_state.lock().unwrap();
                 (
                     st.propagated_child_contracts
-                        .get(&("demo-auto-squash".into(), 101))
+                        .get(&("demo-auto-squash".into(), 6061))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #101"),
+                        .expect("propagated VerificationContract for promoted child #6061"),
                     st.propagated_child_contracts
-                        .get(&("demo-auto-squash".into(), 102))
+                        .get(&("demo-auto-squash".into(), 6062))
                         .cloned()
-                        .expect("propagated VerificationContract for child #102"),
+                        .expect("propagated VerificationContract for child #6062"),
                     st.propagated_child_contracts
-                        .get(&("demo-auto-squash".into(), 103))
+                        .get(&("demo-auto-squash".into(), 6063))
                         .cloned()
-                        .expect("propagated VerificationContract for promoted child #103"),
+                        .expect("propagated VerificationContract for promoted child #6063"),
                 )
             };
-            assert_eq!(cell6_contract_101, sample_contract("cargo test child_a"));
-            assert_eq!(cell6_contract_102, sample_contract("cargo test child_b"));
-            assert_eq!(cell6_contract_103, sample_contract("cargo test child_c"));
+            assert_eq!(cell6_contract_a, sample_contract("cargo test child_a"));
+            assert_eq!(cell6_contract_b, sample_contract("cargo test child_b"));
+            assert_eq!(cell6_contract_c, sample_contract("cargo test child_c"));
             assert_merge_eligibility_matrix(st6_active.project_autonomy_mode, true);
 
-            // First prove failing Check Brake blocks autonomous merge on promoted child #103!
-            let _snap_cell6_103_fail = verify_real_child_delivery_workflow(
+            // First observe parent-launched #6063 hitting failing Check Brake -> 0 auto-merges!
+            let _snap_cell6_c_fail = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                st6_active.dispatched_child_issues[1],
-                &cell6_contract_103,
-                st6_active.project_autonomy_mode,
+                6063,
+                &cell6_contract_c,
+                AutonomyMode::AutonomousSquash,
                 true,
             )
             .await;
 
-            // Drive actual promoted child #101 through ALL Brakes -> real `ExecuteAutonomousMerge`
-            // -> `phase_label == "merged"`, and ONLY THEN notify parent feature workflow of #101's merge!
-            let snap_cell6_101 = verify_real_child_delivery_workflow(
+            // Observe parent-launched #6061 passing ALL Brakes -> real `ExecuteAutonomousMerge`
+            // -> `phase_label == "merged"`, and ONLY THEN notify parent of #6061's merge!
+            let snap_cell6_a = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                st6_active.dispatched_child_issues[0],
-                &cell6_contract_101,
-                st6_active.project_autonomy_mode,
+                6061,
+                &cell6_contract_a,
+                AutonomyMode::AutonomousSquash,
                 false,
             )
             .await;
-            assert_eq!(snap_cell6_101.phase_label, "merged");
-            let pr_cell6_101 = snap_cell6_101
+            assert_eq!(snap_cell6_a.phase_label, "merged");
+            let pr_cell6_a = snap_cell6_a
                 .pr_number
-                .expect("merged child #101 must have a real PR number");
-            let merged_sha_cell6_101 = snap_cell6_101
+                .expect("merged child #6061 must have a real PR number");
+            let merged_sha_cell6_a = snap_cell6_a
                 .merged_commit_sha
                 .clone()
-                .expect("merged child #101 must have a real merged_commit_sha from ExecuteAutonomousMerge");
+                .expect("merged child #6061 must have a real merged_commit_sha from ExecuteAutonomousMerge");
 
-            // Verify native DAG ordering: real autonomous merge of #101 promotes #102!
+            // Verify native DAG ordering: real autonomous merge of #6061 causes parent's
+            // `reconcile_feature_frontier` to directly launch #6062 via production kickoff!
             let wf6_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf6_id);
             wf6_handle
                 .signal(
                     WorkItemWorkflow::notify_child_merged,
                     NotifyChildMergedSignal {
-                        child_issue_number: 101,
-                        pr_number: pr_cell6_101,
-                        merged_commit_sha: Some(merged_sha_cell6_101),
+                        child_issue_number: 6061,
+                        pr_number: pr_cell6_a,
+                        merged_commit_sha: Some(merged_sha_cell6_a),
                         target_branch: Some("main".into()),
                     },
                     WorkflowSignalOptions::default(),
                 )
                 .await
-                .expect("notify child 101 merged for cell 6");
+                .expect("notify child 6061 merged for cell 6");
             poll_feature_status(&client, &wf6_id, Duration::from_secs(15), |s| {
-                s.merged_child_issues.contains(&101) && s.dispatched_child_issues.contains(&102)
+                s.merged_child_issues.contains(&6061) && s.dispatched_child_issues.contains(&6062)
             })
             .await;
 
-            // Drive newly promoted actual child #102 with its exact propagated VerificationContract
-            // under `autonomous_squash` -> reaches `phase_label == "merged"` via real ExecuteAutonomousMerge!
-            let snap_cell6_102 = verify_real_child_delivery_workflow(
+            // Observe parent-launched #6062 under `autonomous_squash` -> real `ExecuteAutonomousMerge`!
+            let snap_cell6_b = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                102,
-                &cell6_contract_102,
-                st6_active.project_autonomy_mode,
+                6062,
+                &cell6_contract_b,
+                AutonomyMode::AutonomousSquash,
                 false,
             )
             .await;
-            assert_eq!(snap_cell6_102.phase_label, "merged");
+            assert_eq!(snap_cell6_b.phase_label, "merged");
 
             // Live emergency demotion immediately revokes merge authority back to human_merge!
             let (st_demote, body_demote) = api_json_request(
@@ -3434,16 +3694,74 @@ max_replans = 2
                 .unwrap();
             assert_eq!(demoted_proj.autonomy_mode, AutonomyMode::HumanMerge);
             assert_merge_eligibility_matrix(demoted_proj.autonomy_mode, false);
-            // Drive actual promoted child #103 under demoted `human_merge` with all Brakes passing:
-            // MUST park at `awaiting_human_review` with 0 ExecuteAutonomousMerge calls!
-            let _snap_cell6_103_demoted = verify_real_child_delivery_workflow(
+
+            // Launch a post-demotion `autonomous` feature on `demo-auto-squash` via live Console
+            // HTTP -> parent `WorkItemWorkflow` reads reloaded `human_merge` from `projects.toml`,
+            // its `PromoteReadyTickets` activity directly launches real child `WorkItemWorkflow`s
+            // #6081 and #6083 with `AutonomyMode::HumanMerge`, and BOTH pass ALL Brakes while
+            // parking at `awaiting_human_review` with STRICTLY ZERO `ExecuteAutonomousMerge` calls!
+            let (st_post_demote, feat6_post) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                "/api/v1/features",
+                Some(json!({
+                    "project_id": "demo-auto-squash",
+                    "request": "Cell 6 post-demotion autonomous feature verifying zero merge authority",
+                    "involvement": "autonomous",
+                    "parent_issue_number": 608
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_post_demote,
+                StatusCode::CREATED,
+                "cell 6 post-demotion create: {feat6_post}"
+            );
+            let wf6_post_id = feat6_post["workitem_id"].as_str().unwrap().to_string();
+            let st6_post_active =
+                poll_feature_status(&client, &wf6_post_id, Duration::from_secs(20), |s| {
+                    s.stage == FeaturePlanningStage::FrontierActive
+                })
+                .await;
+            assert_eq!(st6_post_active.involvement, FeatureInvolvement::Autonomous);
+            assert_eq!(
+                st6_post_active.project_autonomy_mode,
+                AutonomyMode::HumanMerge
+            );
+            assert_eq!(st6_post_active.dispatched_child_issues, vec![6081, 6083]);
+            let (post_contract_a, post_contract_c) = {
+                let st = act_state.lock().unwrap();
+                (
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 6081))
+                        .cloned()
+                        .expect("propagated VerificationContract for post-demotion child #6081"),
+                    st.propagated_child_contracts
+                        .get(&("demo-auto-squash".into(), 6083))
+                        .cloned()
+                        .expect("propagated VerificationContract for post-demotion child #6083"),
+                )
+            };
+            let _snap_cell6_post_a = observe_parent_started_child_delivery_workflow(
                 &client,
                 &act_state,
                 "demo-auto-squash",
                 "demo-auto-squash",
-                103,
-                &cell6_contract_103,
-                demoted_proj.autonomy_mode,
+                6081,
+                &post_contract_a,
+                AutonomyMode::HumanMerge,
+                false,
+            )
+            .await;
+            let _snap_cell6_post_c = observe_parent_started_child_delivery_workflow(
+                &client,
+                &act_state,
+                "demo-auto-squash",
+                "demo-auto-squash",
+                6083,
+                &post_contract_c,
+                AutonomyMode::HumanMerge,
                 false,
             )
             .await;
@@ -5128,6 +5446,8 @@ max_replans = 0
             ledger: Arc::clone(&ledger),
             secret_store: Arc::clone(&secret_store),
             state_dir: state_dir.clone(),
+            kickoff_trigger: Arc::new(NoopTrigger),
+            blocker_sync_gate: None,
         }))
         .with_human_blocker_verifier(Arc::new(P3hBlockerVerifier {
             secret_store: Arc::clone(&secret_store),
@@ -5302,16 +5622,8 @@ max_replans = 0
             .await;
             assert_eq!(st_res, StatusCode::OK, "{body_res}");
 
-            // Assert checkpoint rev 1 is restored to `pending` AND workflow resumes `AwaitingPlanApproval` at rev 1!
-            assert!(
-                ledger
-                    .lock()
-                    .unwrap()
-                    .get_pending_feature_checkpoint(&feature_id)
-                    .unwrap()
-                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha_rev1),
-                "verified ReplanCapExceeded override MUST restore rev 1 checkpoint back to pending"
-            );
+            // Wait for authoritative worker resolution (`status = 'resolved'`) to restore rev 1
+            // checkpoint to `pending` AND workflow to resume `AwaitingPlanApproval` at rev 1!
             let st_resumed = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
                 s.stage == FeaturePlanningStage::AwaitingPlanApproval
                     && s.planning_revision == 1
@@ -5319,6 +5631,16 @@ max_replans = 0
             })
             .await;
             assert_eq!(st_resumed.planning_revision, 1);
+            poll_ledger_condition(Duration::from_secs(5), || {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feature_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha_rev1)
+            })
+            .await;
 
             // 4. Retry `POST /api/v1/features/{id}/checkpoint/request-changes` at rev 1 ->
             //    MUST succeed cleanly and advance to rev 2!
@@ -5371,7 +5693,7 @@ max_replans = 0
                 Some(json!({
                     "expected_planning_revision": 2,
                     "expected_plan_sha256": sha_rev2,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [7311, 7312, 7313]
                 })),
             )
             .await;
@@ -5477,6 +5799,16 @@ max_replans = 0
                     && s.active_blockers.is_empty()
             })
             .await;
+            poll_ledger_condition(Duration::from_secs(5), || {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feat2_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha2_rev1)
+            })
+            .await;
 
             // Approve rev 1 directly via HTTP API -> MUST succeed cleanly!
             let (st_app_f2, body_app_f2) = api_json_request(
@@ -5487,7 +5819,7 @@ max_replans = 0
                 Some(json!({
                     "expected_planning_revision": 1,
                     "expected_plan_sha256": sha2_rev1,
-                    "approved_child_issue_numbers": [101, 102, 103]
+                    "approved_child_issue_numbers": [7321, 7322, 7323]
                 })),
             )
             .await;
@@ -6036,8 +6368,10 @@ role = "primary"
             .unwrap()
     };
 
-    // Step 2: HTTP `handle_resolve_feature_blocker` resolves `blk-1` -> restores rev 1 to `pending`
-    //         and marks `checkpoint_restored = 1`!
+    // Step 2a (Fix 2): HTTP `handle_resolve_feature_blocker` in live Temporal mode marks `blk-1`
+    //         as `verifying` and signals Temporal, WITHOUT restoring the checkpoint prematurely!
+    //         While `blk-1` is `verifying`, `checkpoint_restored` MUST stay `0`, checkpoint MUST
+    //         stay `revision_requested`, and competing `approve` MUST be rejected with `409 Conflict`!
     let (st_res1, body_res1) = api_json_request(
         &router,
         &token,
@@ -6047,16 +6381,77 @@ role = "primary"
     )
     .await;
     assert_eq!(st_res1, StatusCode::OK, "{body_res1}");
+    assert_eq!(body_res1["status"], "verifying");
     assert_eq!(blocker_resolve_calls.lock().unwrap().len(), 1);
-    assert!(
-        ledger
-            .lock()
+    {
+        let guard = ledger.lock().unwrap();
+        let cp_verifying = guard
+            .get_feature_checkpoint_state(&feat_b_id)
             .unwrap()
-            .get_pending_feature_checkpoint(&feat_b_id)
-            .unwrap()
-            .is_some(),
-        "HTTP resolve of blk-1 must restore rev 1 checkpoint to pending"
+            .unwrap();
+        assert_eq!(
+            cp_verifying.status, "revision_requested",
+            "checkpoint MUST stay revision_requested while ReplanCapExceeded blocker is only verifying"
+        );
+        assert!(
+            guard
+                .get_pending_feature_checkpoint(&feat_b_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !guard
+                .restore_feature_checkpoint_pending_for_blocker(
+                    &feat_b_id,
+                    1,
+                    &blk1.blocker_id,
+                    1_797_700_000_250,
+                )
+                .unwrap(),
+            "restore helper MUST fail closed while blocker is still verifying"
+        );
+    }
+    let approve_count_verifying = approve_calls.lock().unwrap().len();
+    let (st_app_while_verifying, body_app_while_verifying) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feat_b_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_b,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_app_while_verifying,
+        StatusCode::CONFLICT,
+        "competing approve while blocker is only verifying MUST be rejected 409: {body_app_while_verifying}"
     );
+    assert_eq!(approve_calls.lock().unwrap().len(), approve_count_verifying);
+
+    // Step 2b: Authoritative worker `resolve_human_only_blocker(blk-1)` transitions
+    //         `status -> 'resolved'` -> restores rev 1 to `pending` and marks `checkpoint_restored = 1`!
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .resolve_human_only_blocker(
+                &feat_b_id,
+                &blk1.blocker_id,
+                "device:dev_test",
+                "cap_override:rev1:blk1",
+                1_797_700_000_280,
+            )
+            .unwrap();
+        assert!(
+            guard
+                .get_pending_feature_checkpoint(&feat_b_id)
+                .unwrap()
+                .is_some(),
+            "authoritative worker resolution of blk-1 must restore rev 1 checkpoint to pending"
+        );
+    }
 
     // Step 3: Operator submits a NEW `request-changes` -> creates `claim-2` (`revision_requested`)!
     let (st_chg2, body_chg2) = api_json_request(
@@ -6082,21 +6477,22 @@ role = "primary"
         .expect("second revision_requested checkpoint must preserve claim_2");
     assert_ne!(claim_1, claim_2);
 
-    // Step 4: Worker-side `resolve_human_only_blocker(blk-1)` AND
+    // Step 4: Late/replayed `restore_feature_checkpoint_pending_for_blocker(blk-1)` AND
     //         `record_feature_planning_stage("awaiting_plan_approval")` run ->
     //         rev 1 MUST STAY `revision_requested` (`claim-2`) and competing HTTP `approve`
     //         MUST be REJECTED with 409 Conflict (NEVER signaling Temporal)!
     {
         let guard = ledger.lock().unwrap();
-        guard
-            .resolve_human_only_blocker(
-                &feat_b_id,
-                &blk1.blocker_id,
-                "device:dev_test",
-                "cap_override:rev1:blk1",
-                1_797_700_000_300,
-            )
-            .unwrap();
+        assert!(
+            !guard
+                .restore_feature_checkpoint_pending_for_blocker(
+                    &feat_b_id,
+                    1,
+                    &blk1.blocker_id,
+                    1_797_700_000_300,
+                )
+                .unwrap()
+        );
         guard
             .record_feature_planning_stage(&feat_b_id, 1, "awaiting_plan_approval", 1_797_700_000_310)
             .unwrap();
@@ -6106,7 +6502,7 @@ role = "primary"
             .unwrap();
         assert_eq!(
             cp_after.status, "revision_requested",
-            "late worker blocker resolve + stage sync MUST NOT reopen claim-2 to pending"
+            "late blocker restore + stage sync MUST NOT reopen claim-2 to pending"
         );
         assert_eq!(cp_after.claim_id.as_deref(), Some(claim_2.as_str()));
     }
@@ -6461,10 +6857,14 @@ role = "primary"
         "rejected blocker resolution MUST NEVER signal Temporal"
     );
 
-    // Step 4: Return checkpoint to `uncertain_revision` (`D1`), resolve `blk-A` cleanly via HTTP,
-    //         and verify `blk-A.checkpoint_restored == 1` and checkpoint restored to `pending`.
-    //         Then retry B gets a FRESH `decision_id = D2 != D1`, reaches Temporal cleanly,
-    //         finalizes `revision_requested` (`D2`), and competing `approve` is strictly rejected 409!
+    // Step 4: Return checkpoint to `uncertain_revision` (`D1`), signal `blk-A` resolve via HTTP:
+    //         - While `blk-A` is only `verifying`, `checkpoint_restored` MUST stay `0`, checkpoint
+    //           MUST stay `uncertain_revision`, and competing `approve` MUST be rejected `409`!
+    //         - Only AFTER authoritative worker `resolve_human_only_blocker` transitions `blk-A`
+    //           to `resolved` does `checkpoint_restored` flip to `1` and checkpoint restore to
+    //           `pending`!
+    //         - Then retry B gets a FRESH `decision_id = D2 != D1`, reaches Temporal cleanly,
+    //           finalizes `revision_requested` (`D2`), and competing `approve` is strictly rejected 409!
     {
         let raw = rusqlite::Connection::open(&db_path).unwrap();
         raw.execute(
@@ -6482,6 +6882,7 @@ role = "primary"
     )
     .await;
     assert_eq!(st_res_ok, StatusCode::OK, "{body_res_ok}");
+    assert_eq!(body_res_ok["status"], "verifying");
     assert_eq!(blocker_resolve_calls.lock().unwrap().len(), 1);
     {
         let raw = rusqlite::Connection::open(&db_path).unwrap();
@@ -6492,7 +6893,68 @@ role = "primary"
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(restored, 1, "blk-A must be marked checkpoint_restored = 1");
+        assert_eq!(
+            restored, 0,
+            "blk-A MUST keep checkpoint_restored = 0 while still verifying"
+        );
+        let guard = ledger.lock().unwrap();
+        let st = guard
+            .get_feature_checkpoint_state(&feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, "uncertain_revision");
+    }
+    let (st_app_verifying, body_app_verifying) = api_json_request(
+        &router,
+        &token,
+        Method::POST,
+        &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+        Some(json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": sha_rev1,
+            "approved_child_issue_numbers": [101, 102]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_app_verifying,
+        StatusCode::CONFLICT,
+        "competing approve while blk-A is verifying MUST be rejected 409: {body_app_verifying}"
+    );
+    assert_eq!(approve_calls.lock().unwrap().len(), 0);
+
+    // Authoritative worker resolution marks `status = 'resolved'` -> restores checkpoint to
+    // `pending` and sets `checkpoint_restored = 1`!
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .resolve_human_only_blocker(
+                &feature_id,
+                &blk_a_id,
+                "device:dev_p1_4",
+                "cap_override:p1_4",
+                1_797_750_000_350,
+            )
+            .unwrap();
+        let st = guard
+            .get_feature_checkpoint_state(&feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.status, "pending");
+    }
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let restored: i64 = raw
+            .query_row(
+                "SELECT checkpoint_restored FROM human_only_blockers WHERE blocker_id = ?1",
+                rusqlite::params![blk_a_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            restored, 1,
+            "blk-A must be marked checkpoint_restored = 1 after authoritative worker resolution"
+        );
     }
 
     let (st_b_ok, body_b_ok) = api_json_request(
@@ -6523,18 +6985,19 @@ role = "primary"
         "retry B after verified cap override MUST mint a brand-new decision_id (D2 != D1)"
     );
 
-    // Worker-side final resolution of `blk-A` MUST NOT reopen `D2`, and competing `approve` MUST 409!
+    // Replayed restore for `blk-A` MUST NOT reopen `D2`, and competing `approve` MUST 409!
     {
         let guard = ledger.lock().unwrap();
-        guard
-            .resolve_human_only_blocker(
-                &feature_id,
-                &blk_a_id,
-                "device:dev_p1_4",
-                "cap_override:p1_4",
-                1_797_750_000_400,
-            )
-            .unwrap();
+        assert!(
+            !guard
+                .restore_feature_checkpoint_pending_for_blocker(
+                    &feature_id,
+                    1,
+                    &blk_a_id,
+                    1_797_750_000_400,
+                )
+                .unwrap()
+        );
         let st = guard
             .get_feature_checkpoint_state(&feature_id)
             .unwrap()
@@ -6560,4 +7023,503 @@ role = "primary"
         0,
         "competing approve against D2 revision_requested MUST NEVER signal Temporal"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p3h_live_workflow_deduplicates_duplicate_decision_id_plan_change_retry_and_honors_approval()
+{
+    // Live Temporal regression test reproducing Codex's exact 5-step sequence:
+    // 1. Dispatch A (`decision_id = D1`) reaches live `WorkItemWorkflow` (hits `max_replans = 0`),
+    //    and HTTP returns ambiguous 503 (`uncertain_revision`, `D1`) BEFORE A's blocker is
+    //    persisted in SQLite!
+    // 2. Retry B arrives BEFORE A's blocker is persisted and dispatches a SECOND signal with the
+    //    EXACT SAME `decision_id = D1` to Temporal!
+    // 3. A's `ReplanCapExceeded` blocker is persisted in SQLite and authoritatively resolved by
+    //    the worker -> `max_replans` advances to 1, checkpoint restores to `pending` -> operator
+    //    submits `POST /api/v1/features/{id}/checkpoint/approve`!
+    // 4. Live `WorkItemWorkflow` deduplicates queued retry B (`D1` already in
+    //    `processed_plan_change_decision_ids`), does NOT consume the increased replan allowance
+    //    (`replan_count == 0`), and HONORS THE ACKNOWLEDGED APPROVAL (`FrontierActive` with
+    //    `PlanAuthorization::OperatorApproved`)!
+    struct AmbiguousFirstChangeWrapper {
+        inner: Arc<TemporalUiOrchestratorClient>,
+        fail_first_change: AtomicBool,
+        sent_change_signals: Arc<Mutex<Vec<RequestFeaturePlanChangesSignal>>>,
+    }
+
+    impl UiOrchestratorClient for AmbiguousFirstChangeWrapper {
+        fn start_inception_workflow<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            self.inner.start_inception_workflow(input)
+        }
+
+        fn pick_inception_slug<'a>(
+            &'a self,
+            workflow_id: String,
+            choice: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.inner.pick_inception_slug(workflow_id, choice)
+        }
+
+        fn start_feature_workitem<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+            signal: tsf_workflows::workitem::StartFeaturePlanningSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.inner.start_feature_workitem(input, signal)
+        }
+
+        fn signal_approve_feature_plan<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: ApproveFeaturePlanSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.inner.signal_approve_feature_plan(workflow_id, signal)
+        }
+
+        fn signal_request_feature_plan_changes<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: RequestFeaturePlanChangesSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let inner = Arc::clone(&self.inner);
+            let sent = Arc::clone(&self.sent_change_signals);
+            let fail_after_send = self.fail_first_change.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                sent.lock().unwrap().push(signal.clone());
+                inner
+                    .signal_request_feature_plan_changes(workflow_id, signal)
+                    .await?;
+                if fail_after_send {
+                    return Err("simulated 503 after Dispatch A reached live Temporal".into());
+                }
+                Ok(())
+            })
+        }
+
+        fn signal_resolve_human_blocker<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: ResolveHumanBlockerSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.inner.signal_resolve_human_blocker(workflow_id, signal)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let projects_toml_path = state_dir.join("projects.toml");
+    fs::write(
+        &projects_toml_path,
+        r#"version = 1
+
+[[projects]]
+project_id = "demo-dedup-cap"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 4
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-dedup-cap"
+role = "primary"
+
+[projects.feature_planning]
+default_involvement = "checkpoint"
+max_involvement = "checkpoint"
+max_decision_rounds = 3
+max_planning_turns = 30
+max_delivery_tickets = 25
+max_replans = 0
+"#,
+    )
+    .unwrap();
+
+    let db_path = state_dir.join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&db_path).unwrap()));
+    let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let projects_provider = Arc::new(FileProjectsProvider::new(projects_toml_path));
+
+    let remote_token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Dedup Live Device",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_800_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    let act_state = Arc::new(Mutex::new(P3hActivityState::default()));
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("p3h-dedup-live").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal workflow environment");
+    let client = env.client().clone();
+
+    let delivery_exec = Arc::new(P3hDeliveryExecutor {
+        state: Arc::clone(&act_state),
+    });
+    let kickoff_trigger = Arc::new(TemporalChildKickoffTrigger {
+        client: client.clone(),
+        state: Arc::clone(&act_state),
+    });
+    let gate_armed = Arc::new(AtomicBool::new(true));
+    let blocker_sync_entered = Arc::new(Notify::new());
+    let release_blocker_sync = Arc::new(Notify::new());
+
+    let orch_activities = OrchestratorActivitiesImpl::default()
+        .with_ledger(Arc::clone(&ledger))
+        .with_decompose_executor(Arc::new(P3hDecomposeExecutor {
+            state: Arc::clone(&act_state),
+            ledger: Arc::clone(&ledger),
+            secret_store: Arc::clone(&secret_store),
+            state_dir: state_dir.clone(),
+            kickoff_trigger,
+            blocker_sync_gate: Some((
+                Arc::clone(&gate_armed),
+                Arc::clone(&blocker_sync_entered),
+                Arc::clone(&release_blocker_sync),
+            )),
+        }))
+        .with_human_blocker_verifier(Arc::new(P3hBlockerVerifier {
+            secret_store: Arc::clone(&secret_store),
+        }))
+        .with_context_fetcher(delivery_exec.clone())
+        .with_implement_publisher(delivery_exec.clone())
+        .with_check_publisher(delivery_exec.clone())
+        .with_adversarial_publisher(delivery_exec.clone())
+        .with_adversarial_stage2_context_fetcher(delivery_exec.clone())
+        .with_review_context_fetcher(delivery_exec.clone())
+        .with_review_publisher(delivery_exec.clone())
+        .with_rework_context_fetcher(delivery_exec.clone())
+        .with_autonomous_merge_executor(delivery_exec.clone());
+
+    let runner_activities = RunnerActivitiesImpl::default()
+        .with_agent_executor(Arc::new(P3hAgentExecutor {
+            state: Arc::clone(&act_state),
+        }))
+        .with_check_executor(delivery_exec.clone())
+        .with_adversarial_executor(delivery_exec);
+
+    let cidrs = vec!["127.0.0.0/8".to_string(), "192.168.1.0/24".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let real_orch = Arc::new(
+        TemporalUiOrchestratorClient::new(client.clone())
+            .with_timing(WorkflowTimingConfig::default())
+            .with_coordinator(COORDINATOR_WORKFLOW_ID),
+    );
+    let sent_change_signals = Arc::new(Mutex::new(Vec::new()));
+    let wrapped_orch = Arc::new(AmbiguousFirstChangeWrapper {
+        inner: real_orch,
+        fail_first_change: AtomicBool::new(true),
+        sent_change_signals: Arc::clone(&sent_change_signals),
+    });
+
+    let console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: projects_provider,
+            secret_store,
+            ui_allowed_cidrs: allowlist.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_state_dir(state_dir)
+        .with_orchestrator(wrapped_orch),
+    );
+    let router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: allowlist,
+        }),
+        Some(console),
+    );
+
+    let local = LocalSet::new();
+    let test_result = local
+        .run_until(async {
+            let runtime = Runtime::from_current_tokio(Default::default()).expect("temporal runtime");
+            let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+                .detect_nondeterministic_futures(true)
+                .register_workflow::<CapacityCoordinatorWorkflow>()
+                .unwrap()
+                .register_workflow::<WorkItemWorkflow>()
+                .unwrap()
+                .register_workflow::<RunWorkflow>()
+                .unwrap()
+                .register_activities(orch_activities)
+                .build();
+            let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+                .register_activities(runner_activities)
+                .build();
+
+            let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+            let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+            let orch_shutdown = orch_worker.shutdown_handle();
+            let runner_shutdown = runner_worker.shutdown_handle();
+            let w_orch = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w_runner = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::default(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start CapacityCoordinatorWorkflow");
+
+            // Create checkpoint feature with `max_replans = 0` and wait for rev 1 checkpoint.
+            let (st_create, feat) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                "/api/v1/features",
+                Some(json!({
+                    "project_id": "demo-dedup-cap",
+                    "request": "Live dedup test for duplicate decision_id plan-change retry",
+                    "involvement": "checkpoint",
+                    "parent_issue_number": 701
+                })),
+            )
+            .await;
+            assert_eq!(st_create, StatusCode::CREATED, "{feat}");
+            let feature_id = feat["feature_id"].as_str().unwrap().to_string();
+            let wf_id = feat["workitem_id"].as_str().unwrap().to_string();
+
+            let st_cp = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && s.planning_revision == 1
+                    && s.checkpoint_package.is_some()
+            })
+            .await;
+            let sha_rev1 = st_cp
+                .checkpoint_package
+                .as_ref()
+                .unwrap()
+                .plan_sha256
+                .clone();
+            poll_ledger_condition(Duration::from_secs(5), || {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feature_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha_rev1)
+            })
+            .await;
+
+            // Step 1: Dispatch A (`decision_id = D1`) reaches live Temporal (hits `max_replans = 0`)
+            //         and pauses BEFORE persisting A's blocker in SQLite, while HTTP returns
+            //         ambiguous 503 (`uncertain_revision`, `D1`).
+            let (st_a, body_a) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+                Some(json!({
+                    "expected_planning_revision": 1,
+                    "expected_plan_sha256": sha_rev1,
+                    "feedback": "Tighten verification scope before execution"
+                })),
+            )
+            .await;
+            assert_eq!(st_a, StatusCode::SERVICE_UNAVAILABLE, "{body_a}");
+
+            // Wait deterministically until worker enters `RecordHumanOnlyBlocker` (BEFORE SQLite write).
+            tokio::time::timeout(Duration::from_secs(15), blocker_sync_entered.notified())
+                .await
+                .expect("Dispatch A must reach workflow and hit ReplanCapExceeded sync gate");
+            assert!(
+                ledger
+                    .lock()
+                    .unwrap()
+                    .list_feature_blockers(&feature_id)
+                    .unwrap()
+                    .is_empty(),
+                "SQLite must not yet contain A's blocker when Retry B arrives"
+            );
+            let d1 = ledger
+                .lock()
+                .unwrap()
+                .get_feature_checkpoint_state(&feature_id)
+                .unwrap()
+                .unwrap()
+                .decision_id
+                .expect("D1 must be persisted on uncertain_revision checkpoint");
+
+            // Step 2: Retry B arrives BEFORE A's blocker is persisted in SQLite and dispatches a
+            //         SECOND signal with the EXACT SAME `decision_id = D1` to live Temporal!
+            let (st_b, body_b) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feature_id}/checkpoint/request-changes"),
+                Some(json!({
+                    "expected_planning_revision": 1,
+                    "expected_plan_sha256": sha_rev1,
+                    "feedback": "Tighten verification scope before execution"
+                })),
+            )
+            .await;
+            assert_eq!(st_b, StatusCode::OK, "{body_b}");
+            {
+                let sent = sent_change_signals.lock().unwrap();
+                assert_eq!(sent.len(), 2, "both Dispatch A and Retry B must have signaled Temporal");
+                assert_eq!(sent[0].decision_id.as_deref(), Some(d1.as_str()));
+                assert_eq!(sent[1].decision_id.as_deref(), Some(d1.as_str()));
+            }
+
+            // Step 3: Release blocker sync gate -> A's `ReplanCapExceeded` blocker persists in SQLite
+            //         and workflow parks in `ParkedOnHumanBlocker`!
+            release_blocker_sync.notify_one();
+
+            let st_parked = poll_feature_status(&client, &wf_id, Duration::from_secs(15), |s| {
+                s.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                    && s.active_blockers
+                        .iter()
+                        .any(|b| b.kind == HumanOnlyBlockerKind::ReplanCapExceeded)
+            })
+            .await;
+            let cap_blocker = st_parked
+                .active_blockers
+                .iter()
+                .find(|b| b.kind == HumanOnlyBlockerKind::ReplanCapExceeded)
+                .expect("ReplanCapExceeded blocker must be active");
+            let confirmation_key = match &cap_blocker.verification {
+                VerificationRequirement::OperatorConfirmation { confirmation_key } => {
+                    confirmation_key.clone()
+                }
+                other => panic!("expected OperatorConfirmation on ReplanCapExceeded, got {other:?}"),
+            };
+
+            // Resolve A's `ReplanCapExceeded` blocker via HTTP -> worker verifies and resolves it
+            // (`status = 'resolved'`), advancing `max_replans` to 1 and restoring checkpoint to `pending`!
+            let (st_res, body_res) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!(
+                    "/api/v1/features/{feature_id}/blockers/{}/resolve",
+                    cap_blocker.blocker_id
+                ),
+                Some(json!({ "verification_note": confirmation_key })),
+            )
+            .await;
+            assert_eq!(st_res, StatusCode::OK, "{body_res}");
+
+            let st_resumed = poll_feature_status(&client, &wf_id, Duration::from_secs(15), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval && s.active_blockers.is_empty()
+            })
+            .await;
+            assert_eq!(
+                st_resumed.replan_count, 0,
+                "queued duplicate retry B (same decision_id D1) MUST be deduplicated and NOT consume replan_count"
+            );
+            assert_eq!(st_resumed.planning_revision, 1);
+
+            poll_ledger_condition(Duration::from_secs(5), || {
+                ledger
+                    .lock()
+                    .unwrap()
+                    .get_pending_feature_checkpoint(&feature_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cp| cp.planning_revision == 1 && cp.plan_sha256 == sha_rev1)
+            })
+            .await;
+
+            // Step 4: Operator submits `POST /api/v1/features/{id}/checkpoint/approve` -> live
+            //         `WorkItemWorkflow` HONORS THE ACKNOWLEDGED APPROVAL and advances cleanly to
+            //         `FrontierActive` with `PlanAuthorization::OperatorApproved`!
+            let (st_app, body_app) = api_json_request(
+                &router,
+                &remote_token,
+                Method::POST,
+                &format!("/api/v1/features/{feature_id}/checkpoint/approve"),
+                Some(json!({
+                    "expected_planning_revision": 1,
+                    "expected_plan_sha256": sha_rev1,
+                    "approved_child_issue_numbers": [7011, 7012, 7013]
+                })),
+            )
+            .await;
+            assert_eq!(st_app, StatusCode::OK, "{body_app}");
+            assert_eq!(body_app["plan_authorization_state"], "operator_approved");
+
+            let st_active = poll_feature_status(&client, &wf_id, Duration::from_secs(15), |s| {
+                s.stage == FeaturePlanningStage::FrontierActive
+            })
+            .await;
+            assert_eq!(
+                st_active.replan_count, 0,
+                "replan_count must remain 0 after deduplicated duplicate decision_id D1"
+            );
+            assert_eq!(st_active.planning_revision, 1);
+            assert!(matches!(
+                st_active.plan_authorization,
+                PlanAuthorization::OperatorApproved {
+                    planning_revision: 1,
+                    ..
+                }
+            ));
+            assert_eq!(st_active.dispatched_child_issues, vec![7011, 7013]);
+
+            // Close parent-launched child workflows cleanly before worker shutdown.
+            for child_num in [7011_u64, 7013_u64] {
+                let c_contract = act_state
+                    .lock()
+                    .unwrap()
+                    .propagated_child_contracts
+                    .get(&("demo-dedup-cap".into(), child_num))
+                    .cloned()
+                    .unwrap();
+                let _ = observe_parent_started_child_delivery_workflow(
+                    &client,
+                    &act_state,
+                    "demo-dedup-cap",
+                    "demo-dedup-cap",
+                    child_num,
+                    &c_contract,
+                    AutonomyMode::HumanMerge,
+                    false,
+                )
+                .await;
+            }
+
+            orch_shutdown();
+            runner_shutdown();
+            let _ = w_orch.await;
+            let _ = w_runner.await;
+            Ok::<(), String>(())
+        })
+        .await;
+
+    let _ = env.shutdown().await;
+    test_result.unwrap();
 }

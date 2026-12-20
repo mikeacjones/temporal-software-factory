@@ -134,6 +134,8 @@ pub struct ApproveFeaturePlanSignal {
 pub struct RequestFeaturePlanChangesSignal {
     pub planning_revision: u64,
     pub feedback: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<String>,
 }
 
 /// Signal sent when an operator completes the required action for a parked `HumanOnlyBlocker`
@@ -319,6 +321,12 @@ pub struct FeaturePlanningState {
     /// used to advance `max_delivery_tickets` on verified operator override (Spec §8.5).
     #[serde(default)]
     pub(crate) last_observed_ticket_count: u32,
+    /// Replay-safe durable set of `RequestFeaturePlanChangesSignal::decision_id`s already
+    /// processed by the workflow (either applied as a replan or parked on `ReplanCapExceeded`)
+    /// so duplicate HTTP retries after an ambiguous 503 are ignored idempotently without
+    /// consuming `replan_count`, parking duplicate blockers, or invalidating subsequent approvals.
+    #[serde(default)]
+    pub processed_plan_change_decision_ids: Vec<String>,
 }
 
 impl FeaturePlanningState {
@@ -390,6 +398,7 @@ impl FeaturePlanningState {
             last_checkpoint_verification_contracts: Vec::new(),
             resolved_base_branch: None,
             last_observed_ticket_count: 0,
+            processed_plan_change_decision_ids: Vec::new(),
         }
     }
 
@@ -1871,6 +1880,24 @@ pub(crate) async fn advance_feature_planning_step(
                 .then(|| fp.pending_plan_change_requests.remove(0))
         })
     }) {
+        let decision_id = change_req
+            .decision_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref did) = decision_id {
+            let already_processed = ctx.state(|s| {
+                s.feature_planning.as_ref().is_some_and(|fp| {
+                    fp.processed_plan_change_decision_ids
+                        .iter()
+                        .any(|seen| seen == did)
+                })
+            });
+            if already_processed {
+                return Ok(true);
+            }
+        }
         let now_ms = deterministic_workflow_time_ms(ctx) as i64;
         let run_id = allocate_deterministic_run_id(ctx);
         let parked_cap_blocker = ctx.state_mut(|s| {
@@ -1881,6 +1908,15 @@ pub(crate) async fn advance_feature_planning_step(
                     change_req.planning_revision, fp.planning_revision
                 ));
                 return None;
+            }
+            if let Some(did) = decision_id {
+                const MAX_PROCESSED_DECISION_IDS: usize = 128;
+                if fp.processed_plan_change_decision_ids.len() >= MAX_PROCESSED_DECISION_IDS {
+                    let excess = fp.processed_plan_change_decision_ids.len() + 1
+                        - MAX_PROCESSED_DECISION_IDS;
+                    fp.processed_plan_change_decision_ids.drain(0..excess);
+                }
+                fp.processed_plan_change_decision_ids.push(did);
             }
             if fp.replan_count >= fp.feature_request.limits.max_replans {
                 let blocker = build_cap_exceeded_blocker(

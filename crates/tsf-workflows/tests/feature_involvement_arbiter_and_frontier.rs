@@ -1152,6 +1152,7 @@ async fn checkpoint_mode_cross_model_arbiter_replan_loop_and_frontier_reconcilia
                 RequestFeaturePlanChangesSignal {
                     planning_revision: 1,
                     feedback: "Clarify verification contract for child-b".into(),
+                    decision_id: None,
                 },
                 WorkflowSignalOptions::default(),
             )
@@ -2825,6 +2826,7 @@ async fn p3e_polish_cap_override_branch_workitem_isolation_and_failed_verify_syn
                     RequestFeaturePlanChangesSignal {
                         planning_revision: awaiting_r1.planning_revision,
                         feedback: "Refine ticket split".into(),
+                        decision_id: None,
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -2872,6 +2874,7 @@ async fn p3e_polish_cap_override_branch_workitem_isolation_and_failed_verify_syn
                     RequestFeaturePlanChangesSignal {
                         planning_revision: 1,
                         feedback: "Refine ticket split (approved override)".into(),
+                        decision_id: None,
                     },
                     WorkflowSignalOptions::default(),
                 )
