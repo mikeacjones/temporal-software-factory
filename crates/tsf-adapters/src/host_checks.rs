@@ -3342,12 +3342,15 @@ pub fn validate_onboarding_configs_evidence(
 /// 2. Disposable dry-run `projects.toml` merge validation
 /// 3. Live `dry_run: true` GitHub Rulesets & Immutable Releases preview (`rulesets_preview`)
 /// 4. Verified isolated disposable Runner `[preflight]` + `[[checks]]` pass receipt at pinned `base_sha`
-pub fn compute_enrollment_validation_evidence(
+/// 5. Sorted `(slug, head_sha, tsf_toml_sha256)` entries for EVERY `CompanionWorking` repo (P1 #5;
+///    single-repo primary-only digest remains byte-for-byte identical when there are no companions).
+pub fn compute_enrollment_validation_evidence_with_companions(
     repo_toml: &str,
     project_entry: &ProjectEntry,
     rulesets_preview: &[RepoProtectionReport],
     dry_run_registry_sha256: &str,
     dry_run_checks_sha256: &str,
+    companion_evidence: &[(String, String, String)],
 ) -> Result<String, Vec<String>> {
     let base_evidence = validate_onboarding_configs_evidence(
         repo_toml,
@@ -3362,8 +3365,74 @@ pub fn compute_enrollment_validation_evidence(
                 .into(),
         ]);
     }
-    let material = format!(
+
+    let mut expected_companions: Vec<String> = project_entry
+        .repos
+        .iter()
+        .filter(|r| r.role == tsf_policy::config::RepoRole::CompanionWorking)
+        .map(|r| r.full_name().to_ascii_lowercase())
+        .collect();
+    expected_companions.sort();
+
+    let mut normalized_companions: Vec<(String, String, String)> =
+        Vec::with_capacity(companion_evidence.len());
+    for (slug, head_sha, toml_sha) in companion_evidence {
+        let norm_slug = slug.trim().to_ascii_lowercase();
+        let norm_head = head_sha.trim().to_ascii_lowercase();
+        let norm_toml = toml_sha.trim().to_ascii_lowercase();
+        if norm_slug.is_empty() {
+            return Err(vec![
+                "companion_working validation evidence has empty repo slug".into(),
+            ]);
+        }
+        if norm_head.len() != 40 || !norm_head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(vec![format!(
+                "companion_working repository '{norm_slug}' validation evidence has invalid 40-hex head_sha '{head_sha}'"
+            )]);
+        }
+        if norm_toml.len() != 64 || !norm_toml.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(vec![format!(
+                "companion_working repository '{norm_slug}' validation evidence has invalid 64-hex tsf_toml_sha256 '{toml_sha}'"
+            )]);
+        }
+        normalized_companions.push((norm_slug, norm_head, norm_toml));
+    }
+    normalized_companions.sort();
+
+    let provided_slugs: Vec<String> = normalized_companions
+        .iter()
+        .map(|(slug, _, _)| slug.clone())
+        .collect();
+    if provided_slugs != expected_companions {
+        return Err(vec![format!(
+            "companion_working validation evidence mismatch: expected {:?}, provided {:?}",
+            expected_companions, provided_slugs
+        )]);
+    }
+
+    let mut material = format!(
         "tsf-enrollment-evidence-v2\nconfig_and_rulesets_sha256={base_evidence}\ndry_run_checks_sha256={checks_sha}\n"
     );
+    for (slug, head_sha, toml_sha) in &normalized_companions {
+        material.push_str(&format!("companion={slug}@{head_sha}#{toml_sha}\n"));
+    }
     Ok(sha256_hex(material.as_bytes()))
+}
+
+/// Convenience wrapper for single-repo (no `CompanionWorking` repos) enrollment validation evidence.
+pub fn compute_enrollment_validation_evidence(
+    repo_toml: &str,
+    project_entry: &ProjectEntry,
+    rulesets_preview: &[RepoProtectionReport],
+    dry_run_registry_sha256: &str,
+    dry_run_checks_sha256: &str,
+) -> Result<String, Vec<String>> {
+    compute_enrollment_validation_evidence_with_companions(
+        repo_toml,
+        project_entry,
+        rulesets_preview,
+        dry_run_registry_sha256,
+        dry_run_checks_sha256,
+        &[],
+    )
 }

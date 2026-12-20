@@ -2288,14 +2288,14 @@ impl RunsLedger {
                 "decided_by_device_id": r.decided_by_device,
                 "status": "uncertain_reconciling",
             });
-            let _ = append_event_in_tx(
+            append_event_in_tx(
                 &self.conn,
                 &r.manifest.session_id,
                 None,
                 SessionEventKind::ApprovalResolved,
                 &evt_payload,
                 now_ms,
-            );
+            )?;
         }
         tx.commit()?;
         if rec.is_some() {
@@ -2354,21 +2354,37 @@ impl RunsLedger {
             return Ok(false);
         };
 
-        let (combined_result, diagnostic_added) = match existing_result
+        // P2 #9: Deduplicate ONLY against the exact *most recent* `startup_reconcile:` segment
+        // (NEVER arbitrary substring match against prior execution errors or earlier alternating
+        // states) so the first structured reconciliation event is never suppressed and recurring
+        // state transitions (A -> B -> A) are faithfully recorded.
+        let last_reconcile_segment = existing_result.as_deref().and_then(|existing| {
+            if let Some((_, last)) = existing.rsplit_once(" | startup_reconcile: ") {
+                Some(last.trim())
+            } else {
+                existing
+                    .trim()
+                    .strip_prefix("startup_reconcile: ")
+                    .map(str::trim)
+            }
+        });
+        if last_reconcile_segment == Some(scrubbed.as_str()) {
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        let combined_result = match existing_result
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(existing) if existing.contains(&scrubbed) => (existing.to_string(), false),
-            Some(existing) if existing.starts_with("prior: ") => (
-                format!("{existing} | startup_reconcile: {scrubbed}"),
-                true,
-            ),
-            Some(existing) => (
-                format!("prior: {existing} | startup_reconcile: {scrubbed}"),
-                true,
-            ),
-            None => (scrubbed.clone(), true),
+            Some(existing)
+                if existing.starts_with("prior: ") || existing.starts_with("startup_reconcile: ") =>
+            {
+                format!("{existing} | startup_reconcile: {scrubbed}")
+            }
+            Some(existing) => format!("prior: {existing} | startup_reconcile: {scrubbed}"),
+            None => format!("startup_reconcile: {scrubbed}"),
         };
 
         let changed = self.conn.execute(
@@ -2379,10 +2395,10 @@ impl RunsLedger {
                AND status = 'uncertain_reconciling'",
             params![combined_result, approval_id, operation_id],
         )?;
-        if changed > 0
-            && diagnostic_added
-            && load_session_summary_conn(&self.conn, &session_id)?.is_some()
-        {
+        // P2 #8: Propagate any error from inserting the `ApprovalResolved` event inside this
+        // single `IMMEDIATE` transaction so `ImmediateTx::drop` rolls back the `UPDATE` cleanly
+        // and the approval row and session event log can NEVER diverge!
+        if changed > 0 && load_session_summary_conn(&self.conn, &session_id)?.is_some() {
             let evt_payload = json!({
                 "approval_id": approval_id,
                 "operation_id": operation_id,
@@ -2392,14 +2408,14 @@ impl RunsLedger {
                 "reconciliation_diagnostic": scrubbed,
                 "execution_result": combined_result,
             });
-            let _ = append_event_in_tx(
+            append_event_in_tx(
                 &self.conn,
                 &session_id,
                 None,
                 SessionEventKind::ApprovalResolved,
                 &evt_payload,
                 now_ms,
-            );
+            )?;
         }
         tx.commit()?;
         if changed > 0 {

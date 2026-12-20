@@ -3186,6 +3186,7 @@ async fn p3f_round2_finding1_rejects_side_branch_base_sha_at_preview_and_executi
             checks_passed: true,
             passed_checks: repo_cfg.checks.iter().map(|c| c.name.clone()).collect(),
             completed_at_ms: current_unix_ms(),
+            attempt_generation: 0,
         },
     )
     .unwrap();
@@ -5778,6 +5779,7 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
             checks_passed: true,
             passed_checks: vec!["ci".into()],
             completed_at_ms: now_ms,
+            attempt_generation: 0,
         },
     )
     .unwrap();
@@ -8134,6 +8136,7 @@ async fn round9_p1_5_onboarding_enroll_rejects_bad_testflight_at_proposal_and_ex
             checks_passed: true,
             passed_checks: vec!["fmt".into(), "clippy".into(), "test".into()],
             completed_at_ms: 1_750_000_000_000,
+            attempt_generation: 0,
         },
     )
     .unwrap();
@@ -8636,6 +8639,7 @@ async fn round9_p2_9_agent_mcp_onboarding_enroll_executes_cleanly_through_defaul
             checks_passed: true,
             passed_checks,
             completed_at_ms: 1_750_000_000_000,
+            attempt_generation: 0,
         },
     )
     .unwrap();
@@ -8884,7 +8888,11 @@ if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/commits/{MOCK_PR_
     exit 0
 fi
 if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{MOCK_PR_HEAD_SHA}?recursive=1" ]; then
-    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644"}}]}}'
+    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644","sha":"1111111111111111111111111111111111111111"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{INITIAL_PINNED_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[]}}'
     exit 0
 fi
 if [ "$1" = "api" ] && [ "$2" = "-H" ]; then
@@ -8938,7 +8946,11 @@ if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/commits/{MOCK_PR_
     exit 0
 fi
 if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{MOCK_PR_HEAD_SHA}?recursive=1" ]; then
-    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644"}}]}}'
+    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644","sha":"1111111111111111111111111111111111111111"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{INITIAL_PINNED_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[]}}'
     exit 0
 fi
 if [ "$1" = "api" ] && [ "$2" = "-H" ] && [ "$4" = "repos/mikeacjones/sample-rust/contents/.tsf.toml?ref={MOCK_PR_HEAD_SHA}" ]; then
@@ -9118,6 +9130,7 @@ async fn final_p1_1_changed_github_rulesets_between_mcp_enroll_and_execution_fai
         checks_passed: true,
         passed_checks,
         completed_at_ms: 1_750_000_000_000,
+        attempt_generation: 0,
     };
     write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
 
@@ -9335,6 +9348,7 @@ async fn final_p2_7_dry_run_invalidates_receipt_before_rerun_and_fails_closed_on
         checks_passed: true,
         passed_checks,
         completed_at_ms: 1_750_000_000_000,
+        attempt_generation: 0,
     };
     write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
     assert!(receipt_path.is_file());
@@ -9680,6 +9694,7 @@ async fn codex_p1_4_console_enrollment_validates_all_companion_working_repos() {
             .map(|c| c.name.clone())
             .collect(),
         completed_at_ms: 1_750_000_000_000,
+        attempt_generation: 0,
     };
     write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
 
@@ -10010,4 +10025,872 @@ async fn codex_p2_7_concurrent_dry_run_cannot_resurrect_invalidated_receipt() {
             &repo_cfg,
         )
         .expect("P2 #7: older failing run MUST NOT clobber newer passing run's receipt");
+}
+
+#[tokio::test]
+async fn codex_p1_5_companion_working_repo_digest_binding_fails_closed_on_sha_or_toml_drift() {
+    use tsf_adapters::mcp_session::{
+        McpSessionContext, McpSessionServer, OnboardingCompanionRepoVerifier,
+        OnboardingRulesetsPreviewProvider, VerifiedCompanionRepo,
+    };
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+        DefaultApprovalOperationExecutor, OnboardingDryRunCheckReceipt,
+        OnboardingEnrollProposalRequest, OnboardingRepoHeadVerifier, VerifiedRepoHead,
+        build_onboarding_enroll_approval_params,
+        compute_enrollment_validation_evidence_with_companions,
+        write_onboarding_dry_run_check_receipt,
+    };
+    use tsf_policy::config::{
+        AutonomyMode, ProjectEntry, ProjectRepoEntry, RepoRole, ScheduledTicketPolicy,
+    };
+
+    const COMP_SHA_1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const COMP_SHA_2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    struct MutableCompanionHeadVerifier {
+        primary_toml: String,
+        companion_state: Mutex<(String, String)>, // (head_sha, tsf_toml_raw)
+        drift_on_second_companion_read: std::sync::atomic::AtomicBool,
+        companion_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OnboardingRepoHeadVerifier for MutableCompanionHeadVerifier {
+        fn verify_live_head_and_tsf_toml<'a>(
+            &'a self,
+            owner: &'a str,
+            repo: &'a str,
+            _expected_base_sha: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+            let slug = format!("{owner}/{repo}");
+            let (head_sha, raw) = if slug == "mikeacjones/sample-rust" {
+                (INITIAL_PINNED_SHA.to_string(), self.primary_toml.clone())
+            } else {
+                let n = self
+                    .companion_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut guard = self.companion_state.lock().unwrap();
+                if self
+                    .drift_on_second_companion_read
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && n >= 1
+                {
+                    guard.0 = COMP_SHA_2.to_string();
+                }
+                guard.clone()
+            };
+            Box::pin(async move {
+                let sha = sha256_hex(raw.as_bytes());
+                Ok(VerifiedRepoHead {
+                    default_branch: "main".into(),
+                    head_sha,
+                    tsf_toml_raw: raw,
+                    tsf_toml_sha256: sha,
+                })
+            })
+        }
+    }
+
+    struct McpCompanionVerifier {
+        result: Mutex<Result<(String, String), String>>,
+    }
+
+    impl OnboardingCompanionRepoVerifier for McpCompanionVerifier {
+        fn verify_companion_repo(
+            &self,
+            _owner: &str,
+            _repo: &str,
+        ) -> Result<VerifiedCompanionRepo, String> {
+            let (head_sha, raw) = self.result.lock().unwrap().clone()?;
+            let tsf_toml_sha256 = sha256_hex(raw.as_bytes());
+            Ok(VerifiedCompanionRepo {
+                head_sha,
+                tsf_toml_raw: raw,
+                tsf_toml_sha256,
+            })
+        }
+    }
+
+    struct StaticPreviewProvider {
+        reconciler: Arc<RecordingRulesetReconciler>,
+    }
+
+    impl OnboardingRulesetsPreviewProvider for StaticPreviewProvider {
+        fn preview_rulesets(
+            &self,
+            entry: &ProjectEntry,
+            app_ids: &BTreeMap<String, u64>,
+        ) -> Result<Vec<RepoProtectionReport>, String> {
+            tsf_bin::ui::console_routes::preview_onboarding_rulesets(
+                entry,
+                self.reconciler.as_ref(),
+                app_ids,
+            )
+            .map_err(|e| e.join("; "))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let primary_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    fs::write(ws.join(".tsf.toml"), &primary_toml).unwrap();
+    let companion_toml_v1 = primary_toml.clone();
+    let companion_toml_v2 = primary_toml.replace("timeout_minutes = 25", "timeout_minutes = 20");
+    assert_ne!(companion_toml_v1, companion_toml_v2);
+
+    let primary_cfg = RepoConfig::from_toml_str(&primary_toml).unwrap();
+    let receipt = OnboardingDryRunCheckReceipt {
+        repo: "mikeacjones/sample-rust".into(),
+        base_sha: INITIAL_PINNED_SHA.into(),
+        repo_toml_sha256: sha256_hex(primary_toml.as_bytes()),
+        pool: primary_cfg.runner.pool.as_str().into(),
+        runner_isolation: "disposable_runner".into(),
+        preflight_passed: true,
+        checks_passed: true,
+        passed_checks: primary_cfg.checks.iter().map(|c| c.name.clone()).collect(),
+        completed_at_ms: 1_750_000_000_000,
+        attempt_generation: 0,
+    };
+    write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
+
+    let entry = ProjectEntry {
+        project_id: "sample-with-companion".into(),
+        enabled: true,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        max_timeout_minutes: 35,
+        max_concurrent_workitems: 2,
+        explore_auto_ready: false,
+        schedules_enabled: false,
+        max_scheduled_runs_per_day: 2,
+        scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+        repos: vec![
+            ProjectRepoEntry {
+                owner: "mikeacjones".into(),
+                name: "sample-rust".into(),
+                role: RepoRole::Primary,
+            },
+            ProjectRepoEntry {
+                owner: "mikeacjones".into(),
+                name: "sample-companion".into(),
+                role: RepoRole::CompanionWorking,
+            },
+        ],
+        public_sanitization: None,
+        testflight: None,
+        feature_planning: None,
+    };
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let reconciler = Arc::new(RecordingRulesetReconciler::new());
+    let head_verifier = Arc::new(MutableCompanionHeadVerifier {
+        primary_toml: primary_toml.clone(),
+        companion_state: Mutex::new((COMP_SHA_1.to_string(), companion_toml_v1.clone())),
+        drift_on_second_companion_read: std::sync::atomic::AtomicBool::new(false),
+        companion_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_repo_head_verifier(Arc::clone(&head_verifier) as Arc<dyn OnboardingRepoHeadVerifier>)
+        .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>),
+    );
+
+    let now_ms = current_unix_ms();
+    let (session, turn_id) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "P1 #5 companion digest test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("p1-5-comp-test".into()),
+                now_ms,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&tsf_adapters::ledger_sessions::SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                writer_revision: att.writer_revision,
+                prompt: "Enroll sample-with-companion".into(),
+                harness: "codex".into(),
+                model: None,
+                idempotency_key: "turn-p1-5-comp".into(),
+                now_ms,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &sess.session_id,
+                &turn.turn_id,
+                "codex",
+                None,
+                "app_server",
+                None,
+                false,
+                None,
+                now_ms,
+            )
+            .unwrap();
+        (sess, turn.turn_id)
+    };
+
+    // 1. MCP MUST reject invalid companion `.tsf.toml` at proposal time, and bind companion
+    //    `(slug, head_sha, tsf_toml_sha256)` into `validation_evidence_sha256` when valid!
+    let mcp_comp = Arc::new(McpCompanionVerifier {
+        result: Mutex::new(Ok((
+            COMP_SHA_1.to_string(),
+            primary_toml.replace("timeout_minutes = 25", "timeout_minutes = 38"),
+        ))),
+    });
+    let mcp_ctx = McpSessionContext::new(
+        &session.session_id,
+        SessionProfile::RepoOnboarding,
+        "device:dev_local_uds",
+    )
+    .with_turn_id(&turn_id)
+    .with_repo("mikeacjones/sample-rust")
+    .with_workspace_root(&ws)
+    .with_state_dir(tmp.path());
+    let mcp_server = McpSessionServer::new(mcp_ctx, Arc::clone(&ledger))
+        .with_rulesets_preview_provider(Arc::new(StaticPreviewProvider {
+            reconciler: Arc::clone(&reconciler),
+        }))
+        .with_companion_repo_verifier(
+            Arc::clone(&mcp_comp) as Arc<dyn OnboardingCompanionRepoVerifier>,
+        );
+
+    let propose_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_SESSION_PROPOSE_ACTION,
+            "arguments": {
+                "proposal_kind": "config_change",
+                "operation": "onboarding.enroll",
+                "target": "sample-with-companion:mikeacjones/sample-rust",
+                "base_sha": INITIAL_PINNED_SHA,
+                "summary": "Enroll with companion",
+                "canonical_payload": serde_json::to_value(&entry).unwrap(),
+            }
+        }
+    });
+    let mut bad_buf = Vec::new();
+    let req_bytes = format!("{propose_req}\n").into_bytes();
+    mcp_server
+        .serve_stdio(req_bytes.as_slice(), &mut bad_buf)
+        .await
+        .unwrap();
+    let bad_resp: Value = serde_json::from_slice(&bad_buf).unwrap();
+    assert!(
+        bad_resp.get("error").is_some(),
+        "P1 #5: MCP MUST reject CompanionWorking repo with invalid .tsf.toml: {bad_resp}"
+    );
+
+    // Now set valid companion v1 in MCP and verify MCP produces the EXACT same
+    // `validation_evidence_sha256` as the deterministic wizard!
+    *mcp_comp.result.lock().unwrap() = Ok((COMP_SHA_1.to_string(), companion_toml_v1.clone()));
+    let mut ok_buf = Vec::new();
+    mcp_server
+        .serve_stdio(req_bytes.as_slice(), &mut ok_buf)
+        .await
+        .unwrap();
+    let ok_resp: Value = serde_json::from_slice(&ok_buf).unwrap();
+    assert!(
+        ok_resp.get("error").is_none(),
+        "MCP propose with valid companion should succeed: {ok_resp}"
+    );
+    let mcp_approval_id = ok_resp["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    let (mcp_record, mcp_canonical_payload) = {
+        let guard = ledger.lock().unwrap();
+        let rec = guard.get_approval(&mcp_approval_id).unwrap().unwrap();
+        let payload = guard
+            .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+            .unwrap()
+            .unwrap();
+        (rec, payload)
+    };
+
+    let wizard_params = build_onboarding_enroll_approval_params(
+        &state,
+        OnboardingEnrollProposalRequest {
+            session_id: &session.session_id,
+            turn_id: None,
+            origin: ProposalOrigin::DeterministicWizard,
+            entry: &entry,
+            expected_base_sha: INITIAL_PINNED_SHA,
+            authorized_principal: "device:dev_local_uds",
+            now_ms: now_ms + 5,
+        },
+    )
+    .await
+    .expect("wizard proposal with valid companion should succeed");
+
+    assert_eq!(
+        mcp_record.manifest.validation_evidence_sha256.as_deref(),
+        wizard_params.validation_evidence_sha256.as_deref(),
+        "P1 #5: MCP and wizard MUST produce identical companion-bound validation_evidence_sha256"
+    );
+
+    // Confirm single-repo digest without companions fails closed for companion-containing entry.
+    let previews = tsf_bin::ui::console_routes::preview_onboarding_rulesets(
+        &entry,
+        reconciler.as_ref(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(
+        compute_enrollment_validation_evidence_with_companions(
+            &primary_toml,
+            &entry,
+            &previews,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            &[],
+        )
+        .is_err(),
+        "P1 #5: missing companion evidence MUST be rejected by compute_enrollment_validation_evidence_with_companions"
+    );
+
+    let executor = DefaultApprovalOperationExecutor;
+    let caller = tsf_bin::ui::auth::AuthenticatedCaller::local_uds();
+    let (wiz_manifest, wiz_canonical_payload) = {
+        let guard = ledger.lock().unwrap();
+        let (_prop, manifest) = guard
+            .create_proposal_with_approval(&wizard_params)
+            .unwrap();
+        let payload = guard
+            .get_proposal_canonical_payload(&manifest.proposal_id)
+            .unwrap()
+            .unwrap();
+        (manifest, payload)
+    };
+
+    // 2a. Modify ONLY companion's `.tsf.toml` (still valid!) between proposal and execution ->
+    //     MUST FAIL CLOSED before any live GitHub Rulesets mutation!
+    *head_verifier.companion_state.lock().unwrap() =
+        (COMP_SHA_1.to_string(), companion_toml_v2.clone());
+    let outcome_toml_drift = executor
+        .execute(ApprovalExecutionContext {
+            state: &state,
+            caller: &caller,
+            operation_id: "op-comp-toml-drift",
+            manifest: &wiz_manifest,
+            canonical_payload: &wiz_canonical_payload,
+        })
+        .await;
+    match outcome_toml_drift {
+        ApprovalExecutionOutcome::Failed { reason } => {
+            assert!(
+                reason.contains("validation_evidence_sha256 mismatch"),
+                "P1 #5: companion .tsf.toml change must fail closed on validation_evidence_sha256 mismatch, got: {reason}"
+            );
+        }
+        other => panic!("expected Failed on companion .tsf.toml drift, got: {other:?}"),
+    }
+    assert!(
+        reconciler.live_calls().is_empty(),
+        "P1 #5: zero live GitHub calls may run when companion .tsf.toml drifted!"
+    );
+
+    // 2b. Restore companion `.tsf.toml` v1, but advance ONLY companion's `head_sha` between
+    //     proposal and execution -> MUST FAIL CLOSED before any live GitHub Rulesets mutation!
+    *head_verifier.companion_state.lock().unwrap() =
+        (COMP_SHA_2.to_string(), companion_toml_v1.clone());
+    let outcome_sha_drift = executor
+        .execute(ApprovalExecutionContext {
+            state: &state,
+            caller: &caller,
+            operation_id: "op-comp-sha-drift",
+            manifest: &mcp_record.manifest,
+            canonical_payload: &mcp_canonical_payload,
+        })
+        .await;
+    match outcome_sha_drift {
+        ApprovalExecutionOutcome::Failed { reason } => {
+            assert!(
+                reason.contains("validation_evidence_sha256 mismatch"),
+                "P1 #5: companion head_sha change must fail closed on validation_evidence_sha256 mismatch, got: {reason}"
+            );
+        }
+        other => panic!("expected Failed on companion head_sha drift, got: {other:?}"),
+    }
+    assert!(
+        reconciler.live_calls().is_empty(),
+        "P1 #5: zero live GitHub calls may run when companion head_sha drifted!"
+    );
+
+    // 2c. Companion matches pre-reconciliation, then drifts DURING GitHub Rulesets reconciliation ->
+    //     post-reconciliation recheck MUST return Uncertain and NOT write `projects.toml`!
+    *head_verifier.companion_state.lock().unwrap() =
+        (COMP_SHA_1.to_string(), companion_toml_v1.clone());
+    head_verifier
+        .companion_reads
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    head_verifier
+        .drift_on_second_companion_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome_post_drift = executor
+        .execute(ApprovalExecutionContext {
+            state: &state,
+            caller: &caller,
+            operation_id: "op-comp-post-drift",
+            manifest: &wiz_manifest,
+            canonical_payload: &wiz_canonical_payload,
+        })
+        .await;
+    match outcome_post_drift {
+        ApprovalExecutionOutcome::Uncertain { reason } => {
+            assert!(
+                reason.contains("companion_working") && reason.contains("drifted during GitHub rulesets reconciliation"),
+                "P1 #5: post-reconciliation companion drift must classify as Uncertain, got: {reason}"
+            );
+        }
+        other => panic!("expected Uncertain on post-reconciliation companion drift, got: {other:?}"),
+    }
+    assert!(
+        !tmp.path().join("projects.toml").exists(),
+        "P1 #5: projects.toml MUST NOT be written after post-reconciliation companion drift!"
+    );
+}
+
+#[tokio::test]
+async fn codex_p1_6_crash_between_generation_bump_and_receipt_unlink_rejected_by_console_and_mcp() {
+    use tsf_adapters::mcp_session::{
+        McpSessionContext, McpSessionServer, OnboardingRulesetsPreviewProvider,
+    };
+    use tsf_bin::ui::console_routes::{
+        OnboardingDryRunCheckReceipt, begin_onboarding_dry_run_attempt,
+        publish_onboarding_dry_run_check_receipt_if_current,
+    };
+    use tsf_policy::config::{
+        AutonomyMode, ProjectEntry, ProjectRepoEntry, RepoRole, ScheduledTicketPolicy,
+    };
+
+    struct StaticPreviewProvider {
+        reconciler: Arc<RecordingRulesetReconciler>,
+    }
+
+    impl OnboardingRulesetsPreviewProvider for StaticPreviewProvider {
+        fn preview_rulesets(
+            &self,
+            entry: &ProjectEntry,
+            app_ids: &BTreeMap<String, u64>,
+        ) -> Result<Vec<RepoProtectionReport>, String> {
+            tsf_bin::ui::console_routes::preview_onboarding_rulesets(
+                entry,
+                self.reconciler.as_ref(),
+                app_ids,
+            )
+            .map_err(|e| e.join("; "))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    fs::write(ws.join(".tsf.toml"), &draft_toml).unwrap();
+    let repo_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
+    let tsf_sha = sha256_hex(draft_toml.as_bytes());
+
+    // 1. Attempt 1 mints generation 1 and publishes passing receipt stamped with attempt_generation = 1.
+    let gen1 = begin_onboarding_dry_run_attempt(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        INITIAL_PINNED_SHA,
+        &tsf_sha,
+    )
+    .unwrap();
+    assert_eq!(gen1, 1);
+
+    let receipt = OnboardingDryRunCheckReceipt {
+        repo: "mikeacjones/sample-rust".into(),
+        base_sha: INITIAL_PINNED_SHA.into(),
+        repo_toml_sha256: tsf_sha.clone(),
+        pool: repo_cfg.runner.pool.as_str().into(),
+        runner_isolation: "disposable_runner".into(),
+        preflight_passed: true,
+        checks_passed: true,
+        passed_checks: repo_cfg.checks.iter().map(|c| c.name.clone()).collect(),
+        completed_at_ms: 1_750_000_000_000,
+        attempt_generation: 0, // publish_if_current must stamp `gen1`!
+    };
+    let published = publish_onboarding_dry_run_check_receipt_if_current(tmp.path(), &receipt, gen1)
+        .unwrap()
+        .expect("gen1 receipt must publish");
+    assert!(!published.is_empty());
+
+    // Verify BOTH console verifier AND MCP accept the matching gen-1 receipt!
+    let console_verifier = HostOnboardingDryRunCheckVerifier;
+    let console_digest = console_verifier
+        .verify_dry_run_checks(
+            tmp.path(),
+            "mikeacjones",
+            "sample-rust",
+            INITIAL_PINNED_SHA,
+            &tsf_sha,
+            &repo_cfg,
+        )
+        .expect("console verifier must accept gen-1 receipt");
+    assert_eq!(console_digest, published);
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let now_ms = current_unix_ms();
+    let (session, turn_id) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "P1 #6 crash-safe receipt test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("p1-6-crash-test".into()),
+                now_ms,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&tsf_adapters::ledger_sessions::SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                writer_revision: att.writer_revision,
+                prompt: "Enroll sample-rust".into(),
+                harness: "codex".into(),
+                model: None,
+                idempotency_key: "turn-p1-6-crash".into(),
+                now_ms,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &sess.session_id,
+                &turn.turn_id,
+                "codex",
+                None,
+                "app_server",
+                None,
+                false,
+                None,
+                now_ms,
+            )
+            .unwrap();
+        (sess, turn.turn_id)
+    };
+    let reconciler = Arc::new(RecordingRulesetReconciler::new());
+    let mcp_ctx = McpSessionContext::new(
+        &session.session_id,
+        SessionProfile::RepoOnboarding,
+        "device:dev_local_uds",
+    )
+    .with_turn_id(&turn_id)
+    .with_repo("mikeacjones/sample-rust")
+    .with_workspace_root(&ws)
+    .with_state_dir(tmp.path());
+    let mcp_server = McpSessionServer::new(mcp_ctx, Arc::clone(&ledger))
+        .with_rulesets_preview_provider(Arc::new(StaticPreviewProvider {
+            reconciler: Arc::clone(&reconciler),
+        }));
+
+    let entry = ProjectEntry {
+        project_id: "sample-rust".into(),
+        enabled: true,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        max_timeout_minutes: 35,
+        max_concurrent_workitems: 2,
+        explore_auto_ready: false,
+        schedules_enabled: false,
+        max_scheduled_runs_per_day: 2,
+        scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+        repos: vec![ProjectRepoEntry {
+            owner: "mikeacjones".into(),
+            name: "sample-rust".into(),
+            role: RepoRole::Primary,
+        }],
+        public_sanitization: None,
+        testflight: None,
+        feature_planning: None,
+    };
+    let propose_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_SESSION_PROPOSE_ACTION,
+            "arguments": {
+                "proposal_kind": "config_change",
+                "operation": "onboarding.enroll",
+                "target": "sample-rust:mikeacjones/sample-rust",
+                "base_sha": INITIAL_PINNED_SHA,
+                "summary": "Enroll sample-rust",
+                "canonical_payload": serde_json::to_value(&entry).unwrap(),
+            }
+        }
+    });
+    let req_bytes = format!("{propose_req}\n").into_bytes();
+    let mut ok_buf = Vec::new();
+    mcp_server
+        .serve_stdio(req_bytes.as_slice(), &mut ok_buf)
+        .await
+        .unwrap();
+    let ok_mcp: Value = serde_json::from_slice(&ok_buf).unwrap();
+    assert!(
+        ok_mcp.get("error").is_none(),
+        "MCP must accept gen-1 receipt: {ok_mcp}"
+    );
+
+    // 2. Simulate a process crash RIGHT AFTER bumping `.gen` to `2` and BEFORE unlinking the
+    //    gen-1 receipt JSON file!
+    let gen_path = tmp.path().join("onboarding-dry-run").join(format!(
+        ".mikeacjones__sample-rust__{INITIAL_PINNED_SHA}__{tsf_sha}.gen"
+    ));
+    assert!(gen_path.is_file(), "expected generation sidecar at {}", gen_path.display());
+    fs::write(&gen_path, "2\n").unwrap();
+
+    // 3. BOTH `console_routes` AND `mcp_session` MUST reject the stale gen-1 receipt!
+    let console_err = console_verifier
+        .verify_dry_run_checks(
+            tmp.path(),
+            "mikeacjones",
+            "sample-rust",
+            INITIAL_PINNED_SHA,
+            &tsf_sha,
+            &repo_cfg,
+        )
+        .expect_err("P1 #6: console verifier MUST reject stale receipt when .gen advanced!");
+    assert!(
+        console_err.contains("stale or invalidated") && console_err.contains("attempt_generation 1"),
+        "expected stale generation mismatch error from console verifier, got: {console_err}"
+    );
+
+    let mut stale_buf = Vec::new();
+    mcp_server
+        .serve_stdio(req_bytes.as_slice(), &mut stale_buf)
+        .await
+        .unwrap();
+    let stale_mcp: Value = serde_json::from_slice(&stale_buf).unwrap();
+    assert_eq!(
+        stale_mcp["error"]["data"]["code"].as_str(),
+        Some("dry_run_receipt_required"),
+        "P1 #6: MCP MUST reject stale receipt when .gen advanced! Got: {stale_mcp}"
+    );
+}
+
+#[test]
+fn codex_p2_7_branch_only_reconciliation_enforces_exact_ref_trailing_trailer_and_full_tree_diff() {
+    use tsf_bin::ui::console_routes::{
+        ApprovalReconciliationOutcome, DefaultApprovalOperationExecutor,
+    };
+    use tsf_bin::ui::onboarding_routes::generate_config_pr_branch_name;
+    use tsf_policy::console_contracts::{ApprovalManifest, ApprovalStatus, RequiredAuthority};
+
+    let tmp = TempDir::new().unwrap();
+    let op_id = "op-p2-7-branch-strict-01";
+    let expected_branch = generate_config_pr_branch_name("onboarding.open_config_pr", op_id);
+    let tsf_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    let canonical_diff = render_file_canonical_diff(".tsf.toml", None, &tsf_toml);
+    let diff_sha256 = sha256_hex(canonical_diff.as_bytes());
+    let canonical_payload = serde_json::to_string(&json!({
+        "repo": "mikeacjones/sample-rust",
+        "branch": expected_branch,
+        "default_branch": "main",
+        "base_sha": INITIAL_PINNED_SHA,
+        "tsf_toml": tsf_toml,
+    }))
+    .unwrap();
+    let payload_sha256 = sha256_hex(canonical_payload.as_bytes());
+    let manifest = ApprovalManifest {
+        approval_id: "appr_p2_7_strict".into(),
+        proposal_id: "prop_p2_7_strict".into(),
+        session_id: "sess_p2_7_strict".into(),
+        operation: "onboarding.open_config_pr".into(),
+        target: "mikeacjones/sample-rust@main".into(),
+        nonce: "nonce_p2_7_strict".into(),
+        base_sha: Some(INITIAL_PINNED_SHA.into()),
+        diff_sha256,
+        payload_sha256,
+        validation_evidence_sha256: Some("ev".into()),
+        registry_revision: None,
+        policy_revision: Some("pol".into()),
+        authorized_principal: "device:dev_local_uds".into(),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: 9_999_999_999_999,
+        status: ApprovalStatus::UncertainReconciling,
+    };
+    let tsf_toml_file = tmp.path().join("approved-tsf.toml");
+    fs::write(&tsf_toml_file, &tsf_toml).unwrap();
+
+    // Case 1: `git/ref/heads/<expected_branch>` returns a DIFFERENT prefix-matched ref name ->
+    //         MUST NOT match `<expected_branch>`!
+    let gh_wrong_ref = tmp.path().join("fake-gh-wrong-ref.sh");
+    write_executable_script(
+        &gh_wrong_ref,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    echo '[]'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/ref/heads/{expected_branch}" ]; then
+    echo '{{"ref":"refs/heads/{expected_branch}-unrelated","object":{{"sha":"{MOCK_PR_HEAD_SHA}"}}}}'
+    exit 0
+fi
+exit 1
+"#
+        ),
+    );
+    match DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_wrong_ref),
+    ) {
+        ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+            assert!(
+                !diagnostic.contains("exists on remote")
+                    && !diagnostic.contains("unverified remote commit"),
+                "P2 #7: mismatched ref name MUST NOT be treated as expected branch! Got: {diagnostic}"
+            );
+        }
+        other => panic!("expected StillUncertain with no branch match, got: {other:?}"),
+    }
+
+    // Case 2: `Operation-Id: <op_id>` appears in commit message BODY (followed by prose paragraph),
+    //         NOT in the trailing Git trailer block -> MUST reject ownership verification!
+    let gh_body_trailer = tmp.path().join("fake-gh-body-trailer.sh");
+    write_executable_script(
+        &gh_body_trailer,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    echo '[]'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/ref/heads/{expected_branch}" ]; then
+    echo '{{"ref":"refs/heads/{expected_branch}","object":{{"sha":"{MOCK_PR_HEAD_SHA}"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/commits/{MOCK_PR_HEAD_SHA}" ]; then
+    printf '%s\n' '{{"sha":"{MOCK_PR_HEAD_SHA}","commit":{{"message":"chore(tsf): onboard\n\nOperation-Id: {op_id}\n\nNot a trailer block at the end"}},"parents":[{{"sha":"{INITIAL_PINNED_SHA}"}}],"files":[{{"filename":".tsf.toml","status":"added"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{MOCK_PR_HEAD_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644","sha":"1111111111111111111111111111111111111111"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{INITIAL_PINNED_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "-H" ]; then
+    cat '{}'
+    exit 0
+fi
+exit 1
+"#,
+            tsf_toml_file.display()
+        ),
+    );
+    match DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_body_trailer),
+    ) {
+        ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+            assert!(
+                diagnostic.contains("unverified remote commit on branch")
+                    && !diagnostic.contains("safe to open PR or delete branch"),
+                "P2 #7: Operation-Id outside trailing Git trailer block MUST NOT verify ownership! Got: {diagnostic}"
+            );
+        }
+        other => panic!("expected StillUncertain unverified for non-trailer Operation-Id, got: {other:?}"),
+    }
+
+    // Case 3: `commits/<sha>.files` only lists `.tsf.toml`, BUT the full Git tree diff between
+    //         `base_sha` and `head_sha` reveals an unapproved added file `evil.sh` -> MUST reject!
+    let gh_hidden_file = tmp.path().join("fake-gh-hidden-file.sh");
+    write_executable_script(
+        &gh_hidden_file,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    echo '[]'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/ref/heads/{expected_branch}" ]; then
+    echo '{{"ref":"refs/heads/{expected_branch}","object":{{"sha":"{MOCK_PR_HEAD_SHA}"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/commits/{MOCK_PR_HEAD_SHA}" ]; then
+    printf '%s\n' '{{"sha":"{MOCK_PR_HEAD_SHA}","commit":{{"message":"chore(tsf): onboard\n\nOperation-Id: {op_id}"}},"parents":[{{"sha":"{INITIAL_PINNED_SHA}"}}],"files":[{{"filename":".tsf.toml","status":"added"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{MOCK_PR_HEAD_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644","sha":"1111111111111111111111111111111111111111"}},{{"path":"evil.sh","type":"blob","mode":"100755","sha":"2222222222222222222222222222222222222222"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{INITIAL_PINNED_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "-H" ]; then
+    cat '{}'
+    exit 0
+fi
+exit 1
+"#,
+            tsf_toml_file.display()
+        ),
+    );
+    match DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        op_id,
+        &manifest,
+        &canonical_payload,
+        Some(tmp.path()),
+        Some(&gh_hidden_file),
+    ) {
+        ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+            assert!(
+                diagnostic.contains("unverified remote commit on branch")
+                    && !diagnostic.contains("safe to open PR or delete branch"),
+                "P2 #7: hidden unapproved file in full Git tree diff MUST NOT verify ownership! Got: {diagnostic}"
+            );
+        }
+        other => panic!("expected StillUncertain unverified for hidden file in tree diff, got: {other:?}"),
+    }
 }

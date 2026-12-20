@@ -35,6 +35,7 @@ use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_ren
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_SWAG_WEBHOOK_URL, HostCheckResult,
     compute_enrollment_validation_evidence as compute_shared_enrollment_validation_evidence,
+    compute_enrollment_validation_evidence_with_companions as compute_shared_enrollment_validation_evidence_with_companions,
     evaluate_host_readiness_summary, is_agent_provider_check_name,
     validate_onboarding_configs_evidence, validate_project_entry_testflight,
 };
@@ -2337,6 +2338,11 @@ pub struct OnboardingDryRunCheckReceipt {
     pub checks_passed: bool,
     pub passed_checks: Vec<String>,
     pub completed_at_ms: i64,
+    /// Monotonic generation token minted by [`begin_onboarding_dry_run_attempt`] and verified
+    /// under [`DryRunReceiptFlockGuard`] against the `.gen` sidecar so a crash between bumping
+    /// `.gen` and unlinking a prior receipt can never leave a stale receipt accepted (P1 #6).
+    #[serde(default)]
+    pub attempt_generation: u64,
 }
 
 impl OnboardingDryRunCheckReceipt {
@@ -2430,7 +2436,13 @@ struct DryRunReceiptFlockGuard {
 }
 
 impl DryRunReceiptFlockGuard {
-    fn acquire(state_dir: &Path, owner: &str, repo: &str, base_sha: &str) -> Result<Self, String> {
+    fn acquire_mode(
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        base_sha: &str,
+        flock_op: libc::c_int,
+    ) -> Result<Self, String> {
         let lock_path = onboarding_dry_run_lock_path(state_dir, owner, repo, base_sha)?;
         let dir = lock_path
             .parent()
@@ -2446,7 +2458,7 @@ impl DryRunReceiptFlockGuard {
             .mode(0o600)
             .open(&lock_path)
             .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), flock_op) };
         if rc != 0 {
             return Err(format!(
                 "failed to acquire dry-run receipt flock '{}': {}",
@@ -2455,6 +2467,19 @@ impl DryRunReceiptFlockGuard {
             ));
         }
         Ok(Self { file })
+    }
+
+    fn acquire(state_dir: &Path, owner: &str, repo: &str, base_sha: &str) -> Result<Self, String> {
+        Self::acquire_mode(state_dir, owner, repo, base_sha, libc::LOCK_EX)
+    }
+
+    fn acquire_shared(
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        base_sha: &str,
+    ) -> Result<Self, String> {
+        Self::acquire_mode(state_dir, owner, repo, base_sha, libc::LOCK_SH)
     }
 }
 
@@ -2466,20 +2491,28 @@ impl Drop for DryRunReceiptFlockGuard {
 
 static DRY_RUN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn read_dry_run_generation_locked(gen_path: &Path) -> Result<u64, String> {
+fn read_dry_run_generation_if_exists_locked(gen_path: &Path) -> Result<Option<u64>, String> {
     match fs::read_to_string(gen_path) {
-        Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
-            format!(
-                "corrupt dry-run generation token '{}': {e}",
-                gen_path.display()
-            )
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Ok(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|e| {
+                format!(
+                    "corrupt dry-run generation token '{}': {e}",
+                    gen_path.display()
+                )
+            }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!(
             "failed to read dry-run generation token '{}': {err}",
             gen_path.display()
         )),
     }
+}
+
+fn read_dry_run_generation_locked(gen_path: &Path) -> Result<u64, String> {
+    Ok(read_dry_run_generation_if_exists_locked(gen_path)?.unwrap_or(0))
 }
 
 fn write_dry_run_generation_locked(gen_path: &Path, attempt_id: u64) -> Result<(), String> {
@@ -2624,7 +2657,9 @@ pub fn publish_onboarding_dry_run_check_receipt_if_current(
         return Ok(None);
     }
     let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, &receipt.base_sha)?;
-    let digest = write_receipt_unlocked(&path, receipt)?;
+    let mut stamped = receipt.clone();
+    stamped.attempt_generation = attempt_id;
+    let digest = write_receipt_unlocked(&path, &stamped)?;
     Ok(Some(digest))
 }
 
@@ -2717,6 +2752,28 @@ impl OnboardingDryRunCheckVerifier for HostOnboardingDryRunCheckVerifier {
         repo_cfg: &RepoConfig,
     ) -> Result<String, String> {
         let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, expected_base_sha)?;
+        let gen_path = onboarding_dry_run_generation_path(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+        )?;
+        if !state_dir.join("onboarding-dry-run").exists() {
+            return Err(format!(
+                "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{expected_base_sha}'",
+                path.display()
+            ));
+        }
+        // P1 #6: Acquire shared `DryRunReceiptFlockGuard` and compare `receipt.attempt_generation`
+        // against `.gen` when present so a crash between bumping `.gen` and unlinking an older
+        // receipt can never accept a stale/invalidated receipt.
+        let _lock = DryRunReceiptFlockGuard::acquire_shared(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+        )?;
         let raw = fs::read_to_string(&path).map_err(|e| {
             format!(
                 "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{expected_base_sha}': {e}",
@@ -2729,6 +2786,15 @@ impl OnboardingDryRunCheckVerifier for HostOnboardingDryRunCheckVerifier {
                 path.display()
             )
         })?;
+        if let Some(current_generation) = read_dry_run_generation_if_exists_locked(&gen_path)?
+            && receipt.attempt_generation != current_generation
+        {
+            return Err(format!(
+                "stale or invalidated disposable Runner dry-run receipt at {}: attempt_generation {} does not match current generation {current_generation}",
+                path.display(),
+                receipt.attempt_generation
+            ));
+        }
         let expected_repo = format!("{owner}/{repo}");
         if !receipt.repo.eq_ignore_ascii_case(&expected_repo) {
             return Err(format!(
@@ -2791,6 +2857,26 @@ impl OnboardingDryRunCheckVerifier for HostOnboardingDryRunCheckVerifier {
 /// 2. Disposable dry-run `projects.toml` merge validation
 /// 3. Live `dry_run: true` GitHub Rulesets & Immutable Releases preview
 /// 4. Verified isolated disposable Runner `[preflight]` + `[[checks]]` pass receipt at pinned `base_sha`
+/// 5. Sorted `(slug, head_sha, tsf_toml_sha256)` tuples for every `CompanionWorking` repo (P1 #5)
+pub fn compute_enrollment_validation_evidence_with_companions(
+    repo_toml: &str,
+    project_entry: &ProjectEntry,
+    rulesets_preview: &[RepoProtectionReport],
+    dry_run_registry_sha256: &str,
+    dry_run_checks_sha256: &str,
+    companion_evidence: &[(String, String, String)],
+) -> Result<String, Vec<String>> {
+    compute_shared_enrollment_validation_evidence_with_companions(
+        repo_toml,
+        project_entry,
+        rulesets_preview,
+        dry_run_registry_sha256,
+        dry_run_checks_sha256,
+        companion_evidence,
+    )
+}
+
+/// Convenience wrapper for single-repo (no `CompanionWorking` repos) enrollment validation evidence.
 pub fn compute_enrollment_validation_evidence(
     repo_toml: &str,
     project_entry: &ProjectEntry,
@@ -2939,8 +3025,10 @@ pub async fn build_onboarding_enroll_approval_params(
             .validate_against_project(entry)
             .map_err(|e| format!("cross-config validation failed: {e}"))?;
 
-        // P1 #4: Also validate EVERY `CompanionWorking` repository's `.tsf.toml` against `entry`
-        // (matching `project.rs:742-761`) before creating the enrollment proposal!
+        // P1 #5: Validate EVERY `CompanionWorking` repository's `.tsf.toml` against `entry`
+        // AND collect sorted `(slug, head_sha, tsf_toml_sha256)` tuples to bind cryptographically
+        // into `manifest.validation_evidence_sha256`!
+        let mut companion_evidence: Vec<(String, String, String)> = Vec::new();
         for companion_repo in entry
             .repos
             .iter()
@@ -2956,6 +3044,13 @@ pub async fn build_onboarding_enroll_approval_params(
                         "companion_working repository '{companion_slug}' .tsf.toml verification failed: {reason}"
                     )
                 })?;
+            let companion_head_sha = companion_head.head_sha.trim().to_ascii_lowercase();
+            if !is_valid_40_hex_sha(&companion_head_sha) {
+                return Err(format!(
+                    "companion_working repository '{companion_slug}' returned invalid 40-hex head_sha '{}'",
+                    companion_head.head_sha
+                ));
+            }
             let companion_sha = sha256_hex(companion_head.tsf_toml_raw.as_bytes());
             if companion_sha != companion_head.tsf_toml_sha256 {
                 return Err(format!(
@@ -2973,7 +3068,13 @@ pub async fn build_onboarding_enroll_approval_params(
                     "companion_working repository '{companion_slug}' cross-config validation failed: {e}"
                 )
             })?;
+            companion_evidence.push((
+                companion_slug.to_ascii_lowercase(),
+                companion_head_sha,
+                companion_sha,
+            ));
         }
+        companion_evidence.sort();
 
         let dry_run_check_verifier = Arc::clone(&state.dry_run_check_verifier);
         let app_ids_by_owner =
@@ -3036,12 +3137,13 @@ pub async fn build_onboarding_enroll_approval_params(
                     return Err("onboarding.enroll produced an empty canonical diff".into());
                 }
                 let dry_run_registry_sha = sha256_hex(after_toml.as_bytes());
-                let evidence = compute_enrollment_validation_evidence(
+                let evidence = compute_enrollment_validation_evidence_with_companions(
                     &tsf_toml_raw,
                     &entry_clone,
                     &preview_reports,
                     &dry_run_registry_sha,
                     &dry_run_checks_sha,
+                    &companion_evidence,
                 )
                 .map_err(|errs| errs.join("; "))?;
                 Ok((current_rev, canonical_diff, evidence))
@@ -3322,19 +3424,88 @@ pub async fn handle_onboarding_validate(
                 None
             };
 
+            let companion_evidence_opt = if base_sha_opt.is_some() {
+                let mut collected: Vec<(String, String, String)> = Vec::new();
+                let mut comp_ok = true;
+                for companion_repo in entry
+                    .repos
+                    .iter()
+                    .filter(|r| r.role == RepoRole::CompanionWorking)
+                {
+                    let companion_slug = companion_repo.full_name();
+                    match state
+                        .repo_head_verifier
+                        .verify_companion_repo_tsf_toml(&companion_repo.owner, &companion_repo.name)
+                        .await
+                    {
+                        Ok(head) => {
+                            let head_sha = head.head_sha.trim().to_ascii_lowercase();
+                            let toml_sha = sha256_hex(head.tsf_toml_raw.as_bytes());
+                            if !is_valid_40_hex_sha(&head_sha) {
+                                errors.push(format!(
+                                    "companion_working repository '{companion_slug}' returned invalid 40-hex head_sha '{}'",
+                                    head.head_sha
+                                ));
+                                comp_ok = false;
+                            } else if toml_sha != head.tsf_toml_sha256 {
+                                errors.push(format!(
+                                    "companion_working repository '{companion_slug}' .tsf.toml digest mismatch"
+                                ));
+                                comp_ok = false;
+                            } else {
+                                match RepoConfig::from_toml_str(&head.tsf_toml_raw) {
+                                    Ok(cfg) => {
+                                        if let Err(err) = cfg.validate_against_project(&entry) {
+                                            errors.push(format!(
+                                                "companion_working repository '{companion_slug}' cross-config validation failed: {err}"
+                                            ));
+                                            comp_ok = false;
+                                        } else {
+                                            collected.push((
+                                                companion_slug.to_ascii_lowercase(),
+                                                head_sha,
+                                                toml_sha,
+                                            ));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        errors.push(format!(
+                                            "companion_working repository '{companion_slug}' .tsf.toml parse/validation failed: {err}"
+                                        ));
+                                        comp_ok = false;
+                                    }
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            errors.push(format!(
+                                "companion_working repository '{companion_slug}' .tsf.toml verification failed: {reason}"
+                            ));
+                            comp_ok = false;
+                        }
+                    }
+                }
+                collected.sort();
+                comp_ok.then_some(collected)
+            } else {
+                None
+            };
+
             let combined = if base_sha_opt.is_some() {
                 match (
                     preview_reports.as_deref(),
                     dry_run_sha.as_deref(),
                     dry_run_checks_sha.as_deref(),
+                    companion_evidence_opt.as_deref(),
                 ) {
-                    (Some(previews), Some(reg_sha), Some(checks_sha)) => {
-                        compute_enrollment_validation_evidence(
+                    (Some(previews), Some(reg_sha), Some(checks_sha), Some(companions)) => {
+                        compute_enrollment_validation_evidence_with_companions(
                             &req.repo_toml,
                             &entry,
                             previews,
                             reg_sha,
                             checks_sha,
+                            companions,
                         )
                     }
                     _ => match validate_onboarding_configs(
@@ -5351,9 +5522,14 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     ),
                                 })?;
 
-                            // P1 #4: Fail-closed validation of EVERY `CompanionWorking` repo's
-                            // `.tsf.toml` (matching `project.rs:742-761`) BEFORE reconciling any
-                            // GitHub rulesets or registering into `projects.toml`!
+                            // P1 #5: Fail-closed validation of EVERY `CompanionWorking` repo's
+                            // pinned head SHA and `.tsf.toml` (matching `project.rs` & MCP) BEFORE
+                            // reconciling any GitHub rulesets or registering into `projects.toml`,
+                            // and bind sorted `(slug, head_sha, tsf_toml_sha256)` into
+                            // `validation_evidence_sha256`!
+                            let mut companion_evidence: Vec<(String, String, String)> = Vec::new();
+                            let mut verified_companions: Vec<(String, String, String, String)> =
+                                Vec::new();
                             for companion_repo in entry
                                 .repos
                                 .iter()
@@ -5372,6 +5548,17 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                             entry.project_id
                                         ),
                                     })?;
+                                let companion_head_sha =
+                                    companion_head.head_sha.trim().to_ascii_lowercase();
+                                if !is_valid_40_hex_sha(&companion_head_sha) {
+                                    return Err(ProjectsMutationError::PreCommit {
+                                        status: StatusCode::CONFLICT,
+                                        message: format!(
+                                            "companion_working repository '{companion_slug}' returned invalid 40-hex head_sha '{}' for '{}'",
+                                            companion_head.head_sha, entry.project_id
+                                        ),
+                                    });
+                                }
                                 let companion_sha =
                                     sha256_hex(companion_head.tsf_toml_raw.as_bytes());
                                 if companion_sha != companion_head.tsf_toml_sha256 {
@@ -5401,7 +5588,19 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                         ),
                                     }
                                 })?;
+                                companion_evidence.push((
+                                    companion_slug.to_ascii_lowercase(),
+                                    companion_head_sha.clone(),
+                                    companion_sha.clone(),
+                                ));
+                                verified_companions.push((
+                                    companion_repo.owner.clone(),
+                                    companion_repo.name.clone(),
+                                    companion_head_sha,
+                                    companion_sha,
+                                ));
                             }
+                            companion_evidence.sort();
                             let dry_run_checks_sha = dry_run_check_verifier
                                 .verify_dry_run_checks(
                                     &state_dir,
@@ -5458,21 +5657,23 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 ),
                             })?;
                             let dry_run_registry_sha = sha256_hex(after_toml.as_bytes());
-                            let actual_validation_sha = compute_enrollment_validation_evidence(
-                                &verified_head.tsf_toml_raw,
-                                &entry,
-                                &preview_reports,
-                                &dry_run_registry_sha,
-                                &dry_run_checks_sha,
-                            )
-                            .map_err(|errs| ProjectsMutationError::PreCommit {
-                                status: StatusCode::CONFLICT,
-                                message: format!(
-                                    "pinned .tsf.toml cross-config validation failed for '{}': {}",
-                                    entry.project_id,
-                                    errs.join("; ")
-                                ),
-                            })?;
+                            let actual_validation_sha =
+                                compute_enrollment_validation_evidence_with_companions(
+                                    &verified_head.tsf_toml_raw,
+                                    &entry,
+                                    &preview_reports,
+                                    &dry_run_registry_sha,
+                                    &dry_run_checks_sha,
+                                    &companion_evidence,
+                                )
+                                .map_err(|errs| ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "pinned .tsf.toml cross-config validation failed for '{}': {}",
+                                        entry.project_id,
+                                        errs.join("; ")
+                                    ),
+                                })?;
                             // P1 #1: Enforce the EXACT SAME unified `validation_evidence_sha256`
                             // (covering pinned `.tsf.toml`, validated `ProjectEntry`, live
                             // `dry_run: true` GitHub Rulesets preview, dry-run `projects.toml`
@@ -5548,6 +5749,44 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                         reconciled_repos
                                     ),
                                 });
+                            }
+                            // P1 #5: Also re-verify EVERY `CompanionWorking` repo's pinned HEAD
+                            // and `.tsf.toml` digest AFTER GitHub Rulesets reconciliation (under
+                            // `RegistryFlockGuard`) so companion drift during reconciliation cannot
+                            // slip into `projects.toml`.
+                            for (comp_owner, comp_name, expected_comp_sha, expected_comp_toml_sha) in
+                                &verified_companions
+                            {
+                                let comp_slug = format!("{comp_owner}/{comp_name}");
+                                let rechecked_comp = runtime_handle
+                                    .block_on(
+                                        repo_head_verifier
+                                            .verify_companion_repo_tsf_toml(comp_owner, comp_name),
+                                    )
+                                    .map_err(|reason| ProjectsMutationError::PostCommitUncertain {
+                                        message: format!(
+                                            "post-reconciliation companion_working '{comp_slug}' HEAD recheck failed after reconciling {:?}: {reason}",
+                                            reconciled_repos
+                                        ),
+                                    })?;
+                                let rechecked_comp_toml_sha =
+                                    sha256_hex(rechecked_comp.tsf_toml_raw.as_bytes());
+                                if !rechecked_comp
+                                    .head_sha
+                                    .eq_ignore_ascii_case(expected_comp_sha)
+                                    || rechecked_comp_toml_sha != *expected_comp_toml_sha
+                                    || !rechecked_comp
+                                        .tsf_toml_sha256
+                                        .eq_ignore_ascii_case(expected_comp_toml_sha)
+                                {
+                                    return Err(ProjectsMutationError::PostCommitUncertain {
+                                        message: format!(
+                                            "companion_working '{comp_slug}' drifted during GitHub rulesets reconciliation (expected head '{expected_comp_sha}' toml '{expected_comp_toml_sha}', observed head '{}' toml '{rechecked_comp_toml_sha}'; reconciled {:?}, projects.toml not modified)",
+                                            rechecked_comp.head_sha,
+                                            reconciled_repos
+                                        ),
+                                    });
+                                }
                             }
 
                             let new_rev = format!("sha256:{dry_run_registry_sha}");

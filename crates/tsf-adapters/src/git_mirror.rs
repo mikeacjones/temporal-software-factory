@@ -101,6 +101,35 @@ pub fn git_commit_exists(mirror_dir: &Path, sha: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// Resolve the remote repository's default branch `HEAD` commit SHA via
+/// `git ls-remote <remote_url> HEAD` so onboarding can pin mirror sync, `.tsf.toml` validation,
+/// and post-reconciliation drift verification to a single immutable commit (P1 #4).
+pub fn resolve_remote_default_head(
+    remote_url: &str,
+    auth: &GitAuth,
+) -> Result<String, GitMirrorError> {
+    let mut cmd = git_command(auth, true);
+    cmd.args(["ls-remote", remote_url, "HEAD"]);
+    let stdout = run_git_checked(cmd, &format!("ls-remote {remote_url} HEAD"))?;
+    for line in stdout.lines() {
+        let Some((sha, refname)) = line.split_once('\t') else {
+            continue;
+        };
+        if refname.trim() == "HEAD" {
+            let trimmed = sha.trim();
+            if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    Err(GitMirrorError::GitCommandFailed {
+        args: format!("ls-remote {remote_url} HEAD"),
+        stderr: format!(
+            "remote '{remote_url}' did not advertise a valid 40-hex default branch HEAD commit"
+        ),
+    })
+}
+
 /// Record of one synced cached submodule bare mirror.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedSubmodule {

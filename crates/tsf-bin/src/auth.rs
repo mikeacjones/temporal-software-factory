@@ -32,7 +32,7 @@ use tsf_policy::config::{
 use temporalio_client::NamespacedClient as _;
 use zeroize::Zeroizing;
 
-use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::temporal::{TemporalConnectError, connect_temporal_client_with_config_path};
 use crate::worker::{
     FACTORY_NAMESPACE_RETENTION, WorkerSupervisorError, reconcile_namespace_retention,
     register_tsf_search_attributes,
@@ -404,30 +404,37 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         let pem_account = format!("github-app-pem-{owner_key}");
         let webhook_account = format!("github-webhook-secret-{owner_key}");
 
-        kc.init()?;
-        kc.set_generic_password(&pem_account, pem_bytes.as_slice(), &[bin_path.as_path()])?;
-        kc.set_generic_password(
-            &webhook_account,
-            webhook_secret.as_bytes(),
-            &[bin_path.as_path()],
-        )?;
+        // P1 #1: Acquire `.host.toml.lock` (`HostConfigFlockGuard`) BEFORE mutating Keychain
+        // items or `host.toml` (matching `bootstrap_ops.rs`) so concurrent same-owner imports can
+        // never split Keychain credentials from `host.toml` app metadata.
+        {
+            let host_lock = HostConfigFlockGuard::acquire(&state_dir)
+                .map_err(|e| AuthError::Io(std::io::Error::other(e)))?;
+            kc.init()?;
+            kc.set_generic_password(&pem_account, pem_bytes.as_slice(), &[bin_path.as_path()])?;
+            kc.set_generic_password(
+                &webhook_account,
+                webhook_secret.as_bytes(),
+                &[bin_path.as_path()],
+            )?;
 
-        update_host_config_locked(&state_dir, |host_cfg| {
-            host_cfg
-                .github
-                .apps
-                .retain(|existing, _| !existing.trim().eq_ignore_ascii_case(&owner_key));
-            host_cfg.github.apps.insert(
-                owner_key.clone(),
-                GitHubAppConfig {
-                    app_slug: args.app_slug.clone(),
-                    app_id,
-                    installation_id,
-                    private_key_keychain_account: pem_account,
-                    webhook_secret_keychain_account: webhook_account,
-                },
-            );
-        })?;
+            update_host_config_unlocked(&state_dir, &host_lock, |host_cfg| {
+                host_cfg
+                    .github
+                    .apps
+                    .retain(|existing, _| !existing.trim().eq_ignore_ascii_case(&owner_key));
+                host_cfg.github.apps.insert(
+                    owner_key.clone(),
+                    GitHubAppConfig {
+                        app_slug: args.app_slug.clone(),
+                        app_id,
+                        installation_id,
+                        private_key_keychain_account: pem_account,
+                        webhook_secret_keychain_account: webhook_account,
+                    },
+                );
+            })?;
+        }
 
         if args.delete_pem {
             shred_and_remove_file(pem_file)?;
@@ -576,10 +583,11 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
     }
 
     if args.reconcile_temporal {
-        let client = connect_temporal_client(
+        let client = connect_temporal_client_with_config_path(
             args.temporal_address.as_deref(),
             args.temporal_namespace.as_deref(),
-            &args.temporal_profile,
+            temporal_profile,
+            args.temporal_config_path.as_deref(),
         )
         .await?;
         let ns = client.namespace();
@@ -1058,8 +1066,20 @@ pub fn update_host_config_locked<F>(state_dir: &Path, mutate: F) -> Result<(), A
 where
     F: FnOnce(&mut HostConfig),
 {
-    let _host_lock = HostConfigFlockGuard::acquire(state_dir)
+    let host_lock = HostConfigFlockGuard::acquire(state_dir)
         .map_err(|e| AuthError::Io(std::io::Error::other(e)))?;
+    update_host_config_unlocked(state_dir, &host_lock, mutate)
+}
+
+/// Perform `host.toml` read-modify-write while the caller already holds [`HostConfigFlockGuard`].
+fn update_host_config_unlocked<F>(
+    state_dir: &Path,
+    _host_lock: &HostConfigFlockGuard,
+    mutate: F,
+) -> Result<(), AuthError>
+where
+    F: FnOnce(&mut HostConfig),
+{
     let mut host_cfg = load_or_default_host_config(state_dir)?;
     mutate(&mut host_cfg);
     write_host_config(state_dir, &host_cfg)

@@ -803,3 +803,429 @@ exec '{inner}' "$@"
         "P1 #3: concurrent emergency demotion MUST NOT be overwritten by stale CLI onboard!"
     );
 }
+
+#[test]
+fn codex_p2_11_dry_run_onboard_and_set_autonomy_leave_state_dir_0755_and_create_no_lockfile() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let remotes_dir = tmp.path().join("remotes");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&remotes_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    let repo_dir = create_bare_repo_with_files(
+        &remotes_dir,
+        &work_dir,
+        "dry-run-clean",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+    let (gh_bin, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    // 1. `onboard --dry-run` MUST NOT chmod `state_dir` or create `.projects.toml.lock`.
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/dry-run-clean",
+            "--repo-url",
+            &format!("mikeacjones/dry-run-clean={}", repo_dir.display()),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("spawn onboard --dry-run");
+    assert!(
+        out.status.success(),
+        "onboard --dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "P2 #11: --dry-run MUST NOT chmod state_dir!"
+    );
+    assert!(
+        !state_dir.join(".projects.toml.lock").exists(),
+        "P2 #11: --dry-run MUST NOT create .projects.toml.lock!"
+    );
+    assert!(!state_dir.join("projects.toml").exists());
+    assert!(!state_dir.join("mirrors").exists());
+    for entry in read_calls(&gh_log) {
+        assert_eq!(entry["method"], "GET", "dry-run must be strictly read-only");
+    }
+
+    // 2. `set-autonomy --dry-run` MUST ALSO leave `state_dir` 0755 and create NO `.projects.toml.lock`.
+    let projects_toml = r#"version = 1
+
+[[projects]]
+project_id = "dry-run-clean"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "dry-run-clean"
+role = "primary"
+"#;
+    fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_auto = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "set-autonomy",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+            "dry-run-clean",
+            "human_merge",
+        ])
+        .output()
+        .expect("spawn set-autonomy --dry-run");
+    assert!(
+        out_auto.status.success(),
+        "set-autonomy --dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_auto.stdout),
+        String::from_utf8_lossy(&out_auto.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "P2 #11: set-autonomy --dry-run MUST NOT chmod state_dir!"
+    );
+    assert!(
+        !state_dir.join(".projects.toml.lock").exists(),
+        "P2 #11: set-autonomy --dry-run MUST NOT create .projects.toml.lock!"
+    );
+}
+
+#[test]
+fn codex_p1_2_onboard_project_aborts_before_github_mutations_on_pre_phase2_registry_drift() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let existing_projects_toml = r#"version = 1
+
+[[projects]]
+project_id = "existing-app"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "existing-app"
+role = "primary"
+"#;
+    let projects_path = state_dir.join("projects.toml");
+    fs::write(&projects_path, existing_projects_toml).unwrap();
+
+    let remotes_dir = tmp.path().join("remotes");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&remotes_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    let repo_dir = create_bare_repo_with_files(
+        &remotes_dir,
+        &work_dir,
+        "pre-gh-cas-app",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+
+    let (gh_bin, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    // Wrap `git` so that during Phase 1 mirror sync, `projects.toml` is concurrently demoted.
+    let real_git_out = Command::new("which").arg("git").output().unwrap();
+    let real_git = String::from_utf8_lossy(&real_git_out.stdout)
+        .trim()
+        .to_string();
+    let wrapper_bin_dir = tmp.path().join("git-wrap-bin");
+    fs::create_dir_all(&wrapper_bin_dir).unwrap();
+    let marker = tmp.path().join("pre-gh-demotion.done");
+    let demoted = existing_projects_toml.replace("autonomous_squash", "human_merge");
+    let git_wrap = wrapper_bin_dir.join("git");
+    fs::write(
+        &git_wrap,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{marker}' ]; then
+    cat <<'EOF' > '{projects}'
+{demoted}
+EOF
+    touch '{marker}'
+fi
+exec '{real_git}' "$@"
+"#,
+            marker = marker.display(),
+            projects = projects_path.display(),
+            demoted = demoted,
+            real_git = real_git,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let wrapped_path = format!("{}:{orig_path}", wrapper_bin_dir.display());
+
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/pre-gh-cas-app",
+            "--repo-url",
+            &format!("mikeacjones/pre-gh-cas-app={}", repo_dir.display()),
+            "--json",
+        ])
+        .env("PATH", wrapped_path)
+        .output()
+        .expect("spawn onboard");
+
+    assert!(
+        !out.status.success(),
+        "P1 #2: onboard MUST fail with RegistryConflict on pre-Phase-2 drift! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("concurrent edit conflict on projects.toml"),
+        "expected RegistryConflict diagnostic, got: {stderr}"
+    );
+    let gh_calls = read_calls(&gh_log);
+    assert!(
+        gh_calls.is_empty(),
+        "P1 #2: onboard MUST abort BEFORE making ANY GitHub API calls when registry drifted! Observed calls: {gh_calls:?}"
+    );
+}
+
+#[test]
+fn codex_p1_4_onboard_project_pins_remote_head_and_rejects_head_advance_before_persisting() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let remotes_dir = tmp.path().join("remotes");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&remotes_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    let repo_dir = create_bare_repo_with_files(
+        &remotes_dir,
+        &work_dir,
+        "pinned-head-app",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+
+    // Prepare a secondary working clone ready to push a new commit onto `main` DURING Phase 2.
+    let pusher_dir = tmp.path().join("pusher");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            repo_dir.to_str().unwrap(),
+            pusher_dir.to_str().unwrap(),
+        ],
+    );
+    git(&pusher_dir, &["config", "user.name", "Test"]);
+    git(&pusher_dir, &["config", "user.email", "test@example.com"]);
+    fs::write(pusher_dir.join("moved.txt"), "remote head moved\n").unwrap();
+    git(&pusher_dir, &["add", "moved.txt"]);
+    git(&pusher_dir, &["commit", "-m", "advance remote head"]);
+
+    let (inner_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+    let pushed_marker = tmp.path().join("pushed.done");
+    let moving_head_gh = tmp.path().join("moving-head-gh.sh");
+    fs::write(
+        &moving_head_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{marker}' ]; then
+    git -C '{pusher}' push origin main >/dev/null 2>&1
+    touch '{marker}'
+fi
+exec '{inner}' "$@"
+"#,
+            marker = pushed_marker.display(),
+            pusher = pusher_dir.display(),
+            inner = inner_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&moving_head_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            moving_head_gh.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/pinned-head-app",
+            "--repo-url",
+            &format!("mikeacjones/pinned-head-app={}", repo_dir.display()),
+            "--json",
+        ])
+        .output()
+        .expect("spawn onboard");
+
+    assert!(
+        !out.status.success(),
+        "P1 #4: onboard MUST reject persisting projects.toml when remote default branch HEAD moves! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remote default branch HEAD") && stderr.contains("changed during onboarding"),
+        "expected RemoteHeadChanged diagnostic, got: {stderr}"
+    );
+    assert!(
+        !state_dir.join("projects.toml").exists(),
+        "P1 #4: projects.toml MUST NOT be persisted after remote default branch HEAD moved!"
+    );
+}
+
+#[test]
+fn codex_p1_3_set_project_autonomy_detects_concurrent_projects_toml_edit_via_cas() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let initial_projects_toml = r#"version = 1
+
+[[projects]]
+project_id = "app-a"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "app-a"
+role = "primary"
+"#;
+    let projects_path = state_dir.join("projects.toml");
+    fs::write(&projects_path, initial_projects_toml).unwrap();
+
+    let concurrent_projects_toml = format!(
+        r#"{initial_projects_toml}
+[[projects]]
+project_id = "app-b"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "app-b"
+role = "primary"
+"#
+    );
+
+    // Racing fake `gh` concurrently enrolls `app-b` into `projects.toml` while `set-autonomy` runs.
+    let (inner_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+    let marker = tmp.path().join("autonomy-race.done");
+    let racing_gh = tmp.path().join("racing-autonomy-gh.sh");
+    fs::write(
+        &racing_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{marker}' ]; then
+    cat <<'EOF' > '{projects}'
+{concurrent}
+EOF
+    touch '{marker}'
+fi
+exec '{inner}' "$@"
+"#,
+            marker = marker.display(),
+            projects = projects_path.display(),
+            concurrent = concurrent_projects_toml,
+            inner = inner_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&racing_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "set-autonomy",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            racing_gh.to_str().unwrap(),
+            "--json",
+            "app-a",
+            "human_merge",
+        ])
+        .output()
+        .expect("spawn set-autonomy");
+
+    assert!(
+        !out.status.success(),
+        "P1 #3: set-autonomy MUST fail cleanly via CAS on concurrent projects.toml edit! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("concurrent edit conflict on projects.toml"),
+        "expected RegistryConflict diagnostic, got: {stderr}"
+    );
+
+    // Concurrent enrollment of `app-b` MUST remain intact and NOT be clobbered!
+    let live_cfg =
+        ProjectsConfig::from_toml_str(&fs::read_to_string(&projects_path).unwrap()).unwrap();
+    assert_eq!(live_cfg.projects.len(), 2);
+    assert!(
+        live_cfg.projects.iter().any(|p| p.project_id == "app-b"),
+        "P1 #3: concurrent enrollment of app-b MUST NOT be overwritten by stale set-autonomy!"
+    );
+}

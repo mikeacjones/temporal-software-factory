@@ -1604,3 +1604,225 @@ fn codex_p2_9_10_reconciliation_diagnostic_preserves_prior_result_and_emits_sess
         "identical repeat diagnostic should not spam duplicate events: {repeat_events:?}"
     );
 }
+
+#[test]
+fn codex_p2_8_and_9_startup_reconcile_atomic_tx_and_exact_last_segment_dedupe() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs-ledger.db");
+    let ledger = RunsLedger::open(&db_path).unwrap();
+    let t0 = 1_770_000_000_000i64;
+
+    let (session, att) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::RepoOnboarding,
+            project_id: None,
+            repo: Some("acme/atomic".into()),
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("codex".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Atomic reconcile test".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: Some("codex-p2-8-9".into()),
+            now_ms: t0,
+        })
+        .unwrap();
+
+    let (_prop, manifest) = ledger
+        .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+            session_id: session.session_id.clone(),
+            turn_id: None,
+            origin: ProposalOrigin::DeterministicWizard,
+            proposal_kind: ProposalKind::ConfigChange,
+            operation: "onboarding.open_config_pr".into(),
+            target: "acme/atomic".into(),
+            base_sha: Some("1111111111111111111111111111111111111111".into()),
+            diff_text: Some("+++ .tsf.toml\n+version = 1\n".into()),
+            canonical_payload: r#"{"repo":"acme/atomic"}"#.into(),
+            validation_evidence_sha256: Some("ev".into()),
+            registry_revision: None,
+            policy_revision: Some("pol".into()),
+            summary: "Open config PR".into(),
+            authorized_principal: "device:dev_local_uds".into(),
+            required_authority: RequiredAuthority::LocalUds,
+            now_ms: t0 + 10,
+        })
+        .unwrap();
+
+    let claimed = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            approval_id: manifest.approval_id.clone(),
+            session_id: session.session_id.clone(),
+            decision_idemp_key: "codex-p2-8-9-claim".into(),
+            caller_device_id: "dev_local_uds".into(),
+            caller_principal: "device:dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            request: ApprovalDecisionRequest {
+                decision: ApprovalDecision::Approve,
+                expected_nonce: manifest.nonce.clone(),
+                expected_diff_sha256: manifest.diff_sha256.clone(),
+                expected_base_sha: manifest.base_sha.clone(),
+                expected_validation_evidence_sha256: manifest.validation_evidence_sha256.clone(),
+                expected_registry_revision: manifest.registry_revision.clone(),
+                expected_policy_revision: manifest.policy_revision.clone(),
+                writer_revision: att.writer_revision,
+            },
+            now_ms: t0 + 20,
+        })
+        .unwrap();
+    let op_id = match claimed {
+        ClaimedApproval::Executing { operation_id, .. } => operation_id,
+        other => panic!("expected Executing claim, got {other:?}"),
+    };
+
+    // Seed prior execution error containing `"network timeout"` (NO `startup_reconcile:` yet).
+    let prior_err = "push failed: network timeout";
+    ledger
+        .mark_approval_uncertain(&manifest.approval_id, &op_id, prior_err, t0 + 30)
+        .unwrap();
+
+    let seq0 = ledger
+        .list_session_events_after(&session.session_id, 0, 100)
+        .unwrap()
+        .events
+        .last()
+        .map(|e| e.seq)
+        .unwrap_or(0);
+
+    // P2 #9 Case 1: First startup diagnostic is a substring of prior execution error (`"network timeout"`).
+    // Must NOT be suppressed by substring match against prior execution error!
+    assert!(
+        ledger
+            .record_uncertain_reconciliation_diagnostic_at(
+                &manifest.approval_id,
+                &op_id,
+                "network timeout",
+                t0 + 40,
+            )
+            .unwrap(),
+        "P2 #9: first startup_reconcile diagnostic MUST NOT be suppressed by prior error substring"
+    );
+    let ev1 = ledger
+        .list_session_events_after(&session.session_id, seq0, 100)
+        .unwrap()
+        .events;
+    assert_eq!(ev1.len(), 1);
+    assert_eq!(ev1[0].payload["reconciliation_diagnostic"], "network timeout");
+    let seq1 = ev1[0].seq;
+
+    // P2 #9 Case 2: Exact repeat of the MOST RECENT `startup_reconcile:` segment deduplicates.
+    assert!(
+        !ledger
+            .record_uncertain_reconciliation_diagnostic_at(
+                &manifest.approval_id,
+                &op_id,
+                "network timeout",
+                t0 + 50,
+            )
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .list_session_events_after(&session.session_id, seq1, 100)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    // P2 #9 Case 3: Shorter substring of last diagnostic (`"network"`) is NOT equal and MUST record.
+    assert!(
+        ledger
+            .record_uncertain_reconciliation_diagnostic_at(
+                &manifest.approval_id,
+                &op_id,
+                "network",
+                t0 + 60,
+            )
+            .unwrap(),
+        "P2 #9: substring of previous diagnostic must NOT be suppressed"
+    );
+    let ev2 = ledger
+        .list_session_events_after(&session.session_id, seq1, 100)
+        .unwrap()
+        .events;
+    assert_eq!(ev2.len(), 1);
+    assert_eq!(ev2[0].payload["reconciliation_diagnostic"], "network");
+    let seq2 = ev2[0].seq;
+
+    // P2 #9 Case 4: Alternating back to earlier state (`"network timeout"`) MUST record!
+    assert!(
+        ledger
+            .record_uncertain_reconciliation_diagnostic_at(
+                &manifest.approval_id,
+                &op_id,
+                "network timeout",
+                t0 + 70,
+            )
+            .unwrap(),
+        "P2 #9: recurring state transition A -> B -> A MUST be recorded"
+    );
+    let ev3 = ledger
+        .list_session_events_after(&session.session_id, seq2, 100)
+        .unwrap()
+        .events;
+    assert_eq!(ev3.len(), 1);
+    assert_eq!(ev3[0].payload["reconciliation_diagnostic"], "network timeout");
+    let seq3 = ev3[0].seq;
+
+    let before_abort_result = ledger
+        .get_approval(&manifest.approval_id)
+        .unwrap()
+        .unwrap()
+        .execution_result
+        .unwrap();
+
+    // P2 #8: Simulate a SQLite failure during `session_events` insert and verify the ENTIRE
+    // `IMMEDIATE` transaction rolls back so `interactive_approvals.execution_result` and
+    // `session_events` NEVER diverge!
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_session_event_insert
+                 BEFORE INSERT ON interactive_events
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated session_events insert failure');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    let err = ledger
+        .record_uncertain_reconciliation_diagnostic_at(
+            &manifest.approval_id,
+            &op_id,
+            "branch state changed after trigger",
+            t0 + 80,
+        )
+        .expect_err("P2 #8: event insert failure MUST propagate instead of being swallowed");
+    assert!(
+        err.to_string().contains("simulated session_events insert failure"),
+        "expected trigger error, got: {err}"
+    );
+
+    let after_abort_result = ledger
+        .get_approval(&manifest.approval_id)
+        .unwrap()
+        .unwrap()
+        .execution_result
+        .unwrap();
+    assert_eq!(
+        after_abort_result, before_abort_result,
+        "P2 #8: interactive_approvals.execution_result MUST roll back atomically when session_events insert fails!"
+    );
+    assert!(
+        ledger
+            .list_session_events_after(&session.session_id, seq3, 100)
+            .unwrap()
+            .events
+            .is_empty(),
+        "P2 #8: no partial session event may be committed on rollback"
+    );
+}

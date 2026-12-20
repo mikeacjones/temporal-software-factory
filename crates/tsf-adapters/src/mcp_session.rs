@@ -16,7 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::io::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,7 @@ use crate::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
 use crate::host_checks::{
-    compute_enrollment_validation_evidence, render_toml_unified_diff,
+    compute_enrollment_validation_evidence_with_companions, render_toml_unified_diff,
     sanitize_host_check_summary_code, validate_project_entry_testflight,
 };
 use crate::keychain::random_hex;
@@ -465,12 +466,142 @@ impl OnboardingRulesetsPreviewProvider for DefaultOnboardingRulesetsPreviewProvi
     }
 }
 
+/// Verified live default-branch `HEAD` commit SHA and `.tsf.toml` contents for a
+/// `CompanionWorking` repository during MCP `onboarding.enroll` proposal synthesis (P1 #5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCompanionRepo {
+    pub head_sha: String,
+    pub tsf_toml_raw: String,
+    pub tsf_toml_sha256: String,
+}
+
+/// Provider fetching and verifying each `CompanionWorking` repository's live default-branch HEAD
+/// and `.tsf.toml` so MCP `onboarding.enroll` validates and cryptographically binds companion repos
+/// identically to the deterministic onboarding wizard (P1 #5).
+pub trait OnboardingCompanionRepoVerifier: Send + Sync {
+    fn verify_companion_repo(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<VerifiedCompanionRepo, String>;
+}
+
+/// Production [`OnboardingCompanionRepoVerifier`] backed by the authenticated host `gh` CLI.
+#[derive(Debug, Default, Clone)]
+pub struct DefaultOnboardingCompanionRepoVerifier {
+    gh_bin: Option<PathBuf>,
+}
+
+impl DefaultOnboardingCompanionRepoVerifier {
+    pub fn new() -> Self {
+        Self { gh_bin: None }
+    }
+
+    pub fn with_gh_bin(gh_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            gh_bin: Some(gh_bin.into()),
+        }
+    }
+
+    fn resolve_gh_bin(&self) -> PathBuf {
+        if let Some(bin) = self.gh_bin.as_deref() {
+            return bin.to_path_buf();
+        }
+        let homebrew = PathBuf::from("/opt/homebrew/bin/gh");
+        if homebrew.exists() {
+            homebrew
+        } else {
+            PathBuf::from("gh")
+        }
+    }
+
+    fn run_gh_api(&self, args: &[&str]) -> Result<String, String> {
+        let bin = self.resolve_gh_bin();
+        let out = std::process::Command::new(&bin)
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .output()
+            .map_err(|e| {
+                format!(
+                    "failed to invoke '{}' for companion repo verification: {e}",
+                    bin.display()
+                )
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "gh {:?} failed (exit {:?}): {stderr}",
+                args,
+                out.status.code()
+            ));
+        }
+        String::from_utf8(out.stdout)
+            .map_err(|e| format!("non-UTF-8 output from gh {:?}: {e}", args))
+    }
+}
+
+impl OnboardingCompanionRepoVerifier for DefaultOnboardingCompanionRepoVerifier {
+    fn verify_companion_repo(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<VerifiedCompanionRepo, String> {
+        let repo_endpoint = format!("repos/{owner}/{repo}");
+        let repo_json_raw = self.run_gh_api(&["api", &repo_endpoint])?;
+        let repo_json: Value = serde_json::from_str(&repo_json_raw)
+            .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
+        let default_branch = repo_json
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("GitHub repo '{owner}/{repo}' response missing default_branch"))?
+            .to_string();
+
+        let head_endpoint = format!("repos/{owner}/{repo}/commits/{default_branch}");
+        let head_json_raw = self.run_gh_api(&["api", &head_endpoint])?;
+        let head_json: Value = serde_json::from_str(&head_json_raw).map_err(|e| {
+            format!("invalid GitHub commit JSON for '{owner}/{repo}@{default_branch}': {e}")
+        })?;
+        let live_head_sha = head_json
+            .get("sha")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_40_hex_sha_mcp(s))
+            .ok_or_else(|| {
+                format!(
+                    "GitHub default branch '{owner}/{repo}@{default_branch}' missing valid 40-hex HEAD sha"
+                )
+            })?
+            .to_ascii_lowercase();
+
+        let tsf_toml_endpoint =
+            format!("repos/{owner}/{repo}/contents/.tsf.toml?ref={live_head_sha}");
+        let raw_tsf_toml = self.run_gh_api(&[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            &tsf_toml_endpoint,
+        ])?;
+        RepoConfig::from_toml_str(&raw_tsf_toml).map_err(|e| {
+            format!("companion .tsf.toml at '{owner}/{repo}@{live_head_sha}' failed validation: {e}")
+        })?;
+        let tsf_toml_sha256 = sha256_hex(raw_tsf_toml.as_bytes());
+        Ok(VerifiedCompanionRepo {
+            head_sha: live_head_sha,
+            tsf_toml_raw: raw_tsf_toml,
+            tsf_toml_sha256,
+        })
+    }
+}
+
 /// Dedicated `tsf-mcp-session` stdio JSON-RPC 2.0 MCP server.
 pub struct McpSessionServer {
     ctx: McpSessionContext,
     ledger: Arc<Mutex<RunsLedger>>,
     yield_signal: Option<TurnYieldSignal>,
     rulesets_preview_provider: Arc<dyn OnboardingRulesetsPreviewProvider>,
+    companion_repo_verifier: Arc<dyn OnboardingCompanionRepoVerifier>,
 }
 
 impl McpSessionServer {
@@ -480,6 +611,7 @@ impl McpSessionServer {
             ledger,
             yield_signal: None,
             rulesets_preview_provider: Arc::new(DefaultOnboardingRulesetsPreviewProvider::new()),
+            companion_repo_verifier: Arc::new(DefaultOnboardingCompanionRepoVerifier::new()),
         }
     }
 
@@ -497,6 +629,16 @@ impl McpSessionServer {
         provider: Arc<dyn OnboardingRulesetsPreviewProvider>,
     ) -> Self {
         self.rulesets_preview_provider = provider;
+        self
+    }
+
+    /// Inject a custom [`OnboardingCompanionRepoVerifier`] for verifying `CompanionWorking`
+    /// repositories during `onboarding.enroll` / `projects.enroll` synthesis (P1 #5).
+    pub fn with_companion_repo_verifier(
+        mut self,
+        verifier: Arc<dyn OnboardingCompanionRepoVerifier>,
+    ) -> Self {
+        self.companion_repo_verifier = verifier;
         self
     }
 
@@ -1707,6 +1849,7 @@ impl McpSessionServer {
                     self.ctx.state_dir.as_deref(),
                     self.ctx.workspace_root.as_deref(),
                     self.rulesets_preview_provider.as_ref(),
+                    self.companion_repo_verifier.as_ref(),
                 )?;
                 effective_target = synthesized.canonical_target;
                 effective_base_sha = Some(synthesized.base_sha);
@@ -2425,6 +2568,8 @@ struct McpDryRunReceipt {
     checks_passed: bool,
     passed_checks: Vec<String>,
     completed_at_ms: i64,
+    #[serde(default)]
+    attempt_generation: u64,
 }
 
 fn is_valid_40_hex_sha_mcp(s: &str) -> bool {
@@ -3015,6 +3160,38 @@ fn compute_mcp_extra_files_sha256(extra_files: &BTreeMap<String, String>) -> Str
     sha256_hex(material.as_bytes())
 }
 
+struct McpDryRunFlockGuard {
+    file: fs::File,
+}
+
+impl McpDryRunFlockGuard {
+    fn acquire_shared(lock_path: &Path) -> Result<Self, String> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+        if rc != 0 {
+            return Err(format!(
+                "failed to acquire dry-run receipt shared flock '{}': {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for McpDryRunFlockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 fn verify_mcp_dry_run_receipt(
     state_dir: &Path,
     owner: &str,
@@ -3040,9 +3217,26 @@ fn verify_mcp_dry_run_receipt(
             "unsafe onboarding dry-run receipt key '{owner}/{repo}@{expected_base_sha}'"
         ));
     }
-    let path = state_dir
-        .join("onboarding-dry-run")
-        .join(format!("{o}__{r}__{sha}.json"));
+    let toml_sha = expected_tsf_toml_sha256.trim().to_ascii_lowercase();
+    if toml_sha.len() != 64 || !toml_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "unsafe onboarding dry-run tsf_toml_sha256 '{expected_tsf_toml_sha256}'"
+        ));
+    }
+    let dry_run_dir = state_dir.join("onboarding-dry-run");
+    let stem = format!("{o}__{r}__{sha}");
+    let path = dry_run_dir.join(format!("{stem}.json"));
+    if !dry_run_dir.exists() {
+        return Err(format!(
+            "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{sha}'; run disposable dry-run validation first",
+            path.display()
+        ));
+    }
+    // P1 #6: Acquire shared flock on `.{stem}.lock` and compare `receipt.attempt_generation`
+    // against `.{stem}__{toml_sha}.gen` when present so a crash between bumping `.gen` and
+    // unlinking the prior receipt can never leave a stale receipt accepted.
+    let lock_path = dry_run_dir.join(format!(".{stem}.lock"));
+    let _flock_guard = McpDryRunFlockGuard::acquire_shared(&lock_path)?;
     let raw = fs::read_to_string(&path).map_err(|e| {
         format!(
             "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{sha}'; run disposable dry-run validation first ({e})",
@@ -3055,6 +3249,31 @@ fn verify_mcp_dry_run_receipt(
             path.display()
         )
     })?;
+    let gen_path = dry_run_dir.join(format!(".{stem}__{toml_sha}.gen"));
+    match fs::read_to_string(&gen_path) {
+        Ok(gen_raw) => {
+            let current_generation = gen_raw.trim().parse::<u64>().map_err(|e| {
+                format!(
+                    "corrupt dry-run generation token '{}': {e}",
+                    gen_path.display()
+                )
+            })?;
+            if receipt.attempt_generation != current_generation {
+                return Err(format!(
+                    "stale or invalidated disposable Runner dry-run receipt at {}: attempt_generation {} does not match current generation {current_generation}",
+                    path.display(),
+                    receipt.attempt_generation
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to read dry-run generation token '{}': {err}",
+                gen_path.display()
+            ));
+        }
+    }
     let expected_repo = format!("{owner}/{repo}");
     if !receipt.repo.eq_ignore_ascii_case(&expected_repo) {
         return Err(format!(
@@ -3632,6 +3851,7 @@ fn synthesize_enroll_proposal_metadata(
     state_dir: Option<&Path>,
     workspace_root: Option<&Path>,
     rulesets_preview_provider: &dyn OnboardingRulesetsPreviewProvider,
+    companion_repo_verifier: &dyn OnboardingCompanionRepoVerifier,
 ) -> Result<SynthesizedEnrollMetadata, ToolCallFailure> {
     let entry: ProjectEntry = serde_json::from_value(payload_val.clone()).map_err(|e| {
         ToolCallFailure::new(
@@ -3878,6 +4098,74 @@ fn synthesize_enroll_proposal_metadata(
     })?;
     let tsf_toml_sha256 = sha256_hex(tsf_toml_raw.as_bytes());
 
+    // P1 #5: Validate ALL `RepoRole::CompanionWorking` repositories and bind sorted
+    // `(slug, head_sha, tsf_toml_sha256)` tuples into `validation_evidence_sha256`.
+    let mut companion_evidence: Vec<(String, String, String)> = Vec::new();
+    for companion_repo in entry
+        .repos
+        .iter()
+        .filter(|r| r.role == RepoRole::CompanionWorking)
+    {
+        let companion_slug = companion_repo.full_name();
+        let verified_companion = companion_repo_verifier
+            .verify_companion_repo(&companion_repo.owner, &companion_repo.name)
+            .map_err(|err| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "companion_repo_invalid",
+                    format!(
+                        "companion_working repository '{companion_slug}' .tsf.toml verification failed: {err}"
+                    ),
+                )
+            })?;
+        let companion_head_sha = verified_companion.head_sha.trim().to_ascii_lowercase();
+        if !is_valid_40_hex_sha_mcp(&companion_head_sha) {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "companion_repo_invalid",
+                format!(
+                    "companion_working repository '{companion_slug}' returned invalid 40-hex head_sha '{}'",
+                    verified_companion.head_sha
+                ),
+            ));
+        }
+        let computed_companion_sha = sha256_hex(verified_companion.tsf_toml_raw.as_bytes());
+        if !computed_companion_sha.eq_ignore_ascii_case(&verified_companion.tsf_toml_sha256) {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "companion_repo_invalid",
+                format!(
+                    "companion_working repository '{companion_slug}' .tsf.toml digest mismatch"
+                ),
+            ));
+        }
+        let companion_cfg =
+            RepoConfig::from_toml_str(&verified_companion.tsf_toml_raw).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_tsf_toml",
+                    format!(
+                        "companion_working repository '{companion_slug}' .tsf.toml validation error: {e}"
+                    ),
+                )
+            })?;
+        companion_cfg.validate_against_project(&entry).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_project_entry",
+                format!(
+                    "companion_working repository '{companion_slug}' cross-config validation error: {e}"
+                ),
+            )
+        })?;
+        companion_evidence.push((
+            companion_slug.to_ascii_lowercase(),
+            companion_head_sha,
+            computed_companion_sha,
+        ));
+    }
+    companion_evidence.sort();
+
     let dry_run_checks_sha = verify_mcp_dry_run_receipt(
         sd,
         &primary_repo.owner,
@@ -3926,12 +4214,13 @@ fn synthesize_enroll_proposal_metadata(
     }
     preview_reports.sort_by(|a, b| a.repo.cmp(&b.repo));
 
-    let validation_evidence_sha256 = compute_enrollment_validation_evidence(
+    let validation_evidence_sha256 = compute_enrollment_validation_evidence_with_companions(
         &tsf_toml_raw,
         &entry,
         &preview_reports,
         &dry_run_registry_sha,
         &dry_run_checks_sha,
+        &companion_evidence,
     )
     .map_err(|errs| {
         ToolCallFailure::new(

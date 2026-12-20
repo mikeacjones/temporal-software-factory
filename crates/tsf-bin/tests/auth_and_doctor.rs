@@ -862,3 +862,178 @@ fn codex_p2_6_write_temporal_profile_honors_custom_temporal_profile() {
     let default_profiles = default_parsed["profile"].as_table().unwrap();
     assert!(default_profiles.contains_key("factory"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_p1_1_import_github_app_acquires_host_config_flock_before_keychain_writes() {
+    use std::time::Duration;
+    use tsf_adapters::host_checks::HostConfigFlockGuard;
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let pem_path = dir.path().join("app.pem");
+    let pem_contents =
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIFAKEKEY\n-----END RSA PRIVATE KEY-----\n";
+    fs::write(&pem_path, pem_contents).unwrap();
+
+    // Acquire the exclusive `.host.toml.lock` BEFORE launching `--import-github-app`.
+    let lock = HostConfigFlockGuard::acquire(&state_dir).unwrap();
+
+    let child = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--import-github-app",
+            "--owner",
+            "mikeacjones",
+            "--app-slug",
+            "tsf-factory",
+            "--app-id",
+            "555111",
+            "--installation-id",
+            "666222",
+            "--pem-file",
+            pem_path.to_str().unwrap(),
+            "--skip-codesign",
+            "--json",
+        ])
+        .env("TSF_WEBHOOK_SECRET", "webhook-secret-lock-test")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn tsf auth bootstrap --import-github-app");
+
+    // While we hold `.host.toml.lock`, `--import-github-app` MUST block BEFORE initializing or
+    // writing Keychain entries (`tsf.keychain-db` / `tsf.keychain.pass`) or `host.toml`!
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !state_dir.join("tsf.keychain-db").exists()
+            && !state_dir.join("keychain.pass").exists()
+            && !state_dir.join("host.toml").exists(),
+        "P1 #1: --import-github-app MUST acquire HostConfigFlockGuard BEFORE touching Keychain or host.toml!"
+    );
+
+    // Release `.host.toml.lock` and verify the import completes cleanly across Keychain + host.toml.
+    drop(lock);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "import-github-app failed after lock release: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        state_dir.join("tsf.keychain-db").is_file() && state_dir.join("keychain.pass").is_file(),
+        "Keychain files must be initialized after releasing HostConfigFlockGuard"
+    );
+    // Confirm both Keychain item metadata records exist in the isolated keychain.
+    for account in [
+        "github-app-pem-mikeacjones",
+        "github-webhook-secret-mikeacjones",
+    ] {
+        let find_out = Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                tsf_adapters::keychain::KEYCHAIN_SERVICE,
+                "-a",
+                account,
+                state_dir.join("tsf.keychain-db").to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke /usr/bin/security");
+        assert!(
+            find_out.status.success(),
+            "expected Keychain item '{account}' after import: stderr={}",
+            String::from_utf8_lossy(&find_out.stderr)
+        );
+    }
+
+    let host_cfg =
+        HostConfig::from_toml_str(&fs::read_to_string(state_dir.join("host.toml")).unwrap())
+            .unwrap();
+    let app = host_cfg.github.apps.get("mikeacjones").unwrap();
+    assert_eq!(app.app_id, 555_111);
+    assert_eq!(app.installation_id, 666_222);
+}
+
+#[test]
+fn codex_p2_10_reconcile_temporal_honors_trimmed_custom_profile_and_explicit_config_path() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let custom_toml = dir.path().join("custom-reconcile-temporal.toml");
+
+    // Grab an unused ephemeral loopback port so gRPC connect fails fast with a Connect error
+    // targeting that exact address from `[profile.custom-staging]`.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    fs::write(
+        &custom_toml,
+        format!("[profile.custom-staging]\naddress = \"{closed_addr}\"\nnamespace = \"staging-ns\"\n"),
+    )
+    .unwrap();
+
+    // Run `--reconcile-temporal` WITHOUT `--temporal-address`, passing padded `--temporal-profile`
+    // and explicit `--temporal-config-path`. It must resolve `[profile.custom-staging]` from
+    // `custom_toml` (not fail with EnvConfig looking for `factory` or untrimmed profile name!).
+    let out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--reconcile-temporal",
+            "--temporal-config-path",
+            custom_toml.to_str().unwrap(),
+            "--temporal-profile",
+            "  custom-staging  ",
+            "--skip-codesign",
+        ])
+        .env("HOME", dir.path().to_str().unwrap())
+        .env_remove("TEMPORAL_CONFIG_FILE")
+        .output()
+        .expect("spawn tsf auth bootstrap --reconcile-temporal");
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to connect to Temporal server"),
+        "P2 #10: expected Temporal Connect error (proving trimmed profile + explicit config path loaded), got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("failed to load Temporal envconfig profile"),
+        "P2 #10: must NOT fail envconfig loading when explicit --temporal-config-path defines custom-staging: {stderr}"
+    );
+
+    // Asking for a nonexistent padded profile must report the trimmed profile name in EnvConfig error.
+    let out_missing = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--reconcile-temporal",
+            "--temporal-config-path",
+            custom_toml.to_str().unwrap(),
+            "--temporal-profile",
+            "  missing-profile  ",
+            "--skip-codesign",
+        ])
+        .env("HOME", dir.path().to_str().unwrap())
+        .env_remove("TEMPORAL_CONFIG_FILE")
+        .output()
+        .expect("spawn tsf auth bootstrap --reconcile-temporal missing profile");
+    assert!(!out_missing.status.success());
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains("profile 'missing-profile'"),
+        "P2 #10: expected trimmed profile name in envconfig error, got: {stderr_missing}"
+    );
+}

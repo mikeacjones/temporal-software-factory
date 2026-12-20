@@ -528,12 +528,18 @@ impl UiConsoleState {
             ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
                 if !diagnostic.trim().is_empty()
                     && let Ok(guard) = self.ledger.lock()
-                {
-                    let _ = guard.record_uncertain_reconciliation_diagnostic_at(
+                    && let Err(err) = guard.record_uncertain_reconciliation_diagnostic_at(
                         approval_id,
                         op_id,
                         &diagnostic,
                         now_ms,
+                    )
+                {
+                    tracing::warn!(
+                        approval_id = %approval_id,
+                        operation_id = %op_id,
+                        error = %err,
+                        "failed to persist startup reconciliation diagnostic"
                     );
                 }
                 report.still_uncertain += 1;

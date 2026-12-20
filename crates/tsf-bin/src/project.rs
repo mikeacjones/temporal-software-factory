@@ -19,6 +19,7 @@ use tsf_adapters::gh_rulesets::{
 };
 use tsf_adapters::git_mirror::{
     BareMirrorStore, GitAuth, GitMirrorError, MirrorSyncRequest, read_blob_from_git_dir,
+    resolve_remote_default_head,
 };
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
@@ -97,9 +98,18 @@ pub enum ProjectCliError {
     },
 
     #[error(
-        "concurrent edit conflict on projects.toml: expected revision '{expected}', found '{actual}'; re-run onboarding after reviewing the concurrent change"
+        "concurrent edit conflict on projects.toml: expected revision '{expected}', found '{actual}'; re-run after reviewing the concurrent change"
     )]
     RegistryConflict { expected: String, actual: String },
+
+    #[error(
+        "remote default branch HEAD for '{repo}' changed during onboarding: validated '{expected}', live HEAD is now '{actual}'; re-run onboarding against the updated commit"
+    )]
+    RemoteHeadChanged {
+        repo: String,
+        expected: String,
+        actual: String,
+    },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -631,11 +641,16 @@ pub fn onboard_project(
         || !args.public_pages_urls.is_empty()
         || args.ingest_public_issues;
 
-    // P1 #3 (Spec §6.2): Snapshot live `projects.toml` and its SHA-256 CAS revision under
-    // `RegistryFlockGuard` BEFORE network operations so any concurrent edit (e.g. emergency
-    // demotion or console enrollment) during mirror sync / GitHub reconciliation is detected
-    // cleanly at commit time instead of being silently overwritten.
-    let (mut projects_cfg, initial_registry_revision) = {
+    // P1 #2 & P2 #11 (Spec §6.2):
+    // - In `--dry-run` mode, read `projects.toml` purely read-only without acquiring
+    //   `RegistryFlockGuard`, creating `.projects.toml.lock`, or `chmod`ing `state_dir`.
+    // - In live mode, snapshot `projects.toml` and its SHA-256 CAS revision under
+    //   `RegistryFlockGuard` BEFORE network operations so any concurrent edit (e.g. emergency
+    //   demotion or console enrollment) is detected BEFORE mutating GitHub AND before writing
+    //   `projects.toml`.
+    let (mut projects_cfg, initial_registry_revision) = if args.dry_run {
+        read_projects_config_with_revision(state_dir)?
+    } else {
         let _lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
         read_projects_config_with_revision(state_dir)?
@@ -695,8 +710,9 @@ pub fn onboard_project(
         None => GhCliRulesetClient::resolve_default(),
     };
 
-    // Phase 1: Sync/plan bare mirrors AND validate every working repo's `.tsf.toml` v1
-    // BEFORE mutating any GitHub repository protections or writing `projects.toml`.
+    // Phase 1: Pin remote default-branch HEAD SHA (live mode), sync/plan bare mirrors, and
+    // validate every working repo's `.tsf.toml` v1 at that exact pinned commit BEFORE mutating
+    // any GitHub repository protections or writing `projects.toml` (P1 #4).
     let mut prepared_repos = Vec::with_capacity(repos.len());
     for repo in &repos {
         let slug = repo.full_name();
@@ -708,18 +724,22 @@ pub fn onboard_project(
                 source,
             })?;
 
-        let mirror_report = if args.dry_run {
-            RepoMirrorReport {
-                action: if mirror_path.exists() {
-                    "fetch".into()
-                } else {
-                    "clone".into()
+        let (pinned_head, auth_for_recheck, mirror_report) = if args.dry_run {
+            (
+                None,
+                GitAuth::None,
+                RepoMirrorReport {
+                    action: if mirror_path.exists() {
+                        "fetch".into()
+                    } else {
+                        "clone".into()
+                    },
+                    mirror_path,
+                    applied: false,
+                    head_sha: None,
+                    submodules_synced: 0,
                 },
-                mirror_path,
-                applied: false,
-                head_sha: None,
-                submodules_synced: 0,
-            }
+            )
         } else {
             let auth = resolve_onboard_git_auth(
                 state_dir,
@@ -728,30 +748,41 @@ pub fn onboard_project(
                 &repo.name,
                 args.gh_bin.as_deref(),
             );
+            let pinned_sha =
+                resolve_remote_default_head(&remote_url, &auth).map_err(|source| {
+                    ProjectCliError::Mirror {
+                        repo: slug.clone(),
+                        source,
+                    }
+                })?;
             let sync = mirror_store
                 .sync_repo(&MirrorSyncRequest {
                     owner: repo.owner.clone(),
                     repo: repo.name.clone(),
                     remote_url: remote_url.clone(),
-                    auth,
+                    auth: auth.clone(),
                     extra_refspecs: Vec::new(),
-                    target_rev: None,
+                    target_rev: Some(pinned_sha.clone()),
                 })
                 .map_err(|source| ProjectCliError::Mirror {
                     repo: slug.clone(),
                     source,
                 })?;
-            RepoMirrorReport {
-                mirror_path: sync.mirror_path,
-                action: if sync.created {
-                    "clone".into()
-                } else {
-                    "fetch".into()
+            (
+                Some(pinned_sha),
+                auth,
+                RepoMirrorReport {
+                    mirror_path: sync.mirror_path,
+                    action: if sync.created {
+                        "clone".into()
+                    } else {
+                        "fetch".into()
+                    },
+                    applied: true,
+                    head_sha: Some(sync.head_sha),
+                    submodules_synced: sync.submodules.len(),
                 },
-                applied: true,
-                head_sha: Some(sync.head_sha),
-                submodules_synced: sync.submodules.len(),
-            }
+            )
         };
 
         let repo_config = match repo.role {
@@ -762,6 +793,7 @@ pub fn onboard_project(
                     &mirror_store,
                     &gh_client,
                     args.dry_run,
+                    pinned_head.as_deref(),
                 )?;
                 let parsed = RepoConfig::from_toml_str(&raw_tsf_toml).map_err(|err| {
                     ProjectCliError::InvalidRepoConfig {
@@ -788,12 +820,36 @@ pub fn onboard_project(
             },
         };
 
-        prepared_repos.push((repo.clone(), remote_url, mirror_report, repo_config));
+        prepared_repos.push((
+            repo.clone(),
+            remote_url,
+            auth_for_recheck,
+            pinned_head,
+            mirror_report,
+            repo_config,
+        ));
+    }
+
+    // P1 #2: Pre-GitHub-mutation registry CAS check under `RegistryFlockGuard` so an emergency
+    // demotion or concurrent registry edit aborts BEFORE any live GitHub Rulesets/Release write!
+    if !args.dry_run {
+        let _lock = RegistryFlockGuard::acquire(state_dir)
+            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+        let (_, live_rev) = read_projects_config_with_revision(state_dir)?;
+        if live_rev != initial_registry_revision {
+            return Err(ProjectCliError::RegistryConflict {
+                expected: initial_registry_revision,
+                actual: live_rev,
+            });
+        }
     }
 
     // Phase 2: Reconcile GitHub protections (read-only in `--dry-run`, live otherwise).
     let mut repo_reports = Vec::with_capacity(prepared_repos.len());
-    for (repo, remote_url, mirror_report, repo_config) in prepared_repos {
+    let mut pinned_rechecks = Vec::with_capacity(prepared_repos.len());
+    for (repo, remote_url, auth_for_recheck, pinned_head, mirror_report, repo_config) in
+        prepared_repos
+    {
         let slug = repo.full_name();
         let app_integration_id = host_app_ids
             .get(&repo.owner.trim().to_ascii_lowercase())
@@ -812,6 +868,10 @@ pub fn onboard_project(
                 source,
             })?;
 
+        if let Some(expected_sha) = pinned_head {
+            pinned_rechecks.push((slug.clone(), remote_url.clone(), auth_for_recheck, expected_sha));
+        }
+
         repo_reports.push(OnboardedRepoReport {
             repo: slug,
             role: repo.role,
@@ -822,10 +882,27 @@ pub fn onboard_project(
         });
     }
 
-    // Phase 3: Acquire `RegistryFlockGuard`, enforce CAS against `initial_registry_revision`,
-    // re-apply upsert, and atomically persist `projects.toml` unless `--dry-run` (P1 #3, Spec §6.2).
+    // Phase 3: Re-verify every remote default branch still resolves to its validated `pinned_sha`
+    // (P1 #4), then acquire `RegistryFlockGuard`, enforce CAS against `initial_registry_revision`
+    // (P1 #2), re-apply upsert, and atomically persist `projects.toml` unless `--dry-run`.
     let registry_path = state_dir.join("projects.toml");
     if !args.dry_run {
+        for (slug, remote_url, auth, expected_sha) in &pinned_rechecks {
+            let live_sha = resolve_remote_default_head(remote_url, auth).map_err(|source| {
+                ProjectCliError::Mirror {
+                    repo: slug.clone(),
+                    source,
+                }
+            })?;
+            if !live_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(ProjectCliError::RemoteHeadChanged {
+                    repo: slug.clone(),
+                    expected: expected_sha.clone(),
+                    actual: live_sha,
+                });
+            }
+        }
+
         let lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
         let (mut live_cfg, live_rev) = read_projects_config_with_revision(state_dir)?;
@@ -884,11 +961,13 @@ fn read_working_repo_tsf_toml(
     mirror_store: &BareMirrorStore,
     gh_client: &GhCliRulesetClient,
     dry_run: bool,
+    pinned_rev: Option<&str>,
 ) -> Result<String, ProjectCliError> {
     let slug = repo.full_name();
     if !dry_run {
+        let rev = pinned_rev.unwrap_or("HEAD");
         let bytes = mirror_store
-            .read_blob(&repo.owner, &repo.name, "HEAD", ".tsf.toml")
+            .read_blob(&repo.owner, &repo.name, rev, ".tsf.toml")
             .map_err(|source| ProjectCliError::Mirror {
                 repo: slug.clone(),
                 source,
@@ -992,16 +1071,6 @@ pub(crate) fn load_projects_config_or_empty(
 ) -> Result<ProjectsConfig, ProjectCliError> {
     let (cfg, _) = read_projects_config_with_revision(state_dir)?;
     Ok(cfg)
-}
-
-pub(crate) fn write_projects_config_atomic(
-    state_dir: &Path,
-    cfg: &ProjectsConfig,
-) -> Result<(), ProjectCliError> {
-    cfg.validate()?;
-    tsf_adapters::github_inception::write_projects_toml_atomic(state_dir, cfg)
-        .map(|_| ())
-        .map_err(ProjectCliError::Serialize)
 }
 
 /// Resolve HTTPS git credentials for `tsf ctl project onboard` mirror sync (Spec §1.4, #28).

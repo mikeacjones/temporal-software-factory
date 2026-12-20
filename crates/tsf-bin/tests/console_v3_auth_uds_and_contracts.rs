@@ -3207,6 +3207,7 @@ cmd = \"cargo test\"
             checks_passed: true,
             passed_checks: vec!["unit".into()],
             completed_at_ms: now_ms,
+            attempt_generation: 0,
         },
     )
     .unwrap();

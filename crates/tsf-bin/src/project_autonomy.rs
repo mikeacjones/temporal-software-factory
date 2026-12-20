@@ -14,12 +14,12 @@ use serde::Serialize;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
+use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_policy::config::{AutonomyMode, ConfigError, RepoRole};
 use tsf_policy::readiness::{ProjectReadinessReport, RungReadinessVerdict};
 
 use crate::project::{
-    ProjectCliError, load_optional_host_app_ids, load_projects_config_or_empty,
-    write_projects_config_atomic,
+    ProjectCliError, load_optional_host_app_ids, read_projects_config_with_revision,
 };
 use crate::project_readiness::evaluate_enrolled_project_readiness;
 
@@ -96,7 +96,15 @@ pub fn set_project_autonomy(
     args: ProjectSetAutonomyArgs,
 ) -> Result<SetProjectAutonomyReport, ProjectCliError> {
     let target_mode = parse_autonomy_mode_arg(&args.mode)?;
-    let mut cfg = load_projects_config_or_empty(state_dir)?;
+    // P1 #3 & P2 #11: Snapshot `projects.toml` and its SHA-256 CAS revision BEFORE network ops
+    // (read-only without lock in `--dry-run`; under `RegistryFlockGuard` in live mode).
+    let (cfg, initial_rev) = if args.dry_run {
+        read_projects_config_with_revision(state_dir)?
+    } else {
+        let _lock = RegistryFlockGuard::acquire(state_dir)
+            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+        read_projects_config_with_revision(state_dir)?
+    };
     let proj_idx = cfg
         .projects
         .iter()
@@ -131,6 +139,21 @@ pub fn set_project_autonomy(
 
     let previous_autonomy_mode = cfg.projects[proj_idx].autonomy_mode;
     let repos_snapshot = cfg.projects[proj_idx].repos.clone();
+
+    // P1 #3: Re-verify `live_rev == initial_rev` under `RegistryFlockGuard` BEFORE mutating live
+    // GitHub protections so concurrent registry edits abort before touching GitHub.
+    if !args.dry_run {
+        let _lock = RegistryFlockGuard::acquire(state_dir)
+            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+        let (_, live_rev) = read_projects_config_with_revision(state_dir)?;
+        if live_rev != initial_rev {
+            return Err(ProjectCliError::RegistryConflict {
+                expected: initial_rev,
+                actual: live_rev,
+            });
+        }
+    }
+
     let mut repo_reports = Vec::with_capacity(repos_snapshot.len());
 
     for repo_entry in &repos_snapshot {
@@ -158,9 +181,33 @@ pub fn set_project_autonomy(
         });
     }
 
-    cfg.projects[proj_idx].autonomy_mode = target_mode;
+    // P1 #3: Acquire `RegistryFlockGuard` across final read + `live_rev == initial_rev` CAS check
+    // + `autonomy_mode` update + atomic write so concurrent enrollments/demotions are NEVER
+    // silently overwritten.
     if !args.dry_run {
-        write_projects_config_atomic(state_dir, &cfg)?;
+        let lock = RegistryFlockGuard::acquire(state_dir)
+            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+        let (mut live_cfg, live_rev) = read_projects_config_with_revision(state_dir)?;
+        if live_rev != initial_rev {
+            return Err(ProjectCliError::RegistryConflict {
+                expected: initial_rev,
+                actual: live_rev,
+            });
+        }
+        let live_idx = live_cfg
+            .projects
+            .iter()
+            .position(|p| p.project_id == args.project_id)
+            .ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "project '{}' is not enrolled in projects.toml",
+                    args.project_id
+                ))
+            })?;
+        live_cfg.projects[live_idx].autonomy_mode = target_mode;
+        live_cfg.validate()?;
+        write_projects_toml_unlocked(state_dir, &live_cfg, &lock)
+            .map_err(ProjectCliError::Serialize)?;
     }
 
     Ok(SetProjectAutonomyReport {

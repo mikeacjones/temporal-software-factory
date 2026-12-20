@@ -3587,6 +3587,7 @@ pub async fn handle_onboarding_dry_run(
             checks_passed: true,
             passed_checks: passed_check_names,
             completed_at_ms: current_unix_ms(),
+            attempt_generation: dry_run_attempt_id,
         };
         let state_dir_for_write = state_dir.clone();
         match tokio::task::spawn_blocking(move || {
@@ -4468,22 +4469,24 @@ pub fn probe_config_pr_for_reconciliation(
         && let Ok(ref_val) = serde_json::from_slice::<serde_json::Value>(&ref_out.stdout)
     {
         let expected_full_ref = format!("refs/heads/{}", probe.expected_branch);
+        // P2 #7: Require strict exact `ref == refs/heads/<expected_branch>` equality (NEVER accept
+        // prefix-matching ref responses or mismatched ref names just because `object.sha` exists).
         let ref_matches = ref_val
             .get("ref")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|r| r == expected_full_ref);
-        let head_sha = ref_val
-            .get("object")
-            .and_then(|o| o.get("sha"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if ref_matches || head_sha.is_some() {
-            // P2 #8: NEVER describe a branch-only remote commit as matching the approved operation
-            // or safe to delete without verifying:
-            //   1. Exact `Operation-Id: <op_id>` trailer line in commit message
+        if ref_matches {
+            let head_sha = ref_val
+                .get("object")
+                .and_then(|o| o.get("sha"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // P2 #7 / #8: NEVER describe a branch-only remote commit as matching the approved
+            // operation or safe to delete without verifying:
+            //   1. Exact `Operation-Id: <op_id>` trailer line in trailing Git trailer block
             //   2. Single parent matching `probe.expected_base_sha`
-            //   3. Exact changed file set (all in approved targets, status added/modified)
+            //   3. Exact changed file set verified against complete non-truncated head & base trees
             //   4. Non-truncated Git tree where every approved target is a `100644` blob
             //   5. Exact file contents & recomputed canonical diff matching `manifest.diff_sha256`
             let verified_diff_sha = head_sha.and_then(|sha| {
@@ -4507,9 +4510,111 @@ pub fn probe_config_pr_for_reconciliation(
     Ok(None)
 }
 
+/// Return `true` iff `commit_msg` ends with a well-formed Git trailer block (preceded by a blank
+/// line after at least one subject/body line, where every line in the trailing block is a
+/// `Token: value` trailer) containing an exact line equal to `expected_trailer` (P2 #7).
+fn commit_message_has_exact_trailing_trailer(commit_msg: &str, expected_trailer: &str) -> bool {
+    let normalized = commit_msg.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = normalized.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let Some(last_blank_idx) = lines.iter().rposition(|l| l.trim().is_empty()) else {
+        return false;
+    };
+    if last_blank_idx == 0 || !lines[..last_blank_idx].iter().any(|l| !l.trim().is_empty()) {
+        return false;
+    }
+    let trailer_block = &lines[last_blank_idx + 1..];
+    if trailer_block.is_empty() {
+        return false;
+    }
+    let all_valid_trailers = trailer_block.iter().all(|line| {
+        let Some((key, val)) = line.split_once(": ") else {
+            return false;
+        };
+        !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !val.trim().is_empty()
+    });
+    if !all_valid_trailers {
+        return false;
+    }
+    trailer_block.contains(&expected_trailer)
+}
+
+/// Fetch a complete (`truncated == false`) recursive Git tree for `commit_sha` and return all
+/// non-directory entries (`path -> (type, mode, sha)`). Fails closed on truncation, duplicates,
+/// or missing blob/object SHAs (P2 #7).
+fn fetch_complete_git_tree_entries(
+    bin: &Path,
+    owner: &str,
+    repo: &str,
+    commit_sha: &str,
+) -> Result<BTreeMap<String, (String, String, String)>, String> {
+    let tree_endpoint = format!("repos/{owner}/{repo}/git/trees/{commit_sha}?recursive=1");
+    let tree_val = run_gh_api_json(bin, &tree_endpoint)?;
+    if tree_val.get("truncated").and_then(serde_json::Value::as_bool) != Some(false) {
+        return Err(format!(
+            "git tree for '{commit_sha}' truncated or missing truncated=false"
+        ));
+    }
+    let tree_items = tree_val
+        .get("tree")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("git tree for '{commit_sha}' missing tree array"))?;
+    let mut entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    for item in tree_items {
+        let path = item
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let entry_type = item
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mode = item
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let sha = item
+            .get("sha")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if path.is_empty() || entry_type == "tree" {
+            continue;
+        }
+        if sha.is_empty() {
+            return Err(format!(
+                "git tree for '{commit_sha}' path '{path}' missing object sha"
+            ));
+        }
+        if entries
+            .insert(
+                path.to_string(),
+                (
+                    entry_type.to_string(),
+                    mode.to_string(),
+                    sha.to_ascii_lowercase(),
+                ),
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate git tree path '{path}' in commit '{commit_sha}'"
+            ));
+        }
+    }
+    Ok(entries)
+}
+
 /// Cryptographically verify a branch-only remote commit (no open PR yet) against the approved
-/// manifest's `Operation-Id` trailer, single parent `expected_base_sha`, changed files, Git tree
-/// regular blob modes (`100644`), exact file contents, and `manifest.diff_sha256` (P2 #8).
+/// manifest's `Operation-Id` trailing Git trailer, single parent `expected_base_sha`, complete
+/// changed-file tree diff (`base_sha` vs `head_sha`), Git tree regular blob modes (`100644`),
+/// exact file contents, and `manifest.diff_sha256` (P2 #7 & P2 #8).
 fn verify_branch_only_remote_commit_and_diff(
     bin: &Path,
     probe: &ConfigPrReconciliationProbe<'_>,
@@ -4558,9 +4663,8 @@ fn verify_branch_only_remote_commit_and_diff(
         .and_then(|c| c.get("message"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let trailer_ok = commit_msg.lines().any(|line| line.trim() == marker);
-    if !trailer_ok {
-        return Err("missing exact Operation-Id commit trailer".into());
+    if !commit_message_has_exact_trailing_trailer(commit_msg, marker) {
+        return Err("missing exact Operation-Id trailing commit trailer".into());
     }
     let parents = commit_val
         .get("parents")
@@ -4585,6 +4689,10 @@ fn verify_branch_only_remote_commit_and_diff(
     if files.is_empty() {
         return Err("commit has zero changed files".into());
     }
+    // P2 #7: GitHub's single-commit API paginates/truncates `files` at 300 entries per page.
+    if files.len() >= 300 {
+        return Err("commit files list reached 300-file truncation ceiling".into());
+    }
     let mut file_statuses: BTreeMap<String, String> = BTreeMap::new();
     for entry in files {
         let filename = entry
@@ -4608,46 +4716,51 @@ fn verify_branch_only_remote_commit_and_diff(
         }
     }
 
-    // Verify Git tree at `head_sha` is complete (`truncated == false`) and every target path is a
-    // regular `100644` blob (not a symlink or submodule).
-    let tree_endpoint = format!(
-        "repos/{}/{}/git/trees/{head_sha}?recursive=1",
-        probe.owner, probe.repo
-    );
-    let tree_val = run_gh_api_json(bin, &tree_endpoint)?;
-    if tree_val.get("truncated").and_then(serde_json::Value::as_bool) != Some(false) {
-        return Err("git tree truncated or missing truncated=false".into());
-    }
-    let tree_items = tree_val
-        .get("tree")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "git tree missing tree array".to_string())?;
-    let mut tree_entries: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for item in tree_items {
-        let path = item
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let entry_type = item
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let mode = item
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if path.is_empty() {
-            continue;
-        }
-        if tree_entries
-            .insert(path.to_string(), (entry_type.to_string(), mode.to_string()))
-            .is_some()
-        {
-            return Err(format!("duplicate git tree path '{path}'"));
+    // P2 #7: Verify complete changed-file coverage against BOTH full non-truncated Git trees
+    // (`base_sha` and `head_sha`) so no file hidden by commit-API pagination or truncation can
+    // escape approval verification, and every approved target path is a regular `100644` blob.
+    let head_tree_entries =
+        fetch_complete_git_tree_entries(bin, probe.owner, probe.repo, head_sha)?;
+    let base_tree_entries =
+        fetch_complete_git_tree_entries(bin, probe.owner, probe.repo, probe.expected_base_sha)?;
+
+    let mut tree_changed_statuses: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (path, head_meta) in &head_tree_entries {
+        match base_tree_entries.get(path) {
+            None => {
+                if !expected_targets.contains_key(path) {
+                    return Err(format!("unapproved added file '{path}' in full git tree diff"));
+                }
+                tree_changed_statuses.insert(path.clone(), "added");
+            }
+            Some(base_meta) if base_meta != head_meta => {
+                if !expected_targets.contains_key(path) {
+                    return Err(format!(
+                        "unapproved modified file '{path}' in full git tree diff"
+                    ));
+                }
+                tree_changed_statuses.insert(path.clone(), "modified");
+            }
+            Some(_) => {}
         }
     }
+    for path in base_tree_entries.keys() {
+        if !head_tree_entries.contains_key(path) {
+            return Err(format!(
+                "unapproved deleted file '{path}' in full git tree diff"
+            ));
+        }
+    }
+    if tree_changed_statuses.len() != file_statuses.len()
+        || tree_changed_statuses
+            .iter()
+            .any(|(path, status)| file_statuses.get(path).map(String::as_str) != Some(*status))
+    {
+        return Err("commit files list does not match complete git tree diff".into());
+    }
+
     for rel_path in expected_targets.keys() {
-        let Some((entry_type, mode)) = tree_entries.get(rel_path) else {
+        let Some((entry_type, mode, _)) = head_tree_entries.get(rel_path) else {
             return Err(format!("git tree missing approved path '{rel_path}'"));
         };
         if entry_type != "blob" || mode != "100644" {
