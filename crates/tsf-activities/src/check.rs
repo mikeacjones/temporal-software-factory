@@ -2678,17 +2678,35 @@ impl LiveCheckEffectsPublisher {
                     projects_path.display()
                 )));
             }
-            let Some(repo_entry) = project.repos.iter().find(|r| {
-                r.effective_owner_and_name()
-                    .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
-                    .unwrap_or_else(|| {
-                        r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
-                    })
-            }) else {
-                return Err(non_retryable(format!(
-                    "repository '{owner}/{repo}' is not enrolled in project '{project_id}' in '{}'; refusing cross-project fallback or primary role default",
-                    projects_path.display()
-                )));
+            let repo_entry = match project.resolve_repo_for_host(
+                parsed_override_host.as_ref(),
+                owner,
+                repo,
+            ) {
+                Ok(Some(entry)) => entry,
+                Err(ambig) => return Err(non_retryable(ambig.to_string())),
+                Ok(None) => {
+                    if let Some(ref ov) = parsed_override_host {
+                        match project.resolve_repo_for_host(None, owner, repo) {
+                            Ok(Some(other)) => {
+                                return Err(non_retryable(format!(
+                                    "git_host mismatch for '{owner}/{repo}': request specified '{ov}' but projects.toml binds '{}'",
+                                    other.effective_git_host_id()
+                                )));
+                            }
+                            Err(ambig) => {
+                                return Err(non_retryable(format!(
+                                    "git_host mismatch for '{owner}/{repo}': request specified '{ov}' which is not bound in project '{project_id}' ({ambig})"
+                                )));
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                    return Err(non_retryable(format!(
+                        "repository '{owner}/{repo}' is not enrolled in project '{project_id}' in '{}'; refusing cross-project fallback or primary role default",
+                        projects_path.display()
+                    )));
+                }
             };
 
             if let Some(ov_role) = role_override
@@ -2701,13 +2719,6 @@ impl LiveCheckEffectsPublisher {
             }
 
             let cfg_host = repo_entry.effective_git_host_id();
-            if let Some(ref ov) = parsed_override_host
-                && ov != &cfg_host
-            {
-                return Err(non_retryable(format!(
-                    "git_host mismatch for '{owner}/{repo}': request specified '{ov}' but projects.toml binds '{cfg_host}'"
-                )));
-            }
 
             let host_toml_path = state_dir.join("host.toml");
             let adapter_kind = if host_toml_path.exists() {
@@ -3410,16 +3421,38 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             let details_text = (!input.excerpt.is_empty())
                 .then(|| format!("```\n{}\n```", truncate_tail(&input.excerpt, 8192)));
 
-            // Reconcile against already-published primary receipt in `runs-ledger.db` so retries
-            // after a companion check, comment, or label failure never duplicate the primary check.
-            let existing_primary_receipt = {
+            // Require an existing durable `brake_publications` intent row in `runs-ledger.db`
+            // BEFORE invoking any external Git host publication call (`#129` R3 P1 #1), and
+            // reconcile against already-published primary receipt so retries never duplicate checks.
+            let primary_row = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 guard
                     .get_brake_publication(&input.external_id)
                     .map_err(|e| ledger_activity_err("get_brake_publication", e))?
-                    .filter(|r| r.status == BrakePublicationStatus::Published)
-                    .and_then(|r| r.receipt)
-            };
+            }
+            .ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "refusing external brake publication for '{}': durable brake_publications intent row is missing in runs-ledger.db",
+                    input.external_id
+                ))))
+            })?;
+
+            if primary_row.status == BrakePublicationStatus::NotRequired
+                || primary_row.policy == BrakePublicationPolicy::LedgerOnly
+            {
+                return Ok(PublishBrakeOutput {
+                    run_id: input.run_id,
+                    external_id: input.external_id,
+                    status: BrakePublicationStatus::NotRequired,
+                    receipt: primary_row.receipt,
+                    check_run_id: None,
+                    pinned_comment_id: None,
+                });
+            }
+
+            let existing_primary_receipt = (primary_row.status == BrakePublicationStatus::Published)
+                .then_some(primary_row.receipt)
+                .flatten();
 
             let receipt = if let Some(existing) = existing_primary_receipt {
                 existing
@@ -3529,23 +3562,6 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         &comp.repo,
                         &input.run_id.to_string(),
                     );
-                    let comp_already_done = {
-                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                        guard
-                            .get_brake_publication(&comp_ext_id)
-                            .map_err(|e| ledger_activity_err("get_brake_publication", e))?
-                            .is_some_and(|r| {
-                                matches!(
-                                    r.status,
-                                    BrakePublicationStatus::Published
-                                        | BrakePublicationStatus::NotRequired
-                                )
-                            })
-                    };
-                    if comp_already_done {
-                        continue;
-                    }
-
                     let comp_binding = self.resolve_repo_binding(
                         &input.project_id,
                         &comp.owner,
@@ -3566,6 +3582,27 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     if comp_policy == BrakePublicationPolicy::LedgerOnly {
                         continue;
                     }
+
+                    // Require durable companion intent row BEFORE any external publication call (`#129` R3 P1 #1).
+                    let comp_row = {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        guard
+                            .get_brake_publication(&comp_ext_id)
+                            .map_err(|e| ledger_activity_err("get_brake_publication", e))?
+                    }
+                    .ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                            "refusing external companion brake publication for '{comp_slug}' ('{comp_ext_id}'): durable brake_publications intent row is missing in runs-ledger.db"
+                        ))))
+                    })?;
+                    if matches!(
+                        comp_row.status,
+                        BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired
+                    ) || comp_row.policy == BrakePublicationPolicy::LedgerOnly
+                    {
+                        continue;
+                    }
+
                     let comp_publisher =
                         self.validate_external_publisher_for_host(&comp_binding, &comp_slug)?;
 
@@ -3732,22 +3769,39 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             let mut companion_descs: Vec<String> = Vec::new();
             let primary_already_published: bool;
             let summary: String;
+            let inbox_already_recorded: bool;
             {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                let primary_rec = match guard.record_brake_publication_attempt_result(
-                    &input.external_id,
-                    Err(&input.error_message),
-                    now_ms,
-                    true,
-                ) {
-                    Ok(rec) => Some(rec),
-                    Err(tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)) => None,
-                    Err(err) => {
-                        return Err(ledger_retryable_activity_err(
-                            "record_brake_publication_attempt_result",
-                            err,
-                        ));
+                let existing_primary = guard
+                    .get_brake_publication(&input.external_id)
+                    .map_err(|err| ledger_retryable_activity_err("get_brake_publication", err))?;
+                let primary_rec = match existing_primary {
+                    Some(rec)
+                        if matches!(
+                            rec.status,
+                            BrakePublicationStatus::Published
+                                | BrakePublicationStatus::NotRequired
+                                | BrakePublicationStatus::Exhausted
+                        ) =>
+                    {
+                        Some(rec)
                     }
+                    Some(_) => match guard.record_brake_publication_attempt_result(
+                        &input.external_id,
+                        Err(&input.error_message),
+                        now_ms,
+                        true,
+                    ) {
+                        Ok(rec) => Some(rec),
+                        Err(tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)) => None,
+                        Err(err) => {
+                            return Err(ledger_retryable_activity_err(
+                                "record_brake_publication_attempt_result",
+                                err,
+                            ));
+                        }
+                    },
+                    None => None,
                 };
                 primary_already_published = primary_rec
                     .as_ref()
@@ -3755,6 +3809,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
 
                 // Mark any still-pending companion `brake_publications` rows for this run as
                 // `Exhausted` too and capture exact companion repo/SHA/external_id details!
+                // Skip rows already in `Published`/`NotRequired`/`Exhausted` so redelivery is idempotent.
                 let run_rows = guard
                     .list_brake_publications_for_run(&input.run_id.to_string())
                     .map_err(|err| {
@@ -3767,6 +3822,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                             row.status,
                             BrakePublicationStatus::Published
                                 | BrakePublicationStatus::NotRequired
+                                | BrakePublicationStatus::Exhausted
                         )
                     {
                         continue;
@@ -3823,44 +3879,52 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     )
                 };
 
-                let payload_json = serde_json::json!({
-                    "fault_code": FaultCode::NetworkBlip.as_str(),
-                    "kind": "brake_publication_exhausted",
-                    "external_id": input.external_id,
-                    "project_id": input.project_id,
-                    "repo": repo_slug,
-                    "head_sha": input.head_sha,
-                    "policy": input.policy,
-                    "conclusion": input.conclusion.as_str(),
-                    "primary_published": primary_already_published,
-                    "exhausted_companions": exhausted_companions,
-                    "summary": summary,
-                    "detail": input.error_message,
-                })
-                .to_string();
-                guard
-                    .append_event(&EventInsert {
-                        project_id: "_ops".into(),
-                        channel_path: "ops/".into(),
-                        thread_id: input.workitem_id.clone(),
-                        workitem_id: Some(input.workitem_id.clone()),
-                        run_ulid: Some(input.run_id.to_string()),
-                        block_schema: "ops-fault@1".into(),
-                        actionable: true,
-                        prompt_rev: None,
-                        issue_body_sha256: None,
-                        payload_json,
-                        created_at_ms: now_ms,
-                    })
+                let run_ulid_str = input.run_id.to_string();
+                inbox_already_recorded = guard
+                    .has_event_for_run_schema(&run_ulid_str, "ops-fault@1")
                     .map_err(|err| {
-                        ledger_retryable_activity_err(
-                            "append_event(brake_publication_exhausted)",
-                            err,
-                        )
+                        ledger_retryable_activity_err("has_event_for_run_schema", err)
                     })?;
+                if !inbox_already_recorded {
+                    let payload_json = serde_json::json!({
+                        "fault_code": FaultCode::NetworkBlip.as_str(),
+                        "kind": "brake_publication_exhausted",
+                        "external_id": input.external_id,
+                        "project_id": input.project_id,
+                        "repo": repo_slug,
+                        "head_sha": input.head_sha,
+                        "policy": input.policy,
+                        "conclusion": input.conclusion.as_str(),
+                        "primary_published": primary_already_published,
+                        "exhausted_companions": exhausted_companions,
+                        "summary": summary,
+                        "detail": input.error_message,
+                    })
+                    .to_string();
+                    guard
+                        .append_event(&EventInsert {
+                            project_id: "_ops".into(),
+                            channel_path: "ops/".into(),
+                            thread_id: input.workitem_id.clone(),
+                            workitem_id: Some(input.workitem_id.clone()),
+                            run_ulid: Some(run_ulid_str),
+                            block_schema: "ops-fault@1".into(),
+                            actionable: true,
+                            prompt_rev: None,
+                            issue_body_sha256: None,
+                            payload_json,
+                            created_at_ms: now_ms,
+                        })
+                        .map_err(|err| {
+                            ledger_retryable_activity_err(
+                                "append_event(brake_publication_exhausted)",
+                                err,
+                            )
+                        })?;
+                }
             }
 
-            if let Some(sink) = &self.ops_sink {
+            if !inbox_already_recorded && let Some(sink) = &self.ops_sink {
                 let companions_line = if companion_descs.is_empty() {
                     String::new()
                 } else {

@@ -162,18 +162,20 @@ impl LiveClimbExecutor {
                 )),
             )));
         }
-        let Some(repo_entry) = project.repos.iter().find(|r| {
-            r.effective_owner_and_name()
-                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
-                .unwrap_or_else(|| {
-                    r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
-                })
-        }) else {
-            return Err(ActivityError::Application(Box::new(
-                ApplicationFailure::non_retryable(format!(
-                    "Climb repository '{repo_slug}' is not enrolled in project '{project_id}' (failing closed)"
-                )),
-            )));
+        let repo_entry = match project.resolve_repo_for_host(None, owner, repo) {
+            Ok(Some(entry)) => entry,
+            Err(ambig) => {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!("Climb {ambig}")),
+                )));
+            }
+            Ok(None) => {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Climb repository '{repo_slug}' is not enrolled in project '{project_id}' (failing closed)"
+                    )),
+                )));
+            }
         };
 
         let resolved_host_id = repo_entry.effective_git_host_id();
@@ -203,21 +205,27 @@ impl LiveClimbExecutor {
             None
         };
 
-        if let Some(host) = &self.git_host {
-            if host.host_id() != &resolved_host_id {
-                return Err(ActivityError::Application(Box::new(
-                    ApplicationFailure::non_retryable(format!(
-                        "Climb GitHost adapter '{}' does not match repository '{repo_slug}' git_host '{resolved_host_id}'",
-                        host.host_id()
-                    )),
-                )));
-            }
-        } else if resolved_host_id.as_str() != "github"
+        if let Some(host) = &self.git_host
+            && host.host_id() != &resolved_host_id
+        {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Climb GitHost adapter '{}' does not match repository '{repo_slug}' git_host '{resolved_host_id}'",
+                    host.host_id()
+                )),
+            )));
+        }
+
+        // Climb's candidate push, draft PR creation, PR closure, and branch deletion paths
+        // currently execute against GitHub (`self.cfg.github` / `github.com`), so non-GitHub
+        // providers must fail closed BEFORE obtaining credentials, signing, pushing, or PR calls
+        // (even if an injected `GitHost` matches the non-GitHub host ID), matching Automerge (`#129` R3 P1 #4).
+        if resolved_host_id.as_str() != "github"
             || adapter_kind.is_some_and(|k| k != GitHostAdapterKind::Github)
         {
             return Err(ActivityError::Application(Box::new(
                 ApplicationFailure::non_retryable(format!(
-                    "Climb repository '{repo_slug}' uses non-GitHub git_host '{resolved_host_id}' without a matching GitHost adapter"
+                    "Climb GitHub-backed candidate push / draft PR / cleanup for '{repo_slug}' cannot execute against non-GitHub git_host '{resolved_host_id}'"
                 )),
             )));
         }

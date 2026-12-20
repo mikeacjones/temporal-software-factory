@@ -463,18 +463,20 @@ impl LiveAutonomousMergeExecutor {
             ));
         }
 
-        let Some(primary_entry) = proj.repos.iter().find(|r| {
-            r.effective_owner_and_name()
-                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
-                .unwrap_or_else(|| {
-                    r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
-                })
-        }) else {
-            return Err(ActivityError::Application(Box::new(
-                ApplicationFailure::non_retryable(format!(
-                    "Automerge repository '{owner}/{repo}' is not enrolled in project '{project_id}' (failing closed)"
-                )),
-            )));
+        let primary_entry = match proj.resolve_repo_for_host(None, owner, repo) {
+            Ok(Some(entry)) => entry,
+            Err(ambig) => {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!("Automerge {ambig}")),
+                )));
+            }
+            Ok(None) => {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Automerge repository '{owner}/{repo}' is not enrolled in project '{project_id}' (failing closed)"
+                    )),
+                )));
+            }
         };
 
         if !matches!(
@@ -512,23 +514,29 @@ impl LiveAutonomousMergeExecutor {
 
         let mut companions = Vec::new();
         for comp in &proj.repos {
-            let is_primary = comp
-                .effective_owner_and_name()
-                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
-                .unwrap_or_else(|| {
-                    comp.owner.eq_ignore_ascii_case(owner) && comp.name.eq_ignore_ascii_case(repo)
-                });
-            if is_primary || comp.role != RepoRole::CompanionWorking {
+            if comp.role != RepoRole::CompanionWorking {
                 continue;
             }
             let comp_host = comp.effective_git_host_id();
+            let (comp_owner, comp_name) = comp.effective_owner_and_name().ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Automerge companion repository '{}' in project '{project_id}' does not have valid <owner>/<name> coordinates",
+                    comp.canonical_repository()
+                ))))
+            })?;
+            let is_primary = comp_host == primary_git_host
+                && comp_owner.eq_ignore_ascii_case(owner)
+                && comp_name.eq_ignore_ascii_case(repo);
+            if is_primary {
+                continue;
+            }
             self.validate_repo_host_binding(
-                &comp.owner,
-                &comp.name,
+                comp_owner,
+                comp_name,
                 &comp_host,
                 host_cfg.as_ref(),
             )?;
-            companions.push((comp.owner.clone(), comp.name.clone(), comp_host));
+            companions.push((comp_owner.to_string(), comp_name.to_string(), comp_host));
         }
 
         Ok(AutomergePrecheck::Authorized {

@@ -2282,3 +2282,172 @@ async fn r2_p2_3_find_check_run_by_external_id_errors_when_20_page_cap_is_exceed
         "expected pagination limit error, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn r3_p2_3_reconcile_plan_prefers_exact_plan_item_marker_over_earlier_legacy_decompose_issue() {
+    use axum::extract::{Path, Query};
+
+    #[derive(Default)]
+    struct TwoPassState {
+        updated_issues: Vec<(u64, String, String)>,
+        created_issues: Vec<String>,
+    }
+
+    let st = Arc::new(Mutex::new(TwoPassState::default()));
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_test_r3_p2_3_token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues",
+            get(|Query(_q): Query<BTreeMap<String, String>>| async move {
+                // Issue #10 (LISTED FIRST) has ONLY the legacy `tsf-decompose` marker.
+                // Issue #20 (LISTED SECOND) has the exact `tsf-plan-item` marker.
+                // Two-pass lookup MUST pick #20 (exact marker) over #10 (legacy marker)!
+                (
+                    StatusCode::OK,
+                    Json(json!([
+                        {
+                            "id": 10010,
+                            "number": 10,
+                            "title": "Legacy Step A",
+                            "body": "<!-- tsf-decompose: parent=50 node=step-a -->\n\nLegacy pre-upgrade issue",
+                            "state": "open",
+                            "labels": []
+                        },
+                        {
+                            "id": 10020,
+                            "number": 20,
+                            "title": "Exact Plan Item Step A",
+                            "body": "<!-- tsf-plan-item: decompose:50:step-a -->\n\n<!-- tsf-decompose: parent=50 node=step-a -->\n\nExact issue",
+                            "state": "open",
+                            "labels": []
+                        }
+                    ])),
+                )
+            })
+            .post(
+                |State(st): State<Arc<Mutex<TwoPassState>>>, Json(body): Json<Value>| async move {
+                    let title = body["title"].as_str().unwrap_or("").to_string();
+                    st.lock().unwrap().created_issues.push(title.clone());
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "id": 10999,
+                            "number": 999,
+                            "title": title,
+                            "body": body["body"].as_str().unwrap_or(""),
+                            "state": "open",
+                            "labels": []
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{num}",
+            axum::routing::patch(
+                |State(st): State<Arc<Mutex<TwoPassState>>>,
+                 Path((_o, _r, num)): Path<(String, String, u64)>,
+                 Json(body): Json<Value>| async move {
+                    let title = body["title"].as_str().unwrap_or("").to_string();
+                    let body_str = body["body"].as_str().unwrap_or("").to_string();
+                    st.lock()
+                        .unwrap()
+                        .updated_issues
+                        .push((num, title.clone(), body_str.clone()));
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": 10000 + num,
+                            "number": num,
+                            "title": title,
+                            "body": body_str,
+                            "state": "open",
+                            "labels": []
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{parent}/sub_issues",
+            post(|| async { (StatusCode::CREATED, Json(json!({ "ok": true }))) }),
+        )
+        .with_state(Arc::clone(&st));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_secret("github-app-pem-mikeacjones", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 77777,
+            installation_id: 88888,
+            private_key_keychain_account: "github-app-pem-mikeacjones".into(),
+            webhook_secret_keychain_account: "github-app-webhook-secret-mikeacjones".into(),
+        },
+    );
+    let app_client = Arc::new(
+        GitHubAppClient::new(apps, secret_store)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
+    let tracker = GitHubTicketTracker::new(app_client);
+
+    let plan = AuthorizedTicketPlan {
+        repository: RepositoryRef {
+            git_host: GitHostId::github(),
+            repository: "mikeacjones/shelfarr".into(),
+            web_url: None,
+        },
+        parent: TicketRef {
+            tracker: TicketTrackerId::github(),
+            ticket_id: "mikeacjones/shelfarr#50".into(),
+            display_key: "#50".into(),
+            web_url: None,
+        },
+        items: vec![PlannedTicketItem {
+            stable_key: "decompose:50:step-a".into(),
+            title: "Step A Updated".into(),
+            body: "<!-- tsf-decompose: parent=50 node=step-a -->\n\nUpdated body".into(),
+            labels: vec!["tsf:intake".into()],
+            blocked_by_keys: vec![],
+        }],
+        authority: AuthorityContext::Factory,
+    };
+
+    let receipt = tracker
+        .reconcile_plan(&plan)
+        .await
+        .expect("reconcile_plan succeeds");
+
+    assert!(receipt.created_tickets.is_empty());
+    assert_eq!(receipt.updated_tickets.len(), 1);
+    assert_eq!(
+        receipt.updated_tickets[0].ticket_id, "20",
+        "exact `tsf-plan-item` marker on issue #20 MUST beat earlier-listed legacy issue #10"
+    );
+    let g = st.lock().unwrap();
+    assert!(g.created_issues.is_empty());
+    assert_eq!(g.updated_issues.len(), 1);
+    assert_eq!(g.updated_issues[0].0, 20);
+}

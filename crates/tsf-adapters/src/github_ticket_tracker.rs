@@ -257,9 +257,13 @@ impl TicketTracker for GitHubTicketTracker {
                             format!("{marker}\n\n{}", item.body)
                         };
 
-                        let matched = existing
-                            .iter()
-                            .find(|iss| matches_existing_plan_item(&iss.body, parent_num, item, &marker));
+                        let matched = find_existing_plan_item(
+                            &existing,
+                            |iss| iss.body.as_str(),
+                            parent_num,
+                            item,
+                            &marker,
+                        );
 
                         let summary = match matched {
                             Some(curr) => {
@@ -388,9 +392,13 @@ impl TicketTracker for GitHubTicketTracker {
                                 format!("{marker}\n\n{}", item.body)
                             };
 
-                            let matched = existing.iter().find(|iss| {
-                                matches_existing_plan_item(&iss.body, parent_num, item, &marker)
-                            });
+                            let matched = find_existing_plan_item(
+                                &existing,
+                                |iss| iss.body.as_str(),
+                                parent_num,
+                                item,
+                                &marker,
+                            );
 
                             let summary = match matched {
                                 Some(curr) => {
@@ -741,20 +749,35 @@ fn plan_item_marker(stable_key: &str) -> String {
     format!("<!-- tsf-plan-item: {} -->", stable_key.trim())
 }
 
-/// Match an existing repository issue for `item` during `reconcile_plan` either by:
-/// 1. the `<!-- tsf-plan-item: <stable_key> -->` marker, OR
-/// 2. the legacy parent-scoped `<!-- tsf-decompose: parent=<parent_num> node=<slug> -->` marker
-///    so pre-upgrade Decompose children are adopted cleanly without creating duplicates.
-fn matches_existing_plan_item(
-    existing_body: &str,
+/// Two-pass match for an existing repository issue during `reconcile_plan`:
+/// 1. Pass 1: check ALL issues for an exact `<!-- tsf-plan-item: <stable_key> -->` marker FIRST.
+/// 2. Pass 2: ONLY if no exact `tsf-plan-item` match exists, fall back to the legacy parent-scoped
+///    `<!-- tsf-decompose: parent=<parent_num> node=<slug> -->` marker so pre-upgrade Decompose
+///    children are adopted cleanly without letting an earlier-listed legacy ticket shadow an exact match.
+fn find_existing_plan_item<'a, T>(
+    existing: &'a [T],
+    body_of: impl Fn(&T) -> &str,
     parent_num: u64,
     item: &crate::ticket_tracker::PlannedTicketItem,
     plan_marker: &str,
-) -> bool {
-    if existing_body.contains(plan_marker) {
-        return true;
+) -> Option<&'a T> {
+    if let Some(exact) = existing
+        .iter()
+        .find(|iss| body_of(iss).contains(plan_marker))
+    {
+        return Some(exact);
     }
 
+    existing
+        .iter()
+        .find(|iss| matches_legacy_decompose_plan_item(body_of(iss), parent_num, item))
+}
+
+fn matches_legacy_decompose_plan_item(
+    existing_body: &str,
+    parent_num: u64,
+    item: &crate::ticket_tracker::PlannedTicketItem,
+) -> bool {
     // Derive expected legacy decompose node slug from either `stable_key` (`decompose:<parent>:<slug>`)
     // or the rendered `<!-- tsf-decompose: parent=<parent> node=<slug> -->` marker in `item.body`.
     let expected_slug = item

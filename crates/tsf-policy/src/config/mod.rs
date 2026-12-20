@@ -14,9 +14,10 @@ pub use host::{
     TicketTrackerConfig,
 };
 pub use projects::{
-    AppleSigningMode, AutonomyMode, ProjectCiConfig, ProjectEntry, ProjectRepoEntry,
-    ProjectTestFlightConfig, ProjectUpsertOutcome, ProjectsConfig, PublicAssetCopy,
-    PublicSanitizationConfig, ReleaseStagingTrigger, RepoRole, ScheduledTicketPolicy,
+    AmbiguousRepoError, AppleSigningMode, AutonomyMode, ProjectCiConfig, ProjectEntry,
+    ProjectRepoEntry, ProjectTestFlightConfig, ProjectUpsertOutcome, ProjectsConfig,
+    PublicAssetCopy, PublicSanitizationConfig, ReleaseStagingTrigger, RepoRole,
+    ScheduledTicketPolicy,
 };
 pub use repo::{
     AdversarialConfig, AdversarialProbeMode, CheckStepConfig, CheckTier, ClimbConfig,

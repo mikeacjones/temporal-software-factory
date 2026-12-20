@@ -335,3 +335,88 @@ esac
         Err(GhOperatorError::UnauthorizedIdentity { .. })
     ));
 }
+
+#[test]
+fn r3_p2_1_compound_operator_methods_reverify_identity_before_each_mutating_subprocess() {
+    let dir = TempDir::new().unwrap();
+    let login_file = dir.path().join("active_login.txt");
+    let log_file = dir.path().join("compound.log");
+
+    let script_path = dir.path().join("flip-mid-op-gh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOGIN="$(tr -d '\r\n' < "{login_file}")"
+ARGS="$*"
+printf '%s\n' "$ARGS" >> "{log_file}"
+case "$ARGS" in
+  "api --method GET user"|"api user")
+    printf '{{"login":"%s"}}\n' "$LOGIN"
+    ;;
+  "pr list --repo mikeacjones/demo"*)
+    # Flip active gh login AFTER read-only `pr list` BEFORE `pr create`!
+    printf 'wrong-account\n' > "{login_file}"
+    printf '[]\n'
+    ;;
+  "release view v1.2.3 --repo mikeacjones/demo"*)
+    # Flip active gh login AFTER read-only `release view` BEFORE `release create`!
+    printf 'wrong-account\n' > "{login_file}"
+    exit 1
+    ;;
+  "api --method POST repos/mikeacjones/demo/issues/77/labels --input -")
+    cat >/dev/null
+    # Flip active gh login AFTER first POST BEFORE second DELETE!
+    printf 'wrong-account\n' > "{login_file}"
+    printf '[{{"name":"tsf:ready"}}]\n'
+    ;;
+  *)
+    printf 'FORBIDDEN_MUTATION: %s\n' "$ARGS" >&2
+    exit 99
+    ;;
+esac
+"#,
+        login_file = login_file.display(),
+        log_file = log_file.display(),
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let client = GhCliOperatorClient::new(&script_path, "mikeacjones");
+
+    // 1. `open_or_find_pull_request`: login flips after `pr list` -> MUST NOT spawn `pr create`.
+    fs::write(&login_file, "mikeacjones\n").unwrap();
+    let pr_err = client
+        .open_or_find_pull_request(
+            "mikeacjones",
+            "demo",
+            "main",
+            "tsf/feature",
+            "Title",
+            "Body",
+            true,
+        )
+        .expect_err("pr create must fail closed when gh account switched after pr list");
+    assert!(matches!(pr_err, GhOperatorError::UnauthorizedIdentity { .. }));
+
+    // 2. `ensure_release`: login flips after `release view` -> MUST NOT spawn `release create`.
+    fs::write(&login_file, "mikeacjones\n").unwrap();
+    let rel_err = client
+        .ensure_release("mikeacjones", "demo", "v1.2.3", "notes")
+        .expect_err("release create must fail closed when gh account switched after release view");
+    assert!(matches!(rel_err, GhOperatorError::UnauthorizedIdentity { .. }));
+
+    // 3. `promote_intake_to_ready`: login flips after POST labels -> MUST NOT spawn DELETE label.
+    fs::write(&login_file, "mikeacjones\n").unwrap();
+    let promo_err = client
+        .promote_intake_to_ready("mikeacjones", "demo", 77)
+        .expect_err("DELETE label must fail closed when gh account switched after POST labels");
+    assert!(matches!(promo_err, GhOperatorError::UnauthorizedIdentity { .. }));
+
+    let logged = fs::read_to_string(&log_file).unwrap();
+    assert!(!logged.contains("pr create"), "pr create must never execute: {logged}");
+    assert!(!logged.contains("release create"), "release create must never execute: {logged}");
+    assert!(
+        !logged.contains("DELETE repos/mikeacjones/demo/issues/77/labels/tsf%3Aintake"),
+        "DELETE intake label must never execute after identity switch: {logged}"
+    );
+}

@@ -2,10 +2,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use super::{ConfigError, HOST_MAX_TIMEOUT_MINUTES};
 use crate::feature::FeaturePlanningLimits;
 use crate::identity::{GitHostId, IdentityError, RepositoryRef, TicketTrackerId};
+
+/// Error returned when bare `(owner, name)` coordinates match multiple repositories across
+/// distinct `git_host`s within the same enrolled Project.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "repository '{owner}/{name}' in project '{project_id}' is ambiguous across multiple git_hosts ({hosts}); specify an explicit git_host"
+)]
+pub struct AmbiguousRepoError {
+    pub project_id: String,
+    pub owner: String,
+    pub name: String,
+    pub hosts: String,
+}
 
 /// Host-owned registry of enrolled Projects (`~/Library/Application Support/tsf/projects.toml`).
 ///
@@ -486,6 +500,62 @@ impl ProjectEntry {
         self.repos
             .iter()
             .find(|r| r.role == RepoRole::PublicRelease)
+    }
+
+    /// Resolve a repository entry within this Project by `(owner, name)` and optional `git_host`.
+    ///
+    /// Matches both legacy `owner`/`name` fields and `repository = "<owner>/<name>"` via
+    /// [`ProjectRepoEntry::effective_owner_and_name`].
+    ///
+    /// - When `git_host` is `Some(host)`, matches strictly
+    ///   `(effective_git_host_id() == *host, effective_owner_and_name() == (owner, name))`.
+    /// - When `git_host` is `None`, collects all entries matching `(owner, name)`; if multiple
+    ///   entries match across distinct `git_host`s, returns `Err(AmbiguousRepoError)` fail-closed
+    ///   instead of silently picking the first entry.
+    pub fn resolve_repo_for_host(
+        &self,
+        git_host: Option<&GitHostId>,
+        owner: &str,
+        name: &str,
+    ) -> Result<Option<&ProjectRepoEntry>, AmbiguousRepoError> {
+        let slug_matches = |r: &ProjectRepoEntry| {
+            r.effective_owner_and_name()
+                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| {
+                    r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(name)
+                })
+        };
+
+        if let Some(host) = git_host {
+            return Ok(self
+                .repos
+                .iter()
+                .find(|r| r.effective_git_host_id() == *host && slug_matches(r)));
+        }
+
+        let matches: Vec<&ProjectRepoEntry> = self
+            .repos
+            .iter()
+            .filter(|r| slug_matches(r))
+            .collect();
+        match matches.as_slice() {
+            [] => Ok(None),
+            [single] => Ok(Some(*single)),
+            many => {
+                let mut host_ids: Vec<String> = many
+                    .iter()
+                    .map(|r| r.effective_git_host_id().to_string())
+                    .collect();
+                host_ids.sort();
+                host_ids.dedup();
+                Err(AmbiguousRepoError {
+                    project_id: self.project_id.clone(),
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    hosts: host_ids.join(", "),
+                })
+            }
+        }
     }
 
     fn validate(&self, seen_repos: &mut BTreeSet<(String, String)>) -> Result<(), ConfigError> {

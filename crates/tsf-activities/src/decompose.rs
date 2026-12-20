@@ -2684,18 +2684,20 @@ impl LiveDecomposeExecutor {
                     )),
                 )));
             }
-            let Some(repo_entry) = project.repos.iter().find(|r| {
-                r.effective_owner_and_name()
-                    .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
-                    .unwrap_or_else(|| {
-                        r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
-                    })
-            }) else {
-                return Err(ActivityError::Application(Box::new(
-                    ApplicationFailure::non_retryable(format!(
-                        "Decompose repository '{owner}/{repo}' is not enrolled in project '{project_id}' (failing closed)"
-                    )),
-                )));
+            let repo_entry = match project.resolve_repo_for_host(None, owner, repo) {
+                Ok(Some(entry)) => entry,
+                Err(ambig) => {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!("Decompose {ambig}")),
+                    )));
+                }
+                Ok(None) => {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Decompose repository '{owner}/{repo}' is not enrolled in project '{project_id}' (failing closed)"
+                        )),
+                    )));
+                }
             };
 
             let configured_tracker = project.effective_ticket_tracker_id();
@@ -3011,6 +3013,31 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
         Box<dyn Future<Output = Result<PublishDecomposeEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            // Phase 4B (`#129` R3 P1 #2): validate project's configured `ticket_tracker` +
+            // `host.toml` adapter binding BEFORE dispatching ANY external effect (including
+            // `InvalidPlan`, `QuotaPaused`, `Fault`, and `ValidPlan`).
+            let configured_git_host = self.validate_decompose_tracker_binding(
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                self.ticket_tracker.as_deref(),
+            )?;
+
+            let ensure_github_surface_allowed = |op: &str| -> Result<(), ActivityError> {
+                if let Some(tracker) = &self.ticket_tracker
+                    && (tracker.adapter_kind() != TicketTrackerAdapterKind::Github
+                        || tracker.tracker_id() != &TicketTrackerId::github())
+                {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Decompose {op} cannot execute GitHub issue/comment mutations against non-GitHub ticket_tracker '{}'",
+                            tracker.tracker_id()
+                        )),
+                    )));
+                }
+                Ok(())
+            };
+
             match &input.effect {
                 DecomposeEffectKind::Plan {
                     plan,
@@ -3027,6 +3054,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     let order = match topological_order_children(plan) {
                         Ok(ord) => ord,
                         Err(errs) => {
+                            ensure_github_surface_allowed("InvalidPlan")?;
                             let detail = format!(
                                 "DecomposePlan policy validation failed: {}",
                                 errs.join("; ")
@@ -3083,15 +3111,6 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     );
 
                     if let Some(tracker) = &self.ticket_tracker {
-                        // Phase 4B (`#129` P1 #8, R2 P1 #6): validate project's configured
-                        // `ticket_tracker` + `host.toml` adapter binding BEFORE reconciling via
-                        // the narrow `TicketTracker` adapter seam.
-                        let configured_git_host = self.validate_decompose_tracker_binding(
-                            &input.project_id,
-                            &input.owner,
-                            &input.repo,
-                            Some(tracker.as_ref()),
-                        )?;
                         let repo_slug = format!("{}/{}", input.owner, input.repo);
                         let repository = RepositoryRef {
                             git_host: configured_git_host,
@@ -3351,12 +3370,6 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             });
                         }
                     } else {
-                        let _ = self.validate_decompose_tracker_binding(
-                            &input.project_id,
-                            &input.owner,
-                            &input.repo,
-                            None,
-                        )?;
                         let (existing_subs, linked_sub_issue_ids) = self
                             .collect_parent_sub_issues(
                                 &input.owner,
@@ -3825,6 +3838,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     operator_login,
                     reason,
                 } => {
+                    ensure_github_surface_allowed("QuotaPaused")?;
                     self.record_decompose_run(
                         &input,
                         Some(FaultCode::QuotaExhausted),
@@ -3903,6 +3917,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     add_labels,
                     trigger_global_ops,
                 } => {
+                    ensure_github_surface_allowed("Fault")?;
                     self.record_decompose_run(
                         &input,
                         Some(*fault_code),
@@ -3998,6 +4013,12 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ApproveDecomposePlanOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let _ = self.validate_decompose_tracker_binding(
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                self.ticket_tracker.as_deref(),
+            )?;
             // Cross-workflow legacy `/tsf approve-plan` guard (Finding 6C): reject `plan_authorization: None`
             // on ANY feature parent issue (checked via both `RunsLedger` and live `tsf:feature` metadata).
             if input.plan_authorization.is_none() {
@@ -4269,6 +4290,12 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
         >,
     > {
         Box::pin(async move {
+            let _ = self.validate_decompose_tracker_binding(
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                self.ticket_tracker.as_deref(),
+            )?;
             // 1. Fail-closed PR merge verification (Spec §8.3, Finding #12):
             //    NEVER treat a closed-but-unmerged PR or an ordinary closed issue without a
             //    merged default-branch PR as a verified merge!
@@ -4610,6 +4637,12 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
         >,
     > {
         Box::pin(async move {
+            let _ = self.validate_decompose_tracker_binding(
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                self.ticket_tracker.as_deref(),
+            )?;
             // Check local bare mirror for the repository's real default branch (`symbolic-ref --short HEAD`).
             let resolved_base_branch = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
                 .repo_mirror_path(&input.owner, &input.repo)

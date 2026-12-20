@@ -1060,10 +1060,11 @@ impl RunsLedger {
                 )?;
             }
             Err(err_msg) => {
-                if !matches!(
+                let already_terminal = matches!(
                     existing.status,
                     BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired
-                ) {
+                ) || (exhausted && existing.status == BrakePublicationStatus::Exhausted);
+                if !already_terminal {
                     let next_status = if exhausted { "exhausted" } else { "pending" };
                     self.conn.execute(
                         "UPDATE brake_publications
@@ -1548,6 +1549,21 @@ impl RunsLedger {
         let cursor_id = self.conn.last_insert_rowid();
         self.bump_ui_change();
         Ok(cursor_id)
+    }
+
+    /// Return whether an event with the given `(run_ulid, block_schema)` already exists
+    /// (used for idempotent activity redelivery of `ops-fault@1` Attention Inbox events).
+    pub fn has_event_for_run_schema(
+        &self,
+        run_ulid: &str,
+        block_schema: &str,
+    ) -> Result<bool, LedgerError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(1) FROM events WHERE run_ulid = ?1 AND block_schema = ?2",
+            params![run_ulid, block_schema],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     /// List cursor-ordered event blocks strictly after `after_cursor`.

@@ -436,6 +436,7 @@ impl GhCliOperatorClient {
         if draft {
             args.push("--draft");
         }
+        let _ = self.ensure_verified_operator()?;
         let mut create_cmd = Command::new(&self.gh_bin);
         create_cmd.args(&args);
         create_cmd.env("GH_PROMPT_DISABLED", "1");
@@ -498,6 +499,7 @@ impl GhCliOperatorClient {
             return Ok(format!("https://github.com/{full_repo}/releases/tag/{tag}"));
         }
 
+        let _ = self.ensure_verified_operator()?;
         let mut create_cmd = Command::new(&self.gh_bin);
         create_cmd.args([
             "release",
@@ -1284,6 +1286,7 @@ impl OperatorGitHubClient for GhCliOperatorClient {
         let add_payload = serde_json::to_string(&json!({ "labels": ["tsf:ready"] }))?;
         self.run_gh_api("POST", &add_ep, Some(&add_payload))?;
 
+        let _ = self.ensure_verified_operator()?;
         let del_ep = format!("repos/{owner}/{repo}/issues/{issue_number}/labels/tsf%3Aintake");
         let removed_intake = match self.run_gh_api("DELETE", &del_ep, None) {
             Ok(_) => true,

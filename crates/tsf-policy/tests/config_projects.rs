@@ -401,3 +401,72 @@ role = "primary"
         Err(ConfigError::Validation(_))
     ));
 }
+
+#[test]
+fn resolve_repo_for_host_disambiguates_and_rejects_ambiguous_same_slug_repos() {
+    use tsf_policy::identity::GitHostId;
+    let toml = r#"
+version = 1
+
+[[projects]]
+project_id = "dual-host"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mike"
+name = "app"
+role = "primary"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "mike/app"
+role = "companion_working"
+
+[[projects.repos]]
+repository = "mike/unique-companion"
+role = "companion_working"
+"#;
+    let parsed = ProjectsConfig::from_toml_str(toml).expect("dual-host project parses");
+    let project = &parsed.projects[0];
+
+    // 1. Bare (owner, name) across multiple git_hosts MUST fail closed with AmbiguousRepoError.
+    let ambig = project
+        .resolve_repo_for_host(None, "mike", "app")
+        .expect_err("bare (owner, name) must fail closed when same slug exists on multiple hosts");
+    assert_eq!(ambig.project_id, "dual-host");
+    assert_eq!(ambig.owner, "mike");
+    assert_eq!(ambig.name, "app");
+    assert!(ambig.hosts.contains("github") && ambig.hosts.contains("forgejo_local"));
+
+    // 2. Explicit git_host disambiguates cleanly (including `repository = "owner/repo"` entries).
+    let gh = project
+        .resolve_repo_for_host(Some(&GitHostId::github()), "mike", "app")
+        .expect("explicit github lookup succeeds")
+        .expect("github entry found");
+    assert_eq!(gh.role, RepoRole::Primary);
+
+    let fg_id = GitHostId::new("forgejo_local").unwrap();
+    let fg = project
+        .resolve_repo_for_host(Some(&fg_id), "mike", "app")
+        .expect("explicit forgejo lookup succeeds")
+        .expect("forgejo entry found");
+    assert_eq!(fg.role, RepoRole::CompanionWorking);
+
+    // 3. Unique `repository = "owner/repo"` entry resolves cleanly even with `git_host = None`.
+    let uniq = project
+        .resolve_repo_for_host(None, "mike", "unique-companion")
+        .expect("unique repo lookup succeeds")
+        .expect("unique entry found");
+    assert_eq!(uniq.role, RepoRole::CompanionWorking);
+    assert_eq!(
+        uniq.effective_owner_and_name(),
+        Some(("mike", "unique-companion"))
+    );
+}
