@@ -578,6 +578,15 @@ pub fn read_projects_registry_raw_and_revision(
     if meta.file_type().is_symlink() {
         return Err(ProjectsRegistryReadError::Symlink { path });
     }
+    if !meta.file_type().is_file() {
+        return Err(ProjectsRegistryReadError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "projects.toml is not a regular file",
+            ),
+        });
+    }
     #[cfg(unix)]
     let bytes = {
         use std::io::Read as _;
@@ -616,36 +625,86 @@ pub fn read_projects_registry_raw_and_revision(
     })
 }
 
-fn reject_symlink_at_projects_path(projects_path: &Path) -> Result<(), String> {
+/// Error returned by [`write_projects_toml_rendered_cas_unlocked`].
+#[derive(Debug)]
+pub enum ProjectsRegistryWriteError {
+    /// Target `projects.toml` is a symlink or already existed when `expected_absent == true`
+    /// (`link(2)` returned `AlreadyExists`) — fail closed with `409 Conflict` (`registry_conflict`)
+    /// without ever overwriting the concurrent file or symlink.
+    Conflict(String),
+    /// Underlying filesystem I/O error.
+    Io(String),
+}
+
+impl std::fmt::Display for ProjectsRegistryWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(msg) | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ProjectsRegistryWriteError {}
+
+fn reject_symlink_at_projects_path(projects_path: &Path) -> Result<(), ProjectsRegistryWriteError> {
     match fs::symlink_metadata(projects_path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
-            "refusing to overwrite symlink at {}",
-            projects_path.display()
+        Ok(meta) if meta.file_type().is_symlink() => Err(ProjectsRegistryWriteError::Conflict(
+            format!(
+                "projects.toml registry_conflict: refusing to overwrite symlink at {}",
+                projects_path.display()
+            ),
         )),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
+        Err(e) => Err(ProjectsRegistryWriteError::Io(format!(
             "failed to inspect {}: {e}",
             projects_path.display()
-        )),
+        ))),
     }
 }
 
 /// Atomically persist pre-validated, pre-serialized `projects.toml` bytes (`0600`) while the caller
 /// already holds an active [`RegistryFlockGuard`] on `<state_dir>/.projects.toml.lock`.
-pub fn write_projects_toml_rendered_unlocked(
+///
+/// When `expected_absent` is `true` (first enrollment into an absent `projects.toml`), publication
+/// uses POSIX atomic no-replace creation (`std::fs::hard_link(&tmp_path, &projects_path)` followed
+/// by unlinking `tmp_path`) so any concurrently created regular file or symlink fails atomically
+/// with `ErrorKind::AlreadyExists` -> [`ProjectsRegistryWriteError::Conflict`] without EVER
+/// overwriting it!
+pub fn write_projects_toml_rendered_cas_unlocked(
     state_dir: &Path,
     rendered: &str,
+    expected_absent: bool,
+    lock: &RegistryFlockGuard,
+) -> Result<PathBuf, ProjectsRegistryWriteError> {
+    write_projects_toml_rendered_cas_unlocked_with_hook(
+        state_dir,
+        rendered,
+        expected_absent,
+        lock,
+        || {},
+    )
+}
+
+fn write_projects_toml_rendered_cas_unlocked_with_hook(
+    state_dir: &Path,
+    rendered: &str,
+    expected_absent: bool,
     _lock: &RegistryFlockGuard,
-) -> Result<PathBuf, String> {
+    before_publish: impl FnOnce(),
+) -> Result<PathBuf, ProjectsRegistryWriteError> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    fs::create_dir_all(state_dir)
-        .map_err(|e| format!("failed to create state_dir {}: {e}", state_dir.display()))?;
+    fs::create_dir_all(state_dir).map_err(|e| {
+        ProjectsRegistryWriteError::Io(format!(
+            "failed to create state_dir {}: {e}",
+            state_dir.display()
+        ))
+    })?;
     let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
 
     let projects_path = state_dir.join("projects.toml");
@@ -660,19 +719,69 @@ pub fn write_projects_toml_rendered_unlocked(
         .truncate(true)
         .mode(0o600)
         .open(&tmp_path)
-        .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
+        .map_err(|e| {
+            ProjectsRegistryWriteError::Io(format!("failed to open {}: {e}", tmp_path.display()))
+        })?;
     f.write_all(rendered.as_bytes())
         .and_then(|()| f.sync_all())
-        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            ProjectsRegistryWriteError::Io(format!("failed to write {}: {e}", tmp_path.display()))
+        })?;
     drop(f);
-    if let Err(err) = reject_symlink_at_projects_path(&projects_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    fs::rename(&tmp_path, &projects_path)
-        .map_err(|e| format!("failed to rename {}: {e}", projects_path.display()))?;
 
-    Ok(projects_path)
+    before_publish();
+
+    if expected_absent {
+        // P2 #6: Atomic POSIX `link(2)` no-replace publication fails atomically with
+        // `ErrorKind::AlreadyExists` if ANY regular file or symlink appeared concurrently,
+        // NEVER overwriting an existing file or symlink!
+        match fs::hard_link(&tmp_path, &projects_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+                Ok(projects_path)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(ProjectsRegistryWriteError::Conflict(format!(
+                    "projects.toml registry_conflict: concurrent file or symlink appeared at '{}' before first-enrollment publication (AlreadyExists)",
+                    projects_path.display()
+                )))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(ProjectsRegistryWriteError::Io(format!(
+                    "failed to atomically create {}: {e}",
+                    projects_path.display()
+                )))
+            }
+        }
+    } else {
+        if let Err(err) = reject_symlink_at_projects_path(&projects_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        fs::rename(&tmp_path, &projects_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            ProjectsRegistryWriteError::Io(format!(
+                "failed to rename {}: {e}",
+                projects_path.display()
+            ))
+        })?;
+
+        Ok(projects_path)
+    }
+}
+
+/// Atomically persist pre-validated, pre-serialized `projects.toml` bytes (`0600`) while the caller
+/// already holds an active [`RegistryFlockGuard`] on `<state_dir>/.projects.toml.lock`.
+pub fn write_projects_toml_rendered_unlocked(
+    state_dir: &Path,
+    rendered: &str,
+    lock: &RegistryFlockGuard,
+) -> Result<PathBuf, String> {
+    write_projects_toml_rendered_cas_unlocked(state_dir, rendered, false, lock)
+        .map_err(|e| e.to_string())
 }
 
 /// Atomically validate and persist `<state_dir>/projects.toml` (`0600`) while the caller already
@@ -727,6 +836,7 @@ pub fn upsert_inception_project_atomic(
     let projects_path = state_dir.join("projects.toml");
     let snap = read_projects_registry_raw_and_revision(state_dir)
         .map_err(|e| e.to_string())?;
+    let expected_absent = snap.bytes.is_none();
     let mut cfg = match snap.bytes {
         Some(bytes) => {
             let raw = String::from_utf8(bytes)
@@ -743,7 +853,13 @@ pub fn upsert_inception_project_atomic(
     let entry = tsf_policy::inception::build_inception_project_entry(owner, slug);
     cfg.upsert_project(entry)
         .map_err(|e| format!("projects.toml validation failed for '{slug}': {e}"))?;
-    write_projects_toml_unlocked(state_dir, &cfg, &lock)
+    cfg.validate()
+        .map_err(|e| format!("projects.toml validation failed: {e}"))?;
+    let rendered = cfg
+        .to_toml_string()
+        .map_err(|e| format!("projects.toml serialization failed: {e}"))?;
+    write_projects_toml_rendered_cas_unlocked(state_dir, &rendered, expected_absent, &lock)
+        .map_err(|e| e.to_string())
 }
 
 /// Atomically release an `(owner, slug)` reservation owned by `inception_id`, deleting the
@@ -820,4 +936,104 @@ pub fn list_inception_reservations_in_state_dir(
             .then_with(|| a.inception_id.cmp(&b.inception_id))
     });
     Ok(entries)
+}
+
+#[cfg(test)]
+mod registry_cas_tests {
+    use super::*;
+
+    #[test]
+    fn codex_r6_p2_6_first_enrollment_no_replace_fails_atomically_on_concurrent_file_and_symlink() {
+        // 1. Concurrent regular file appearing right before publication -> AlreadyExists -> Conflict
+        //    WITHOUT overwriting the concurrent file and leaving zero temp files behind!
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock = RegistryFlockGuard::acquire(tmp.path()).unwrap();
+        let projects_path = tmp.path().join("projects.toml");
+        let concurrent_content = "version = 1\n# concurrent external writer\n";
+
+        let err = write_projects_toml_rendered_cas_unlocked_with_hook(
+            tmp.path(),
+            "version = 1\n# first-enrollment payload\n",
+            true,
+            &lock,
+            || {
+                fs::write(&projects_path, concurrent_content).unwrap();
+            },
+        )
+        .expect_err("P2 #6: concurrent regular file before first-enrollment publish MUST fail with Conflict");
+        match err {
+            ProjectsRegistryWriteError::Conflict(msg) => {
+                assert!(
+                    msg.contains("registry_conflict") && msg.contains("AlreadyExists"),
+                    "unexpected conflict error: {msg}"
+                );
+            }
+            other => panic!("expected ProjectsRegistryWriteError::Conflict, got: {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(&projects_path).unwrap(),
+            concurrent_content,
+            "P2 #6: concurrent file MUST NOT be overwritten!"
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".projects.toml.tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "P2 #6: temp staging file must be unlinked on conflict: {leftover_tmps:?}"
+        );
+
+        // 2. Concurrent dangling symlink appearing right before publication -> AlreadyExists -> Conflict
+        //    WITHOUT overwriting or following the symlink!
+        fs::remove_file(&projects_path).unwrap();
+        let target = tmp.path().join("nonexistent-target.toml");
+        let err_sym = write_projects_toml_rendered_cas_unlocked_with_hook(
+            tmp.path(),
+            "version = 1\n# first-enrollment payload\n",
+            true,
+            &lock,
+            || {
+                std::os::unix::fs::symlink(&target, &projects_path).unwrap();
+            },
+        )
+        .expect_err("P2 #6: concurrent dangling symlink before first-enrollment publish MUST fail with Conflict");
+        assert!(
+            matches!(err_sym, ProjectsRegistryWriteError::Conflict(_)),
+            "expected Conflict on dangling symlink, got: {err_sym:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&projects_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "P2 #6: concurrent dangling symlink MUST remain intact!"
+        );
+        assert!(!target.exists(), "P2 #6: symlink target MUST NOT be created!");
+
+        // 3. Clean absent state succeeds atomically via `hard_link` + unlink of temp file!
+        fs::remove_file(&projects_path).unwrap();
+        let published = write_projects_toml_rendered_cas_unlocked(
+            tmp.path(),
+            "version = 1\n# clean first enrollment\n",
+            true,
+            &lock,
+        )
+        .expect("P2 #6: clean first enrollment when absent must succeed");
+        assert_eq!(published, projects_path);
+        assert_eq!(
+            fs::read_to_string(&projects_path).unwrap(),
+            "version = 1\n# clean first enrollment\n"
+        );
+        let leftover_tmps2: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".projects.toml.tmp."))
+            .collect();
+        assert!(
+            leftover_tmps2.is_empty(),
+            "P2 #6: temp staging file must be unlinked after successful hard_link publish"
+        );
+    }
 }

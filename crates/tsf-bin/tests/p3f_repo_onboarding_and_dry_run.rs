@@ -5928,7 +5928,8 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
         "MCP proposal MUST fail closed on corrupt projects.toml: {mcp_corrupt}"
     );
 
-    // 2. Dangling symlink `projects.toml` (where `exists()` returns false!) MUST ALSO FAIL CLOSED!
+    // 2. Dangling symlink `projects.toml` (where `exists()` returns false!) AND valid symlink
+    //    `projects.toml` MUST BOTH FAIL CLOSED with `registry_conflict` (P2 #4)!
     fs::remove_file(&projects_path).unwrap();
     std::os::unix::fs::symlink(tmp.path().join("nonexistent-target.toml"), &projects_path).unwrap();
     let (st_http_symlink, body_http_symlink) = post_local_json(
@@ -5946,10 +5947,29 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
     .await;
     assert_eq!(
         st_http_symlink,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "dangling symlink projects.toml MUST fail closed: {body_http_symlink}"
+        StatusCode::CONFLICT,
+        "P2 #4: dangling symlink projects.toml MUST fail closed with 409 Conflict: {body_http_symlink}"
     );
-    assert_eq!(body_http_symlink["code"], "projects_registry_unavailable");
+    assert_eq!(body_http_symlink["code"], "registry_conflict");
+
+    // Wizard enrollment on dangling symlink MUST ALSO fail closed with 409 `registry_conflict`.
+    let (st_enroll_dangling, body_enroll_dangling) = post_local_json(
+        &router,
+        "/local/v1/onboarding/enroll",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "enrolled_base_sha": INITIAL_PINNED_SHA,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_enroll_dangling,
+        StatusCode::CONFLICT,
+        "P2 #4: wizard enroll on dangling symlink MUST fail closed with 409 Conflict: {body_enroll_dangling}"
+    );
+    assert_eq!(body_enroll_dangling["code"], "registry_conflict");
 
     let mcp_symlink = call_mcp_tool(
         &mcp,
@@ -5969,11 +5989,130 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
     )
     .await;
     assert_eq!(
-        mcp_symlink["error"]["data"]["code"], "projects_registry_read_failed",
-        "MCP proposal MUST fail closed on dangling symlink projects.toml: {mcp_symlink}"
+        mcp_symlink["error"]["data"]["code"], "registry_conflict",
+        "P2 #4: MCP proposal MUST fail closed with registry_conflict on dangling symlink projects.toml: {mcp_symlink}"
     );
 
-    // 3. Execution time ALSO fails closed when `projects.toml` is a dangling symlink / corrupt!
+    // 2b. VALID symlink pointing to an existing regular file MUST ALSO fail closed with
+    //     `registry_conflict` during initial role checks (NEVER following the symlink!) in BOTH
+    //     wizard enrollment AND MCP enrollment!
+    let external_projects = tmp.path().join("external-real-projects.toml");
+    fs::write(&external_projects, "version = 1\nprojects = []\n").unwrap();
+    fs::remove_file(&projects_path).unwrap();
+    std::os::unix::fs::symlink(&external_projects, &projects_path).unwrap();
+
+    let (st_enroll_valid_sym, body_enroll_valid_sym) = post_local_json(
+        &router,
+        "/local/v1/onboarding/enroll",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "enrolled_base_sha": INITIAL_PINNED_SHA,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_enroll_valid_sym,
+        StatusCode::CONFLICT,
+        "P2 #4: wizard enroll MUST refuse to follow valid symlink at projects.toml: {body_enroll_valid_sym}"
+    );
+    assert_eq!(body_enroll_valid_sym["code"], "registry_conflict");
+
+    let mcp_valid_sym = call_mcp_tool(
+        &mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "pipeline.open_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Valid symlink registry test",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_valid_sym["error"]["data"]["code"], "registry_conflict",
+        "P2 #4: MCP proposal MUST refuse to follow valid symlink at projects.toml: {mcp_valid_sym}"
+    );
+
+    let (onb_sid, onb_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "R6 P2 #4 MCP onboarding symlink test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r6-p2-4-onb-sess".into()),
+                now_ms: now_ms + 30,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r6-p2-4-onb-t1".into(),
+                prompt: "Enroll repo".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 31,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &s.session_id,
+                &t.turn_id,
+                "codex",
+                None,
+                "app_server",
+                None,
+                false,
+                None,
+                now_ms + 32,
+            )
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let mcp_onboard = McpSessionServer::new(
+        McpSessionContext::new(&onb_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&onb_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let mcp_enroll_valid_sym = call_mcp_tool(
+        &mcp_onboard,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "onboarding.enroll",
+            "target": "sample-rust:mikeacjones/sample-rust",
+            "summary": "MCP enroll valid symlink test",
+            "base_sha": INITIAL_PINNED_SHA,
+            "canonical_payload": serde_json::to_value(&draft_entry).unwrap(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_enroll_valid_sym["error"]["data"]["code"], "registry_conflict",
+        "P2 #4: MCP onboarding.enroll MUST fail closed with registry_conflict on valid symlink projects.toml: {mcp_enroll_valid_sym}"
+    );
+
+    // 3. Execution time ALSO fails closed with 409 `registry_conflict` when `projects.toml` is a symlink!
     let (st_exec, body_exec) = post_local_json(
         &router,
         &format!("/local/v1/sessions/{pa_sid}/approvals/{}", exec_manifest.approval_id),
@@ -5984,15 +6123,19 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
     assert_eq!(
         st_exec,
         StatusCode::CONFLICT,
-        "execution MUST fail closed when projects.toml is unreadable/dangling: {body_exec}"
+        "execution MUST fail closed when projects.toml is a symlink: {body_exec}"
     );
     assert_eq!(body_exec["status"], "failed");
+    assert_eq!(
+        body_exec["code"], "registry_conflict",
+        "P2 #4/#5: execution failure on symlink projects.toml MUST preserve code=registry_conflict: {body_exec}"
+    );
     assert!(
         body_exec["execution_result"]
             .as_str()
             .unwrap_or("")
-            .contains("projects_registry_unavailable"),
-        "expected projects_registry_unavailable in execution failure: {body_exec}"
+            .contains("registry_conflict"),
+        "expected registry_conflict in execution failure: {body_exec}"
     );
     assert!(
         pr_opener.captured().is_empty(),

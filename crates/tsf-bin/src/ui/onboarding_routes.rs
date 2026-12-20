@@ -34,6 +34,9 @@ use serde_json::json;
 use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::git_mirror::GitAuth;
+use tsf_adapters::github_inception::{
+    ProjectsRegistryReadError, read_projects_registry_raw_and_revision,
+};
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, check_softnet_suid,
     validate_project_entry_testflight,
@@ -162,75 +165,85 @@ pub(crate) fn is_safe_git_branch_name(branch: &str) -> bool {
     tsf_adapters::mcp_session::is_safe_git_branch_name(branch)
 }
 
-/// Structured failure mode for fail-closed repository-role verification before config PRs (P1 #3).
+/// Structured failure mode for fail-closed `<state_dir>/projects.toml` reads (P2 #4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectsRegistryLoadError {
+    /// `<state_dir>/projects.toml` is a symlink (valid or dangling); fail closed with `409 Conflict`
+    /// (`code = "registry_conflict"`).
+    SymlinkConflict(String),
+    /// `<state_dir>/projects.toml` could not be stat'd, read, or parsed (`500` / unavailable).
+    Unavailable(String),
+}
+
+impl ProjectsRegistryLoadError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::SymlinkConflict(msg) | Self::Unavailable(msg) => msg,
+        }
+    }
+}
+
+/// Structured failure mode for fail-closed repository-role verification before config PRs (P1 #3, P2 #4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigPrRepoRoleError {
     /// Repository is registered with a non-`Primary` role (e.g. `public_release`, ADR-0011).
     NonPrimaryRepo(String),
+    /// `<state_dir>/projects.toml` is a symlink (valid or dangling); fail closed with `registry_conflict`.
+    RegistryConflict(String),
     /// `<state_dir>/projects.toml` could not be stat'd, read, or parsed (FAIL CLOSED!).
     RegistryUnavailable(String),
 }
 
-impl ConfigPrRepoRoleError {
-    pub(crate) fn message(&self) -> &str {
-        match self {
-            Self::NonPrimaryRepo(msg) | Self::RegistryUnavailable(msg) => msg,
-        }
-    }
-}
-
-/// Fail-closed loader for `<state_dir>/projects.toml` (P1 #3):
+/// Fail-closed loader for `<state_dir>/projects.toml` (P1 #3, P2 #4):
+/// - Routes through canonical [`read_projects_registry_raw_and_revision`] (`symlink_metadata` +
+///   `O_NOFOLLOW`), failing closed with [`ProjectsRegistryLoadError::SymlinkConflict`] on ANY
+///   symlink (valid or dangling).
 /// - Returns `Ok(None)` ONLY when `projects.toml` truly does not exist (`ErrorKind::NotFound`).
-/// - Fails closed on ANY other I/O error (`PermissionDenied`, directory instead of regular file,
-///   dangling/unreadable symlink) or TOML parse error.
+/// - Fails closed on ANY other I/O error (`PermissionDenied`, directory instead of regular file)
+///   or TOML parse error.
 pub(crate) fn load_projects_toml_from_state_dir_fail_closed(
     state_dir: &Path,
-) -> Result<Option<ProjectsConfig>, String> {
+) -> Result<Option<ProjectsConfig>, ProjectsRegistryLoadError> {
     let projects_path = state_dir.join("projects.toml");
-    match fs::symlink_metadata(&projects_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "failed to stat '{}' to verify repo role before config PR: {e}",
-                projects_path.display()
-            ));
-        }
-        Ok(_) => {}
-    }
-    let meta = fs::metadata(&projects_path).map_err(|e| {
-        format!(
-            "failed to access '{}' (unreadable or dangling symlink) to verify repo role before config PR: {e}",
-            projects_path.display()
-        )
+    let snap = read_projects_registry_raw_and_revision(state_dir).map_err(|err| match err {
+        ProjectsRegistryReadError::Symlink { path } => ProjectsRegistryLoadError::SymlinkConflict(
+            format!(
+                "projects.toml registry_conflict: refusing to follow or overwrite symlink at '{}'",
+                path.display()
+            ),
+        ),
+        ProjectsRegistryReadError::Io { path, source } => ProjectsRegistryLoadError::Unavailable(
+            format!(
+                "failed to read '{}' to verify repo role before config PR: {source}",
+                path.display()
+            ),
+        ),
     })?;
-    if !meta.is_file() {
-        return Err(format!(
-            "'{}' is not a regular file; refusing config PR without verifying repo role",
+    let Some(bytes) = snap.bytes else {
+        return Ok(None);
+    };
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        ProjectsRegistryLoadError::Unavailable(format!(
+            "invalid UTF-8 in '{}' to verify repo role before config PR: {e}",
             projects_path.display()
-        ));
-    }
-    let raw = fs::read_to_string(&projects_path).map_err(|e| {
-        format!(
-            "failed to read '{}' to verify repo role before config PR: {e}",
-            projects_path.display()
-        )
+        ))
     })?;
     let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
-        format!(
+        ProjectsRegistryLoadError::Unavailable(format!(
             "failed to parse '{}' to verify repo role before config PR: {e}",
             projects_path.display()
-        )
+        ))
     })?;
     Ok(Some(cfg))
 }
 
 /// Look up the registered `ProjectEntry` for an already-enrolled `Primary` repository, failing
-/// closed on any `<state_dir>/projects.toml` read/parse/access error (P1 #3, P2 #5).
+/// closed on any `<state_dir>/projects.toml` read/parse/access error (P1 #3, P2 #4, P2 #5).
 pub(crate) fn find_registered_primary_project_fail_closed(
     state_dir: Option<&Path>,
     fallback_projects: Option<&ProjectsConfig>,
     full_slug: &str,
-) -> Result<Option<ProjectEntry>, String> {
+) -> Result<Option<ProjectEntry>, ProjectsRegistryLoadError> {
     let find_in = |cfg: &ProjectsConfig| -> Option<ProjectEntry> {
         cfg.projects
             .iter()
@@ -257,7 +270,7 @@ pub(crate) fn find_registered_primary_project_fail_closed(
 
 /// Look up the registered `ProjectEntry` for ANY enrolled working repository (`RepoRole::Primary`
 /// OR `RepoRole::CompanionWorking`, i.e. any non-`PublicRelease` repo in `projects.toml`), failing
-/// closed on any `<state_dir>/projects.toml` read/parse/access error (Round-7 P2 #9).
+/// closed on any `<state_dir>/projects.toml` read/parse/access error (Round-7 P2 #9, P2 #4).
 ///
 /// Used by disposable dry-runs so enrolled companion repos enforce the exact same host-owned
 /// project ceilings (`max_timeout_minutes`, runner pool/caches, etc.) as primary repos.
@@ -265,7 +278,7 @@ pub(crate) fn find_registered_runnable_project_fail_closed(
     state_dir: Option<&Path>,
     fallback_projects: Option<&ProjectsConfig>,
     full_slug: &str,
-) -> Result<Option<ProjectEntry>, String> {
+) -> Result<Option<ProjectEntry>, ProjectsRegistryLoadError> {
     let find_in = |cfg: &ProjectsConfig| -> Option<ProjectEntry> {
         cfg.projects
             .iter()
@@ -294,7 +307,7 @@ pub(crate) fn find_registered_runnable_project_fail_closed(
 /// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/watches/*`, `AGENTS.md`) MUST NEVER
 /// target any repository registered in `<state_dir>/projects.toml` (or the live registry) with a
 /// non-`Primary` role (especially `RepoRole::PublicRelease`), even if `project_entry` is omitted.
-/// Fails closed on ANY registry read/parse/access error (P1 #3).
+/// Fails closed on ANY registry read/parse/access error (P1 #3, P2 #4).
 pub(crate) fn ensure_config_pr_repo_not_non_primary(
     state_dir: Option<&Path>,
     fallback_projects: Option<&ProjectsConfig>,
@@ -317,8 +330,16 @@ pub(crate) fn ensure_config_pr_repo_not_non_primary(
     };
 
     if let Some(sd) = state_dir
-        && let Some(cfg) = load_projects_toml_from_state_dir_fail_closed(sd)
-            .map_err(ConfigPrRepoRoleError::RegistryUnavailable)?
+        && let Some(cfg) = load_projects_toml_from_state_dir_fail_closed(sd).map_err(|err| {
+            match err {
+                ProjectsRegistryLoadError::SymlinkConflict(msg) => {
+                    ConfigPrRepoRoleError::RegistryConflict(msg)
+                }
+                ProjectsRegistryLoadError::Unavailable(msg) => {
+                    ConfigPrRepoRoleError::RegistryUnavailable(msg)
+                }
+            }
+        })?
     {
         check_cfg(&cfg)?;
     }
@@ -1112,7 +1133,8 @@ pub fn compute_config_pr_validation_evidence(
         // regardless of whether a dry-run receipt exists or whether `project_entry` was supplied!
         if !repo_slug.trim().is_empty()
             && let Some(registered_entry) =
-                find_registered_primary_project_fail_closed(Some(state_dir), None, repo_slug)?
+                find_registered_primary_project_fail_closed(Some(state_dir), None, repo_slug)
+                    .map_err(ProjectsRegistryLoadError::into_message)?
         {
             repo_cfg
                 .validate_against_project(&registered_entry)
@@ -3398,10 +3420,26 @@ pub async fn handle_onboarding_dry_run(
     let tsf_toml_sha256 = sha256_hex(req.tsf_toml.as_bytes());
     let full_slug = parsed_repo.full_name();
 
-    // Round-6 P2 #3 & Round-7 P2 #9: When `<owner>/<repo>` is enrolled in `projects.toml`
-    // (as EITHER `Primary` OR `CompanionWorking` — any non-`PublicRelease` working repo!),
-    // validate candidate `.tsf.toml` against the registered Project's ceilings (including
-    // `max_timeout_minutes`) AND clamp dry-run timeout against `project.max_timeout_minutes`!
+    // Round-6 P2 #3, Round-7 P2 #9 & P2 #4: Check live `<state_dir>/projects.toml` via
+    // `symlink_metadata` + `O_NOFOLLOW` FIRST (so any symlink fails closed with `409
+    // registry_conflict` before `state.projects.load_projects()` can follow it!), then fall back
+    // to `state.projects.load_projects()`.
+    let registered_from_state_dir = match find_registered_runnable_project_fail_closed(
+        Some(&state_dir),
+        None,
+        &full_slug,
+    ) {
+        Ok(proj) => proj,
+        Err(ProjectsRegistryLoadError::SymlinkConflict(err)) => {
+            return conflict_response(err, "registry_conflict");
+        }
+        Err(ProjectsRegistryLoadError::Unavailable(err)) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err, "code": "projects_registry_unavailable" }),
+            );
+        }
+    };
     let fallback_projects = match state.projects.load_projects() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -3414,18 +3452,24 @@ pub async fn handle_onboarding_dry_run(
             );
         }
     };
-    let registered_project = match find_registered_runnable_project_fail_closed(
-        Some(&state_dir),
-        Some(&fallback_projects),
-        &full_slug,
-    ) {
-        Ok(proj) => proj,
-        Err(err) => {
-            return json_no_store(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({ "error": err, "code": "projects_registry_unavailable" }),
-            );
-        }
+    let registered_project = match registered_from_state_dir {
+        Some(proj) => Some(proj),
+        None => match find_registered_runnable_project_fail_closed(
+            None,
+            Some(&fallback_projects),
+            &full_slug,
+        ) {
+            Ok(proj) => proj,
+            Err(ProjectsRegistryLoadError::SymlinkConflict(err)) => {
+                return conflict_response(err, "registry_conflict");
+            }
+            Err(ProjectsRegistryLoadError::Unavailable(err)) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": err, "code": "projects_registry_unavailable" }),
+                );
+            }
+        },
     };
     if let Some(ref registered_entry) = registered_project
         && let Err(err) = repo_cfg.validate_against_project(registered_entry)
@@ -5427,6 +5471,25 @@ pub async fn handle_onboarding_open_config_pr(
     let full_slug = parsed_repo.full_name();
     // P1 #2 & #3: Check live `<state_dir>/projects.toml` AND in-memory registry across ALL
     // projects, failing closed on ANY registry read/parse/access error!
+    // P2 #4: Check live `<state_dir>/projects.toml` via canonical `symlink_metadata` + `O_NOFOLLOW`
+    // BEFORE `state.projects.load_projects()` so a symlink at `projects.toml` fails closed with
+    // `409 registry_conflict` instead of being followed by `FileProjectsProvider`!
+    if let Err(err) =
+        ensure_config_pr_repo_not_non_primary(state.state_dir.as_deref(), None, &full_slug)
+    {
+        return match err {
+            ConfigPrRepoRoleError::NonPrimaryRepo(msg) => {
+                forbidden_response(msg, "public_release_repo_forbidden")
+            }
+            ConfigPrRepoRoleError::RegistryConflict(msg) => {
+                conflict_response(msg, "registry_conflict")
+            }
+            ConfigPrRepoRoleError::RegistryUnavailable(msg) => json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": msg, "code": "projects_registry_unavailable" }),
+            ),
+        };
+    }
     let fallback_projects = match state.projects.load_projects() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -5439,14 +5502,15 @@ pub async fn handle_onboarding_open_config_pr(
             );
         }
     };
-    if let Err(err) = ensure_config_pr_repo_not_non_primary(
-        state.state_dir.as_deref(),
-        Some(&fallback_projects),
-        &full_slug,
-    ) {
+    if let Err(err) =
+        ensure_config_pr_repo_not_non_primary(None, Some(&fallback_projects), &full_slug)
+    {
         return match err {
             ConfigPrRepoRoleError::NonPrimaryRepo(msg) => {
                 forbidden_response(msg, "public_release_repo_forbidden")
+            }
+            ConfigPrRepoRoleError::RegistryConflict(msg) => {
+                conflict_response(msg, "registry_conflict")
             }
             ConfigPrRepoRoleError::RegistryUnavailable(msg) => json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -5535,7 +5599,10 @@ pub async fn handle_onboarding_open_config_pr(
             }
         }
         Ok(None) => {}
-        Err(err) => {
+        Err(ProjectsRegistryLoadError::SymlinkConflict(err)) => {
+            return conflict_response(err, "registry_conflict");
+        }
+        Err(ProjectsRegistryLoadError::Unavailable(err)) => {
             return json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({ "error": err, "code": "projects_registry_unavailable" }),
@@ -5680,7 +5747,15 @@ pub async fn handle_onboarding_open_config_pr(
     .await
     {
         Ok(Ok(digest)) => digest,
-        Ok(Err(err)) => return conflict_response(err, "onboarding_validation_failed"),
+        Ok(Err(err)) => {
+            if err.contains("registry_conflict")
+                || err.contains("refusing to follow or overwrite symlink")
+                || err.contains("already enrolled in projects.toml")
+            {
+                return conflict_response(err, "registry_conflict");
+            }
+            return conflict_response(err, "onboarding_validation_failed");
+        }
         Err(err) => {
             return json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -6428,8 +6503,25 @@ pub async fn handle_onboarding_enroll(
     }
 
     let full_slug = parsed_repo.full_name();
-    // P1 #2 & #3: Check live `<state_dir>/projects.toml` AND in-memory registry across ALL
-    // projects, failing closed on ANY registry read/parse/access error!
+    // P1 #2, #3 & P2 #4: Check live `<state_dir>/projects.toml` via canonical `symlink_metadata` +
+    // `O_NOFOLLOW` BEFORE `state.projects.load_projects()` so any symlink (valid or dangling)
+    // fails closed with `409 Conflict` (`code = "registry_conflict"`) instead of being followed!
+    if let Err(err) =
+        ensure_config_pr_repo_not_non_primary(state.state_dir.as_deref(), None, &full_slug)
+    {
+        return match err {
+            ConfigPrRepoRoleError::NonPrimaryRepo(msg) => {
+                forbidden_response(msg, "public_release_repo_forbidden")
+            }
+            ConfigPrRepoRoleError::RegistryConflict(msg) => {
+                conflict_response(msg, "registry_conflict")
+            }
+            ConfigPrRepoRoleError::RegistryUnavailable(msg) => json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": msg, "code": "projects_registry_unavailable" }),
+            ),
+        };
+    }
     let fallback_projects = match state.projects.load_projects() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -6442,14 +6534,15 @@ pub async fn handle_onboarding_enroll(
             );
         }
     };
-    if let Err(err) = ensure_config_pr_repo_not_non_primary(
-        state.state_dir.as_deref(),
-        Some(&fallback_projects),
-        &full_slug,
-    ) {
+    if let Err(err) =
+        ensure_config_pr_repo_not_non_primary(None, Some(&fallback_projects), &full_slug)
+    {
         return match err {
             ConfigPrRepoRoleError::NonPrimaryRepo(msg) => {
                 forbidden_response(msg, "public_release_repo_forbidden")
+            }
+            ConfigPrRepoRoleError::RegistryConflict(msg) => {
+                conflict_response(msg, "registry_conflict")
             }
             ConfigPrRepoRoleError::RegistryUnavailable(msg) => json_no_store(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -6563,6 +6656,12 @@ pub async fn handle_onboarding_enroll(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": err, "code": "onboarding_validation_failed" }),
                 );
+            }
+            if err.contains("registry_conflict")
+                || err.contains("refusing to follow or overwrite symlink")
+                || err.contains("already enrolled in projects.toml")
+            {
+                return conflict_response(err, "registry_conflict");
             }
             return conflict_response(err, "onboarding_enroll_precondition_failed");
         }

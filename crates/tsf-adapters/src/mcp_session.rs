@@ -2312,6 +2312,10 @@ fn sanitize_propose_action_error(session_id: &str, err: ToolCallFailure) -> Tool
             "registry_revision_mismatch",
             "registry_revision_mismatch: registry_revision does not match live host registry",
         ),
+        "registry_conflict" => (
+            "registry_conflict",
+            "registry_conflict: host registry path is a symlink or conflicted with a concurrent update",
+        ),
         "rulesets_preview_failed" => (
             "rulesets_preview_failed",
             "rulesets_preview_failed: dry-run GitHub rulesets preview could not be completed",
@@ -2892,54 +2896,44 @@ pub fn compute_pipeline_schema_validation_evidence_sha256(
     sha256_hex(material.as_bytes())
 }
 
-/// Fail-closed loader for `<state_dir>/projects.toml` (P1 #3):
+/// Fail-closed loader for `<state_dir>/projects.toml` (P1 #3, P2 #4):
+/// - Routes through canonical [`read_projects_registry_raw_and_revision`] (`symlink_metadata` +
+///   `O_NOFOLLOW`) so ANY symlink (valid OR dangling) fails closed with `"registry_conflict"`
+///   instead of following symlinks or returning generic unavailable errors!
 /// - Returns `Ok(None)` ONLY when `projects.toml` truly does not exist (`ErrorKind::NotFound`).
-/// - Fails closed on ANY other I/O error (`PermissionDenied`, directory instead of regular file,
-///   dangling/unreadable symlink) or TOML parse error.
+/// - Fails closed on ANY other I/O error (`PermissionDenied`, directory instead of regular file)
+///   or TOML parse error.
 fn load_projects_toml_fail_closed(
     state_dir: &Path,
 ) -> Result<Option<ProjectsConfig>, ToolCallFailure> {
     let projects_path = state_dir.join("projects.toml");
-    match fs::symlink_metadata(&projects_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(ToolCallFailure::new(
-                JSONRPC_ERR_INTERNAL,
-                "projects_registry_read_failed",
-                format!(
-                    "failed to stat '{}' to verify repo role before config PR proposal: {e}",
-                    projects_path.display()
-                ),
-            ));
-        }
-        Ok(_) => {}
-    }
-    let meta = fs::metadata(&projects_path).map_err(|e| {
-        ToolCallFailure::new(
+    let snap = read_projects_registry_raw_and_revision(state_dir).map_err(|err| match err {
+        ProjectsRegistryReadError::Symlink { path } => ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "registry_conflict",
+            format!(
+                "refusing to follow or overwrite symlink at '{}'",
+                path.display()
+            ),
+        ),
+        ProjectsRegistryReadError::Io { path, source } => ToolCallFailure::new(
             JSONRPC_ERR_INTERNAL,
             "projects_registry_read_failed",
             format!(
-                "failed to access '{}' (unreadable or dangling symlink) to verify repo role before config PR proposal: {e}",
-                projects_path.display()
+                "failed to read '{}' to verify repo role before config PR proposal: {source}",
+                path.display()
             ),
-        )
+        ),
     })?;
-    if !meta.is_file() {
-        return Err(ToolCallFailure::new(
-            JSONRPC_ERR_INTERNAL,
-            "projects_registry_read_failed",
-            format!(
-                "'{}' is not a regular file; refusing config PR proposal without verifying repo role",
-                projects_path.display()
-            ),
-        ));
-    }
-    let raw = fs::read_to_string(&projects_path).map_err(|e| {
+    let Some(bytes) = snap.bytes else {
+        return Ok(None);
+    };
+    let raw = String::from_utf8(bytes).map_err(|e| {
         ToolCallFailure::new(
             JSONRPC_ERR_INTERNAL,
             "projects_registry_read_failed",
             format!(
-                "failed to read '{}' to verify repo role before config PR proposal: {e}",
+                "invalid UTF-8 in '{}' to verify repo role before config PR proposal: {e}",
                 projects_path.display()
             ),
         )

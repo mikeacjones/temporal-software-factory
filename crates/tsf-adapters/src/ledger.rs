@@ -453,7 +453,68 @@ impl RunsLedger {
     ///   if the last writer closes between `open_read_only()` and the first query, while every
     ///   row committed before `open_read_only()` (checkpointed or in `-wal`) is faithfully visible.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        let path = path.as_ref();
+        Self::open_read_only_with_snapshot_hook(path.as_ref(), |_| {})
+    }
+
+    fn open_read_only_with_snapshot_hook(
+        path: &Path,
+        mut on_after_db_copy: impl FnMut(usize),
+    ) -> Result<Self, LedgerError> {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct FileStatFingerprint {
+            len: u64,
+            modified: Option<std::time::SystemTime>,
+            #[cfg(unix)]
+            dev: u64,
+            #[cfg(unix)]
+            ino: u64,
+            #[cfg(unix)]
+            mtime: i64,
+            #[cfg(unix)]
+            mtime_nsec: i64,
+            #[cfg(unix)]
+            ctime: i64,
+            #[cfg(unix)]
+            ctime_nsec: i64,
+        }
+
+        fn stat_fingerprint(p: &Path) -> Result<FileStatFingerprint, std::io::Error> {
+            let meta = std::fs::metadata(p)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                Ok(FileStatFingerprint {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    mtime: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                    ctime: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(FileStatFingerprint {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                })
+            }
+        }
+
+        fn stat_fingerprint_optional(
+            p: &Path,
+        ) -> Result<Option<FileStatFingerprint>, std::io::Error> {
+            match stat_fingerprint(p) {
+                Ok(fp) => Ok(Some(fp)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        const MAX_SNAPSHOT_RETRIES: usize = 5;
+
         let mut wal_os = path.as_os_str().to_os_string();
         wal_os.push("-wal");
         let mut shm_os = path.as_os_str().to_os_string();
@@ -476,38 +537,68 @@ impl RunsLedger {
                 .unwrap_or("runs-ledger.db");
             let tmp_db = tmp.path().join(file_name);
             let tmp_wal = tmp.path().join(format!("{file_name}-wal"));
-            std::fs::copy(path, &tmp_db)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&tmp_db, std::fs::Permissions::from_mode(0o600))?;
+
+            let mut consistent = false;
+            for attempt in 0..=MAX_SNAPSHOT_RETRIES {
+                let db_before = stat_fingerprint(path)?;
+                let wal_before = stat_fingerprint_optional(wal_path)?;
+
+                // Remove any stale `-wal` from a previous retry before copying the new pair.
+                if let Err(e) = std::fs::remove_file(&tmp_wal)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+
+                std::fs::copy(path, &tmp_db)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&tmp_db, std::fs::Permissions::from_mode(0o600))?;
+                }
+
+                on_after_db_copy(attempt);
+
+                let copied_wal = match std::fs::copy(wal_path, &tmp_wal) {
+                    Ok(_) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            std::fs::set_permissions(
+                                &tmp_wal,
+                                std::fs::Permissions::from_mode(0o600),
+                            )?;
+                        }
+                        true
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(e.into()),
+                };
+
+                let db_after = stat_fingerprint(path)?;
+                let wal_after = stat_fingerprint_optional(wal_path)?;
+
+                let wal_shrank_or_changed = wal_before != wal_after;
+                let wal_presence_mismatch = wal_before.is_some() != copied_wal;
+                if db_before == db_after && !wal_shrank_or_changed && !wal_presence_mismatch {
+                    consistent = true;
+                    break;
+                }
+
+                if attempt < MAX_SNAPSHOT_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
-            match std::fs::copy(wal_path, &tmp_wal) {
-                Ok(_) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        std::fs::set_permissions(
-                            &tmp_wal,
-                            std::fs::Permissions::from_mode(0o600),
-                        )?;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // The last writer may have checkpointed and unlinked `-wal` between our
-                    // initial copy of `<db>` and attempting to copy `-wal`; re-copy `<db>` so
-                    // the private snapshot includes all checkpointed pages.
-                    std::fs::copy(path, &tmp_db)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        std::fs::set_permissions(
-                            &tmp_db,
-                            std::fs::Permissions::from_mode(0o600),
-                        )?;
-                    }
-                }
-                Err(e) => return Err(e.into()),
+            if !consistent {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    format!(
+                        "concurrent SQLite WAL/checkpoint mutation prevented a consistent read-only snapshot of '{}' after {} retries",
+                        path.display(),
+                        MAX_SNAPSHOT_RETRIES
+                    ),
+                )
+                .into());
             }
             // Open the private ephemeral copy read-write solely so SQLite can recover `-wal` into
             // a temp `-shm` inside `tmp`, force WAL recovery via a read query, then lock the
@@ -3100,6 +3191,85 @@ mod wal_read_only_tests {
         assert!(
             !wal_path.exists() && !shm_path.exists(),
             "P2 #1: dropping reader MUST leave zero -wal/-shm sidecars in state_dir!"
+        );
+    }
+
+    #[test]
+    fn codex_r6_p2_2_open_read_only_retries_snapshot_on_concurrent_wal_checkpoint_truncate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("runs-ledger.db");
+        let wal_path = dir.path().join("runs-ledger.db-wal");
+        let shm_path = dir.path().join("runs-ledger.db-shm");
+
+        // 1. Open writer with autocheckpoint disabled so committed readiness rows live exclusively
+        //    in `-wal` (not yet written into `<db>`) before our concurrent `wal_checkpoint(TRUNCATE)`.
+        let writer = RunsLedger::open(&db_path).unwrap();
+        writer
+            .conn
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        for pr_num in 1u64..=3 {
+            writer
+                .record_merged_delivery_pr(
+                    "checkpoint-race-proj",
+                    &format!("workitem/mikeacjones/checkpoint-race/issue/{pr_num}"),
+                    pr_num,
+                    true,
+                    1_790_000_000_000 + pr_num as i64,
+                )
+                .unwrap();
+        }
+        assert!(
+            std::fs::metadata(&wal_path).unwrap().len() > 0,
+            "precondition: committed rows must reside in non-empty -wal before checkpoint"
+        );
+
+        // 2. Simulate a concurrent `PRAGMA wal_checkpoint(TRUNCATE)` firing right AFTER `<db>`
+        //    was copied and BEFORE `-wal` is copied (attempt 0). Without re-statting `<db>` and
+        //    `-wal`, attempt 0 would pair stale `<db>` with truncated 0-byte `-wal` and silently
+        //    omit all 3 readiness records!
+        let mut attempts = 0usize;
+        let reader = RunsLedger::open_read_only_with_snapshot_hook(&db_path, |attempt| {
+            attempts = attempt + 1;
+            if attempt == 0 {
+                writer
+                    .conn
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                    .unwrap();
+            }
+        })
+        .expect("P2 #2: open_read_only must retry and succeed across concurrent wal_checkpoint(TRUNCATE)");
+        assert!(
+            attempts >= 2,
+            "P2 #2: snapshot loop must detect mid-copy wal_checkpoint(TRUNCATE) and retry (attempts={attempts})"
+        );
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            0,
+            "precondition: checkpoint truncated -wal to 0 bytes"
+        );
+
+        // 3. Close the writer so `-wal`/`-shm` are removed from `state_dir`, then verify `reader`
+        //    sees ALL 3 committed readiness records and leaves ZERO `-wal`/`-shm` sidecars.
+        drop(writer);
+        assert!(!wal_path.exists() && !shm_path.exists());
+
+        let metrics = reader
+            .query_project_readiness_metrics("checkpoint-race-proj", true, true, true)
+            .expect("P2 #2: query on snapshot reader must succeed");
+        assert_eq!(
+            metrics.merged_delivery_prs, 3,
+            "P2 #2: open_read_only MUST observe all 3 committed readiness records despite mid-copy wal_checkpoint(TRUNCATE)"
+        );
+        assert!(
+            !wal_path.exists() && !shm_path.exists(),
+            "P2 #2: querying snapshot reader MUST leave zero -wal/-shm sidecars in state_dir"
+        );
+
+        drop(reader);
+        assert!(
+            !wal_path.exists() && !shm_path.exists(),
+            "P2 #2: dropping snapshot reader MUST leave zero -wal/-shm sidecars in state_dir"
         );
     }
 }

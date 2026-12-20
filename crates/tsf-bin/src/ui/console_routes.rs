@@ -32,7 +32,8 @@ use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::{projects_registry_revision, sha256_hex};
 use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
 use tsf_adapters::github_inception::{
-    ProjectsRegistryReadError, RegistryFlockGuard, read_projects_registry_raw_and_revision,
+    ProjectsRegistryReadError, ProjectsRegistryWriteError, RegistryFlockGuard,
+    read_projects_registry_raw_and_revision, write_projects_toml_rendered_cas_unlocked,
     write_projects_toml_rendered_unlocked,
 };
 use tsf_adapters::host_checks::{
@@ -4283,9 +4284,16 @@ struct ProjectsApprovalBinding<'a> {
     diff_sha256: &'a str,
 }
 
+#[derive(Debug)]
 enum ProjectsMutationError {
     /// Failed cleanly BEFORE mutating `projects.toml` (safe to record terminal `Failed`).
     PreCommit { status: StatusCode, message: String },
+    /// Pre-commit/pre-reconciliation conflict (e.g. `registry_conflict`): safe to record terminal
+    /// `Failed` while preserving HTTP `409 Conflict` and machine-readable `code` (P2 #5).
+    PreCommitConflict {
+        code: &'static str,
+        message: String,
+    },
     /// External/registry mutation may have committed; MUST record `uncertain_reconciling` (`202`).
     PostCommitUncertain { message: String },
     /// Post-reconciliation conflict (e.g. `head_moved`, `registry_conflict`, `policy_changed`):
@@ -4294,6 +4302,29 @@ enum ProjectsMutationError {
         code: &'static str,
         message: String,
     },
+}
+
+fn map_enrollment_projects_write_error(
+    err: ProjectsRegistryWriteError,
+    reconciled_repos: &[String],
+) -> ProjectsMutationError {
+    match err {
+        ProjectsRegistryWriteError::Conflict(msg) => {
+            ProjectsMutationError::PostCommitUncertainConflict {
+                code: "registry_conflict",
+                message: format!(
+                    "projects.toml publication conflicted after reconciling GitHub protections for {:?}: {msg}",
+                    reconciled_repos
+                ),
+            }
+        }
+        ProjectsRegistryWriteError::Io(msg) => ProjectsMutationError::PostCommitUncertain {
+            message: format!(
+                "failed to write projects.toml after reconciling GitHub protections for {:?}: {msg}",
+                reconciled_repos
+            ),
+        },
+    }
 }
 
 fn apply_project_settings_patch(
@@ -4329,8 +4360,17 @@ fn apply_project_settings_patch(
             message: e,
         }
     })?;
-    let (mut cfg, current_raw, current_rev) = read_projects_toml_raw_and_rev(state_dir)
-        .map_err(|(status, message)| ProjectsMutationError::PreCommit { status, message })?;
+    let (mut cfg, current_raw, current_rev) =
+        read_projects_toml_raw_and_rev(state_dir).map_err(|(status, message)| {
+            if status == StatusCode::CONFLICT && message.contains("registry_conflict") {
+                ProjectsMutationError::PreCommitConflict {
+                    code: "registry_conflict",
+                    message,
+                }
+            } else {
+                ProjectsMutationError::PreCommit { status, message }
+            }
+        })?;
     if let Some(expected_rev) = req
         .expected_registry_revision
         .as_deref()
@@ -4338,8 +4378,8 @@ fn apply_project_settings_patch(
         .filter(|s| !s.is_empty())
         && expected_rev != current_rev
     {
-        return Err(ProjectsMutationError::PreCommit {
-            status: StatusCode::CONFLICT,
+        return Err(ProjectsMutationError::PreCommitConflict {
+            code: "registry_conflict",
             message: format!(
                 "projects.toml registry_revision mismatch: expected '{expected_rev}', current '{current_rev}'"
             ),
@@ -4410,9 +4450,16 @@ fn apply_project_settings_patch(
 
     let new_rev = format!("sha256:{}", sha256_hex(after_toml.as_bytes()));
     write_projects_toml_rendered_unlocked(state_dir, &after_toml, &lock).map_err(|e| {
-        ProjectsMutationError::PreCommit {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: e,
+        if e.contains("symlink") || e.contains("registry_conflict") {
+            ProjectsMutationError::PreCommitConflict {
+                code: "registry_conflict",
+                message: e,
+            }
+        } else {
+            ProjectsMutationError::PreCommit {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e,
+            }
         }
     })?;
 
@@ -4501,6 +4548,10 @@ pub async fn handle_patch_project_settings(
         Ok(Err(ProjectsMutationError::PreCommit { status, message })) => {
             json_no_store(status, &json!({ "error": message }))
         }
+        Ok(Err(ProjectsMutationError::PreCommitConflict { code, message })) => json_no_store(
+            StatusCode::CONFLICT,
+            &json!({ "code": code, "error": message }),
+        ),
         Ok(Err(ProjectsMutationError::PostCommitUncertain { message })) => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": message }),
@@ -4605,6 +4656,9 @@ pub struct ApprovalExecutionContext<'a> {
 pub enum ApprovalExecutionOutcome {
     Executed { summary: String },
     Failed { reason: String },
+    /// Pre-commit/pre-reconciliation conflict (e.g. `registry_conflict`): records terminal `Failed`
+    /// in the ledger AND returns HTTP `409 Conflict` with machine-readable `code` (P2 #5).
+    FailedConflict { code: String, reason: String },
     /// Mutation may have committed (or committed before a post-commit step failed); MUST NOT be
     /// recorded as terminal `Failed` — transitions to `uncertain_reconciling` (`202 Accepted`).
     Uncertain { reason: String },
@@ -5253,6 +5307,12 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 reason: format!("op={}: {message}", ctx.operation_id),
                             }
                         }
+                        Ok(Err(ProjectsMutationError::PreCommitConflict { code, message })) => {
+                            ApprovalExecutionOutcome::FailedConflict {
+                                code: code.to_string(),
+                                reason: format!("op={}: {message}", ctx.operation_id),
+                            }
+                        }
                         Ok(Err(ProjectsMutationError::PostCommitUncertain { message })) => {
                             ApprovalExecutionOutcome::Uncertain {
                                 reason: format!("op={}: {message}", ctx.operation_id),
@@ -5447,8 +5507,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             let pre_snap = read_projects_registry_raw_and_revision(&state_dir)
                                 .map_err(|err| match err {
                                     ProjectsRegistryReadError::Symlink { path } => {
-                                        ProjectsMutationError::PreCommit {
-                                            status: StatusCode::CONFLICT,
+                                        ProjectsMutationError::PreCommitConflict {
+                                            code: "registry_conflict",
                                             message: format!(
                                                 "projects.toml registry_conflict: refusing to follow or overwrite symlink at '{}'",
                                                 path.display()
@@ -5468,8 +5528,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             let pre_bytes_opt = pre_snap.bytes;
                             let current_rev = pre_snap.revision;
                             if manifest_rev != current_rev {
-                                return Err(ProjectsMutationError::PreCommit {
-                                    status: StatusCode::CONFLICT,
+                                return Err(ProjectsMutationError::PreCommitConflict {
+                                    code: "registry_conflict",
                                     message: format!(
                                         "projects.toml registry_revision mismatch: expected '{manifest_rev}', current '{current_rev}'"
                                     ),
@@ -5504,8 +5564,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 .iter()
                                 .any(|p| p.project_id == entry.project_id)
                             {
-                                return Err(ProjectsMutationError::PreCommit {
-                                    status: StatusCode::CONFLICT,
+                                return Err(ProjectsMutationError::PreCommitConflict {
+                                    code: "registry_conflict",
                                     message: format!(
                                         "project '{}' is already enrolled in projects.toml",
                                         entry.project_id
@@ -6028,6 +6088,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     }
                                 })?;
                             let live_bytes_opt = live_snap.bytes;
+                            let expected_absent = live_bytes_opt.is_none();
                             let fresh_rev = live_snap.revision;
                             if fresh_rev != manifest_rev {
                                 return Err(ProjectsMutationError::PostCommitUncertainConflict {
@@ -6096,28 +6157,14 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             }
 
                             let new_rev = format!("sha256:{fresh_registry_sha}");
-                            write_projects_toml_rendered_unlocked(
+                            write_projects_toml_rendered_cas_unlocked(
                                 &state_dir,
                                 &fresh_after_toml,
+                                expected_absent,
                                 &lock,
                             )
-                            .map_err(|e| {
-                                if e.contains("symlink") {
-                                    ProjectsMutationError::PostCommitUncertainConflict {
-                                        code: "registry_conflict",
-                                        message: format!(
-                                            "refused to overwrite symlink at projects.toml after reconciling GitHub protections for {:?}: {e}",
-                                            reconciled_repos
-                                        ),
-                                    }
-                                } else {
-                                    ProjectsMutationError::PostCommitUncertain {
-                                        message: format!(
-                                            "failed to write projects.toml after reconciling GitHub protections for {:?}: {e}",
-                                            reconciled_repos
-                                        ),
-                                    }
-                                }
+                            .map_err(|err| {
+                                map_enrollment_projects_write_error(err, &reconciled_repos)
                             })?;
                             drop(_dry_run_receipt_lock);
 
@@ -6157,6 +6204,12 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         Ok(Ok(summary)) => ApprovalExecutionOutcome::Executed { summary },
                         Ok(Err(ProjectsMutationError::PreCommit { message, .. })) => {
                             ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: {message}", ctx.operation_id),
+                            }
+                        }
+                        Ok(Err(ProjectsMutationError::PreCommitConflict { code, message })) => {
+                            ApprovalExecutionOutcome::FailedConflict {
+                                code: code.to_string(),
                                 reason: format!("op={}: {message}", ctx.operation_id),
                             }
                         }
@@ -6290,10 +6343,44 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         };
                     }
                     let full_slug = parsed_repo.full_name();
-                    // P1 #2 & #3: Check live `<state_dir>/projects.toml` AND in-memory registry
-                    // across ALL projects BEFORE trusting the request, failing closed on ANY
-                    // registry read/parse/access error (ADR-0011 forbids `.tsf.toml` / config PRs
-                    // in `public_release` / non-`Primary` repositories).
+                    // P1 #2, #3 & P2 #4: Check live `<state_dir>/projects.toml` via canonical
+                    // `symlink_metadata` + `O_NOFOLLOW` BEFORE `ctx.state.projects.load_projects()`
+                    // so any symlink fails closed with `registry_conflict` without being followed!
+                    if let Err(err) =
+                        crate::ui::onboarding_routes::ensure_config_pr_repo_not_non_primary(
+                            Some(&state_dir),
+                            None,
+                            &full_slug,
+                        )
+                    {
+                        return match err {
+                            crate::ui::onboarding_routes::ConfigPrRepoRoleError::NonPrimaryRepo(
+                                msg,
+                            ) => ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: public_release_repo_forbidden: {msg}",
+                                    ctx.operation_id
+                                ),
+                            },
+                            crate::ui::onboarding_routes::ConfigPrRepoRoleError::RegistryConflict(
+                                msg,
+                            ) => ApprovalExecutionOutcome::FailedConflict {
+                                code: "registry_conflict".to_string(),
+                                reason: format!(
+                                    "op={}: registry_conflict: {msg}",
+                                    ctx.operation_id
+                                ),
+                            },
+                            crate::ui::onboarding_routes::ConfigPrRepoRoleError::RegistryUnavailable(
+                                msg,
+                            ) => ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: projects_registry_unavailable: {msg}",
+                                    ctx.operation_id
+                                ),
+                            },
+                        };
+                    }
                     let fallback_projects = match ctx.state.projects.load_projects() {
                         Ok(cfg) => cfg,
                         Err(err) => {
@@ -6307,25 +6394,37 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     };
                     if let Err(err) =
                         crate::ui::onboarding_routes::ensure_config_pr_repo_not_non_primary(
-                            Some(&state_dir),
+                            None,
                             Some(&fallback_projects),
                             &full_slug,
                         )
                     {
-                        let code = match err {
+                        return match err {
                             crate::ui::onboarding_routes::ConfigPrRepoRoleError::NonPrimaryRepo(
-                                _,
-                            ) => "public_release_repo_forbidden",
+                                msg,
+                            ) => ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: public_release_repo_forbidden: {msg}",
+                                    ctx.operation_id
+                                ),
+                            },
+                            crate::ui::onboarding_routes::ConfigPrRepoRoleError::RegistryConflict(
+                                msg,
+                            ) => ApprovalExecutionOutcome::FailedConflict {
+                                code: "registry_conflict".to_string(),
+                                reason: format!(
+                                    "op={}: registry_conflict: {msg}",
+                                    ctx.operation_id
+                                ),
+                            },
                             crate::ui::onboarding_routes::ConfigPrRepoRoleError::RegistryUnavailable(
-                                _,
-                            ) => "projects_registry_unavailable",
-                        };
-                        return ApprovalExecutionOutcome::Failed {
-                            reason: format!(
-                                "op={}: {code}: {}",
-                                ctx.operation_id,
-                                err.message()
-                            ),
+                                msg,
+                            ) => ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: projects_registry_unavailable: {msg}",
+                                    ctx.operation_id
+                                ),
+                            },
                         };
                     }
                     if !crate::ui::onboarding_routes::manifest_target_matches_config_pr(
@@ -6466,7 +6565,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 Some(&state_dir),
                                 Some(&fallback_projects),
                                 &full_slug,
-                            )?
+                            )
+                            .map_err(crate::ui::onboarding_routes::ProjectsRegistryLoadError::into_message)?
                             .ok_or_else(|| {
                                 format!(
                                     "repository '{full_slug}' is not enrolled as a primary project in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project"
@@ -6533,7 +6633,16 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 }
                             }
                             Ok(None) => {}
-                            Err(err) => {
+                            Err(crate::ui::onboarding_routes::ProjectsRegistryLoadError::SymlinkConflict(err)) => {
+                                return ApprovalExecutionOutcome::FailedConflict {
+                                    code: "registry_conflict".to_string(),
+                                    reason: format!(
+                                        "op={}: registry_conflict: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                            Err(crate::ui::onboarding_routes::ProjectsRegistryLoadError::Unavailable(err)) => {
                                 return ApprovalExecutionOutcome::Failed {
                                     reason: format!(
                                         "op={}: projects_registry_unavailable: {err}",
@@ -8496,6 +8605,7 @@ fn approval_decision_json_response(
     status: StatusCode,
     state_dir: Option<&Path>,
     decision: ApprovalDecisionResponse,
+    code: Option<String>,
 ) -> Response {
     let config_pr = if decision.status == tsf_policy::console_contracts::ApprovalStatus::Executed {
         state_dir.and_then(|dir| {
@@ -8513,7 +8623,7 @@ fn approval_decision_json_response(
         &ApprovalDecisionHttpResponse {
             decision,
             config_pr,
-            code: None,
+            code,
         },
     )
 }
@@ -8651,6 +8761,7 @@ pub(crate) async fn resolve_approval_core(
                             execution_result: record.execution_result,
                             resolved_at_ms: record.resolved_at_ms,
                         },
+                        None,
                     );
                 }
 
@@ -8730,12 +8841,15 @@ pub(crate) async fn resolve_approval_core(
                     };
                 }
 
-                let (succeeded, result_text, http_status) = match outcome {
+                let (succeeded, result_text, http_status, error_code) = match outcome {
                     ApprovalExecutionOutcome::Executed { summary } => {
-                        (true, summary, StatusCode::OK)
+                        (true, summary, StatusCode::OK, None)
                     }
                     ApprovalExecutionOutcome::Failed { reason } => {
-                        (false, reason, StatusCode::CONFLICT)
+                        (false, reason, StatusCode::CONFLICT, None)
+                    }
+                    ApprovalExecutionOutcome::FailedConflict { code, reason } => {
+                        (false, reason, StatusCode::CONFLICT, Some(code))
                     }
                     ApprovalExecutionOutcome::Unsupported { operation } => (
                         false,
@@ -8743,6 +8857,7 @@ pub(crate) async fn resolve_approval_core(
                             "approval operation '{operation}' has no wired executor (refusing to fabricate executed)"
                         ),
                         StatusCode::NOT_IMPLEMENTED,
+                        None,
                     ),
                     ApprovalExecutionOutcome::Uncertain { .. }
                     | ApprovalExecutionOutcome::UncertainConflict { .. } => {
@@ -8770,6 +8885,7 @@ pub(crate) async fn resolve_approval_core(
                             execution_result: final_rec.execution_result,
                             resolved_at_ms: final_rec.resolved_at_ms,
                         },
+                        error_code,
                     ),
                     Err(err) => map_session_ledger_err(err),
                 }
@@ -9560,5 +9676,45 @@ cmd = "true"
         HostOnboardingDryRunCheckVerifier
             .verify_dry_run_checks(tmp.path(), "mikeacjones", "demo", sha, &toml_sha, &repo_cfg)
             .expect("legacy unstamped receipt (attempt_generation=0) without .gen must remain valid");
+    }
+
+    #[test]
+    fn codex_r6_p2_6_enrollment_write_conflict_maps_to_409_registry_conflict() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock = RegistryFlockGuard::acquire(tmp.path()).unwrap();
+        let projects_path = tmp.path().join("projects.toml");
+        let concurrent = "version = 1\n# concurrent external actor\n";
+        fs::write(&projects_path, concurrent).unwrap();
+
+        // First-enrollment publication (`expected_absent = true`) MUST fail atomically with
+        // `AlreadyExists` -> `ProjectsRegistryWriteError::Conflict`, NEVER overwriting `projects.toml`.
+        let write_err = write_projects_toml_rendered_cas_unlocked(
+            tmp.path(),
+            "version = 1\n# enrollment payload\n",
+            true,
+            &lock,
+        )
+        .expect_err("P2 #6: first-enrollment publish MUST fail when concurrent file exists");
+        assert!(
+            matches!(write_err, ProjectsRegistryWriteError::Conflict(_)),
+            "expected ProjectsRegistryWriteError::Conflict, got: {write_err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&projects_path).unwrap(),
+            concurrent,
+            "P2 #6: concurrent file must remain completely untouched"
+        );
+
+        let mapped = map_enrollment_projects_write_error(write_err, &["mikeacjones/demo".into()]);
+        assert!(
+            matches!(
+                mapped,
+                ProjectsMutationError::PostCommitUncertainConflict {
+                    code: "registry_conflict",
+                    ..
+                }
+            ),
+            "P2 #6: Conflict write error MUST map to PostCommitUncertainConflict(registry_conflict), got: {mapped:?}"
+        );
     }
 }

@@ -9379,4 +9379,242 @@ role = "primary"
         dry_merge_err.iter().any(|m| m.contains("symlink")),
         "R5 P2 #4: expected symlink error from dry_run_onboarding_registry_merge, got: {dry_merge_err:?}"
     );
+
+    // ── Codex R6 P2 #5: Pre-reconciliation conflicts (symlink OR registry_revision mismatch BEFORE
+    //    GitHub reconciliation) MUST record terminal `status = "failed"`, MUST NOT run ruleset
+    //    reconciliation, AND MUST preserve HTTP `409 Conflict` with `"code": "registry_conflict"`!
+    let pre_dir = tempfile::tempdir().unwrap();
+    let pre_state_dir = pre_dir.path().to_path_buf();
+    let pre_projects_path = pre_state_dir.join("projects.toml");
+    let pre_sym_target = pre_state_dir.join("pre-existing-real.toml");
+    fs::write(&pre_sym_target, "version = 1\nprojects = []\n").unwrap();
+    std::os::unix::fs::symlink(&pre_sym_target, &pre_projects_path).unwrap();
+
+    *reconciler.hook.lock().unwrap() = ReconcileHook::None;
+    let pre_ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let pre_state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&pre_ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(pre_state_dir.clone())
+        .with_app_ids_by_owner(BTreeMap::from([("mikeacjones".to_string(), 111111_u64)]))
+        .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+        .with_repo_head_verifier(
+            Arc::new(LiveGhOnboardingRepoHeadVerifier::new(&fake_gh))
+                as Arc<dyn OnboardingRepoHeadVerifier>,
+        ),
+    );
+
+    let (sid_pre, apr_pre, nonce_pre, rev_pre) = {
+        let guard = pre_ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: Some("p27-proj".into()),
+                repo: Some("mikeacjones/p27-primary".into()),
+                workitem_id: None,
+                pinned_sha: Some(primary_sha.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "R6 P2 #5 pre-reconciliation symlink conflict".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r6-p2-5-pre-sym-sess".into()),
+                now_ms: now_ms + 80,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.enroll".into(),
+                target: "p27-proj:mikeacjones/p27-primary".into(),
+                summary: "Pre-reconciliation symlink conflict".into(),
+                diff_text: Some(first_diff.clone()),
+                canonical_payload: enroll_payload.clone(),
+                base_sha: Some(primary_sha.into()),
+                validation_evidence_sha256: Some(sym_validation_sha.clone()),
+                registry_revision: Some(absent_rev.clone()),
+                policy_revision: Some(policy_rev.clone()),
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: local_caller.principal(),
+                now_ms: now_ms + 90,
+            })
+            .unwrap();
+        (sess.session_id, apr.approval_id, apr.nonce, att.writer_revision)
+    };
+
+    let router_pre =
+        tsf_bin::ui::helper_uds::build_local_helper_router(Arc::clone(&pre_state), cap.clone());
+    let dec_pre = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: nonce_pre,
+        expected_diff_sha256: sha256_hex(first_diff.as_bytes()),
+        expected_base_sha: Some(primary_sha.into()),
+        expected_validation_evidence_sha256: Some(sym_validation_sha.clone()),
+        expected_registry_revision: Some(absent_rev.clone()),
+        expected_policy_revision: Some(policy_rev.clone()),
+        writer_revision: rev_pre,
+    };
+    let resp_pre = router_pre
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/local/v1/sessions/{sid_pre}/approvals/{apr_pre}"))
+                .header("x-tsf-local-capability", cap.as_str())
+                .header("idempotency-key", "idemp-r6-p2-5-pre-sym")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&dec_pre).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_pre.status(),
+        StatusCode::CONFLICT,
+        "R6 P2 #5: pre-reconciliation symlink conflict MUST return HTTP 409 Conflict"
+    );
+    let body_pre: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_pre.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body_pre["code"], "registry_conflict",
+        "R6 P2 #5: pre-reconciliation symlink conflict MUST preserve code=\"registry_conflict\", got: {body_pre}"
+    );
+    assert_eq!(
+        body_pre["status"], "failed",
+        "R6 P2 #5: pre-reconciliation conflict must record terminal failed, got: {body_pre}"
+    );
+
+    // Pre-reconciliation `registry_revision` mismatch (regular file present with different rev)
+    // MUST ALSO return HTTP 409 + `status = "failed"` + `code = "registry_conflict"`!
+    fs::remove_file(&pre_projects_path).unwrap();
+    fs::write(&pre_projects_path, "version = 1\nprojects = []\n").unwrap();
+    let (apr_rev_id, nonce_rev) = {
+        let guard = pre_ledger.lock().unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sid_pre.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.enroll".into(),
+                target: "p27-proj:mikeacjones/p27-primary".into(),
+                summary: "Pre-reconciliation rev mismatch conflict".into(),
+                diff_text: Some(first_diff.clone()),
+                canonical_payload: enroll_payload.clone(),
+                base_sha: Some(primary_sha.into()),
+                validation_evidence_sha256: Some(sym_validation_sha.clone()),
+                registry_revision: Some(absent_rev.clone()),
+                policy_revision: Some(policy_rev.clone()),
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: local_caller.principal(),
+                now_ms: now_ms + 100,
+            })
+            .unwrap();
+        (apr.approval_id, apr.nonce)
+    };
+    let dec_rev = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: nonce_rev,
+        expected_diff_sha256: sha256_hex(first_diff.as_bytes()),
+        expected_base_sha: Some(primary_sha.into()),
+        expected_validation_evidence_sha256: Some(sym_validation_sha.clone()),
+        expected_registry_revision: Some(absent_rev.clone()),
+        expected_policy_revision: Some(policy_rev.clone()),
+        writer_revision: rev_pre,
+    };
+    let resp_rev = router_pre
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/local/v1/sessions/{sid_pre}/approvals/{apr_rev_id}"))
+                .header("x-tsf-local-capability", cap.as_str())
+                .header("idempotency-key", "idemp-r6-p2-5-pre-rev")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&dec_rev).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_rev.status(), StatusCode::CONFLICT);
+    let body_rev: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_rev.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body_rev["code"], "registry_conflict",
+        "R6 P2 #5: pre-reconciliation registry_revision mismatch MUST preserve code=\"registry_conflict\", got: {body_rev}"
+    );
+    assert_eq!(body_rev["status"], "failed");
+
+    // Wizard enrollment proposal conflict when project is already enrolled MUST also preserve
+    // `code = "registry_conflict"` (NOT generic `onboarding_enroll_precondition_failed`)!
+    let _ = write_onboarding_dry_run_check_receipt(
+        &pre_state_dir,
+        &OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/p27-primary".into(),
+            base_sha: primary_sha.into(),
+            repo_toml_sha256: toml_sha.clone(),
+            pool: "linux-standard".into(),
+            runner_isolation: "disposable_runner".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["unit".into()],
+            completed_at_ms: current_unix_ms(),
+            attempt_generation: 0,
+        },
+    )
+    .unwrap();
+    fs::write(&pre_projects_path, &first_after_toml).unwrap();
+    let resp_wiz_dup = router_pre
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/local/v1/onboarding/enroll")
+                .header("x-tsf-local-capability", cap.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "repo": "mikeacjones/p27-primary",
+                        "enrolled_base_sha": primary_sha,
+                        "project_entry": entry,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_wiz_dup.status(),
+        StatusCode::CONFLICT,
+        "R6 P2 #5: wizard enroll when project already enrolled must return 409 Conflict"
+    );
+    let body_wiz_dup: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_wiz_dup.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body_wiz_dup["code"], "registry_conflict",
+        "R6 P2 #5: wizard enroll conflict MUST preserve code=\"registry_conflict\", got: {body_wiz_dup}"
+    );
 }
