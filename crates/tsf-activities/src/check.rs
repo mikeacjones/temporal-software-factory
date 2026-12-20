@@ -37,7 +37,8 @@ use tsf_policy::climb::{
     validate_climb_immutable_coverage,
 };
 use tsf_policy::config::{
-    AutonomyMode, CheckStepConfig, CheckTier, ClimbConfig, PerfGuardConfig, RepoConfig, RunnerPool,
+    AutonomyMode, CheckStepConfig, CheckTier, ClimbConfig, PerfGuardConfig, PerfOptimizeConfig,
+    RepoConfig, RunnerPool,
 };
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, prepend_greppable_error_summary,
@@ -1735,55 +1736,32 @@ impl RunnerCheckRunExecutor {
                 }
 
                 let unit_str = guard_unit.unwrap_or_default();
-                match evaluate_perf_guard_samples(
+                match evaluate_perf_guard_to_check_outcome(
                     guard,
                     &raw_base_scores,
                     &raw_head_scores,
                     &unit_str,
+                    effective_perf_optimize.as_ref(),
+                    &perf_changed_paths,
+                    guard_dur,
                 ) {
-                    Ok((eval, base_agg, head_agg)) => {
-                        let optimize_eligible = is_guard_optimize_recommended(
-                            guard,
-                            &eval,
-                            effective_perf_optimize.as_ref(),
-                            &perf_changed_paths,
-                        );
+                    Ok(outcome) => {
                         full_log.push_str(&format!(
                             "[perf:{}] verdict={:?} baseline_median={} candidate_median={} delta={} rel_delta={:.4} tol={} unit='{}' warn={} optimize_eligible={}\n",
                             guard.name,
-                            eval.verdict,
-                            eval.baseline_median,
-                            eval.candidate_median,
-                            eval.delta,
-                            eval.rel_delta,
-                            eval.tolerance,
-                            eval.unit,
-                            eval.warn_triggered,
-                            optimize_eligible,
+                            outcome.result.verdict,
+                            outcome.result.baseline_median,
+                            outcome.result.candidate_median,
+                            outcome.result.delta,
+                            outcome.result.rel_delta,
+                            outcome.result.tolerance,
+                            outcome.result.unit,
+                            outcome.warn_triggered,
+                            outcome.result.optimize_eligible,
                         ));
-                        let blocking_failed = eval.verdict.is_blocking_failure();
-                        perf_guard_results.push(PerfGuardResult {
-                            name: guard.name.clone(),
-                            direction: eval.direction,
-                            mode: eval.mode,
-                            baseline_median: eval.baseline_median,
-                            candidate_median: eval.candidate_median,
-                            delta: eval.delta,
-                            rel_delta: eval.rel_delta,
-                            tolerance: eval.tolerance,
-                            unit: eval.unit,
-                            verdict: eval.verdict,
-                            paired: eval.paired,
-                            baseline_samples: base_agg.measured_samples,
-                            candidate_samples: head_agg.measured_samples,
-                            optimize_eligible,
-                        });
-                        step_results.push(CheckStepResult {
-                            name: step_label.clone(),
-                            passed: !blocking_failed,
-                            exit_code: Some(if blocking_failed { 1 } else { 0 }),
-                            duration_ms: guard_dur,
-                        });
+                        let blocking_failed = outcome.blocking_failed;
+                        perf_guard_results.push(outcome.result);
+                        step_results.push(outcome.step_result);
                         if blocking_failed {
                             failing_step = Some(step_label);
                             failing_exit = Some(1);
@@ -2173,8 +2151,14 @@ impl RunnerCheckRunExecutor {
 
         let finished_at_ms = current_unix_ms();
         let duration_ms = finished_at_ms.saturating_sub(started_at_ms) as u64;
-        let passed =
-            preflight_failure.is_none() && runner_failure.is_none() && failing_step.is_none();
+        let (passed, failing_step, failing_exit) = aggregate_check_run_outcome(
+            preflight_failure.as_ref(),
+            runner_failure,
+            &step_results,
+            &perf_guard_results,
+            failing_step.as_deref(),
+            failing_exit,
+        );
 
         // 9b. Persist executed test count cache for both full `effective_checks` AND any
         //     configured `[adversarial].stage1_checks` subset so Stage-1 `AdversarialVerify` can
@@ -2939,6 +2923,92 @@ struct CompanionCheckCheckout {
     modified_on_branch: bool,
     base_branch: String,
     base_sha: String,
+}
+
+/// Outcome of evaluating one `[[perf_guards]]` benchmark from raw baseline/candidate samples
+/// and converting its policy verdict into the check runner's [`PerfGuardResult`] and
+/// [`CheckStepResult`].
+#[derive(Debug, Clone)]
+pub struct PerfGuardCheckOutcome {
+    pub result: PerfGuardResult,
+    pub step_result: CheckStepResult,
+    pub warn_triggered: bool,
+    pub blocking_failed: bool,
+}
+
+/// Evaluate raw baseline and candidate benchmark samples against `guard` via
+/// [`evaluate_perf_guard_samples`] and [`is_guard_optimize_recommended`], converting the
+/// policy verdict into the check runner's [`PerfGuardResult`] and [`CheckStepResult`].
+pub fn evaluate_perf_guard_to_check_outcome(
+    guard: &PerfGuardConfig,
+    baseline_samples: &[f64],
+    candidate_samples: &[f64],
+    unit: &str,
+    optimize_cfg: Option<&PerfOptimizeConfig>,
+    changed_paths: &[String],
+    duration_ms: u64,
+) -> Result<PerfGuardCheckOutcome, String> {
+    let (eval, base_agg, head_agg) =
+        evaluate_perf_guard_samples(guard, baseline_samples, candidate_samples, unit)?;
+    let optimize_eligible =
+        is_guard_optimize_recommended(guard, &eval, optimize_cfg, changed_paths);
+    let blocking_failed = eval.verdict.is_blocking_failure();
+    let result = PerfGuardResult {
+        name: guard.name.clone(),
+        direction: eval.direction,
+        mode: eval.mode,
+        baseline_median: eval.baseline_median,
+        candidate_median: eval.candidate_median,
+        delta: eval.delta,
+        rel_delta: eval.rel_delta,
+        tolerance: eval.tolerance,
+        unit: eval.unit,
+        verdict: eval.verdict,
+        paired: eval.paired,
+        baseline_samples: base_agg.measured_samples,
+        candidate_samples: head_agg.measured_samples,
+        optimize_eligible,
+    };
+    let step_result = CheckStepResult {
+        name: format!("perf:{}", guard.name),
+        passed: !blocking_failed,
+        exit_code: Some(if blocking_failed { 1 } else { 0 }),
+        duration_ms,
+    };
+    Ok(PerfGuardCheckOutcome {
+        result,
+        step_result,
+        warn_triggered: eval.warn_triggered,
+        blocking_failed,
+    })
+}
+
+/// Aggregate check run pass/fail outcome from `step_results`, `perf_guard_results`, and
+/// preflight/runner fault flags: a check run passes iff there is no preflight/runner failure,
+/// no explicit failing step, every recorded [`CheckStepResult`] passed, and no
+/// [`PerfGuardResult`] recorded a blocking regression.
+pub fn aggregate_check_run_outcome(
+    preflight_failure: Option<&PreflightFailure>,
+    runner_failure: Option<RunnerFailureKind>,
+    step_results: &[CheckStepResult],
+    perf_guard_results: &[PerfGuardResult],
+    explicit_failing_step: Option<&str>,
+    explicit_failing_exit: Option<i32>,
+) -> (bool, Option<String>, Option<i32>) {
+    let first_failed_step = step_results.iter().find(|s| !s.passed);
+    let first_blocking_perf = perf_guard_results
+        .iter()
+        .find(|r| r.verdict.is_blocking_failure());
+    let failing_step = explicit_failing_step
+        .map(str::to_string)
+        .or_else(|| first_failed_step.map(|s| s.name.clone()))
+        .or_else(|| first_blocking_perf.map(|r| format!("perf:{}", r.name)));
+    let failing_exit = explicit_failing_exit
+        .or_else(|| first_failed_step.and_then(|s| s.exit_code))
+        .or_else(|| first_blocking_perf.map(|_| 1));
+    let passed =
+        preflight_failure.is_none() && runner_failure.is_none() && failing_step.is_none();
+    (passed, failing_step, failing_exit)
 }
 
 /// Build the shell command that stages `refs/heads/<base_branch>` and

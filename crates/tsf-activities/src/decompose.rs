@@ -35,13 +35,13 @@ use tsf_policy::console_contracts::{
 use tsf_policy::contract::{compute_contract_sha256, parse_verification_contract};
 use tsf_policy::decompose::{
     DecomposeExistingSubIssue, DecomposePromptPacketInput, DecomposeSubIssuePromotionCandidate,
-    FrozenParentDagSnapshot, FrozenPlanAuthSnapshot, LiveDecomposeChildSnapshot,
-    PromotedFrontierChild, ReconciledDecomposeNodeSummary, build_decompose_prompt_packet,
-    compute_live_decompose_dag_sha256, initial_decompose_child_label_with_plan_auth,
-    parse_decompose_marker, plan_auth_promotes_immediately,
-    plan_frontier_promotion_for_authorization, render_decompose_pinned_summary_with_plan_auth,
-    render_decomposed_child_issue_body, topological_order_children,
-    verify_live_decompose_dag_integrity,
+    FrontierPromotionPlan, FrozenParentDagSnapshot, FrozenPlanAuthSnapshot,
+    LiveDecomposeChildSnapshot, PromotedFrontierChild, ReconciledDecomposeNodeSummary,
+    build_decompose_prompt_packet, compute_live_decompose_dag_sha256,
+    initial_decompose_child_label_with_plan_auth, parse_decompose_marker,
+    plan_auth_promotes_immediately, plan_frontier_promotion_for_authorization,
+    render_decompose_pinned_summary_with_plan_auth, render_decomposed_child_issue_body,
+    topological_order_children, verify_live_decompose_dag_integrity,
 };
 use tsf_policy::fault::FaultCode;
 use tsf_policy::feature::{
@@ -1250,6 +1250,58 @@ pub struct LiveDecomposeConfig {
     pub github: Arc<dyn HumanSurface>,
     pub trigger_client: Option<Arc<dyn WebhookTriggerClient>>,
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
+}
+
+/// Production frontier selection result returned by [`select_frontier_ready_issues_for_dispatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierDispatchSelection {
+    pub promotion: FrontierPromotionPlan,
+    pub ready_to_dispatch: Vec<PromotedFrontierChild>,
+}
+
+/// Production frontier filtering and capacity selection shared between [`LiveDecomposeExecutor`]
+/// (`approve_decompose_plan` / `reconcile_feature_frontier`) and end-to-end acceptance tests.
+///
+/// 1. Partitions `candidates` under `plan_authorization` via
+///    [`plan_frontier_promotion_for_authorization`] (honoring open state, `tsf:paused`,
+///    `open_blockers` / `blocked_by`, and frozen authorized child issue membership).
+/// 2. Excludes issues already in `already_dispatched_issue_numbers` or `parked_branch_issue_numbers`.
+/// 3. Applies `max_parallel_tickets` capacity capping against active in-flight dispatched children
+///    (`already_dispatched_issue_numbers` not yet in `verified_merged_issue_numbers`).
+pub fn select_frontier_ready_issues_for_dispatch(
+    candidates: &[DecomposeSubIssuePromotionCandidate],
+    plan_authorization: Option<&PlanAuthorization>,
+    already_dispatched_issue_numbers: &[u64],
+    parked_branch_issue_numbers: &[u64],
+    verified_merged_issue_numbers: &BTreeSet<u64>,
+    max_parallel_tickets: Option<u32>,
+) -> FrontierDispatchSelection {
+    let promotion = plan_frontier_promotion_for_authorization(candidates, plan_authorization);
+    let already_dispatched: BTreeSet<u64> =
+        already_dispatched_issue_numbers.iter().copied().collect();
+    let parked: BTreeSet<u64> = parked_branch_issue_numbers.iter().copied().collect();
+
+    let mut ready_to_dispatch: Vec<PromotedFrontierChild> = promotion
+        .unblocked_frontier
+        .iter()
+        .filter(|c| {
+            !already_dispatched.contains(&c.issue_number) && !parked.contains(&c.issue_number)
+        })
+        .cloned()
+        .collect();
+    if let Some(cap) = max_parallel_tickets {
+        let active_in_flight = already_dispatched
+            .iter()
+            .filter(|n| !verified_merged_issue_numbers.contains(n))
+            .count();
+        let remaining_slots = (cap as usize).saturating_sub(active_in_flight);
+        ready_to_dispatch.truncate(remaining_slots);
+    }
+
+    FrontierDispatchSelection {
+        promotion,
+        ready_to_dispatch,
+    }
 }
 
 /// Production frontier child kickoff helper shared between [`LiveDecomposeExecutor`] and
@@ -3585,37 +3637,17 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 });
             }
 
-            let promotion = plan_frontier_promotion_for_authorization(
+            let FrontierDispatchSelection {
+                promotion,
+                ready_to_dispatch: frontier_to_launch,
+            } = select_frontier_ready_issues_for_dispatch(
                 &candidates,
                 input.plan_authorization.as_ref(),
+                &input.already_dispatched_issue_numbers,
+                &input.parked_branch_issue_numbers,
+                &verified_merged_set,
+                input.max_parallel_tickets,
             );
-            let already_dispatched: BTreeSet<u64> = input
-                .already_dispatched_issue_numbers
-                .iter()
-                .copied()
-                .collect();
-            let parked: BTreeSet<u64> = input
-                .parked_branch_issue_numbers
-                .iter()
-                .copied()
-                .collect();
-            let mut frontier_to_launch: Vec<PromotedFrontierChild> = promotion
-                .unblocked_frontier
-                .iter()
-                .filter(|c| {
-                    !already_dispatched.contains(&c.issue_number)
-                        && !parked.contains(&c.issue_number)
-                })
-                .cloned()
-                .collect();
-            if let Some(cap) = input.max_parallel_tickets {
-                let active_in_flight = already_dispatched
-                    .iter()
-                    .filter(|n| !verified_merged_set.contains(n))
-                    .count();
-                let remaining_slots = (cap as usize).saturating_sub(active_in_flight);
-                frontier_to_launch.truncate(remaining_slots);
-            }
             let launch_set: BTreeSet<u64> = frontier_to_launch
                 .iter()
                 .map(|c| c.issue_number)
@@ -3907,38 +3939,17 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 });
             }
 
-            let promotion = plan_frontier_promotion_for_authorization(
+            let FrontierDispatchSelection {
+                promotion,
+                ready_to_dispatch: newly_unblocked,
+            } = select_frontier_ready_issues_for_dispatch(
                 &candidates,
                 Some(&input.plan_authorization),
+                &input.already_dispatched_issue_numbers,
+                &input.parked_branch_issue_numbers,
+                &verified_merged_set,
+                input.max_parallel_tickets,
             );
-            let already_dispatched: BTreeSet<u64> = input
-                .already_dispatched_issue_numbers
-                .iter()
-                .copied()
-                .collect();
-            let parked: BTreeSet<u64> = input
-                .parked_branch_issue_numbers
-                .iter()
-                .copied()
-                .collect();
-
-            let mut newly_unblocked: Vec<PromotedFrontierChild> = promotion
-                .unblocked_frontier
-                .iter()
-                .filter(|c| {
-                    !already_dispatched.contains(&c.issue_number)
-                        && !parked.contains(&c.issue_number)
-                })
-                .cloned()
-                .collect();
-            if let Some(cap) = input.max_parallel_tickets {
-                let active_in_flight = already_dispatched
-                    .iter()
-                    .filter(|n| !verified_merged_set.contains(n))
-                    .count();
-                let remaining_slots = (cap as usize).saturating_sub(active_in_flight);
-                newly_unblocked.truncate(remaining_slots);
-            }
 
             let launch_set: BTreeSet<u64> =
                 newly_unblocked.iter().map(|c| c.issue_number).collect();

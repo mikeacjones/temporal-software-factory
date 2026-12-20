@@ -59,9 +59,13 @@ use tsf_activities::adversarial::{
 };
 use tsf_activities::agent::AgentRunExecutor;
 use tsf_activities::automerge::{AutonomousMergeExecutor, RulesetProtectionReconciler};
-use tsf_activities::check::{CheckEffectsPublisher, CheckRunExecutor};
+use tsf_activities::check::{
+    CheckEffectsPublisher, CheckRunExecutor, aggregate_check_run_outcome,
+    evaluate_perf_guard_to_check_outcome,
+};
 use tsf_activities::decompose::{
-    DecomposeExecutor, HumanBlockerVerifier, kickoff_frontier_children_with_trigger,
+    DecomposeExecutor, FrontierDispatchSelection, HumanBlockerVerifier,
+    kickoff_frontier_children_with_trigger, select_frontier_ready_issues_for_dispatch,
     sync_feature_ledger_state_with_ledger,
 };
 use tsf_activities::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
@@ -92,7 +96,8 @@ use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
 use tsf_policy::adversarial::{RedOnBaseFailureKind, Stage2UiRuntimeToolGrant};
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{
-    AutonomyMode, CheckTier, PerfDirection, PerfGuardMode, ProjectsConfig, RepoRole, RunnerPool,
+    AutonomyMode, CheckTier, PerfDirection, PerfGuardConfig, PerfGuardMode, ProjectsConfig,
+    RepoRole, RunnerPool,
 };
 use tsf_policy::console_contracts::{
     CallerAuthority, CheckpointPackageDto, ConsoleDevicePlatform, ConsoleFeatureInvolvement,
@@ -105,7 +110,7 @@ use tsf_policy::contract::{
     ContractCheck, VerificationContract, compute_contract_sha256, parse_verification_contract,
 };
 use tsf_policy::decompose::{
-    PromotedFrontierChild, ReconciledDecomposeNodeSummary,
+    DecomposeSubIssuePromotionCandidate, PromotedFrontierChild, ReconciledDecomposeNodeSummary,
     initial_decompose_child_label_with_plan_auth, render_decomposed_child_issue_body,
 };
 use tsf_policy::feature::{
@@ -138,7 +143,7 @@ use tsf_workflows::activities::{
     FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchReviewContextInput,
     FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
     FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
-    LookupBaseCheckCacheInput, PerfEvidenceSnapshot, PerfGuardResult,
+    LookupBaseCheckCacheInput, PerfEvidenceSnapshot,
     PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput, PublishCheckEffectsInput,
     PublishCheckEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
     PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishReviewEffectsInput,
@@ -944,24 +949,27 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
             let perf_fp = compute_perf_fingerprint(&base_sha, &perf_config_sha, &harness_tree_sha);
 
             let out = if fail_unit {
+                let step_results = vec![CheckStepResult {
+                    name: "unit".into(),
+                    passed: false,
+                    exit_code: Some(1),
+                    duration_ms: 10,
+                }];
+                let (passed, failing_step, exit_code) =
+                    aggregate_check_run_outcome(None, None, &step_results, &[], None, None);
                 ExecuteCheckRunOutput {
                     run_id: input.run_id,
-                    passed: false,
+                    passed,
                     check_config_sha: "cfg-p3h-delivery".into(),
                     flaky_reruns_allowed: 0,
-                    failing_step: Some("unit".into()),
-                    exit_code: Some(1),
+                    failing_step,
+                    exit_code,
                     raw_excerpt: "synthetic failing unit check brake for P3H acceptance".into(),
                     preflight_failure: None,
                     runner_failure: None,
                     disk_floor_refused: None,
                     duration_ms: 10,
-                    step_results: vec![CheckStepResult {
-                        name: "unit".into(),
-                        passed: false,
-                        exit_code: Some(1),
-                        duration_ms: 10,
-                    }],
+                    step_results,
                     archive_path: None,
                     started_at_ms: 100,
                     finished_at_ms: 110,
@@ -974,90 +982,72 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
                     perf_guard_results: vec![],
                     perf_evidence: None,
                 }
-            } else if fail_perf_guard {
-                let perf_res = PerfGuardResult {
-                    name: "p3h_latency_ms".into(),
-                    direction: PerfDirection::LowerIsBetter,
-                    mode: PerfGuardMode::Blocking,
-                    baseline_median: 10.0,
-                    candidate_median: 15.0,
-                    delta: 5.0,
-                    rel_delta: 0.50,
-                    tolerance: 0.10,
-                    unit: "ms".into(),
-                    verdict: PerfGuardVerdict::BlockingRegression,
-                    paired: true,
-                    baseline_samples: vec![10.0],
-                    candidate_samples: vec![15.0],
-                    optimize_eligible: false,
-                };
-                let perf_evidence = PerfEvidenceSnapshot {
-                    base_sha,
-                    head_sha: input.head_sha.clone(),
-                    perf_config_sha,
-                    harness_tree_sha,
-                    perf_fingerprint: Some(perf_fp),
-                    results: vec![perf_res.clone()],
-                    optimize_enabled: false,
-                    eligible_optimize_guards: vec![],
-                    optimize_min_gain_rel: None,
-                };
-                ExecuteCheckRunOutput {
-                    run_id: input.run_id,
-                    passed: false,
-                    check_config_sha: "cfg-p3h-delivery".into(),
-                    flaky_reruns_allowed: 0,
-                    failing_step: Some("perf:p3h_latency_ms".into()),
-                    exit_code: Some(1),
-                    raw_excerpt:
-                        "synthetic failing performance guard brake (p3h_latency_ms +50% > 10% threshold)"
-                            .into(),
-                    preflight_failure: None,
-                    runner_failure: None,
-                    disk_floor_refused: None,
-                    duration_ms: 10,
-                    step_results: vec![
-                        CheckStepResult {
-                            name: "unit".into(),
-                            passed: true,
-                            exit_code: Some(0),
-                            duration_ms: 5,
-                        },
-                        CheckStepResult {
-                            name: "perf:p3h_latency_ms".into(),
-                            passed: false,
-                            exit_code: Some(1),
-                            duration_ms: 5,
-                        },
-                    ],
-                    archive_path: None,
-                    started_at_ms: 100,
-                    finished_at_ms: 110,
-                    adversarial_enabled: true,
-                    force_human_merge: false,
-                    policy_floor_relaxations: vec![],
-                    forbidden_path_failure: None,
-                    climb_measurement: None,
-                    executed_tests: Some(5),
-                    perf_guard_results: vec![perf_res],
-                    perf_evidence: Some(perf_evidence),
-                }
             } else {
-                let perf_res = PerfGuardResult {
+                // Feed deterministic benchmark sample numbers through the ACTUAL production
+                // Performance Guard evaluator (`evaluate_perf_guard_to_check_outcome` ->
+                // `tsf_policy::perf_guard::evaluate_perf_guard_samples`) and production check-pass
+                // aggregator (`aggregate_check_run_outcome`) instead of hardcoding verdicts!
+                let perf_guard_cfg = PerfGuardConfig {
                     name: "p3h_latency_ms".into(),
+                    tier: CheckTier::Hermetic,
+                    cmd: "bench-p3h-latency".into(),
                     direction: PerfDirection::LowerIsBetter,
                     mode: PerfGuardMode::Blocking,
-                    baseline_median: 10.0,
-                    candidate_median: 10.2,
-                    delta: 0.2,
-                    rel_delta: 0.02,
-                    tolerance: 0.10,
-                    unit: "ms".into(),
-                    verdict: PerfGuardVerdict::Pass,
-                    paired: true,
-                    baseline_samples: vec![10.0],
-                    candidate_samples: vec![10.2],
-                    optimize_eligible: false,
+                    max_regression_abs: 0.0,
+                    max_regression_rel: 0.10,
+                    samples: 3,
+                    warmup_samples: 0,
+                    paired: Some(true),
+                    warn_ratio: None,
+                    trigger_globs: vec![],
+                    immutable_globs: vec![],
+                    harness_globs: vec![],
+                };
+                let baseline_samples = [100.0_f64, 100.0, 100.0];
+                let candidate_samples = if fail_perf_guard {
+                    [150.0_f64, 150.0, 150.0]
+                } else {
+                    [104.0_f64, 104.0, 104.0]
+                };
+                let perf_outcome = evaluate_perf_guard_to_check_outcome(
+                    &perf_guard_cfg,
+                    &baseline_samples,
+                    &candidate_samples,
+                    "ms",
+                    None,
+                    &[],
+                    5,
+                )
+                .expect("production performance guard evaluation must succeed for finite samples");
+                let step_results = vec![
+                    CheckStepResult {
+                        name: "unit".into(),
+                        passed: true,
+                        exit_code: Some(0),
+                        duration_ms: 5,
+                    },
+                    perf_outcome.step_result,
+                ];
+                let perf_guard_results = vec![perf_outcome.result];
+                let (passed, failing_step, exit_code) = aggregate_check_run_outcome(
+                    None,
+                    None,
+                    &step_results,
+                    &perf_guard_results,
+                    None,
+                    None,
+                );
+                let raw_excerpt = if passed {
+                    "all check & performance guard brakes green".into()
+                } else {
+                    let r = &perf_guard_results[0];
+                    format!(
+                        "performance guard brake triggered ({} rel_delta={:+.1}% > tol={:.1}{})",
+                        r.name,
+                        r.rel_delta * 100.0,
+                        r.tolerance,
+                        r.unit
+                    )
                 };
                 let perf_evidence = PerfEvidenceSnapshot {
                     base_sha,
@@ -1065,37 +1055,24 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
                     perf_config_sha,
                     harness_tree_sha,
                     perf_fingerprint: Some(perf_fp),
-                    results: vec![perf_res.clone()],
+                    results: perf_guard_results.clone(),
                     optimize_enabled: false,
                     eligible_optimize_guards: vec![],
                     optimize_min_gain_rel: None,
                 };
                 ExecuteCheckRunOutput {
                     run_id: input.run_id,
-                    passed: true,
+                    passed,
                     check_config_sha: "cfg-p3h-delivery".into(),
                     flaky_reruns_allowed: 0,
-                    failing_step: None,
-                    exit_code: Some(0),
-                    raw_excerpt: "all check & performance guard brakes green".into(),
+                    failing_step,
+                    exit_code,
+                    raw_excerpt,
                     preflight_failure: None,
                     runner_failure: None,
                     disk_floor_refused: None,
                     duration_ms: 10,
-                    step_results: vec![
-                        CheckStepResult {
-                            name: "unit".into(),
-                            passed: true,
-                            exit_code: Some(0),
-                            duration_ms: 5,
-                        },
-                        CheckStepResult {
-                            name: "perf:p3h_latency_ms".into(),
-                            passed: true,
-                            exit_code: Some(0),
-                            duration_ms: 5,
-                        },
-                    ],
+                    step_results,
                     archive_path: None,
                     started_at_ms: 100,
                     finished_at_ms: 110,
@@ -1105,7 +1082,7 @@ impl CheckRunExecutor for P3hDeliveryExecutor {
                     forbidden_path_failure: None,
                     climb_measurement: None,
                     executed_tests: Some(5),
-                    perf_guard_results: vec![perf_res],
+                    perf_guard_results,
                     perf_evidence: Some(perf_evidence),
                 }
             };
@@ -1845,6 +1822,43 @@ struct P3hDecomposeExecutor {
 }
 
 impl P3hDecomposeExecutor {
+    fn build_promotion_candidates(
+        st: &P3hActivityState,
+        repo: &str,
+        dag: &[(u64, Vec<u64>)],
+        merged_set: &BTreeSet<u64>,
+    ) -> Vec<DecomposeSubIssuePromotionCandidate> {
+        dag.iter()
+            .map(|(num, deps)| {
+                let body = st
+                    .rendered_child_issue_bodies
+                    .get(&(repo.to_string(), *num))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!("missing rendered child issue body for {repo}/#{num}")
+                    });
+                let node_slug = st
+                    .child_node_slugs
+                    .get(&(repo.to_string(), *num))
+                    .cloned();
+                let is_open = !merged_set.contains(num);
+                let open_blockers = if is_open {
+                    deps.iter().filter(|d| !merged_set.contains(d)).count() as u32
+                } else {
+                    0
+                };
+                DecomposeSubIssuePromotionCandidate {
+                    issue_number: *num,
+                    node_slug,
+                    is_open,
+                    labels: vec!["tsf:proposed".to_string()],
+                    open_blockers,
+                    issue_body_sha256: compute_issue_body_sha256(&body),
+                }
+            })
+            .collect()
+    }
+
     fn build_promoted_frontier_children(
         st: &P3hActivityState,
         repo: &str,
@@ -2065,50 +2079,26 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                     .get(&parent_issue_number)
                     .cloned()
                     .unwrap_or_default();
-                let approved: BTreeSet<u64> = match &input.plan_authorization {
-                    Some(
-                        PlanAuthorization::OperatorApproved {
-                            approved_child_issue_numbers,
-                            ..
-                        }
-                        | PlanAuthorization::PolicyAuthorized {
-                            approved_child_issue_numbers,
-                            ..
-                        },
-                    ) => approved_child_issue_numbers.iter().copied().collect(),
-                    Some(PlanAuthorization::AwaitingOperator) => BTreeSet::new(),
-                    None => dag.iter().map(|(n, _)| *n).collect(),
-                };
-                let already_dispatched: BTreeSet<u64> = input
-                    .already_dispatched_issue_numbers
-                    .iter()
-                    .copied()
-                    .collect();
-                let parked: BTreeSet<u64> =
-                    input.parked_branch_issue_numbers.iter().copied().collect();
                 let merged: BTreeSet<u64> =
                     input.verified_merged_issue_numbers.iter().copied().collect();
-
-                let mut promoted_all = Vec::new();
-                let mut ready_to_launch = Vec::new();
-                let mut blocked = Vec::new();
-                for (num, deps) in &dag {
-                    if !approved.contains(num) || merged.contains(num) {
-                        continue;
-                    }
-                    promoted_all.push(*num);
-                    let unblocked = deps.iter().all(|dep| merged.contains(dep));
-                    if unblocked && !parked.contains(num) {
-                        if !already_dispatched.contains(num) {
-                            ready_to_launch.push(*num);
-                        }
-                    } else {
-                        blocked.push(*num);
-                    }
-                }
-                let frontier =
-                    Self::build_promoted_frontier_children(&st, &input.repo, &ready_to_launch);
-                (promoted_all, blocked, frontier)
+                let candidates =
+                    Self::build_promotion_candidates(&st, &input.repo, &dag, &merged);
+                let FrontierDispatchSelection {
+                    promotion,
+                    ready_to_dispatch,
+                } = select_frontier_ready_issues_for_dispatch(
+                    &candidates,
+                    input.plan_authorization.as_ref(),
+                    &input.already_dispatched_issue_numbers,
+                    &input.parked_branch_issue_numbers,
+                    &merged,
+                    input.max_parallel_tickets,
+                );
+                (
+                    promotion.promoted_issue_numbers,
+                    promotion.blocked_issue_numbers,
+                    ready_to_dispatch,
+                )
             };
 
             // Directly invoke production `kickoff_frontier_children_with_trigger` inside the
@@ -2196,61 +2186,26 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                         .get(&input.parent_issue_number)
                         .cloned()
                         .unwrap_or_default();
-                    let parked: BTreeSet<u64> = input
-                        .parked_branch_issue_numbers
-                        .iter()
-                        .copied()
-                        .collect();
-                    let approved: BTreeSet<u64> = match &input.plan_authorization {
-                        PlanAuthorization::OperatorApproved {
-                            approved_child_issue_numbers,
-                            ..
-                        }
-                        | PlanAuthorization::PolicyAuthorized {
-                            approved_child_issue_numbers,
-                            ..
-                        } => approved_child_issue_numbers.iter().copied().collect(),
-                        PlanAuthorization::AwaitingOperator => BTreeSet::new(),
-                    };
-
-                    let already_dispatched: BTreeSet<u64> = input
-                        .already_dispatched_issue_numbers
-                        .iter()
-                        .copied()
-                        .collect();
-                    let mut newly_started = Vec::new();
-                    let mut blocked = Vec::new();
-                    for (num, deps) in &dag {
-                        if !approved.contains(num) || merged_set.contains(num) {
-                            continue;
-                        }
-                        let deps_merged = deps.iter().all(|d| merged_set.contains(d));
-                        if deps_merged && !parked.contains(num) {
-                            if !already_dispatched.contains(num) {
-                                newly_started.push(*num);
-                            }
-                        } else if !deps.is_empty() || parked.contains(num) {
-                            blocked.push(*num);
-                        }
-                    }
-                    if let Some(cap) = input.max_parallel_tickets {
-                        let active_in_flight = already_dispatched
-                            .iter()
-                            .filter(|n| !merged_set.contains(n))
-                            .count();
-                        let remaining_slots = (cap as usize).saturating_sub(active_in_flight);
-                        newly_started.truncate(remaining_slots);
-                    }
-                    let frontier = Self::build_promoted_frontier_children(
-                        &st,
-                        &input.repo,
-                        &newly_started,
+                    let candidates =
+                        Self::build_promotion_candidates(&st, &input.repo, &dag, &merged_set);
+                    // Invoke the EXACT production frontier filtering & capacity selection helper
+                    // used by `LiveDecomposeExecutor::reconcile_feature_frontier`.
+                    let FrontierDispatchSelection {
+                        promotion,
+                        ready_to_dispatch,
+                    } = select_frontier_ready_issues_for_dispatch(
+                        &candidates,
+                        Some(&input.plan_authorization),
+                        &input.already_dispatched_issue_numbers,
+                        &input.parked_branch_issue_numbers,
+                        &merged_set,
+                        input.max_parallel_tickets,
                     );
                     (
                         verified_merged,
                         merged_set.into_iter().collect(),
-                        frontier,
-                        blocked,
+                        ready_to_dispatch,
+                        promotion.blocked_issue_numbers,
                         None,
                     )
                 }
