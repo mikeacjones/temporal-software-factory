@@ -5031,3 +5031,302 @@ role = "companion_working"
         "OpsAlertSink detail MUST preserve already-Exhausted companion external_id"
     );
 }
+
+#[tokio::test]
+async fn r5_p1_1_p1_2_and_p2_1_companion_completeness_conflicting_persistence_and_json_dedupe() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "multi"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "multi-primary"
+role = "primary"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "multi-comp-a"
+role = "companion_working"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "multi-comp-b"
+role = "companion_working"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let git_host = Arc::new(ScriptedGitHost::new(0));
+    let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+
+    // Persist primary + BOTH comp-a and comp-b intents atomically.
+    let effects = make_sample_effects(
+        501,
+        "multi",
+        "mikeacjones",
+        "multi-primary",
+        "sha-primary-501",
+        vec![
+            VerifiedCompanionRepo {
+                owner: "mikeacjones".into(),
+                repo: "multi-comp-a".into(),
+                head_sha: "sha-comp-a-501".into(),
+                git_host: None,
+            },
+            VerifiedCompanionRepo {
+                owner: "mikeacjones".into(),
+                repo: "multi-comp-b".into(),
+                head_sha: "sha-comp-b-501".into(),
+                git_host: None,
+            },
+        ],
+    );
+    let persisted = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: effects.clone(),
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect("persist primary + comp-a + comp-b");
+
+    // 1a. Omitting comp-b from publish_brake MUST fail closed with 0 external calls!
+    let omit_err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: "multi".into(),
+            owner: "mikeacjones".into(),
+            repo: "multi-primary".into(),
+            git_host: None,
+            head_sha: "sha-primary-501".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            title: "Check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(501),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: vec![VerifiedCompanionRepo {
+                owner: "mikeacjones".into(),
+                repo: "multi-comp-a".into(),
+                head_sha: "sha-comp-a-501".into(),
+                git_host: None,
+            }],
+        })
+        .await
+        .expect_err("omitting durable companion comp-b MUST fail closed");
+    assert!(format!("{omit_err:?}").contains("omitted"));
+    assert_eq!(git_host.requests.lock().unwrap().len(), 0);
+
+    // 1b. Supplying comp-b with blank SHA MUST fail closed with 0 external calls!
+    let blank_err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: "multi".into(),
+            owner: "mikeacjones".into(),
+            repo: "multi-primary".into(),
+            git_host: None,
+            head_sha: "sha-primary-501".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            title: "Check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(501),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: vec![
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-a".into(),
+                    head_sha: "sha-comp-a-501".into(),
+                    git_host: None,
+                },
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-b".into(),
+                    head_sha: "   ".into(),
+                    git_host: None,
+                },
+            ],
+        })
+        .await
+        .expect_err("blank companion SHA MUST fail closed");
+    assert!(format!("{blank_err:?}").contains("blank"));
+    assert_eq!(git_host.requests.lock().unwrap().len(), 0);
+
+    // 1c. Duplicate companion entry MUST fail closed with 0 external calls!
+    let dup_err = publisher
+        .publish_brake(PublishBrakeInput {
+            run_id: effects.run_id,
+            workitem_id: effects.workitem_id.clone(),
+            project_id: "multi".into(),
+            owner: "mikeacjones".into(),
+            repo: "multi-primary".into(),
+            git_host: None,
+            head_sha: "sha-primary-501".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            title: "Check passed".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(501),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: vec![
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-a".into(),
+                    head_sha: "sha-comp-a-501".into(),
+                    git_host: None,
+                },
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-a".into(),
+                    head_sha: "sha-comp-a-501".into(),
+                    git_host: None,
+                },
+                VerifiedCompanionRepo {
+                    owner: "mikeacjones".into(),
+                    repo: "multi-comp-b".into(),
+                    head_sha: "sha-comp-b-501".into(),
+                    git_host: None,
+                },
+            ],
+        })
+        .await
+        .expect_err("duplicate companion entry MUST fail closed");
+    assert!(format!("{dup_err:?}").contains("duplicate"));
+    assert_eq!(git_host.requests.lock().unwrap().len(), 0);
+
+    // 2. R5 P1 #2: Mark primary Published, then attempt to re-persist conflicting SHA B + Failure
+    //    under the same external_id — MUST fail closed inside SQLite tx (NEVER return already_published!).
+    {
+        let guard = ledger.lock().unwrap();
+        let receipt = PublicationReceipt {
+            external_id: persisted.external_id.clone(),
+            external_check_id: Some("chk-501".into()),
+            published_sha: "sha-primary-501".into(),
+            context_name: "tsf/check".into(),
+            published_at_ms: 1_766_000_501_000,
+        };
+        guard
+            .record_brake_publication_attempt_result(
+                &persisted.external_id,
+                Ok(&receipt),
+                1_766_000_501_000,
+                false,
+            )
+            .unwrap();
+    }
+    let mut conflicting_effects = effects.clone();
+    conflicting_effects.head_sha = "sha-primary-501-MUTATED".into();
+    conflicting_effects.conclusion = CheckRunConclusion::Failure;
+    let conflict_err = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: conflicting_effects,
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect_err("R5 P1 #2: conflicting re-persistence MUST fail closed inside SQLite tx");
+    assert!(
+        format!("{conflict_err:?}").contains("conflicts with existing persisted intent"),
+        "expected intent conflict error, got: {conflict_err:?}"
+    );
+
+    // 3. R5 P2 #1: JSON-parsed top-level field deduplication MUST NOT falsely match a nested
+    //    companion external_id and MUST match equivalent whitespace-formatted JSON.
+    {
+        let guard = ledger.lock().unwrap();
+        let run_str = effects.run_id.to_string();
+        guard
+            .append_event(&EventInsert {
+                project_id: "_ops".into(),
+                channel_path: "ops/".into(),
+                thread_id: effects.workitem_id.clone(),
+                workitem_id: Some(effects.workitem_id.clone()),
+                run_ulid: Some(run_str.clone()),
+                block_schema: "ops-fault@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: serde_json::json!({
+                    "kind": "brake_publication_exhausted",
+                    "external_id": "EXT-A",
+                    "exhausted_companions": [{ "external_id": "EXT-B" }]
+                })
+                .to_string(),
+                created_at_ms: 1_766_000_501_100,
+            })
+            .unwrap();
+        guard
+            .append_event(&EventInsert {
+                project_id: "_ops".into(),
+                channel_path: "ops/".into(),
+                thread_id: effects.workitem_id.clone(),
+                workitem_id: Some(effects.workitem_id.clone()),
+                run_ulid: Some(run_str.clone()),
+                block_schema: "ops-fault@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: "{ \"kind\" : \"brake_publication_exhausted\" , \"external_id\" : \"EXT-WHITESPACE\" }".into(),
+                created_at_ms: 1_766_000_501_200,
+            })
+            .unwrap();
+
+        assert!(
+            !guard
+                .has_event_for_run_schema_matching_fields(
+                    &run_str,
+                    "ops-fault@1",
+                    &[("kind", "brake_publication_exhausted"), ("external_id", "EXT-B")],
+                )
+                .unwrap(),
+            "nested companion external_id EXT-B MUST NOT match top-level external_id"
+        );
+        assert!(
+            guard
+                .has_event_for_run_schema_matching_fields(
+                    &run_str,
+                    "ops-fault@1",
+                    &[
+                        ("kind", "brake_publication_exhausted"),
+                        ("external_id", "EXT-WHITESPACE"),
+                    ],
+                )
+                .unwrap(),
+            "whitespace-formatted top-level JSON MUST match"
+        );
+    }
+}

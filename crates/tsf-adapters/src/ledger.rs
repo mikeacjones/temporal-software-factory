@@ -38,6 +38,12 @@ pub enum LedgerError {
 
     #[error("brake publication intent '{0}' not found in ledger")]
     BrakePublicationNotFound(String),
+
+    #[error("brake publication intent '{external_id}' conflicts with existing persisted intent: {detail}")]
+    BrakePublicationIntentConflict {
+        external_id: String,
+        detail: String,
+    },
 }
 
 /// Input payload for [`RunsLedger::record_check_outcome_and_publication_intent`], persisting a
@@ -1552,14 +1558,14 @@ impl RunsLedger {
     }
 
     /// Return whether an event with the given `(run_ulid, block_schema)` already exists
-    /// whose `payload_json` contains every required marker substring (used for specific
-    /// idempotent deduplication of `ops-fault@1` Attention Inbox events so unrelated faults
-    /// on the same run never suppress a distinct alert).
-    pub fn has_event_for_run_schema_containing(
+    /// whose parsed top-level JSON object matches every `(key, expected_str)` pair (used for
+    /// exact, whitespace-insensitive deduplication of `ops-fault@1` Attention Inbox events so
+    /// neither unrelated faults nor nested companion fields falsely match).
+    pub fn has_event_for_run_schema_matching_fields(
         &self,
         run_ulid: &str,
         block_schema: &str,
-        required_markers: &[&str],
+        required_fields: &[(&str, &str)],
     ) -> Result<bool, LedgerError> {
         let mut stmt = self.conn.prepare(
             "SELECT payload_json FROM events WHERE run_ulid = ?1 AND block_schema = ?2",
@@ -1569,7 +1575,14 @@ impl RunsLedger {
         })?;
         for row in rows {
             let payload = row?;
-            if required_markers.iter().all(|marker| payload.contains(marker)) {
+            let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&payload)
+            else {
+                continue;
+            };
+            if required_fields
+                .iter()
+                .all(|(k, v)| map.get(*k).and_then(serde_json::Value::as_str) == Some(*v))
+            {
                 return Ok(true);
             }
         }
@@ -3468,7 +3481,7 @@ fn upsert_brake_publication_intent_conn(
     } else {
         BrakePublicationStatus::Pending.as_str()
     };
-    conn.execute(
+    let inserted = conn.execute(
         "INSERT INTO brake_publications (
             external_id, project_id, workitem_id, run_id, git_host, repository,
             head_sha, policy, conclusion, summary_title, summary_markdown,
@@ -3495,6 +3508,61 @@ fn upsert_brake_publication_intent_conn(
             intent.created_at_ms,
         ],
     )?;
+    if inserted == 0 {
+        // Key already existed — verify persisted intent identity matches exactly so
+        // conflicting re-persistence fails closed and rolls back the transaction rather
+        // than silently retaining a stale SHA/verdict/host/policy record (Spec §2.6).
+        let existing: (String, String, String, String, String, String, String, String) = conn
+            .query_row(
+                "SELECT project_id, workitem_id, run_id, git_host, repository, head_sha, policy, conclusion
+                 FROM brake_publications WHERE external_id = ?1",
+                params![intent.external_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )?;
+        let (ex_proj, ex_wi, ex_run, ex_host, ex_repo, ex_sha, ex_policy, ex_conclusion) = existing;
+        let mut mismatches = Vec::new();
+        if ex_proj != intent.project_id {
+            mismatches.push(format!("project_id persisted='{ex_proj}' vs requested='{}'", intent.project_id));
+        }
+        if ex_wi != intent.workitem_id {
+            mismatches.push(format!("workitem_id persisted='{ex_wi}' vs requested='{}'", intent.workitem_id));
+        }
+        if ex_run != intent.run_id {
+            mismatches.push(format!("run_id persisted='{ex_run}' vs requested='{}'", intent.run_id));
+        }
+        if !ex_host.eq_ignore_ascii_case(intent.repository.git_host.as_str()) {
+            mismatches.push(format!("git_host persisted='{ex_host}' vs requested='{}'", intent.repository.git_host.as_str()));
+        }
+        if !ex_repo.eq_ignore_ascii_case(&intent.repository.repository) {
+            mismatches.push(format!("repository persisted='{ex_repo}' vs requested='{}'", intent.repository.repository));
+        }
+        if ex_sha != intent.head_sha {
+            mismatches.push(format!("head_sha persisted='{ex_sha}' vs requested='{}'", intent.head_sha));
+        }
+        if ex_policy != policy_str {
+            mismatches.push(format!("policy persisted='{ex_policy}' vs requested='{policy_str}'"));
+        }
+        if ex_conclusion != conclusion_str {
+            mismatches.push(format!("conclusion persisted='{ex_conclusion}' vs requested='{conclusion_str}'"));
+        }
+        if !mismatches.is_empty() {
+            return Err(LedgerError::BrakePublicationIntentConflict {
+                external_id: intent.external_id.clone(),
+                detail: mismatches.join("; "),
+            });
+        }
+    }
     Ok(())
 }
 

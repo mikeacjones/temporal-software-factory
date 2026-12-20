@@ -3334,13 +3334,20 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             };
 
             let mut companion_intents = Vec::new();
+            let mut seen_persist_companion_ids: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             if !effects.is_base_check
                 && !input.is_base_comparison
                 && policy != BrakePublicationPolicy::LedgerOnly
             {
                 for comp in &effects.verified_companions {
                     if comp.head_sha.trim().is_empty() {
-                        continue;
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "refusing brake outcome persistence for companion '{}/{}': verified companion head_sha is blank",
+                                comp.owner, comp.repo
+                            )),
+                        )));
                     }
                     let comp_binding = self.resolve_repo_binding(
                         &effects.project_id,
@@ -3364,6 +3371,14 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         &comp.repo,
                         &effects.run_id.to_string(),
                     );
+                    if !seen_persist_companion_ids.insert(comp_ext_id.clone()) {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "refusing brake outcome persistence: duplicate verified companion '{}/{}' ('{comp_ext_id}')",
+                                comp.owner, comp.repo
+                            )),
+                        )));
+                    }
                     let comp_repo_ref = self.build_repository_ref(
                         &comp.owner,
                         &comp.repo,
@@ -3393,25 +3408,67 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 &companion_intents,
             )?;
 
-            let companions_already_published = if companion_intents.is_empty() {
-                true
-            } else {
+            if let Some(ref rec) = pub_record {
+                validate_persisted_brake_intent(
+                    rec,
+                    &binding.git_host,
+                    &repo_slug,
+                    &effects.head_sha,
+                    effects.conclusion,
+                    policy,
+                    &format!("primary '{repo_slug}'"),
+                )?;
+            }
+
+            let companions_already_published = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 let mut all_done = true;
                 for ci in &companion_intents {
                     if ci.policy == BrakePublicationPolicy::LedgerOnly {
                         continue;
                     }
-                    let status = guard
+                    let Some(rec) = guard
                         .get_brake_publication(&ci.external_id)
                         .map_err(|e| ledger_activity_err("get_brake_publication", e))?
-                        .map(|r| r.status);
+                    else {
+                        all_done = false;
+                        break;
+                    };
+                    validate_persisted_brake_intent(
+                        &rec,
+                        &ci.repository.git_host,
+                        &ci.repository.repository,
+                        &ci.head_sha,
+                        ci.conclusion,
+                        ci.policy,
+                        &format!("companion '{}'", ci.repository.repository),
+                    )?;
                     if !matches!(
-                        status,
-                        Some(BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired)
+                        rec.status,
+                        BrakePublicationStatus::Published | BrakePublicationStatus::NotRequired
                     ) {
                         all_done = false;
                         break;
+                    }
+                }
+                if all_done {
+                    let all_run_rows = guard
+                        .list_brake_publications_for_run(&effects.run_id.to_string())
+                        .map_err(|e| ledger_activity_err("list_brake_publications_for_run", e))?;
+                    for row in all_run_rows {
+                        if row.external_id == external_id {
+                            continue;
+                        }
+                        if row.policy != BrakePublicationPolicy::LedgerOnly
+                            && !matches!(
+                                row.status,
+                                BrakePublicationStatus::Published
+                                    | BrakePublicationStatus::NotRequired
+                            )
+                        {
+                            all_done = false;
+                            break;
+                        }
                     }
                 }
                 all_done
@@ -3516,12 +3573,18 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             }
 
             let mut companions_to_publish: Vec<PreflightedCompanion<'_>> = Vec::new();
+            let mut seen_companion_ids: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             if !input.is_base_check {
                 for comp in &input.verified_companions {
-                    if comp.head_sha.trim().is_empty() {
-                        continue;
-                    }
                     let comp_slug = format!("{}/{}", comp.owner, comp.repo);
+                    if comp.head_sha.trim().is_empty() {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "refusing external companion brake publication for '{comp_slug}': verified companion head_sha is blank"
+                            )),
+                        )));
+                    }
                     let comp_binding = self.resolve_repo_binding(
                         &input.project_id,
                         &comp.owner,
@@ -3550,6 +3613,13 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         &comp.repo,
                         &input.run_id.to_string(),
                     );
+                    if !seen_companion_ids.insert(comp_ext_id.clone()) {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "refusing external companion brake publication for '{comp_slug}': duplicate companion external_id '{comp_ext_id}'"
+                            )),
+                        )));
+                    }
                     let comp_row = {
                         let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                         guard
@@ -3588,6 +3658,35 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         policy: comp_policy,
                         publisher: comp_publisher,
                     });
+                }
+
+                // Completeness check: verify EVERY durable non-primary required companion intent
+                // persisted for this Run is accounted for in `seen_companion_ids` BEFORE dispatching
+                // any external publication call (prevents partial publication when a companion is
+                // omitted from the activity input).
+                let durable_run_rows = {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    guard
+                        .list_brake_publications_for_run(&input.run_id.to_string())
+                        .map_err(|e| ledger_activity_err("list_brake_publications_for_run", e))?
+                };
+                for row in durable_run_rows {
+                    if row.external_id == input.external_id {
+                        continue;
+                    }
+                    if row.policy == BrakePublicationPolicy::LedgerOnly
+                        || row.status == BrakePublicationStatus::NotRequired
+                    {
+                        continue;
+                    }
+                    if !seen_companion_ids.contains(&row.external_id) {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "refusing external brake publication for run {}: durable companion intent '{}' ({}) is omitted from publish_brake input",
+                                input.run_id, row.external_id, row.repository.repository
+                            )),
+                        )));
+                    }
                 }
             }
 
@@ -3981,20 +4080,20 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 };
 
                 let run_ulid_str = input.run_id.to_string();
-                let external_id_json = serde_json::to_string(&input.external_id)
-                    .unwrap_or_else(|_| format!("\"{}\"", input.external_id));
-                let external_id_marker = format!("\"external_id\":{external_id_json}");
                 inbox_already_recorded = guard
-                    .has_event_for_run_schema_containing(
+                    .has_event_for_run_schema_matching_fields(
                         &run_ulid_str,
                         "ops-fault@1",
                         &[
-                            "\"kind\":\"brake_publication_exhausted\"",
-                            external_id_marker.as_str(),
+                            ("kind", "brake_publication_exhausted"),
+                            ("external_id", input.external_id.as_str()),
                         ],
                     )
                     .map_err(|err| {
-                        ledger_retryable_activity_err("has_event_for_run_schema_containing", err)
+                        ledger_retryable_activity_err(
+                            "has_event_for_run_schema_matching_fields",
+                            err,
+                        )
                     })?;
                 if !inbox_already_recorded {
                     let payload_json = serde_json::json!({
