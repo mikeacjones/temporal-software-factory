@@ -2666,34 +2666,39 @@ impl LiveCheckEffectsPublisher {
                 ))
             })?;
 
-            let matched = cfg
-                .projects
-                .iter()
-                .find(|p| p.project_id == project_id)
-                .and_then(|project| {
-                    project
-                        .repos
-                        .iter()
-                        .find(|r| {
-                            r.effective_owner_and_name()
-                                .map(|(o, n)| {
-                                    o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo)
-                                })
-                                .unwrap_or_else(|| {
-                                    r.owner.eq_ignore_ascii_case(owner)
-                                        && r.name.eq_ignore_ascii_case(repo)
-                                })
-                        })
-                        .map(|r| (project, r))
-                })
-                .or_else(|| cfg.find_enrolled_repo(owner, repo));
-
-            let Some((project, repo_entry)) = matched else {
+            let Some(project) = cfg.projects.iter().find(|p| p.project_id == project_id) else {
                 return Err(non_retryable(format!(
-                    "repository '{owner}/{repo}' (project '{project_id}') is not enrolled in '{}'; refusing to default to primary role",
+                    "project '{project_id}' is not enrolled in '{}' (failing closed for '{owner}/{repo}')",
                     projects_path.display()
                 )));
             };
+            if !project.enabled {
+                return Err(non_retryable(format!(
+                    "project '{project_id}' is disabled (`enabled = false`) in '{}' (failing closed for '{owner}/{repo}')",
+                    projects_path.display()
+                )));
+            }
+            let Some(repo_entry) = project.repos.iter().find(|r| {
+                r.effective_owner_and_name()
+                    .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+                    .unwrap_or_else(|| {
+                        r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
+                    })
+            }) else {
+                return Err(non_retryable(format!(
+                    "repository '{owner}/{repo}' is not enrolled in project '{project_id}' in '{}'; refusing cross-project fallback or primary role default",
+                    projects_path.display()
+                )));
+            };
+
+            if let Some(ov_role) = role_override
+                && ov_role != repo_entry.role
+            {
+                return Err(non_retryable(format!(
+                    "repo_role mismatch for '{owner}/{repo}' in project '{project_id}': request specified '{:?}' but projects.toml binds '{:?}'",
+                    ov_role, repo_entry.role
+                )));
+            }
 
             let cfg_host = repo_entry.effective_git_host_id();
             if let Some(ref ov) = parsed_override_host
@@ -2731,7 +2736,7 @@ impl LiveCheckEffectsPublisher {
             };
 
             return Ok(ResolvedRepoBinding {
-                role: role_override.unwrap_or(repo_entry.role),
+                role: repo_entry.role,
                 publish_base_checks: publish_base_override.unwrap_or(project.ci.publish_base_checks),
                 git_host: cfg_host,
                 adapter_kind,
@@ -3273,11 +3278,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         &effects.project_id,
                         &comp.owner,
                         &comp.repo,
-                        if self.state_dir.is_none() {
-                            Some(RepoRole::CompanionWorking)
-                        } else {
-                            None
-                        },
+                        None,
                         None,
                         comp.git_host.as_deref(),
                     )?;
@@ -3391,14 +3392,18 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 &input.project_id,
                 &input.owner,
                 &input.repo,
-                if self.state_dir.is_none() {
-                    Some(RepoRole::Primary)
-                } else {
-                    None
-                },
+                None,
                 None,
                 input.git_host.as_deref(),
             )?;
+            if primary_binding.role == RepoRole::PublicRelease {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "refusing external brake publication for public_release repository '{repo_slug}' (project '{}')",
+                        input.project_id
+                    )),
+                )));
+            }
             let primary_publisher =
                 self.validate_external_publisher_for_host(&primary_binding, &repo_slug)?;
 
@@ -3474,20 +3479,19 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 match publish_result {
                     Ok(receipt) => {
                         let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                        if let Err(err) = guard.record_brake_publication_attempt_result(
-                            &input.external_id,
-                            Ok(&receipt),
-                            now_ms,
-                            false,
-                        ) && !matches!(
-                            err,
-                            tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)
-                        ) {
-                            return Err(ledger_activity_err(
-                                "record_brake_publication_attempt_result",
-                                err,
-                            ));
-                        }
+                        guard
+                            .record_brake_publication_attempt_result(
+                                &input.external_id,
+                                Ok(&receipt),
+                                now_ms,
+                                false,
+                            )
+                            .map_err(|err| {
+                                ledger_activity_err(
+                                    "record_brake_publication_attempt_result",
+                                    err,
+                                )
+                            })?;
                         receipt
                     }
                     Err((err_msg, act_err)) => {
@@ -3546,11 +3550,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         &input.project_id,
                         &comp.owner,
                         &comp.repo,
-                        if self.state_dir.is_none() {
-                            Some(RepoRole::CompanionWorking)
-                        } else {
-                            None
-                        },
+                        None,
                         None,
                         comp.git_host.as_deref(),
                     )?;
@@ -3583,13 +3583,17 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         policy: comp_policy,
                     };
 
+                    let comp_short_sha = &comp.head_sha[..comp.head_sha.len().min(12)];
+                    let comp_op_label = format!("publish_brake(companion {comp_slug}@{comp_short_sha})");
                     let comp_result: Result<PublicationReceipt, (String, ActivityError)> =
                         match comp_publisher {
                             ExternalBrakePublisher::GitHost(host) => {
                                 host.publish_brake(&comp_pub_req).await.map_err(|err| {
-                                    let msg = err.to_string();
+                                    let msg = format!(
+                                        "companion {comp_slug}@{comp_short_sha} ({comp_ext_id}): {err}"
+                                    );
                                     let act_err = git_host_error_to_activity_error(
-                                        "publish_brake(companion)",
+                                        &comp_op_label,
                                         err,
                                     );
                                     (msg, act_err)
@@ -3616,9 +3620,11 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                                         published_at_ms: now_ms,
                                     })
                                     .map_err(|err| {
-                                        let msg = err.to_string();
+                                        let msg = format!(
+                                            "companion {comp_slug}@{comp_short_sha} ({comp_ext_id}): {err}"
+                                        );
                                         let act_err = github_error_to_activity_error(
-                                            "publish_brake(companion)",
+                                            &comp_op_label,
                                             err,
                                         );
                                         (msg, act_err)
@@ -3629,20 +3635,19 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     match comp_result {
                         Ok(comp_receipt) => {
                             let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                            if let Err(err) = guard.record_brake_publication_attempt_result(
-                                &comp_ext_id,
-                                Ok(&comp_receipt),
-                                now_ms,
-                                false,
-                            ) && !matches!(
-                                err,
-                                tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)
-                            ) {
-                                return Err(ledger_activity_err(
-                                    "record_brake_publication_attempt_result(companion)",
-                                    err,
-                                ));
-                            }
+                            guard
+                                .record_brake_publication_attempt_result(
+                                    &comp_ext_id,
+                                    Ok(&comp_receipt),
+                                    now_ms,
+                                    false,
+                                )
+                                .map_err(|err| {
+                                    ledger_activity_err(
+                                        "record_brake_publication_attempt_result(companion)",
+                                        err,
+                                    )
+                                })?;
                         }
                         Err((err_msg, act_err)) => {
                             {
@@ -3723,28 +3728,100 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
         Box::pin(async move {
             let now_ms = current_unix_ms();
             let repo_slug = format!("{}/{}", input.owner, input.repo);
-            let summary = format!(
-                "Brake publication retries exhausted for {} on {repo_slug}@{} (local result {} preserved)",
-                input.external_id,
-                &input.head_sha[..input.head_sha.len().min(12)],
-                input.conclusion.as_str(),
-            );
+            let mut exhausted_companions: Vec<serde_json::Value> = Vec::new();
+            let mut companion_descs: Vec<String> = Vec::new();
+            let primary_already_published: bool;
+            let summary: String;
             {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                if let Err(err) = guard.record_brake_publication_attempt_result(
+                let primary_rec = match guard.record_brake_publication_attempt_result(
                     &input.external_id,
                     Err(&input.error_message),
                     now_ms,
                     true,
-                ) && !matches!(
-                    err,
-                    tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)
                 ) {
-                    return Err(ledger_retryable_activity_err(
-                        "record_brake_publication_attempt_result",
-                        err,
+                    Ok(rec) => Some(rec),
+                    Err(tsf_adapters::ledger::LedgerError::BrakePublicationNotFound(_)) => None,
+                    Err(err) => {
+                        return Err(ledger_retryable_activity_err(
+                            "record_brake_publication_attempt_result",
+                            err,
+                        ));
+                    }
+                };
+                primary_already_published = primary_rec
+                    .as_ref()
+                    .is_some_and(|r| r.status == BrakePublicationStatus::Published);
+
+                // Mark any still-pending companion `brake_publications` rows for this run as
+                // `Exhausted` too and capture exact companion repo/SHA/external_id details!
+                let run_rows = guard
+                    .list_brake_publications_for_run(&input.run_id.to_string())
+                    .map_err(|err| {
+                        ledger_retryable_activity_err("list_brake_publications_for_run", err)
+                    })?;
+                for row in run_rows {
+                    if row.external_id == input.external_id
+                        || row.policy == BrakePublicationPolicy::LedgerOnly
+                        || matches!(
+                            row.status,
+                            BrakePublicationStatus::Published
+                                | BrakePublicationStatus::NotRequired
+                        )
+                    {
+                        continue;
+                    }
+                    let updated = guard
+                        .record_brake_publication_attempt_result(
+                            &row.external_id,
+                            Err(&input.error_message),
+                            now_ms,
+                            true,
+                        )
+                        .map_err(|err| {
+                            ledger_retryable_activity_err(
+                                "record_brake_publication_attempt_result(companion_exhausted)",
+                                err,
+                            )
+                        })?;
+                    let short_sha = &updated.head_sha[..updated.head_sha.len().min(12)];
+                    companion_descs.push(format!(
+                        "{}@{short_sha} ({})",
+                        updated.repository.repository, updated.external_id
                     ));
+                    exhausted_companions.push(serde_json::json!({
+                        "external_id": updated.external_id,
+                        "repo": updated.repository.repository,
+                        "head_sha": updated.head_sha,
+                        "policy": updated.policy,
+                        "status": updated.status,
+                    }));
                 }
+
+                summary = if primary_already_published && !companion_descs.is_empty() {
+                    format!(
+                        "Companion brake publication retries exhausted for [{}] (primary {} on {repo_slug}@{} already published; local result {} preserved)",
+                        companion_descs.join(", "),
+                        input.external_id,
+                        &input.head_sha[..input.head_sha.len().min(12)],
+                        input.conclusion.as_str(),
+                    )
+                } else if !companion_descs.is_empty() {
+                    format!(
+                        "Brake publication retries exhausted for {} on {repo_slug}@{} and companions [{}] (local result {} preserved)",
+                        input.external_id,
+                        &input.head_sha[..input.head_sha.len().min(12)],
+                        companion_descs.join(", "),
+                        input.conclusion.as_str(),
+                    )
+                } else {
+                    format!(
+                        "Brake publication retries exhausted for {} on {repo_slug}@{} (local result {} preserved)",
+                        input.external_id,
+                        &input.head_sha[..input.head_sha.len().min(12)],
+                        input.conclusion.as_str(),
+                    )
+                };
 
                 let payload_json = serde_json::json!({
                     "fault_code": FaultCode::NetworkBlip.as_str(),
@@ -3755,6 +3832,8 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     "head_sha": input.head_sha,
                     "policy": input.policy,
                     "conclusion": input.conclusion.as_str(),
+                    "primary_published": primary_already_published,
+                    "exhausted_companions": exhausted_companions,
                     "summary": summary,
                     "detail": input.error_message,
                 })
@@ -3782,11 +3861,16 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             }
 
             if let Some(sink) = &self.ops_sink {
+                let companions_line = if companion_descs.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nexhausted_companions={}", companion_descs.join(", "))
+                };
                 let report = OpsFaultReport {
                     fault_code: FaultCode::NetworkBlip,
                     summary: summary.clone(),
                     detail: format!(
-                        "external_id={} workitem={} repo={repo_slug} sha={} conclusion={}\nerror: {}",
+                        "external_id={} workitem={} repo={repo_slug} sha={} conclusion={}{companions_line}\nerror: {}",
                         input.external_id,
                         input.workitem_id,
                         input.head_sha,

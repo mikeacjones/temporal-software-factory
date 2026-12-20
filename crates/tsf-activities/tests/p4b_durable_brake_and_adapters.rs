@@ -1554,6 +1554,10 @@ struct StrictAdapterOnlyHumanSurface {
     direct_check_runs: AtomicUsize,
     direct_merges: AtomicUsize,
     direct_sub_issue_creates: AtomicUsize,
+    get_pr_calls: AtomicUsize,
+    undraft_calls: AtomicUsize,
+    close_pr_calls: AtomicUsize,
+    delete_branch_calls: AtomicUsize,
     pr_head_sha: String,
 }
 
@@ -1563,6 +1567,10 @@ impl StrictAdapterOnlyHumanSurface {
             direct_check_runs: AtomicUsize::new(0),
             direct_merges: AtomicUsize::new(0),
             direct_sub_issue_creates: AtomicUsize::new(0),
+            get_pr_calls: AtomicUsize::new(0),
+            undraft_calls: AtomicUsize::new(0),
+            close_pr_calls: AtomicUsize::new(0),
+            delete_branch_calls: AtomicUsize::new(0),
             pr_head_sha: pr_head_sha.into(),
         }
     }
@@ -1632,6 +1640,7 @@ impl HumanSurface for StrictAdapterOnlyHumanSurface {
         pr_number: u64,
     ) -> Pin<Box<dyn Future<Output = Result<ReviewPullRequestDetail, GitHubError>> + Send + 'a>>
     {
+        self.get_pr_calls.fetch_add(1, Ordering::SeqCst);
         let head_sha = self.pr_head_sha.clone();
         Box::pin(async move {
             Ok(ReviewPullRequestDetail {
@@ -1653,6 +1662,37 @@ impl HumanSurface for StrictAdapterOnlyHumanSurface {
                 base_sha: "base_sha_80".into(),
             })
         })
+    }
+
+    fn mark_pull_request_ready_for_review<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pull_request_node_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        self.undraft_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close_pull_request<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+        _comment: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        self.close_pr_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_branch_ref<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _branch_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, GitHubError>> + Send + 'a>> {
+        self.delete_branch_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(true) })
     }
 
     fn merge_pull_request_squash<'a>(
@@ -2156,5 +2196,806 @@ role = "primary"
         tracker.dep_reconciles.load(Ordering::SeqCst),
         1,
         "Decompose MUST call TicketTracker::reconcile_dependencies"
+    );
+}
+
+#[tokio::test]
+async fn r2_p1_3_and_p2_4_check_binding_enforces_exact_enabled_project_no_primary_fallback_and_fails_on_missing_intent() {
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let git_host = Arc::new(ScriptedGitHost::new(0));
+
+    // (a) Stale `project_id` whose repo moved to another project MUST fail closed (no cross-project fallback).
+    let tmp_moved = TempDir::new().unwrap();
+    std::fs::write(
+        tmp_moved.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "new-owner-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    let pub_moved = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp_moved.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let moved_err = pub_moved
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: make_sample_effects(
+                101,
+                "stale-proj-id",
+                "mikeacjones",
+                "shelfarr",
+                "sha-moved",
+                vec![],
+            ),
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect_err("stale project_id must fail closed without cross-project fallback");
+    assert!(
+        format!("{moved_err:?}").contains("not enrolled"),
+        "unexpected error: {moved_err:?}"
+    );
+
+    // (b) Disabled project (`enabled = false`) MUST fail closed!
+    let tmp_disabled = TempDir::new().unwrap();
+    std::fs::write(
+        tmp_disabled.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = false
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    let pub_disabled = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp_disabled.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let dis_err = pub_disabled
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects: make_sample_effects(
+                102,
+                "shelfarr",
+                "mikeacjones",
+                "shelfarr",
+                "sha-disabled",
+                vec![],
+            ),
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect_err("disabled project must fail closed");
+    assert!(
+        format!("{dis_err:?}").contains("disabled"),
+        "unexpected error: {dis_err:?}"
+    );
+
+    // (c) Missing `state_dir` in `publish_brake` MUST fail closed (no implicit RepoRole::Primary fallback).
+    let pub_no_state = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let no_state_err = pub_no_state
+        .publish_brake(PublishBrakeInput {
+            run_id: RunId::from_parts(1_766_950_000_000, 1),
+            workitem_id: "workitem/mikeacjones/shelfarr/pr/90".into(),
+            project_id: "shelfarr".into(),
+            owner: "mikeacjones".into(),
+            repo: "shelfarr".into(),
+            git_host: None,
+            head_sha: "sha-no-state".into(),
+            external_id: "tsf/shelfarr/no-state/run".into(),
+            policy: BrakePublicationPolicy::PullRequest,
+            conclusion: CheckRunConclusion::Success,
+            title: "tsf/check".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(90),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: Vec::new(),
+        })
+        .await
+        .expect_err("publish_brake without state_dir must fail closed");
+    assert!(
+        format!("{no_state_err:?}").contains("state_dir/projects.toml is not configured"),
+        "unexpected error: {no_state_err:?}"
+    );
+    assert!(
+        git_host.requests.lock().unwrap().is_empty(),
+        "GitHost must never be called when state_dir is absent"
+    );
+
+    // (d) R2 P2 #4: `publish_brake` with a missing ledger intent row (`BrakePublicationNotFound`)
+    //     MUST return an error instead of silently swallowing it!
+    let tmp_ok = TempDir::new().unwrap();
+    std::fs::write(
+        tmp_ok.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    let pub_ok = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+        .with_state_dir(tmp_ok.path().to_path_buf())
+        .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let missing_intent_err = pub_ok
+        .publish_brake(PublishBrakeInput {
+            run_id: RunId::from_parts(1_766_950_001_000, 2),
+            workitem_id: "workitem/mikeacjones/shelfarr/pr/91".into(),
+            project_id: "shelfarr".into(),
+            owner: "mikeacjones".into(),
+            repo: "shelfarr".into(),
+            git_host: None,
+            head_sha: "sha-missing-intent".into(),
+            external_id: "tsf/shelfarr/missing-intent-row/run".into(),
+            policy: BrakePublicationPolicy::PullRequest,
+            conclusion: CheckRunConclusion::Success,
+            title: "tsf/check".into(),
+            summary: "ok".into(),
+            excerpt: String::new(),
+            is_base_check: false,
+            pr_number: Some(91),
+            issue_number: None,
+            pinned_status_message: None,
+            loud_escalation_message: None,
+            add_labels: Vec::new(),
+            verified_companions: Vec::new(),
+        })
+        .await
+        .expect_err("publish_brake MUST fail closed when ledger intent row is missing");
+    assert!(
+        format!("{missing_intent_err:?}").contains("record_brake_publication_attempt_result"),
+        "unexpected error: {missing_intent_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_p1_4_climb_blocks_missing_enrollment_and_public_release_across_all_external_mutations() {
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let surface = Arc::new(StrictAdapterOnlyHumanSurface::new("climb_head_bad"));
+    let git_host = Arc::new(ScriptedGitHost::new(0));
+
+    let make_discarded_climb = |repo: &str| FinalizeClimbCheckOutcomeInput {
+        run_id: RunId::from_parts(1_766_960_000_000, 1),
+        workitem_id: format!("workitem/mikeacjones/{repo}/pr/92"),
+        project_id: "shelfarr".into(),
+        owner: "mikeacjones".into(),
+        repo: repo.into(),
+        pr_number: Some(92),
+        issue_number: None,
+        branch_name: Some("tsf/climb-perf-discard".into()),
+        head_sha: "climb_head_bad".into(),
+        base_sha: Some("climb_base_bad".into()),
+        epoch_id: 1,
+        pool: RunnerPool::LinuxStandard,
+        climb_name: "perf".into(),
+        hypothesis: Some("try opt".into()),
+        changed_paths: vec!["src/lib.rs".into()],
+        check_outcome: Box::new(ExecuteCheckRunOutput {
+            run_id: RunId::from_parts(1_766_960_000_000, 1),
+            passed: false,
+            check_config_sha: "cfg-climb".into(),
+            flaky_reruns_allowed: 0,
+            failing_step: Some("unit".into()),
+            exit_code: Some(1),
+            raw_excerpt: "failed".into(),
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            duration_ms: 50,
+            step_results: Vec::new(),
+            archive_path: None,
+            started_at_ms: 1_766_960_000_000,
+            finished_at_ms: 1_766_960_000_050,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: None,
+            executed_tests: Some(1),
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
+            verified_companions: Vec::new(),
+        }),
+        base_score_snapshot: None,
+        now_ms: 1_766_960_000_100,
+    };
+
+    // (a) Missing `projects.toml` MUST fail closed with ZERO check publication, PR closure, or branch deletion.
+    let tmp_missing = TempDir::new().unwrap();
+    let climb_missing = LiveClimbExecutor::new(LiveClimbConfig {
+        state_dir: tmp_missing.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        secret_store: Arc::new(InMemorySecretStore::default()),
+        signing_key_account: "ssh".into(),
+        committer_name: "TSF".into(),
+        committer_email: "tsf@example.com".into(),
+        git_remote_base_url: None,
+    })
+    .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+
+    assert!(
+        climb_missing
+            .finalize_climb_check_outcome(make_discarded_climb("shelfarr"))
+            .await
+            .is_err(),
+        "Climb with missing projects.toml MUST fail closed"
+    );
+
+    // (b) `RepoRole::PublicRelease` MUST refuse ALL factory external mutations (check pub, PR close, branch delete)!
+    let tmp_pub = TempDir::new().unwrap();
+    std::fs::write(
+        tmp_pub.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr-public"
+role = "public_release"
+[projects.public_sanitization]
+ingest_public_issues = false
+include_paths = ["README.md"]
+public_owned_paths = ["docs/**"]
+forbidden_patterns = ["SECRET_TOKEN"]
+"#,
+    )
+    .unwrap();
+    let climb_pub = LiveClimbExecutor::new(LiveClimbConfig {
+        state_dir: tmp_pub.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        secret_store: Arc::new(InMemorySecretStore::default()),
+        signing_key_account: "ssh".into(),
+        committer_name: "TSF".into(),
+        committer_email: "tsf@example.com".into(),
+        git_remote_base_url: None,
+    })
+    .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+
+    let pub_err = climb_pub
+        .finalize_climb_check_outcome(make_discarded_climb("shelfarr-public"))
+        .await
+        .expect_err("Climb on public_release repo MUST refuse all factory external mutations");
+    assert!(
+        format!("{pub_err:?}").contains("public_release"),
+        "unexpected error: {pub_err:?}"
+    );
+
+    assert!(git_host.requests.lock().unwrap().is_empty());
+    assert_eq!(surface.direct_check_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.close_pr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.delete_branch_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn r2_p1_5_automerge_validates_enrollment_and_git_host_before_any_pr_inspection_or_undraft() {
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let surface = Arc::new(StrictAdapterOnlyHumanSurface::new("sha-automerge-guard"));
+    let git_host = Arc::new(ScriptedGitHost::new(0));
+
+    let make_input = |repo: &str| ExecuteAutonomousMergeInput {
+        run_id: RunId::from_parts(1_766_970_000_000, 1),
+        workitem_id: format!("workitem/mikeacjones/{repo}/pr/95"),
+        project_id: "shelfarr".into(),
+        owner: "mikeacjones".into(),
+        repo: repo.into(),
+        pr_number: 95,
+        issue_number: None,
+        head_sha: "sha-automerge-guard".into(),
+        base_sha: "base-sha-95".into(),
+        head_branch_hint: Some("tsf/issue-95".into()),
+        epoch_id: 1,
+        force_human_merge: false,
+        operator_login: "mikeacjones".into(),
+    };
+
+    // (a) Missing projects.toml -> fails closed with ZERO PR inspection/undraft calls.
+    let tmp_missing = TempDir::new().unwrap();
+    let exec_missing = LiveAutonomousMergeExecutor::new(LiveAutonomousMergeExecutorConfig {
+        state_dir: tmp_missing.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+    })
+    .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    assert!(
+        exec_missing
+            .execute_autonomous_merge(make_input("shelfarr"))
+            .await
+            .is_err()
+    );
+
+    // (b) Incompatible `git_host` (`forgejo_local`) -> fails closed with ZERO PR inspection/undraft calls.
+    let tmp_forgejo = TempDir::new().unwrap();
+    std::fs::write(
+        tmp_forgejo.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+git_host = "forgejo_local"
+"#,
+    )
+    .unwrap();
+    let exec_forgejo = LiveAutonomousMergeExecutor::new(LiveAutonomousMergeExecutorConfig {
+        state_dir: tmp_forgejo.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+    })
+    .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let fg_err = exec_forgejo
+        .execute_autonomous_merge(make_input("shelfarr"))
+        .await
+        .expect_err("incompatible git_host must fail closed before PR inspection");
+    assert!(
+        format!("{fg_err:?}").contains("forgejo_local"),
+        "unexpected error: {fg_err:?}"
+    );
+
+    // (c) Disabled project (`enabled = false`) -> demotes upfront with ZERO PR inspection/undraft calls.
+    let tmp_disabled = TempDir::new().unwrap();
+    std::fs::write(
+        tmp_disabled.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = false
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    let exec_disabled = LiveAutonomousMergeExecutor::new(LiveAutonomousMergeExecutorConfig {
+        state_dir: tmp_disabled.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+    })
+    .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let dis_out = exec_disabled
+        .execute_autonomous_merge(make_input("shelfarr"))
+        .await
+        .expect("disabled project returns DemotedToHumanMerge without touching GitHub");
+    assert!(matches!(
+        dis_out.disposition,
+        AutonomousMergeDisposition::DemotedToHumanMerge { .. }
+    ));
+
+    // (d) `PublicRelease` repo -> fails closed with ZERO PR inspection/undraft calls.
+    let tmp_pub = TempDir::new().unwrap();
+    std::fs::write(
+        tmp_pub.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr-public"
+role = "public_release"
+[projects.public_sanitization]
+ingest_public_issues = false
+include_paths = ["README.md"]
+public_owned_paths = ["docs/**"]
+forbidden_patterns = ["SECRET_TOKEN"]
+"#,
+    )
+    .unwrap();
+    let exec_pub = LiveAutonomousMergeExecutor::new(LiveAutonomousMergeExecutorConfig {
+        state_dir: tmp_pub.path().to_path_buf(),
+        ledger: Arc::clone(&ledger),
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+    })
+    .with_git_host(Arc::clone(&git_host) as Arc<dyn GitHost>);
+    let pub_err = exec_pub
+        .execute_autonomous_merge(make_input("shelfarr-public"))
+        .await
+        .expect_err("Automerge on public_release repo must fail closed");
+    assert!(
+        format!("{pub_err:?}").contains("non-working"),
+        "expected non-working repo error, got: {pub_err:?}"
+    );
+
+    assert_eq!(
+        surface.get_pr_calls.load(Ordering::SeqCst),
+        0,
+        "Automerge MUST make ZERO get_pull_request calls when upfront validation fails"
+    );
+    assert_eq!(
+        surface.undraft_calls.load(Ordering::SeqCst),
+        0,
+        "Automerge MUST make ZERO undraft calls when upfront validation fails"
+    );
+    assert!(git_host.merge_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn r2_p1_6_decompose_fails_closed_on_configured_ticket_tracker_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("host.toml"),
+        r#"
+version = 1
+[temporal]
+profile = "factory"
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-base"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+[signing]
+committer_name = "TSF"
+committer_email = "tsf@example.com"
+ssh_signing_keychain_account = "ssh"
+codesign_cert_sha1 = ""
+[observability]
+ops_repo = "mikeacjones/tsf-ops"
+desktop_notifications = false
+[ticket_trackers.forgejo_local]
+adapter = "forgejo"
+base_url = "https://git.local"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let surface = Arc::new(StrictAdapterOnlyHumanSurface::new("unused"));
+    let tracker = Arc::new(RecordingTicketTracker::new()); // tracker_id = "github"
+    let decompose_exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger,
+        github: Arc::clone(&surface) as Arc<dyn HumanSurface>,
+        trigger_client: None,
+        ops_sink: None,
+    })
+    .with_ticket_tracker(Arc::clone(&tracker) as Arc<dyn TicketTracker>);
+
+    let contract = VerificationContract {
+        expected_change_kind: ChangeKind::NewFeature,
+        verifications: vec![ContractCheck {
+            name: "unit".into(),
+            cmd: "cargo test".into(),
+            tier: CheckTier::Hermetic,
+            expect_fail_on_base: false,
+        }],
+        must_touch_globs: vec![],
+        must_not_modify_globs: vec![],
+        behavioral_criteria: vec!["No bypass".into()],
+    };
+    let plan = DecomposePlanProposal {
+        rationale_md: Some("Single step".into()),
+        children: vec![ChildSpec {
+            id: "step-a".into(),
+            title: "Step A".into(),
+            body_md: "Body".into(),
+            depends_on: vec![],
+            contract: Some(contract),
+        }],
+    };
+
+    let err = decompose_exec
+        .publish_decompose_effects(PublishDecomposeEffectsInput {
+            run_id: RunId::from_parts(1_766_980_000_000, 1),
+            workitem_id: "workitem/mikeacjones/shelfarr/issue/50".into(),
+            project_id: "shelfarr".into(),
+            owner: "mikeacjones".into(),
+            repo: "shelfarr".into(),
+            parent_issue_number: 50,
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: None,
+            model: None,
+            started_at_ms: 1_766_980_000_000,
+            finished_at_ms: 1_766_980_000_100,
+            duration_ms: 100,
+            usage: Default::default(),
+            effect: DecomposeEffectKind::Plan {
+                plan,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                prompt_rev: 1,
+                issue_body_sha256: "body-sha-50".into(),
+                plan_authorization: None,
+            },
+        })
+        .await
+        .expect_err("Decompose MUST fail closed when configured ticket_tracker mismatches injected adapter");
+
+    assert!(
+        format!("{err:?}").contains("forgejo_local"),
+        "expected tracker mismatch diagnostic, got: {err:?}"
+    );
+    assert!(
+        tracker.plans.lock().unwrap().is_empty(),
+        "reconcile_plan MUST NOT execute when tracker mismatches"
+    );
+}
+
+#[tokio::test]
+async fn r2_p2_1_companion_brake_exhaustion_marks_companion_rows_exhausted_and_emits_companion_inbox_details() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr"
+role = "primary"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "shelfarr-companion"
+role = "companion_working"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let ops_reports = Arc::new(Mutex::new(Vec::new()));
+    let ops_sink = Arc::new(RecordingOpsSink {
+        reports: Arc::clone(&ops_reports),
+    });
+
+    let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, Some(ops_sink))
+        .with_state_dir(tmp.path().to_path_buf());
+
+    let effects = make_sample_effects(
+        103,
+        "shelfarr",
+        "mikeacjones",
+        "shelfarr",
+        "sha-live",
+        vec![tsf_workflows::activities::VerifiedCompanionRepo {
+            owner: "mikeacjones".into(),
+            repo: "shelfarr-companion".into(),
+            head_sha: "comp_sha_deadbeef_1234".into(),
+            git_host: None,
+        }],
+    );
+    let run_id = effects.run_id;
+    let wi_id = effects.workitem_id.clone();
+
+    let persisted = publisher
+        .persist_brake_outcome(PersistBrakeOutcomeInput {
+            effects,
+            repo_role: None,
+            is_base_comparison: false,
+            publish_base_checks_override: None,
+        })
+        .await
+        .expect("persist primary + companion intents");
+
+    let comp_ext_id = companion_brake_external_id(
+        "shelfarr",
+        &wi_id,
+        "mikeacjones",
+        "shelfarr-companion",
+        &run_id.to_string(),
+    );
+
+    // Simulate primary succeeding while companion remains Pending and then exhausts!
+    {
+        let guard = ledger.lock().unwrap();
+        let primary_receipt = PublicationReceipt {
+            external_id: persisted.external_id.clone(),
+            external_check_id: Some("7001".into()),
+            published_sha: "sha-live".into(),
+            context_name: "tsf/check".into(),
+            published_at_ms: 1_766_990_000_000,
+        };
+        guard
+            .record_brake_publication_attempt_result(
+                &persisted.external_id,
+                Ok(&primary_receipt),
+                1_766_990_000_000,
+                false,
+            )
+            .unwrap();
+    }
+
+    publisher
+        .record_brake_publication_exhausted(RecordBrakePublicationExhaustedInput {
+            run_id,
+            workitem_id: wi_id,
+            project_id: "shelfarr".into(),
+            owner: "mikeacjones".into(),
+            repo: "shelfarr".into(),
+            head_sha: "sha-live".into(),
+            external_id: persisted.external_id.clone(),
+            policy: persisted.policy,
+            conclusion: CheckRunConclusion::Success,
+            error_message: "companion 503 Service Unavailable".into(),
+        })
+        .await
+        .expect("record_brake_publication_exhausted succeeds");
+
+    let guard = ledger.lock().unwrap();
+    let primary_row = guard
+        .get_brake_publication(&persisted.external_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        primary_row.status,
+        BrakePublicationStatus::Published,
+        "already-published primary row MUST remain Published"
+    );
+
+    let comp_row = guard
+        .get_brake_publication(&comp_ext_id)
+        .unwrap()
+        .expect("companion brake_publications row must exist");
+    assert_eq!(
+        comp_row.status,
+        BrakePublicationStatus::Exhausted,
+        "R2 P2 #1: un-published companion row MUST be marked Exhausted"
+    );
+
+    let events = guard.list_events_after(0, 50).unwrap();
+    let inbox_ev = events
+        .iter()
+        .find(|e| e.block_schema == "ops-fault@1" && e.channel_path == "ops/")
+        .expect("ops-fault@1 Attention Inbox event must be emitted");
+    assert!(
+        inbox_ev.payload_json.contains("mikeacjones/shelfarr-companion"),
+        "Attention Inbox payload must include companion repo: {}",
+        inbox_ev.payload_json
+    );
+    assert!(
+        inbox_ev.payload_json.contains("comp_sha_deadbeef_1234"),
+        "Attention Inbox payload must include companion SHA: {}",
+        inbox_ev.payload_json
+    );
+    assert!(
+        inbox_ev.payload_json.contains(&comp_ext_id),
+        "Attention Inbox payload must include companion external_id: {}",
+        inbox_ev.payload_json
     );
 }

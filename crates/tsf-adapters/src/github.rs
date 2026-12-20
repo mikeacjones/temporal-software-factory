@@ -866,10 +866,15 @@ impl GitHubAppClient {
                 return Ok(Some(found));
             }
             if count < PER_PAGE {
-                break;
+                return Ok(None);
             }
         }
-        Ok(None)
+        Err(GitHubError::Api {
+            status: 0,
+            message: format!(
+                "check-runs pagination limit ({MAX_PAGES} pages) exceeded while searching for external_id '{external_id}' on {owner}/{repo}@{head_sha}"
+            ),
+        })
     }
 
     async fn mint_jwt_for_owner(&self, owner: &str, now_secs: u64) -> Result<String, GitHubError> {

@@ -28,7 +28,9 @@ use tsf_adapters::ledger_sessions::{CreateHumanOnlyBlockerParams, scrub_json_val
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::ticket_tracker::{AuthorizedTicketPlan, PlannedTicketItem, TicketTracker};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
-use tsf_policy::config::{AutonomyMode, HostConfig, ProjectsConfig, RunnerPool};
+use tsf_policy::config::{
+    AutonomyMode, HostConfig, ProjectsConfig, RunnerPool, TicketTrackerAdapterKind,
+};
 use tsf_policy::console_contracts::{
     CheckpointPackageDto, ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits,
     ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState,
@@ -45,7 +47,7 @@ use tsf_policy::decompose::{
     topological_order_children, verify_live_decompose_dag_integrity,
 };
 use tsf_policy::fault::FaultCode;
-use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef};
+use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::feature::{
     CheckpointReviewPackage, CheckpointTicketContract, CheckpointTicketNode, CommandProbeKind,
@@ -2622,6 +2624,186 @@ impl LiveDecomposeExecutor {
         .await
     }
 
+    fn validate_decompose_tracker_binding(
+        &self,
+        project_id: &str,
+        owner: &str,
+        repo: &str,
+        tracker: Option<&dyn TicketTracker>,
+    ) -> Result<GitHostId, ActivityError> {
+        let projects_path = self.cfg.state_dir.join("projects.toml");
+        let host_toml_path = self.cfg.state_dir.join("host.toml");
+
+        let load_host_cfg = || -> Result<Option<HostConfig>, ActivityError> {
+            if !host_toml_path.exists() {
+                return Ok(None);
+            }
+            let raw = fs::read_to_string(&host_toml_path).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Decompose cannot load '{}' to verify ticket_tracker/git_host binding (failing closed): {e}",
+                    host_toml_path.display()
+                ))))
+            })?;
+            HostConfig::from_toml_str(&raw).map(Some).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Decompose invalid host.toml '{}' (failing closed): {e}",
+                    host_toml_path.display()
+                ))))
+            })
+        };
+
+        if let Some(tracker) = tracker {
+            let raw = fs::read_to_string(&projects_path).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Decompose cannot load '{}' to verify project ticket_tracker binding (failing closed): {e}",
+                    projects_path.display()
+                ))))
+            })?;
+            let projects_cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Decompose invalid projects.toml '{}' (failing closed): {e}",
+                    projects_path.display()
+                ))))
+            })?;
+            let Some(project) = projects_cfg
+                .projects
+                .iter()
+                .find(|p| p.project_id == project_id)
+            else {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Decompose project '{project_id}' is not enrolled in '{}' (failing closed)",
+                        projects_path.display()
+                    )),
+                )));
+            };
+            if !project.enabled {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Decompose project '{project_id}' is disabled (`enabled = false`); refusing TicketTracker reconciliation"
+                    )),
+                )));
+            }
+            let Some(repo_entry) = project.repos.iter().find(|r| {
+                r.effective_owner_and_name()
+                    .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+                    .unwrap_or_else(|| {
+                        r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
+                    })
+            }) else {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Decompose repository '{owner}/{repo}' is not enrolled in project '{project_id}' (failing closed)"
+                    )),
+                )));
+            };
+
+            let configured_tracker = project.effective_ticket_tracker_id();
+            if tracker.tracker_id() != &configured_tracker {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Decompose TicketTracker adapter '{}' does not match project '{project_id}' configured ticket_tracker '{configured_tracker}'",
+                        tracker.tracker_id()
+                    )),
+                )));
+            }
+
+            let configured_git_host = repo_entry.effective_git_host_id();
+            if let Some(host_cfg) = load_host_cfg()? {
+                let trackers = host_cfg.effective_ticket_trackers();
+                let tracker_cfg = trackers.get(&configured_tracker).ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(
+                            "Decompose project '{project_id}' references ticket_tracker '{configured_tracker}' which is not configured in '{}'",
+                            host_toml_path.display()
+                        ),
+                    )))
+                })?;
+                if tracker.adapter_kind() != tracker_cfg.adapter {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Decompose TicketTracker adapter kind '{}' does not match host.toml [ticket_trackers.{configured_tracker}] adapter '{}'",
+                            tracker.adapter_kind().as_str(),
+                            tracker_cfg.adapter.as_str()
+                        )),
+                    )));
+                }
+                let hosts = host_cfg.effective_git_hosts();
+                if !hosts.contains_key(&configured_git_host) {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Decompose repository '{owner}/{repo}' references git_host '{configured_git_host}' which is not configured in '{}'",
+                            host_toml_path.display()
+                        )),
+                    )));
+                }
+            } else if configured_tracker != TicketTrackerId::github()
+                && tracker.adapter_kind() == TicketTrackerAdapterKind::Github
+            {
+                // Non-default tracker ID requires explicit host.toml verification.
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Decompose project '{project_id}' configures non-default ticket_tracker '{configured_tracker}' without host.toml configuration"
+                    )),
+                )));
+            }
+
+            return Ok(configured_git_host);
+        }
+
+        // Legacy fallback without an injected `TicketTracker` still validates `projects.toml` / `host.toml`
+        // when present so a project configured for a non-GitHub tracker NEVER silently targets GitHub.
+        if projects_path.exists() {
+            let raw = fs::read_to_string(&projects_path).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Decompose cannot load '{}' (failing closed): {e}",
+                    projects_path.display()
+                ))))
+            })?;
+            let projects_cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Decompose invalid projects.toml '{}' (failing closed): {e}",
+                    projects_path.display()
+                ))))
+            })?;
+            if let Some(project) = projects_cfg
+                .projects
+                .iter()
+                .find(|p| p.project_id == project_id)
+            {
+                let configured_tracker = project.effective_ticket_tracker_id();
+                if configured_tracker != TicketTrackerId::github() {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "Decompose project '{project_id}' configures non-GitHub ticket_tracker '{configured_tracker}' without a matching TicketTracker adapter"
+                        )),
+                    )));
+                }
+                if let Some(host_cfg) = load_host_cfg()? {
+                    let trackers = host_cfg.effective_ticket_trackers();
+                    let tracker_cfg = trackers.get(&configured_tracker).ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "Decompose project '{project_id}' references ticket_tracker '{configured_tracker}' which is not configured in '{}'",
+                                host_toml_path.display()
+                            ),
+                        )))
+                    })?;
+                    if tracker_cfg.adapter != TicketTrackerAdapterKind::Github {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "Decompose project '{project_id}' ticket_tracker '{configured_tracker}' uses non-GitHub adapter '{}' without a matching TicketTracker adapter",
+                                tracker_cfg.adapter.as_str()
+                            )),
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(GitHostId::github())
+    }
+
     async fn collect_parent_sub_issues(
         &self,
         owner: &str,
@@ -2901,12 +3083,18 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     );
 
                     if let Some(tracker) = &self.ticket_tracker {
-                        // Phase 4B (`#129` P1 #8): route sub-issue creation, parent sub-issue
-                        // linking, and native `blocked_by` dependency reconciliation through the
-                        // narrow `TicketTracker` adapter seam.
+                        // Phase 4B (`#129` P1 #8, R2 P1 #6): validate project's configured
+                        // `ticket_tracker` + `host.toml` adapter binding BEFORE reconciling via
+                        // the narrow `TicketTracker` adapter seam.
+                        let configured_git_host = self.validate_decompose_tracker_binding(
+                            &input.project_id,
+                            &input.owner,
+                            &input.repo,
+                            Some(tracker.as_ref()),
+                        )?;
                         let repo_slug = format!("{}/{}", input.owner, input.repo);
                         let repository = RepositoryRef {
-                            git_host: GitHostId::github(),
+                            git_host: configured_git_host,
                             repository: repo_slug.clone(),
                             web_url: None,
                         };
@@ -3163,6 +3351,12 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             });
                         }
                     } else {
+                        let _ = self.validate_decompose_tracker_binding(
+                            &input.project_id,
+                            &input.owner,
+                            &input.repo,
+                            None,
+                        )?;
                         let (existing_subs, linked_sub_issue_ids) = self
                             .collect_parent_sub_issues(
                                 &input.owner,

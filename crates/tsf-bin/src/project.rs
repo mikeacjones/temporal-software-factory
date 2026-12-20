@@ -737,7 +737,8 @@ pub fn onboard_project(
 
     let mirror_store = BareMirrorStore::in_state_dir(state_dir);
     let gh_client = match &args.gh_bin {
-        Some(path) => GhCliRulesetClient::new(path),
+        Some(path) => GhCliRulesetClient::new(path)
+            .with_expected_operator_login(tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN),
         None => GhCliRulesetClient::resolve_default(),
     };
 

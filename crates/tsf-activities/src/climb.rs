@@ -33,7 +33,8 @@ use tsf_policy::climb::{
     render_climb_pr_marker, validate_climb_immutable_coverage,
 };
 use tsf_policy::config::{
-    AdversarialProbeMode, ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
+    AdversarialProbeMode, GitHostAdapterKind, HostConfig, ProjectsConfig, RepoConfig, RepoRole,
+    RunnerPool,
 };
 use tsf_policy::evidence::EvidenceBlackboardInput;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
@@ -117,6 +118,111 @@ impl LiveClimbExecutor {
     pub fn with_git_host(mut self, git_host: Arc<dyn GitHost>) -> Self {
         self.git_host = Some(git_host);
         self
+    }
+
+    fn load_projects_config_strict(&self) -> Result<ProjectsConfig, ActivityError> {
+        let path = self.cfg.state_dir.join("projects.toml");
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "Climb cannot load '{}' to verify repository enrollment/role (failing closed): {e}",
+                path.display()
+            ))))
+        })?;
+        ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "invalid projects.toml '{}': {e}",
+                path.display()
+            ))))
+        })
+    }
+
+    fn resolve_enrolled_climb_repo(
+        &self,
+        project_id: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<(RepoRole, GitHostId, Option<GitHostAdapterKind>), ActivityError> {
+        let repo_slug = format!("{owner}/{repo}");
+        let projects_cfg = self.load_projects_config_strict()?;
+        let Some(project) = projects_cfg
+            .projects
+            .iter()
+            .find(|p| p.project_id == project_id)
+        else {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Climb project '{project_id}' is not enrolled in projects.toml (failing closed for '{repo_slug}')"
+                )),
+            )));
+        };
+        if !project.enabled {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Climb project '{project_id}' is disabled (`enabled = false`); refusing external Climb operations for '{repo_slug}'"
+                )),
+            )));
+        }
+        let Some(repo_entry) = project.repos.iter().find(|r| {
+            r.effective_owner_and_name()
+                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+                .unwrap_or_else(|| {
+                    r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
+                })
+        }) else {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Climb repository '{repo_slug}' is not enrolled in project '{project_id}' (failing closed)"
+                )),
+            )));
+        };
+
+        let resolved_host_id = repo_entry.effective_git_host_id();
+        let host_toml_path = self.cfg.state_dir.join("host.toml");
+        let adapter_kind = if host_toml_path.exists() {
+            let host_raw = fs::read_to_string(&host_toml_path).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Climb cannot load '{}' to verify git_host adapter for '{repo_slug}' (failing closed): {e}",
+                    host_toml_path.display()
+                ))))
+            })?;
+            let host_cfg = HostConfig::from_toml_str(&host_raw).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Climb invalid host.toml '{}' for '{repo_slug}' (failing closed): {e}",
+                    host_toml_path.display()
+                ))))
+            })?;
+            let hosts = host_cfg.effective_git_hosts();
+            let host_entry = hosts.get(&resolved_host_id).ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Climb repository '{repo_slug}' references git_host '{resolved_host_id}' which is not configured in '{}'",
+                    host_toml_path.display()
+                ))))
+            })?;
+            Some(host_entry.adapter)
+        } else {
+            None
+        };
+
+        if let Some(host) = &self.git_host {
+            if host.host_id() != &resolved_host_id {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Climb GitHost adapter '{}' does not match repository '{repo_slug}' git_host '{resolved_host_id}'",
+                        host.host_id()
+                    )),
+                )));
+            }
+        } else if resolved_host_id.as_str() != "github"
+            || adapter_kind.is_some_and(|k| k != GitHostAdapterKind::Github)
+        {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Climb repository '{repo_slug}' uses non-GitHub git_host '{resolved_host_id}' without a matching GitHost adapter"
+                )),
+            )));
+        }
+
+        Ok((repo_entry.role, resolved_host_id, adapter_kind))
     }
 
     fn load_projects_config(&self) -> Result<ProjectsConfig, ActivityError> {
@@ -1167,6 +1273,17 @@ impl ClimbExecutor for LiveClimbExecutor {
                 });
             }
 
+            let (climb_role, _climb_host_id, _climb_adapter_kind) =
+                self.resolve_enrolled_climb_repo(&input.project_id, &input.owner, &input.repo)?;
+            if climb_role == RepoRole::PublicRelease {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Climb external mutations (branch push / draft PR creation) are forbidden on public_release repository '{}/{}'",
+                        input.owner, input.repo
+                    )),
+                )));
+            }
+
             let pem_bytes = self
                 .cfg
                 .secret_store
@@ -1544,40 +1661,15 @@ impl ClimbExecutor for LiveClimbExecutor {
                 format!("tsf/check discarded (climb `{}`)", input.climb_name)
             };
 
-            let projects_cfg = self.load_projects_config()?;
-            let matched_repo = projects_cfg
-                .projects
-                .iter()
-                .find(|p| p.project_id == input.project_id)
-                .and_then(|p| {
-                    p.repos.iter().find(|r| {
-                        r.effective_owner_and_name()
-                            .map(|(o, n)| {
-                                o.eq_ignore_ascii_case(&input.owner)
-                                    && n.eq_ignore_ascii_case(&input.repo)
-                            })
-                            .unwrap_or_else(|| {
-                                r.owner.eq_ignore_ascii_case(&input.owner)
-                                    && r.name.eq_ignore_ascii_case(&input.repo)
-                            })
-                    })
-                })
-                .or_else(|| {
-                    projects_cfg
-                        .find_enrolled_repo(&input.owner, &input.repo)
-                        .map(|(_, r)| r)
-                });
-            let (repo_role, resolved_host_id) = match matched_repo {
-                Some(r) => (r.role, r.effective_git_host_id()),
-                None if self.cfg.state_dir.join("projects.toml").exists() => {
-                    return Err(ActivityError::Application(Box::new(
-                        ApplicationFailure::non_retryable(format!(
-                            "Climb repository '{repo_slug}' is not enrolled in projects.toml (failing closed)"
-                        )),
-                    )));
-                }
-                None => (RepoRole::Primary, GitHostId::github()),
-            };
+            let (repo_role, resolved_host_id, adapter_kind) =
+                self.resolve_enrolled_climb_repo(&input.project_id, &input.owner, &input.repo)?;
+            if repo_role == RepoRole::PublicRelease {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Climb external mutations (check publication, PR closure, branch deletion) are forbidden on public_release repository '{repo_slug}'"
+                    )),
+                )));
+            }
             let policy = resolve_brake_publication_policy(repo_role, false, false, false);
             let external_id = deterministic_brake_external_id(
                 &input.project_id,
@@ -1912,7 +2004,11 @@ impl ClimbExecutor for LiveClimbExecutor {
                 }
             };
 
-            if !accepted {
+            let allow_github_mutations = repo_role != RepoRole::PublicRelease
+                && resolved_host_id.as_str() == "github"
+                && adapter_kind.is_none_or(|k| k == GitHostAdapterKind::Github);
+
+            if !accepted && allow_github_mutations {
                 if let Some(pr_num) = input.pr_number {
                     let close_comment = format!(
                         "Automatically closing hill-climbing candidate for `{}` (`{disposition}`): {summary}\n\n\

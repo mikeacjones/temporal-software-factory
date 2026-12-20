@@ -24,7 +24,9 @@ use tsf_adapters::github_automerge::{
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
-use tsf_policy::config::{AutonomyMode, MergeMethod, ProjectsConfig, RepoConfig};
+use tsf_policy::config::{
+    AutonomyMode, GitHostAdapterKind, HostConfig, MergeMethod, ProjectsConfig, RepoConfig, RepoRole,
+};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef};
 use tsf_policy::readiness::{
@@ -39,7 +41,6 @@ use tsf_workflows::activities::{
 };
 use tsf_workflows::scheduled::{ScheduledRetroInput, ScheduledTaskKind, ScheduledTriggerInput};
 
-use crate::runner_common::load_companion_working_repos;
 use crate::webhook::WebhookTriggerClient;
 use crate::{OpsAlertSink, git_host_error_to_activity_error, github_error_to_activity_error};
 
@@ -336,6 +337,14 @@ pub struct LiveAutonomousMergeExecutor {
     git_host: Option<Arc<dyn GitHost>>,
 }
 
+enum AutomergePrecheck {
+    Demoted(AutonomousMergeDisposition),
+    Authorized {
+        primary_git_host: GitHostId,
+        companions: Vec<(String, String, GitHostId)>,
+    },
+}
+
 impl LiveAutonomousMergeExecutor {
     pub fn new(cfg: LiveAutonomousMergeExecutorConfig) -> Self {
         Self {
@@ -349,40 +358,196 @@ impl LiveAutonomousMergeExecutor {
         self
     }
 
-    fn resolve_repo_git_host_id(&self, owner: &str, repo: &str) -> Result<GitHostId, ActivityError> {
-        let projects_path = self.cfg.state_dir.join("projects.toml");
-        if !projects_path.exists() {
-            return Ok(GitHostId::github());
+    fn validate_repo_host_binding(
+        &self,
+        owner: &str,
+        repo: &str,
+        configured_host: &GitHostId,
+        host_cfg: Option<&HostConfig>,
+    ) -> Result<(), ActivityError> {
+        let adapter_kind = if let Some(hcfg) = host_cfg {
+            let hosts = hcfg.effective_git_hosts();
+            let entry = hosts.get(configured_host).ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Automerge repository '{owner}/{repo}' references git_host '{configured_host}' which is not configured in host.toml"
+                ))))
+            })?;
+            Some(entry.adapter)
+        } else {
+            None
+        };
+
+        if let Some(host) = &self.git_host {
+            if host.host_id() != configured_host {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "Automerge GitHost adapter '{}' does not match repository '{owner}/{repo}' git_host '{configured_host}'",
+                        host.host_id()
+                    )),
+                )));
+            }
+        } else if configured_host.as_str() != "github"
+            || adapter_kind.is_some_and(|k| k != GitHostAdapterKind::Github)
+        {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Automerge repository '{owner}/{repo}' uses non-GitHub git_host '{configured_host}' without a matching GitHost adapter"
+                )),
+            )));
         }
+
+        // PR inspection (`get_pull_request`) and undraft (`mark_pull_request_ready_for_review`)
+        // currently execute against `self.cfg.github`, so non-GitHub providers must fail closed
+        // BEFORE any GitHub API call is issued.
+        if configured_host.as_str() != "github"
+            || adapter_kind.is_some_and(|k| k != GitHostAdapterKind::Github)
+        {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Automerge PR inspection/undraft for '{owner}/{repo}' cannot execute against non-GitHub git_host '{configured_host}'"
+                )),
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Upfront fail-closed authority & provider validation run BEFORE any PR inspection, undraft,
+    /// or companion PR call (`#129` R2 P1 #5).
+    fn validate_automerge_authority(
+        &self,
+        project_id: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<AutomergePrecheck, ActivityError> {
+        let projects_path = self.cfg.state_dir.join("projects.toml");
         let raw = fs::read_to_string(&projects_path).map_err(|e| {
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                "failed to read '{}': {e}",
+                "Automerge cannot load '{}' to verify project/repo authority (failing closed): {e}",
                 projects_path.display()
             ))))
         })?;
-        let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+        let projects_cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
                 "invalid projects.toml '{}': {e}",
                 projects_path.display()
             ))))
         })?;
-        Ok(cfg
-            .find_enrolled_repo(owner, repo)
-            .map(|(_, r)| r.effective_git_host_id())
-            .unwrap_or_else(GitHostId::github))
+
+        let Some(proj) = projects_cfg
+            .projects
+            .iter()
+            .find(|p| p.project_id == project_id)
+        else {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Automerge project '{project_id}' is not enrolled in '{}' (failing closed)",
+                    projects_path.display()
+                )),
+            )));
+        };
+
+        if !proj.enabled {
+            return Ok(AutomergePrecheck::Demoted(
+                AutonomousMergeDisposition::DemotedToHumanMerge {
+                    reason: format!("project '{project_id}' is paused (`enabled = false`)"),
+                },
+            ));
+        }
+
+        if proj.autonomy_mode != AutonomyMode::AutonomousSquash {
+            return Ok(AutomergePrecheck::Demoted(
+                AutonomousMergeDisposition::DemotedToHumanMerge {
+                    reason: format!("project '{project_id}' is currently in `human_merge` mode"),
+                },
+            ));
+        }
+
+        let Some(primary_entry) = proj.repos.iter().find(|r| {
+            r.effective_owner_and_name()
+                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+                .unwrap_or_else(|| {
+                    r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo)
+                })
+        }) else {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Automerge repository '{owner}/{repo}' is not enrolled in project '{project_id}' (failing closed)"
+                )),
+            )));
+        };
+
+        if !matches!(
+            primary_entry.role,
+            RepoRole::Primary | RepoRole::CompanionWorking
+        ) {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Automerge refused for non-working repository '{owner}/{repo}' (role = {:?})",
+                    primary_entry.role
+                )),
+            )));
+        }
+
+        let host_toml_path = self.cfg.state_dir.join("host.toml");
+        let host_cfg = if host_toml_path.exists() {
+            let host_raw = fs::read_to_string(&host_toml_path).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Automerge cannot load '{}' to verify git_host adapter (failing closed): {e}",
+                    host_toml_path.display()
+                ))))
+            })?;
+            Some(HostConfig::from_toml_str(&host_raw).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "Automerge invalid host.toml '{}': {e}",
+                    host_toml_path.display()
+                ))))
+            })?)
+        } else {
+            None
+        };
+
+        let primary_git_host = primary_entry.effective_git_host_id();
+        self.validate_repo_host_binding(owner, repo, &primary_git_host, host_cfg.as_ref())?;
+
+        let mut companions = Vec::new();
+        for comp in &proj.repos {
+            let is_primary = comp
+                .effective_owner_and_name()
+                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+                .unwrap_or_else(|| {
+                    comp.owner.eq_ignore_ascii_case(owner) && comp.name.eq_ignore_ascii_case(repo)
+                });
+            if is_primary || comp.role != RepoRole::CompanionWorking {
+                continue;
+            }
+            let comp_host = comp.effective_git_host_id();
+            self.validate_repo_host_binding(
+                &comp.owner,
+                &comp.name,
+                &comp_host,
+                host_cfg.as_ref(),
+            )?;
+            companions.push((comp.owner.clone(), comp.name.clone(), comp_host));
+        }
+
+        Ok(AutomergePrecheck::Authorized {
+            primary_git_host,
+            companions,
+        })
     }
 
     async fn execute_conditional_merge(
         &self,
         owner: &str,
         repo: &str,
+        configured_host: &GitHostId,
         pr_number: u64,
         expected_head_sha: String,
         merge_method: MergeMethod,
     ) -> Result<SquashMergePullRequestOutcome, ActivityError> {
-        let configured_host = self.resolve_repo_git_host_id(owner, repo)?;
         if let Some(host) = &self.git_host {
-            if host.host_id() != &configured_host {
+            if host.host_id() != configured_host {
                 return Err(ActivityError::Application(Box::new(
                     ApplicationFailure::non_retryable(format!(
                         "Automerge GitHost adapter '{}' does not match repository '{owner}/{repo}' git_host '{configured_host}'",
@@ -499,42 +664,25 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 });
             }
 
-            // 2. Re-check live `projects.toml` so an asynchronous circuit-breaker demotion halts
-            //    any in-flight autonomous merge immediately!
-            let projects_path = self.cfg.state_dir.join("projects.toml");
-            if projects_path.exists()
-                && let Ok(raw) = fs::read_to_string(&projects_path)
-                && let Ok(projects_cfg) = ProjectsConfig::from_toml_str(&raw)
-                && let Some(proj) = projects_cfg
-                    .projects
-                    .iter()
-                    .find(|p| p.project_id == input.project_id)
-            {
-                if !proj.enabled {
+            // 2. Upfront fail-closed authority, enrollment, role, and git_host validation
+            //    BEFORE any PR inspection, undraft, or companion PR call!
+            let (primary_git_host, validated_companions) = match self.validate_automerge_authority(
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            )? {
+                AutomergePrecheck::Demoted(disposition) => {
                     return Ok(ExecuteAutonomousMergeOutput {
                         run_id: input.run_id,
-                        disposition: AutonomousMergeDisposition::DemotedToHumanMerge {
-                            reason: format!(
-                                "project '{}' is paused (`enabled = false`)",
-                                input.project_id
-                            ),
-                        },
+                        disposition,
                         pinned_comment_id: None,
                     });
                 }
-                if proj.autonomy_mode != AutonomyMode::AutonomousSquash {
-                    return Ok(ExecuteAutonomousMergeOutput {
-                        run_id: input.run_id,
-                        disposition: AutonomousMergeDisposition::DemotedToHumanMerge {
-                            reason: format!(
-                                "project '{}' is currently in `human_merge` mode",
-                                input.project_id
-                            ),
-                        },
-                        pinned_comment_id: None,
-                    });
-                }
-            }
+                AutomergePrecheck::Authorized {
+                    primary_git_host,
+                    companions,
+                } => (primary_git_host, companions),
+            };
 
             // 3. Inspect live pull request state, SHA match, Retro marker, and `mergeable`.
             let pr = self
@@ -608,6 +756,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 .execute_conditional_merge(
                     &input.owner,
                     &input.repo,
+                    &primary_git_host,
                     input.pr_number,
                     input.head_sha.clone(),
                     merge_method,
@@ -618,23 +767,18 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 SquashMergePullRequestOutcome::Merged { sha, .. } => {
                     let mut companion_merged_prs = Vec::new();
                     if !pr.head_ref.is_empty() {
-                        for comp in load_companion_working_repos(
-                            &self.cfg.state_dir,
-                            &input.project_id,
-                            &input.owner,
-                            &input.repo,
-                        ) {
+                        for (comp_owner, comp_name, comp_host) in &validated_companions {
                             if let Ok(Some(comp_pr)) = self
                                 .cfg
                                 .github
-                                .find_open_pr_for_branch(&comp.owner, &comp.name, &pr.head_ref)
+                                .find_open_pr_for_branch(comp_owner, comp_name, &pr.head_ref)
                                 .await
                             {
                                 if comp_pr.draft
                                     && let Ok(comp_detail) = self
                                         .cfg
                                         .github
-                                        .get_pull_request(&comp.owner, &comp.name, comp_pr.number)
+                                        .get_pull_request(comp_owner, comp_name, comp_pr.number)
                                         .await
                                     && !comp_detail.node_id.is_empty()
                                 {
@@ -642,22 +786,23 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                         .cfg
                                         .github
                                         .mark_pull_request_ready_for_review(
-                                            &comp.owner,
-                                            &comp.name,
+                                            comp_owner,
+                                            comp_name,
                                             &comp_detail.node_id,
                                         )
                                         .await;
                                 }
                                 let comp_merge_method = self.resolve_repo_merge_method(
-                                    &comp.owner,
-                                    &comp.name,
+                                    comp_owner,
+                                    comp_name,
                                     "",
                                 );
                                 if !comp_pr.head_sha.is_empty()
                                     && let Ok(SquashMergePullRequestOutcome::Merged { .. }) = self
                                         .execute_conditional_merge(
-                                            &comp.owner,
-                                            &comp.name,
+                                            comp_owner,
+                                            comp_name,
+                                            comp_host,
                                             comp_pr.number,
                                             comp_pr.head_sha,
                                             comp_merge_method,

@@ -6,7 +6,6 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -118,24 +117,24 @@ struct ImmutableReleasesStatus {
 pub struct GhCliRulesetClient {
     gh_bin: PathBuf,
     expected_operator_login: Option<String>,
-    verified_login: Arc<Mutex<Option<String>>>,
 }
 
 impl GhCliRulesetClient {
     /// Create a client invoking a specific `gh` executable path.
+    ///
+    /// Enforces `DEFAULT_OPERATOR_LOGIN` (`mikeacjones`) by default before any mutation so
+    /// `--gh-bin` overrides can NEVER bypass operator identity verification.
     pub fn new(gh_bin: impl Into<PathBuf>) -> Self {
         Self {
             gh_bin: gh_bin.into(),
-            expected_operator_login: None,
-            verified_login: Arc::new(Mutex::new(None)),
+            expected_operator_login: Some(DEFAULT_OPERATOR_LOGIN.to_string()),
         }
     }
 
-    /// Require `gh api user` to resolve strictly to `expected_login` (never a `[bot]`)
+    /// Require `gh api user` to resolve strictly to `expected_login` (never empty or a `[bot]`)
     /// before any mutating `gh api` call (`POST`/`PUT`/`PATCH`/`DELETE`).
     pub fn with_expected_operator_login(mut self, expected_login: impl Into<String>) -> Self {
         self.expected_operator_login = Some(expected_login.into());
-        self.verified_login = Arc::new(Mutex::new(None));
         self
     }
 
@@ -143,12 +142,11 @@ impl GhCliRulesetClient {
     /// enforcing `DEFAULT_OPERATOR_LOGIN` (`mikeacjones`) before any mutation.
     pub fn resolve_default() -> Self {
         let homebrew = PathBuf::from(DEFAULT_GH_BIN);
-        let client = if homebrew.exists() {
+        if homebrew.exists() {
             Self::new(homebrew)
         } else {
             Self::new("gh")
-        };
-        client.with_expected_operator_login(DEFAULT_OPERATOR_LOGIN)
+        }
     }
 
     pub fn gh_bin(&self) -> &Path {
@@ -156,23 +154,28 @@ impl GhCliRulesetClient {
     }
 
     pub fn expected_operator_login(&self) -> Option<&str> {
-        self.expected_operator_login.as_deref()
+        self.expected_operator_login
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     fn ensure_verified_operator(&self) -> Result<(), GhRulesetsError> {
-        let Some(expected) = self.expected_operator_login.as_deref() else {
-            return Ok(());
-        };
-        if self
-            .verified_login
-            .lock()
-            .expect("verified_login mutex")
-            .is_some()
-        {
-            return Ok(());
+        let expected = self
+            .expected_operator_login
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if expected.is_empty() || expected.ends_with("[bot]") {
+            return Err(GhRulesetsError::UnauthorizedIdentity {
+                expected: expected.to_string(),
+                actual: String::new(),
+            });
         }
+        // Always perform a live `gh api user` check (with `GH_TOKEN`/`GITHUB_TOKEN` stripped)
+        // immediately before each mutating operation; never cache across subprocesses.
         let op = GhCliOperatorClient::new(&self.gh_bin, expected);
-        let verified = op
+        let _verified = op
             .verify_operator_identity()
             .map_err(|err| match err {
                 GhOperatorError::UnauthorizedIdentity { expected, actual } => {
@@ -200,7 +203,6 @@ impl GhCliRulesetClient {
                     stderr: other.to_string(),
                 },
             })?;
-        *self.verified_login.lock().expect("verified_login mutex") = Some(verified);
         Ok(())
     }
 

@@ -1956,3 +1956,329 @@ fn codex_p4b_p1_5_and_p2_2_atomic_check_outcome_persistence_rollback_and_idempot
     assert_eq!(lo_rec.status, BrakePublicationStatus::NotRequired);
     assert!(ledger.list_pending_brake_publications(10).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn r2_p1_6_reconcile_plan_adopts_legacy_tsf_decompose_marker_and_paginates_past_100() {
+    use axum::extract::{Path as AxumPath, Query};
+
+    #[derive(Default)]
+    struct PaginatedIssuesState {
+        pages_requested: Vec<String>,
+        updated_issues: Vec<(u64, String, String)>,
+        created_issues: Vec<(String, String)>,
+        sub_issue_links: Vec<(u64, u64)>,
+        blocked_by_links: Vec<(u64, u64)>,
+        next_num: u64,
+    }
+
+    let st = Arc::new(Mutex::new(PaginatedIssuesState {
+        next_num: 300,
+        ..Default::default()
+    }));
+
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_test_r2_p1_6_token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues",
+            get(
+                |State(st): State<Arc<Mutex<PaginatedIssuesState>>>,
+                 Query(q): Query<BTreeMap<String, String>>| async move {
+                    let page = q.get("page").cloned().unwrap_or_else(|| "1".into());
+                    st.lock().unwrap().pages_requested.push(page.clone());
+                    if page == "1" {
+                        let page1: Vec<Value> = (1..=100u64)
+                            .map(|i| {
+                                json!({
+                                    "id": 10_000 + i,
+                                    "number": i,
+                                    "title": format!("Older issue #{i}"),
+                                    "body": "unrelated",
+                                    "state": "closed",
+                                    "labels": []
+                                })
+                            })
+                            .collect();
+                        (StatusCode::OK, Json(Value::Array(page1)))
+                    } else {
+                        // Page 2 contains the pre-upgrade child carrying ONLY the legacy
+                        // `<!-- tsf-decompose: parent=50 node=step-a -->` marker!
+                        let page2 = vec![json!({
+                            "id": 99_205,
+                            "number": 205,
+                            "title": "Legacy Step A",
+                            "body": "<!-- tsf-decompose: parent=50 node=step-a -->\n\nLegacy pre-upgrade body",
+                            "state": "open",
+                            "labels": [{"name": "tsf:intake"}]
+                        })];
+                        (StatusCode::OK, Json(Value::Array(page2)))
+                    }
+                },
+            )
+            .post(
+                |State(st): State<Arc<Mutex<PaginatedIssuesState>>>,
+                 Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    let num = g.next_num;
+                    g.next_num += 1;
+                    let title = body["title"].as_str().unwrap_or("").to_string();
+                    let text = body["body"].as_str().unwrap_or("").to_string();
+                    g.created_issues.push((title.clone(), text.clone()));
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "id": 99_000 + num,
+                            "number": num,
+                            "title": title,
+                            "body": text,
+                            "state": "open",
+                            "labels": []
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{num}",
+            axum::routing::patch(
+                |State(st): State<Arc<Mutex<PaginatedIssuesState>>>,
+                 AxumPath((_o, _r, num)): AxumPath<(String, String, u64)>,
+                 Json(body): Json<Value>| async move {
+                    let title = body["title"].as_str().unwrap_or("").to_string();
+                    let text = body["body"].as_str().unwrap_or("").to_string();
+                    st.lock()
+                        .unwrap()
+                        .updated_issues
+                        .push((num, title.clone(), text.clone()));
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": 99_000 + num,
+                            "number": num,
+                            "title": title,
+                            "body": text,
+                            "state": "open",
+                            "labels": []
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{parent}/sub_issues",
+            post(
+                |State(st): State<Arc<Mutex<PaginatedIssuesState>>>,
+                 AxumPath((_o, _r, parent)): AxumPath<(String, String, u64)>,
+                 Json(body): Json<Value>| async move {
+                    let sub_id = body["sub_issue_id"].as_u64().unwrap();
+                    st.lock().unwrap().sub_issue_links.push((parent, sub_id));
+                    (StatusCode::CREATED, Json(json!({"id": sub_id})))
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{child}/dependencies/blocked_by",
+            post(
+                |State(st): State<Arc<Mutex<PaginatedIssuesState>>>,
+                 AxumPath((_o, _r, child)): AxumPath<(String, String, u64)>,
+                 Json(body): Json<Value>| async move {
+                    let blocker_id = body["issue_id"].as_u64().unwrap();
+                    st.lock()
+                        .unwrap()
+                        .blocked_by_links
+                        .push((child, blocker_id));
+                    (StatusCode::CREATED, Json(json!({"id": blocker_id})))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&st));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_secret("github-app-pem-mikeacjones", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 77777,
+            installation_id: 88888,
+            private_key_keychain_account: "github-app-pem-mikeacjones".into(),
+            webhook_secret_keychain_account: "github-app-webhook-secret-mikeacjones".into(),
+        },
+    );
+    let app_client = Arc::new(
+        GitHubAppClient::new(apps, secret_store)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
+    let tracker = GitHubTicketTracker::new(app_client);
+
+    let repo_ref = RepositoryRef {
+        git_host: GitHostId::github(),
+        repository: "mikeacjones/shelfarr".into(),
+        web_url: None,
+    };
+    let plan = AuthorizedTicketPlan {
+        repository: repo_ref,
+        parent: TicketRef {
+            tracker: TicketTrackerId::github(),
+            ticket_id: "mikeacjones/shelfarr#50".into(),
+            display_key: "#50".into(),
+            web_url: None,
+        },
+        items: vec![
+            PlannedTicketItem {
+                stable_key: "decompose:50:step-a".into(),
+                title: "Step A Updated".into(),
+                body: "<!-- tsf-decompose: parent=50 node=step-a -->\n\nUpdated body".into(),
+                labels: vec!["tsf:intake".into()],
+                blocked_by_keys: vec![],
+            },
+            PlannedTicketItem {
+                stable_key: "decompose:50:step-b".into(),
+                title: "Step B".into(),
+                body: "<!-- tsf-decompose: parent=50 node=step-b -->\n\nDepends on A".into(),
+                labels: vec!["tsf:intake".into()],
+                blocked_by_keys: vec!["decompose:50:step-a".into()],
+            },
+        ],
+        authority: AuthorityContext::Factory,
+    };
+
+    let receipt = tracker
+        .reconcile_plan(&plan)
+        .await
+        .expect("reconcile_plan must adopt legacy page-2 issue without duplicating");
+
+    assert_eq!(
+        receipt.updated_tickets.len(),
+        1,
+        "pre-upgrade page-2 child #205 MUST be adopted via legacy tsf-decompose marker"
+    );
+    assert_eq!(receipt.updated_tickets[0].ticket_id, "205");
+    assert_eq!(
+        receipt.created_tickets.len(),
+        1,
+        "only genuinely new step-b should be created"
+    );
+    assert_eq!(receipt.linked_dependencies, 1);
+
+    let g = st.lock().unwrap();
+    assert_eq!(
+        g.pages_requested,
+        vec!["1".to_string(), "2".to_string()],
+        "list_repo_issues_detailed MUST paginate across page 1 and page 2"
+    );
+    assert_eq!(g.updated_issues.len(), 1);
+    assert_eq!(g.updated_issues[0].0, 205);
+    assert_eq!(g.created_issues.len(), 1);
+    assert_eq!(g.blocked_by_links, vec![(300, 99_205)]);
+}
+
+#[tokio::test]
+async fn r2_p2_3_find_check_run_by_external_id_errors_when_20_page_cap_is_exceeded() {
+    use axum::extract::Query;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pages_hit = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_test_r2_p2_3_token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+            get(
+                |State(hits): State<Arc<AtomicUsize>>,
+                 Query(q): Query<BTreeMap<String, String>>| async move {
+                    let page_num: u64 = q
+                        .get("page")
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(1);
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let page_items: Vec<Value> = (1..=100u64)
+                        .map(|i| {
+                            json!({
+                                "id": page_num * 1000 + i,
+                                "name": "tsf/check",
+                                "external_id": format!("other-p{page_num}-{i}"),
+                                "head_sha": "deadbeef",
+                                "status": "completed",
+                                "conclusion": "success"
+                            })
+                        })
+                        .collect();
+                    (StatusCode::OK, Json(json!({ "check_runs": page_items })))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&pages_hit));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_secret("github-app-pem-mikeacjones", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 77777,
+            installation_id: 88888,
+            private_key_keychain_account: "github-app-pem-mikeacjones".into(),
+            webhook_secret_keychain_account: "github-app-webhook-secret-mikeacjones".into(),
+        },
+    );
+    let client = GitHubAppClient::new(apps, secret_store)
+        .unwrap()
+        .with_api_base_url(format!("http://{addr}"));
+
+    let err = client
+        .find_check_run_by_external_id(
+            "mikeacjones",
+            "shelfarr",
+            "deadbeef",
+            "tsf/check",
+            "never-found-external-id",
+        )
+        .await
+        .expect_err("hitting 20-page cap with full last page MUST return Err instead of Ok(None)");
+
+    assert_eq!(pages_hit.load(Ordering::SeqCst), 20);
+    assert!(
+        err.to_string().contains("pagination limit"),
+        "expected pagination limit error, got: {err}"
+    );
+}

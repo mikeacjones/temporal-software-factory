@@ -8,7 +8,6 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -265,7 +264,6 @@ pub trait OperatorGitHubClient: Send + Sync {
 pub struct GhCliOperatorClient {
     gh_bin: PathBuf,
     expected_operator_login: String,
-    verified_login: Mutex<Option<String>>,
 }
 
 impl GhCliOperatorClient {
@@ -274,7 +272,6 @@ impl GhCliOperatorClient {
         Self {
             gh_bin: gh_bin.into(),
             expected_operator_login: expected_operator_login.into(),
-            verified_login: Mutex::new(None),
         }
     }
 
@@ -990,10 +987,13 @@ impl GhCliOperatorClient {
     }
 
     fn check_login(&self, actual: &str) -> Result<String, GhOperatorError> {
+        let expected = self.expected_operator_login.trim();
         let clean = actual.trim();
-        if clean.is_empty()
+        if expected.is_empty()
+            || expected.ends_with("[bot]")
+            || clean.is_empty()
             || clean.ends_with("[bot]")
-            || !clean.eq_ignore_ascii_case(self.expected_operator_login.trim())
+            || !clean.eq_ignore_ascii_case(expected)
         {
             return Err(GhOperatorError::UnauthorizedIdentity {
                 expected: self.expected_operator_login.clone(),
@@ -1004,14 +1004,9 @@ impl GhCliOperatorClient {
     }
 
     fn ensure_verified_operator(&self) -> Result<String, GhOperatorError> {
-        if let Some(cached) = self
-            .verified_login
-            .lock()
-            .expect("verified_login mutex")
-            .clone()
-        {
-            return Ok(cached);
-        }
+        // Always perform a live `gh api user` check (with `GH_TOKEN`/`GITHUB_TOKEN` stripped)
+        // immediately before each operation so switching the active `gh` account between calls
+        // is caught immediately (never stale-cached across subprocesses).
         self.verify_operator_identity()
     }
 
@@ -1150,15 +1145,20 @@ struct GhMergeResp {
 
 impl OperatorGitHubClient for GhCliOperatorClient {
     fn verify_operator_identity(&self) -> Result<String, GhOperatorError> {
+        let expected = self.expected_operator_login.trim();
+        if expected.is_empty() || expected.ends_with("[bot]") {
+            return Err(GhOperatorError::UnauthorizedIdentity {
+                expected: self.expected_operator_login.clone(),
+                actual: String::new(),
+            });
+        }
         let raw = self.run_gh_api("GET", "user", None)?;
         let parsed: GhUserResp =
             serde_json::from_str(&raw).map_err(|source| GhOperatorError::JsonParse {
                 endpoint: "user".into(),
                 source,
             })?;
-        let verified = self.check_login(&parsed.login)?;
-        *self.verified_login.lock().expect("verified_login mutex") = Some(verified.clone());
-        Ok(verified)
+        self.check_login(&parsed.login)
     }
 
     fn fetch_issue_state(

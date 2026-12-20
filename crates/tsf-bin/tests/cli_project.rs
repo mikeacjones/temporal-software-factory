@@ -167,6 +167,9 @@ if read_stdin:
     body = json.loads(raw) if raw.strip() else None
 
 log_call(method, endpoint, body)
+if endpoint == "user" and method == "GET":
+    sys.stdout.write(json.dumps({{"login": "mikeacjones"}}))
+    sys.exit(0)
 st = load_state()
 
 parts = endpoint.split("/")

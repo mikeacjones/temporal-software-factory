@@ -1,5 +1,6 @@
 #![allow(dead_code, clippy::disallowed_types, clippy::disallowed_methods)]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ use tsf_workflows::activities::{
     PersistBrakeOutcomeInput, PersistBrakeOutcomeOutput, PublishBrakeInput, PublishBrakeOutput,
     PublishCheckEffectsInput, PublishCheckEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     RecordBrakePublicationExhaustedInput, RecordBrakePublicationExhaustedOutput,
+    VerifiedCompanionRepo,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -57,6 +59,8 @@ struct BrakePubTestState {
     /// Number of initial `record_brake_publication_exhausted` attempts that should fail transiently (`#129` P2 #3).
     fail_exhausted_attempts: usize,
     exhausted_attempts_seen: usize,
+    /// Optional scripted sequence of `ExecuteCheckRunOutput` results popped per runner execution.
+    scripted_check_outputs: VecDeque<ExecuteCheckRunOutput>,
 }
 
 #[derive(Clone)]
@@ -72,7 +76,13 @@ impl ScriptedBrakePubActivities {
         _ctx: ActivityContext,
         input: ExecuteCheckRunInput,
     ) -> Result<ExecuteCheckRunOutput, ActivityError> {
-        self.state.lock().unwrap().runner_inputs.push(input.clone());
+        let mut st = self.state.lock().unwrap();
+        st.runner_inputs.push(input.clone());
+        if let Some(mut scripted) = st.scripted_check_outputs.pop_front() {
+            scripted.run_id = input.run_id;
+            return Ok(scripted);
+        }
+        drop(st);
         Ok(ExecuteCheckRunOutput {
             run_id: input.run_id,
             passed: true,
@@ -365,7 +375,7 @@ async fn transient_publish_brake_outage_retries_only_publish_brake_never_runner(
                     )
                     .await
                     .unwrap();
-                if s.completed_check_runs >= 1 && s.phase_label == "idle" {
+                if s.completed_check_runs >= 1 {
                     break s;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -561,7 +571,7 @@ async fn exhausted_publish_brake_preserves_local_result_and_triggers_exhaustion_
                     )
                     .await
                     .unwrap();
-                if s.completed_check_runs >= 1 && s.phase_label == "idle" {
+                if s.completed_check_runs >= 1 {
                     break s;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1035,4 +1045,231 @@ async fn exhausted_brake_alert_retries_transient_inbox_failure_with_bounded_poli
     assert_eq!(st.runner_inputs.len(), 1);
     assert_eq!(st.exhausted_attempts_seen, 2, "record_brake_publication_exhausted must retry transiently");
     assert_eq!(st.exhausted_inputs.len(), 1);
+}
+
+#[tokio::test]
+async fn r2_p1_2_flaky_rerun_preserves_empty_verified_companions_without_publishing_failed_attempt_sha() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // Attempt 1 fails with a companion SHA `A`; Gate-4 flaky rerun attempt 2 passes with
+    // EMPTY `verified_companions`. Persisted/published companions MUST be empty (ZERO publication against `A`)!
+    let mut scripted = VecDeque::new();
+    scripted.push_back(ExecuteCheckRunOutput {
+        run_id: tsf_policy::id::RunId::from_parts(1_766_900_000_000, 1),
+        passed: false,
+        check_config_sha: "cfg-r2-p1-2".into(),
+        flaky_reruns_allowed: 1,
+        failing_step: Some("unit".into()),
+        exit_code: Some(1),
+        raw_excerpt: "transient flake on attempt 1".into(),
+        preflight_failure: None,
+        runner_failure: None,
+        disk_floor_refused: None,
+        duration_ms: 40,
+        step_results: Vec::new(),
+        archive_path: None,
+        started_at_ms: 1_766_900_000_000,
+        finished_at_ms: 1_766_900_000_040,
+        adversarial_enabled: false,
+        force_human_merge: false,
+        policy_floor_relaxations: Vec::new(),
+        forbidden_path_failure: None,
+        climb_measurement: None,
+        executed_tests: Some(10),
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
+        verified_companions: vec![VerifiedCompanionRepo {
+            owner: "mikeacjones".into(),
+            repo: "shelfarr-companion".into(),
+            head_sha: "failed_attempt_companion_sha_A".into(),
+            git_host: None,
+        }],
+    });
+    scripted.push_back(ExecuteCheckRunOutput {
+        run_id: tsf_policy::id::RunId::from_parts(1_766_900_001_000, 2),
+        passed: true,
+        check_config_sha: "cfg-r2-p1-2".into(),
+        flaky_reruns_allowed: 1,
+        failing_step: None,
+        exit_code: Some(0),
+        raw_excerpt: "flaky rerun passed with zero modified companions".into(),
+        preflight_failure: None,
+        runner_failure: None,
+        disk_floor_refused: None,
+        duration_ms: 35,
+        step_results: Vec::new(),
+        archive_path: None,
+        started_at_ms: 1_766_900_001_000,
+        finished_at_ms: 1_766_900_001_035,
+        adversarial_enabled: false,
+        force_human_merge: false,
+        policy_floor_relaxations: Vec::new(),
+        forbidden_path_failure: None,
+        climb_measurement: None,
+        executed_tests: Some(10),
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
+        verified_companions: Vec::new(),
+    });
+
+    let state = Arc::new(Mutex::new(BrakePubTestState {
+        scripted_check_outputs: scripted,
+        ..Default::default()
+    }));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_w = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_w = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_w.shutdown_handle();
+    let runner_sd = runner_w.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_pr_workflow_id("mikeacjones", "shelfarr", 33);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "shelfarr".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "shelfarr".into(),
+                        kind: WorkItemKind::PrReview,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r2-p1-2-flake".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "sha-flake-empty-comp".into(),
+                        pr_number: Some(33),
+                        head_sha: Some("sha-flake-empty-comp".into()),
+                        base_sha: Some("sha-flake-base".into()),
+                        head_branch: Some("feat/flake-empty-comp".into()),
+                        is_draft: Some(false),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            let snap = loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 1 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Success));
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.runner_inputs.len(),
+        2,
+        "expected initial failed check + Gate-4 flaky rerun"
+    );
+    assert_eq!(st.persisted_inputs.len(), 1);
+    assert!(
+        st.persisted_inputs[0].effects.verified_companions.is_empty(),
+        "R2 P1 #2: passing rerun with empty verified_companions MUST NOT inherit failed attempt companion SHA! got: {:?}",
+        st.persisted_inputs[0].effects.verified_companions
+    );
+    assert_eq!(st.publish_brake_inputs.len(), 1);
+    assert!(
+        st.publish_brake_inputs[0].verified_companions.is_empty(),
+        "R2 P1 #2: published verified_companions MUST be empty (zero publication against failed_attempt_companion_sha_A)! got: {:?}",
+        st.publish_brake_inputs[0].verified_companions
+    );
 }

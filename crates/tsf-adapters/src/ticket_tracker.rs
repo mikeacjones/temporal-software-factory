@@ -8,6 +8,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tsf_policy::config::TicketTrackerAdapterKind;
 use tsf_policy::identity::{RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::trigger::{AuthorityContext, PublicationReceipt};
 
@@ -161,6 +162,11 @@ pub struct TicketUpdate {
 pub trait TicketTracker: Send + Sync {
     /// Host-configured Ticket tracker identifier (e.g. `"github"`, `"forgejo_local"`).
     fn tracker_id(&self) -> &TicketTrackerId;
+
+    /// Adapter implementation kind backing this [`TicketTracker`].
+    fn adapter_kind(&self) -> TicketTrackerAdapterKind {
+        TicketTrackerAdapterKind::Github
+    }
 
     /// Provider-generated canonical web URL for a ticket (never constructed in UI).
     fn ticket_web_url(&self, repository: &str, ticket_id: &str) -> String;

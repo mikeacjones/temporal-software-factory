@@ -747,7 +747,8 @@ pub fn set_project_autonomy_with_options(
     };
 
     let gh_client = match &args.gh_bin {
-        Some(path) => GhCliRulesetClient::new(path),
+        Some(path) => GhCliRulesetClient::new(path)
+            .with_expected_operator_login(tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN),
         None => GhCliRulesetClient::resolve_default(),
     };
 

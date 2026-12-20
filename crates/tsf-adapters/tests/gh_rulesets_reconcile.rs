@@ -77,6 +77,9 @@ if read_stdin:
     body = json.loads(raw) if raw.strip() else None
 
 log_call(method, endpoint, body)
+if endpoint == "user" and method == "GET":
+    sys.stdout.write(json.dumps({{"login": "mikeacjones"}}))
+    sys.exit(0)
 st = load_state()
 
 parts = endpoint.split("/")
@@ -424,4 +427,140 @@ sys.exit(99)
             "zero POST/PUT mutations allowed when operator identity check fails: {call}"
         );
     }
+}
+
+#[test]
+fn r2_p1_1_ruleset_client_new_enforces_operator_login_by_default_and_never_caches_between_mutations() {
+    let tmp = TempDir::new().unwrap();
+    let login_path = tmp.path().join("active_login.txt");
+    let log_path = tmp.path().join("switch_calls.ndjson");
+    let script_path = tmp.path().join("switchable_gh");
+    fs::write(&login_path, "impostor-user\n").unwrap();
+    fs::write(&log_path, "").unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+LOGIN_FILE = {login:?}
+LOG = {log:?}
+
+args = sys.argv[1:]
+method = "GET"
+endpoint = None
+i = 1
+while i < len(args):
+    a = args[i]
+    if a in ("-X", "--method"):
+        method = args[i + 1].upper()
+        i += 2
+    elif a in ("-H", "--header", "--input"):
+        i += 2
+    else:
+        endpoint = a.lstrip("/")
+        i += 1
+
+with open(LOG, "a") as f:
+    f.write(json.dumps({{"method": method, "endpoint": endpoint}}) + "\n")
+
+if endpoint == "user" and method == "GET":
+    with open(LOGIN_FILE, "r") as lf:
+        login = lf.read().strip()
+    sys.stdout.write(json.dumps({{"login": login}}))
+    sys.exit(0)
+if endpoint and endpoint.endswith("/rulesets") and method == "GET":
+    sys.stdout.write("[]")
+    sys.exit(0)
+if endpoint and endpoint.endswith("/rulesets") and method == "POST":
+    sys.stdout.write(json.dumps({{"id": 501}}))
+    sys.exit(0)
+if endpoint and endpoint.endswith("/immutable-releases") and method == "GET":
+    sys.stdout.write(json.dumps({{"enabled": True}}))
+    sys.exit(0)
+sys.exit(0)
+"#,
+        login = login_path.to_str().unwrap(),
+        log = log_path.to_str().unwrap(),
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // (a) `GhCliRulesetClient::new()` WITHOUT `.resolve_default()` MUST enforce DEFAULT_OPERATOR_LOGIN!
+    let client = GhCliRulesetClient::new(&script_path);
+    let err = client
+        .reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
+            owner: "mikeacjones".into(),
+            repo: "repo-a".into(),
+            role: RepoRole::Primary,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            app_integration_id: None,
+            dry_run: false,
+        })
+        .expect_err("GhCliRulesetClient::new() must reject non-operator login by default");
+    assert!(
+        matches!(
+            err,
+            tsf_adapters::gh_rulesets::GhRulesetsError::UnauthorizedIdentity { .. }
+        ),
+        "expected UnauthorizedIdentity, got: {err:?}"
+    );
+    let calls_a = read_calls(&log_path);
+    assert!(
+        calls_a.iter().all(|c| c["method"] == "GET"),
+        "zero mutating calls allowed on wrong login: {calls_a:?}"
+    );
+
+    // (b) Empty/whitespace expected login must also fail closed.
+    let empty_client = GhCliRulesetClient::new(&script_path).with_expected_operator_login("   ");
+    assert!(matches!(
+        empty_client.reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
+            owner: "mikeacjones".into(),
+            repo: "repo-a".into(),
+            role: RepoRole::Primary,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            app_integration_id: None,
+            dry_run: false,
+        }),
+        Err(tsf_adapters::gh_rulesets::GhRulesetsError::UnauthorizedIdentity { .. })
+    ));
+
+    // (c) Consecutive mutations on the SAME client instance: first succeeds as `mikeacjones`,
+    //     then active `gh` account switches to `wrong-user` and second mutation MUST fail closed!
+    fs::write(&login_path, "mikeacjones\n").unwrap();
+    fs::write(&log_path, "").unwrap();
+    client
+        .reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
+            owner: "mikeacjones".into(),
+            repo: "repo-b".into(),
+            role: RepoRole::Primary,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            app_integration_id: None,
+            dry_run: false,
+        })
+        .expect("first live reconcile succeeds as mikeacjones");
+
+    fs::write(&login_path, "switched-account\n").unwrap();
+    fs::write(&log_path, "").unwrap();
+    let err2 = client
+        .reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
+            owner: "mikeacjones".into(),
+            repo: "repo-c".into(),
+            role: RepoRole::Primary,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            app_integration_id: None,
+            dry_run: false,
+        })
+        .expect_err("second live reconcile on same client MUST fail closed after account switch");
+    assert!(
+        matches!(
+            err2,
+            tsf_adapters::gh_rulesets::GhRulesetsError::UnauthorizedIdentity { .. }
+        ),
+        "expected UnauthorizedIdentity on second call, got: {err2:?}"
+    );
+    let calls_c = read_calls(&log_path);
+    assert!(
+        calls_c.iter().all(|c| c["method"] == "GET"),
+        "zero POST/PUT calls allowed on repo-c after account switch: {calls_c:?}"
+    );
 }

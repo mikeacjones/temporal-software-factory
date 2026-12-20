@@ -1094,6 +1094,29 @@ impl RunsLedger {
         self.get_brake_publication_inner(external_id)
     }
 
+    /// List all durable [`BrakePublicationRecord`] rows belonging to a given `run_id`
+    /// (primary plus any companion intents), ordered deterministically.
+    pub fn list_brake_publications_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<BrakePublicationRecord>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
+                    head_sha, policy, conclusion, summary_title, summary_markdown,
+                    status, attempt_count, external_check_id, published_sha, context_name,
+                    published_at_ms, last_error, created_at_ms, updated_at_ms
+             FROM brake_publications
+             WHERE run_id = ?1
+             ORDER BY created_at_ms ASC, external_id ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], row_to_brake_publication_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// List pending [`BrakePublicationRecord`] rows eligible for retry, oldest-updated first.
     /// Excludes `ledger_only` / `not_required` intents that require zero external publication.
     pub fn list_pending_brake_publications(

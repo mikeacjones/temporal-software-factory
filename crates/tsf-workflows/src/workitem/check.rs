@@ -933,7 +933,6 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         verified_companions: last_flaky_passed_output
                             .as_ref()
                             .map(|o| o.verified_companions.clone())
-                            .filter(|v| !v.is_empty())
                             .unwrap_or_else(|| check_out.verified_companions.clone()),
                     },
                 )

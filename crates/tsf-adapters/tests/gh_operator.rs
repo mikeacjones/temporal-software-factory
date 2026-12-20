@@ -259,3 +259,79 @@ esac
     assert!(!logged.contains("release create"), "must not run release create: {logged}");
     assert!(!logged.contains("release view"), "must not run release view: {logged}");
 }
+
+#[test]
+fn r2_p1_1_operator_client_never_caches_identity_across_consecutive_mutations() {
+    let dir = TempDir::new().unwrap();
+    let login_file = dir.path().join("active_login.txt");
+    let log_file = dir.path().join("switch.log");
+    fs::write(&login_file, "mikeacjones\n").unwrap();
+
+    let script_path = dir.path().join("switchable-gh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOGIN="$(tr -d '\r\n' < "{login_file}")"
+ARGS="$*"
+BODY=""
+case "$ARGS" in
+  *"--input -"*)
+    BODY="$(cat)"
+    ;;
+esac
+printf '%s | %s\n' "$ARGS" "$BODY" >> "{log_file}"
+case "$ARGS" in
+  "api --method GET user"|"api user")
+    printf '{{"login":"%s"}}\n' "$LOGIN"
+    ;;
+  "api --method POST repos/mikeacjones/demo/issues/44/comments --input -")
+    printf '{{"id":99001,"html_url":"https://github.com/mikeacjones/demo/issues/44#issuecomment-99001","user":{{"login":"%s"}}}}\n' "$LOGIN"
+    ;;
+  *)
+    printf 'unexpected gh invocation: %s\n' "$ARGS" >&2
+    exit 1
+    ;;
+esac
+"#,
+        login_file = login_file.display(),
+        log_file = log_file.display(),
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let client = GhCliOperatorClient::new(&script_path, "mikeacjones");
+
+    // 1. First mutation succeeds when active gh session is `mikeacjones`.
+    let receipt = client
+        .post_issue_comment("mikeacjones", "demo", 44, "first comment")
+        .expect("first mutation succeeds as mikeacjones");
+    assert_eq!(receipt.author, "mikeacjones");
+
+    // 2. Switch active `gh` account between calls on the SAME client instance.
+    fs::write(&login_file, "wrong-account\n").unwrap();
+
+    let err = client
+        .post_issue_comment("mikeacjones", "demo", 44, "second comment must fail")
+        .expect_err("second mutation MUST fail closed after gh account switch");
+    assert!(
+        matches!(err, GhOperatorError::UnauthorizedIdentity { .. }),
+        "expected UnauthorizedIdentity after account switch, got: {err:?}"
+    );
+
+    let logged = fs::read_to_string(&log_file).unwrap();
+    let comment_posts = logged
+        .lines()
+        .filter(|l| l.contains("POST repos/mikeacjones/demo/issues/44/comments"))
+        .count();
+    assert_eq!(
+        comment_posts, 1,
+        "second POST must never execute after identity switched: {logged}"
+    );
+
+    // 3. Empty/whitespace expected login must also fail closed.
+    let empty_client = GhCliOperatorClient::new(&script_path, "   ");
+    assert!(matches!(
+        empty_client.verify_operator_identity(),
+        Err(GhOperatorError::UnauthorizedIdentity { .. })
+    ));
+}

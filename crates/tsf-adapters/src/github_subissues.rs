@@ -75,28 +75,46 @@ impl GitHubAppClient {
         repo: &str,
         parent_issue_number: u64,
     ) -> Result<Vec<SubIssueSummary>, GitHubError> {
+        const PER_PAGE: usize = 100;
+        const MAX_PAGES: u32 = 50;
+
         let now_secs = current_unix_secs();
         let scope = TokenScope::for_repo(repo).with_permission("issues", "read");
         let token = self.installation_token(owner, &scope, now_secs).await?;
+        let url = format!(
+            "{}/repos/{owner}/{repo}/issues/{parent_issue_number}/sub_issues",
+            self.api_base_url
+        );
 
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{owner}/{repo}/issues/{parent_issue_number}/sub_issues",
-                self.api_base_url
-            ))
-            .query(&[("per_page", "100")])
-            .bearer_auth(token.as_str())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .send()
-            .await?;
-        if resp.status().as_u16() == 404 {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let page_str = page.to_string();
+            let resp = self
+                .http
+                .get(&url)
+                .query(&[("per_page", "100"), ("page", page_str.as_str())])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            if resp.status().as_u16() == 404 {
+                return Ok(out);
+            }
+            let resp = check_github_response(resp, now_secs).await?;
+            let parsed: Vec<SubIssueApi> = resp.json().await?;
+            let count = parsed.len();
+            out.extend(parsed.into_iter().map(SubIssueSummary::from));
+            if count < PER_PAGE {
+                return Ok(out);
+            }
         }
-        let resp = check_github_response(resp, now_secs).await?;
-        let parsed: Vec<SubIssueApi> = resp.json().await?;
-        Ok(parsed.into_iter().map(SubIssueSummary::from).collect())
+        Err(GitHubError::Api {
+            status: 0,
+            message: format!(
+                "sub_issues pagination limit ({MAX_PAGES} pages) exceeded for {owner}/{repo}#{parent_issue_number}"
+            ),
+        })
     }
 
     pub(crate) async fn fetch_repo_issues_with_ids(
@@ -104,26 +122,49 @@ impl GitHubAppClient {
         owner: &str,
         repo: &str,
     ) -> Result<Vec<SubIssueSummary>, GitHubError> {
+        const PER_PAGE: usize = 100;
+        const MAX_PAGES: u32 = 50;
+
         let now_secs = current_unix_secs();
         let scope = TokenScope::for_repo(repo).with_permission("issues", "read");
         let token = self.installation_token(owner, &scope, now_secs).await?;
+        let url = format!("{}/repos/{owner}/{repo}/issues", self.api_base_url);
 
-        let resp = self
-            .http
-            .get(format!("{}/repos/{owner}/{repo}/issues", self.api_base_url))
-            .query(&[("state", "all"), ("per_page", "100")])
-            .bearer_auth(token.as_str())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .send()
-            .await?;
-        let resp = check_github_response(resp, now_secs).await?;
-        let parsed: Vec<SubIssueApi> = resp.json().await?;
-        Ok(parsed
-            .into_iter()
-            .filter(|item| item.pull_request.is_none())
-            .map(SubIssueSummary::from)
-            .collect())
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let page_str = page.to_string();
+            let resp = self
+                .http
+                .get(&url)
+                .query(&[
+                    ("state", "all"),
+                    ("per_page", "100"),
+                    ("page", page_str.as_str()),
+                ])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let parsed: Vec<SubIssueApi> = resp.json().await?;
+            let raw_count = parsed.len();
+            out.extend(
+                parsed
+                    .into_iter()
+                    .filter(|item| item.pull_request.is_none())
+                    .map(SubIssueSummary::from),
+            );
+            if raw_count < PER_PAGE {
+                return Ok(out);
+            }
+        }
+        Err(GitHubError::Api {
+            status: 0,
+            message: format!(
+                "repository issues pagination limit ({MAX_PAGES} pages) exceeded for {owner}/{repo}"
+            ),
+        })
     }
 
     pub(crate) async fn post_sub_issue_ticket(

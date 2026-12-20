@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use tsf_policy::config::TicketTrackerAdapterKind;
+use tsf_policy::decompose::{parse_decompose_marker, validate_decompose_node_slug};
 use tsf_policy::identity::{RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::trigger::{AuthorityContext, PublicationReceipt};
 
@@ -137,6 +139,10 @@ impl TicketTracker for GitHubTicketTracker {
         &self.tracker_id
     }
 
+    fn adapter_kind(&self) -> TicketTrackerAdapterKind {
+        TicketTrackerAdapterKind::Github
+    }
+
     fn ticket_web_url(&self, repository: &str, ticket_id: &str) -> String {
         let num = ticket_id
             .rsplit_once('#')
@@ -251,7 +257,9 @@ impl TicketTracker for GitHubTicketTracker {
                             format!("{marker}\n\n{}", item.body)
                         };
 
-                        let matched = existing.iter().find(|iss| iss.body.contains(&marker));
+                        let matched = existing
+                            .iter()
+                            .find(|iss| matches_existing_plan_item(&iss.body, parent_num, item, &marker));
 
                         let summary = match matched {
                             Some(curr) => {
@@ -380,7 +388,9 @@ impl TicketTracker for GitHubTicketTracker {
                                 format!("{marker}\n\n{}", item.body)
                             };
 
-                            let matched = existing.iter().find(|iss| iss.body.contains(&marker));
+                            let matched = existing.iter().find(|iss| {
+                                matches_existing_plan_item(&iss.body, parent_num, item, &marker)
+                            });
 
                             let summary = match matched {
                                 Some(curr) => {
@@ -729,6 +739,45 @@ impl TicketTracker for GitHubTicketTracker {
 
 fn plan_item_marker(stable_key: &str) -> String {
     format!("<!-- tsf-plan-item: {} -->", stable_key.trim())
+}
+
+/// Match an existing repository issue for `item` during `reconcile_plan` either by:
+/// 1. the `<!-- tsf-plan-item: <stable_key> -->` marker, OR
+/// 2. the legacy parent-scoped `<!-- tsf-decompose: parent=<parent_num> node=<slug> -->` marker
+///    so pre-upgrade Decompose children are adopted cleanly without creating duplicates.
+fn matches_existing_plan_item(
+    existing_body: &str,
+    parent_num: u64,
+    item: &crate::ticket_tracker::PlannedTicketItem,
+    plan_marker: &str,
+) -> bool {
+    if existing_body.contains(plan_marker) {
+        return true;
+    }
+
+    // Derive expected legacy decompose node slug from either `stable_key` (`decompose:<parent>:<slug>`)
+    // or the rendered `<!-- tsf-decompose: parent=<parent> node=<slug> -->` marker in `item.body`.
+    let expected_slug = item
+        .stable_key
+        .trim()
+        .strip_prefix(&format!("decompose:{parent_num}:"))
+        .filter(|s| validate_decompose_node_slug(s).is_ok())
+        .map(str::to_string)
+        .or_else(|| {
+            parse_decompose_marker(&item.body)
+                .filter(|m| m.parent_issue_number == parent_num)
+                .map(|m| m.node_slug)
+        });
+
+    if let Some(ref slug) = expected_slug
+        && let Some(existing_marker) = parse_decompose_marker(existing_body)
+        && existing_marker.parent_issue_number == parent_num
+        && existing_marker.node_slug == *slug
+    {
+        return true;
+    }
+
+    false
 }
 
 fn parse_issue_number(raw: &str) -> Result<u64, TicketTrackerError> {
