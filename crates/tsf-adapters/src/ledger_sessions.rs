@@ -1719,8 +1719,14 @@ impl RunsLedger {
         }
 
         let tx = ImmediateTx::begin(&self.conn)?;
-        if load_session_summary_conn(&self.conn, &p.session_id)?.is_none() {
+        let Some(sess) = load_session_summary_conn(&self.conn, &p.session_id)? else {
             return Err(SessionLedgerError::NotFound(p.session_id.clone()));
+        };
+        if sess.state == SessionState::Closed || sess.closed_at_ms.is_some() {
+            return Err(SessionLedgerError::Conflict(format!(
+                "cannot create proposal on closed session '{}'",
+                p.session_id
+            )));
         }
 
         let proposal_id = mint_prefixed_id("prp")?;

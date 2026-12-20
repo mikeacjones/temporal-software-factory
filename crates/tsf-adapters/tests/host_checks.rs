@@ -635,12 +635,12 @@ fn round4_finding_9_readable_keychain_with_old_identity_still_requires_fresh_p12
     );
     assert!(without_receipt.detail.contains("replacement_p12_receipt_required"));
 
-    // 2. Once a fresh receipt matching `p12_sha256` + `payload_sha256` + `operation_id` +
-    //    `identity_fingerprint` is written, verification passes!
+    // 2. Round-6 P1 #5: A fresh receipt whose `identity_fingerprint` (`01234567...`) does NOT
+    //    match the live `find-identity` row (`AABBCCDD...`) MUST be rejected (`Warn`)!
     let receipt_path =
         signing_keychain_receipt_path(dir.path(), "acme-app", &readable_kc.display().to_string());
     fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
-    let fresh = SigningKeychainVerificationReceipt {
+    let mismatched_receipt = SigningKeychainVerificationReceipt {
         project_id: "acme-app".into(),
         keychain_path: readable_kc.display().to_string(),
         signer_user: "tsf-signer".into(),
@@ -652,7 +652,44 @@ fn round4_finding_9_readable_keychain_with_old_identity_still_requires_fresh_p12
         p12_sha256: Some(p12_sha.clone()),
         verified_at_ms: now_ms,
     };
-    fs::write(&receipt_path, serde_json::to_vec_pretty(&fresh).unwrap()).unwrap();
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&mismatched_receipt).unwrap(),
+    )
+    .unwrap();
+
+    let with_mismatched = check_release_staging_signing_with_expectation(
+        "acme-app",
+        &tf,
+        &fake_sec,
+        false,
+        Some(dir.path()),
+        &expect_p12,
+    );
+    assert_eq!(
+        with_mismatched.status,
+        CheckStatus::Warn,
+        "readable keychain with receipt fingerprint mismatching live find-identity MUST NOT pass: {with_mismatched:?}"
+    );
+    assert!(
+        with_mismatched
+            .detail
+            .contains("replacement_p12_fingerprint_mismatch"),
+        "expected replacement_p12_fingerprint_mismatch detail, got: {}",
+        with_mismatched.detail
+    );
+
+    // 3. Once the fresh receipt's `identity_fingerprint` matches the EXACT live `find-identity`
+    //    row (`AABBCCDDEEFF00112233445566778899AABBCCDD`, case-insensitive), verification passes!
+    let matching_receipt = SigningKeychainVerificationReceipt {
+        identity_fingerprint: "aabbccddeeff00112233445566778899aabbccdd".into(),
+        ..mismatched_receipt
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&matching_receipt).unwrap(),
+    )
+    .unwrap();
 
     let with_receipt = check_release_staging_signing_with_expectation(
         "acme-app",

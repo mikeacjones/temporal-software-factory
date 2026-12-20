@@ -1116,28 +1116,26 @@ impl McpSessionServer {
                 .unwrap_or((false, "error".to_string()))
         };
 
-        let mut checks = vec![json!({
-            "name": "runs-ledger-integrity",
-            "category": "infrastructure",
-            "status": if ledger_integrity.0 { "pass" } else { "fail" },
-            "detail": ledger_integrity.1,
-            "informational_only": false,
-        })];
+        let (summary, host_checks) = crate::host_checks::collect_sync_host_readiness_checks(
+            self.ctx.state_dir.as_deref(),
+            ledger_integrity.0,
+        );
+
+        let mut checks: Vec<Value> = host_checks
+            .iter()
+            .map(|c| {
+                let is_provider = crate::host_checks::is_agent_provider_check_name(&c.name);
+                json!({
+                    "name": c.name,
+                    "category": if is_provider { "agent_provider" } else { "infrastructure" },
+                    "status": c.status,
+                    "detail": c.detail,
+                    "informational_only": is_provider,
+                })
+            })
+            .collect();
 
         if let Some(state_dir) = &self.ctx.state_dir {
-            let host_toml = state_dir.join("host.toml");
-            let host_ok = fs::read_to_string(&host_toml)
-                .ok()
-                .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
-                .is_some();
-            checks.push(json!({
-                "name": "host-config",
-                "category": "infrastructure",
-                "status": if host_ok { "pass" } else { "warn" },
-                "detail": if host_ok { "host.toml valid" } else { "host.toml missing or invalid" },
-                "informational_only": false,
-            }));
-
             let projects_toml = state_dir.join("projects.toml");
             let projects_ok = fs::read_to_string(&projects_toml)
                 .ok()
@@ -1161,7 +1159,11 @@ impl McpSessionServer {
         }));
 
         Ok(json!({
-            "infrastructure_ready": ledger_integrity.0,
+            "infrastructure_ready": summary.infrastructure_ready,
+            "agent_providers_ready": summary.agent_providers_ready,
+            "temporal_ok": summary.temporal_ok,
+            "keychain_ok": summary.keychain_ok,
+            "active_providers": summary.active_providers,
             "routing_policy_version": ACTIVE_ROUTING_POLICY_VERSION,
             "checks": checks,
             "checked_at_ms": current_unix_ms(),
@@ -1554,23 +1556,46 @@ impl McpSessionServer {
             )?;
         }
 
-        // P1 #2: For structured config PR proposals (`onboarding.open_config_pr`, `config.open_pr`,
-        // `pipeline.open_pr`), validate `.tsf.toml`, reject `.tsf.toml` or unsafe paths in
+        let mut effective_target = target;
+        // P1 #2 & Round-6 P2 #1/#2: For structured config PR proposals (`onboarding.open_config_pr`,
+        // `config.open_pr`, `pipeline.open_pr`), validate `.tsf.toml`, enforce session `pinned_sha`
+        // (rejecting drift), compare branch names case-sensitively and canonicalize target to
+        // `<owner>/<repo>@<verified_default_branch>`, reject `.tsf.toml` or unsafe paths in
         // `extra_files`, verify the durable disposable Runner dry-run receipt in `state_dir` when
         // modifying `.tsf.toml`, and compute canonical server-verified `validation_evidence_sha256`,
-        // `diff_text` (against workspace or pinned onboarding snapshot), `base_sha`, and
-        // `policy_revision` so operator approval executes cleanly end-to-end! NEVER trust
-        // caller-supplied `validation_evidence_sha256`.
+        // `diff_text`, `base_sha`, and `policy_revision`. NEVER trust caller-supplied
+        // `validation_evidence_sha256`.
         if is_config_pr_op && is_structured_config_pr_payload(&scrubbed_payload_val) {
+            let session_pinned_sha: Option<String> = {
+                let guard = self.ledger.lock().map_err(|_| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "ledger_lock_poisoned",
+                        "runs-ledger mutex poisoned",
+                    )
+                })?;
+                guard
+                    .get_interactive_session(&self.ctx.session_id)
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INTERNAL,
+                            "session_lookup_failed",
+                            e.to_string(),
+                        )
+                    })?
+                    .and_then(|s| s.pinned_sha)
+            };
             let synthesized = synthesize_config_pr_proposal_metadata(
                 self.ctx.profile,
                 &operation,
-                &target,
+                &effective_target,
                 &mut scrubbed_payload_val,
                 effective_base_sha.as_deref(),
+                session_pinned_sha.as_deref(),
                 self.ctx.state_dir.as_deref(),
                 self.ctx.workspace_root.as_deref(),
             )?;
+            effective_target = synthesized.canonical_target;
             effective_base_sha = Some(synthesized.base_sha);
             effective_diff_text = Some(synthesized.diff_text);
             effective_validation_evidence_sha256 = Some(synthesized.validation_evidence_sha256);
@@ -1611,7 +1636,7 @@ impl McpSessionServer {
                     origin: ProposalOrigin::AgentTurn,
                     proposal_kind: parsed.proposal_kind,
                     operation,
-                    target,
+                    target: effective_target,
                     base_sha: effective_base_sha,
                     diff_text: effective_diff_text,
                     canonical_payload,
@@ -1705,6 +1730,50 @@ impl McpSessionServer {
                     "runs-ledger mutex poisoned",
                 )
             })?;
+            // Fence against closed sessions and non-active turns (Round-6 P2 #13).
+            if let Some(tid) = self
+                .ctx
+                .turn_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                guard
+                    .ensure_turn_active_for_spawn(&self.ctx.session_id, tid)
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_PROFILE_DENIED,
+                            "turn_not_active",
+                            format!("cannot request operator question on inactive/closed turn: {e}"),
+                        )
+                    })?;
+            } else {
+                let sess = guard
+                    .get_interactive_session(&self.ctx.session_id)
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INTERNAL,
+                            "session_lookup_failed",
+                            e.to_string(),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_PROFILE_DENIED,
+                            "session_not_found",
+                            format!("session '{}' not found", self.ctx.session_id),
+                        )
+                    })?;
+                if sess.state == tsf_policy::console_contracts::SessionState::Closed
+                    || sess.closed_at_ms.is_some()
+                {
+                    return Err(ToolCallFailure::new(
+                        JSONRPC_ERR_PROFILE_DENIED,
+                        "session_closed",
+                        format!("session '{}' is closed", self.ctx.session_id),
+                    ));
+                }
+            }
             let evt = guard
                 .append_session_event(
                     &self.ctx.session_id,
@@ -1974,6 +2043,7 @@ fn validate_payload_value_scope_recursive(
 }
 
 struct SynthesizedConfigPrMetadata {
+    canonical_target: String,
     base_sha: String,
     diff_text: String,
     validation_evidence_sha256: String,
@@ -2676,12 +2746,14 @@ fn compute_mcp_config_pr_policy_revision(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_config_pr_proposal_metadata(
     profile: SessionProfile,
     operation: &str,
     target: &str,
     payload_val: &mut Value,
     arg_base_sha: Option<&str>,
+    session_pinned_sha: Option<&str>,
     state_dir: Option<&Path>,
     workspace_root: Option<&Path>,
 ) -> Result<SynthesizedConfigPrMetadata, ToolCallFailure> {
@@ -2701,8 +2773,9 @@ fn synthesize_config_pr_proposal_metadata(
         )
     })?;
     let full_slug = parsed_repo.full_name();
+    let verified_default_branch = parsed.default_branch.trim();
 
-    if !is_safe_git_branch_name(&parsed.default_branch) {
+    if !is_safe_git_branch_name(verified_default_branch) {
         return Err(ToolCallFailure::new(
             JSONRPC_ERR_INVALID_PARAMS,
             "invalid_default_branch",
@@ -2735,22 +2808,42 @@ fn synthesize_config_pr_proposal_metadata(
             ),
         ));
     }
+    // Round-6 P2 #1: Reject drift from the ledger session's `pinned_sha` when present!
+    if let Some(pinned) = session_pinned_sha.map(str::trim).filter(|s| !s.is_empty())
+        && !pinned.eq_ignore_ascii_case(&base_sha)
+    {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "base_sha_pin_drift",
+            format!(
+                "proposal base_sha '{base_sha}' drifted from session pinned_sha '{pinned}'"
+            ),
+        ));
+    }
 
-    // Verify manifest target matches repo / default_branch per executor rules.
-    let target_ok = target.eq_ignore_ascii_case(&full_slug)
-        || target.eq_ignore_ascii_case(&format!("{full_slug}@{}", parsed.default_branch))
-        || target.eq_ignore_ascii_case(&format!("{full_slug}:.tsf.toml"))
-        || target.eq_ignore_ascii_case(&format!("repo:{full_slug}@{}", parsed.default_branch));
+    // Round-6 P2 #2: Verify manifest target matches repo (case-insensitive) and default_branch
+    // (strictly CASE-SENSITIVE!) and derive canonical `<owner>/<repo>@<verified_default_branch>`.
+    let t = target.trim();
+    let target_ok = if t.eq_ignore_ascii_case(&full_slug)
+        || t.eq_ignore_ascii_case(&format!("{full_slug}:.tsf.toml"))
+    {
+        true
+    } else if let Some((lhs, rhs)) = t.split_once('@') {
+        let repo_part = lhs.strip_prefix("repo:").unwrap_or(lhs);
+        repo_part.eq_ignore_ascii_case(&full_slug) && rhs == verified_default_branch
+    } else {
+        false
+    };
     if !target_ok {
         return Err(ToolCallFailure::new(
             JSONRPC_ERR_INVALID_PARAMS,
             "target_mismatch",
             format!(
-                "proposal target '{target}' must match '{full_slug}', '{full_slug}@{}', or '{full_slug}:.tsf.toml'",
-                parsed.default_branch
+                "proposal target '{target}' must match '{full_slug}', '{full_slug}@{verified_default_branch}', or '{full_slug}:.tsf.toml' (branch comparison is case-sensitive)"
             ),
         ));
     }
+    let canonical_target = format!("{full_slug}@{verified_default_branch}");
 
     // Reject `.tsf.toml`, non-normalized paths (`.`, `..`, `//`), unsafe/unallowlisted paths,
     // and duplicate / case-colliding paths inside `extra_files` (P1 #1).
@@ -3027,6 +3120,7 @@ fn synthesize_config_pr_proposal_metadata(
     }
 
     Ok(SynthesizedConfigPrMetadata {
+        canonical_target,
         base_sha,
         diff_text: canonical_diff,
         validation_evidence_sha256,

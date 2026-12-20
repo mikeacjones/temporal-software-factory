@@ -4912,23 +4912,88 @@ async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receip
     assert!(plan_raw.contains("openssl pkcs12"));
     assert!(plan_raw.contains("CERT_SHA1"));
 
-    // 3. Once the operator writes a valid fresh receipt matching `real_op_id`, `payload_sha256`,
-    //    `replacement_p12_sha`, and a 40-hex SHA-1 `identity_fingerprint`, re-verification succeeds
-    //    and shreds `replacement_p12`!
+    // 3. Round-6 P1 #5: A fresh receipt whose `identity_fingerprint` (`01234567...`) does NOT
+    //    match the live `find-identity` row (`AABBCCDD...`) MUST be rejected (`waiting_human`)
+    //    and MUST NEVER shred `replacement_p12`!
     let receipt_path =
         signing_keychain_receipt_path(tmp.path(), "acme-ios-app", &readable_kc.display().to_string());
     fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
-    let fresh_receipt = SigningKeychainVerificationReceipt {
+    let mismatched_receipt = SigningKeychainVerificationReceipt {
         project_id: "acme-ios-app".into(),
         keychain_path: readable_kc.display().to_string(),
         signer_user: "tsf-signer".into(),
         signing_identity: Some("Apple Distribution".into()),
         team_id: Some("TEAM123456".into()),
         identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
-        operation_id: real_op_id,
+        operation_id: real_op_id.clone(),
         payload_sha256: prop1.approval_manifest.payload_sha256.clone(),
-        p12_sha256: Some(replacement_p12_sha),
+        p12_sha256: Some(replacement_p12_sha.clone()),
         verified_at_ms: tsf_adapters::time::current_unix_ms(),
+    };
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&mismatched_receipt).unwrap(),
+    )
+    .unwrap();
+
+    let p_mismatch_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": readable_kc.display().to_string(),
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": replacement_p12.display().to_string(),
+                "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    let prop_mismatch: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p_mismatch_resp).await).unwrap();
+    let mut h_mismatch = HeaderMap::new();
+    h_mismatch.insert("idempotency-key", HeaderValue::from_static("idemp-r6-p1-5-mismatch"));
+    let r_mismatch = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h_mismatch,
+        AxumPath(prop_mismatch.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop_mismatch.approval_manifest,
+            prop_mismatch.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body_mismatch = read_body_json(r_mismatch).await;
+    let mismatch_op_id = body_mismatch["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        body_mismatch["status"], "executed",
+        "mismatched receipt fingerprint MUST NOT pass live find-identity verification (P1 #5): {body_mismatch}"
+    );
+    assert!(
+        replacement_p12.exists(),
+        "replacement .p12 MUST NEVER be shredded when receipt fingerprint mismatches live find-identity (P1 #5)!"
+    );
+
+    // 4. Once the operator writes a valid fresh receipt matching `mismatch_op_id`, `payload_sha256`,
+    //    `replacement_p12_sha`, AND the exact 40-hex SHA-1 `identity_fingerprint` present on
+    //    the SAME live `find-identity` row (`AABBCCDDEEFF00112233445566778899AABBCCDD`),
+    //    re-verification succeeds and shreds `replacement_p12`!
+    let fresh_receipt = SigningKeychainVerificationReceipt {
+        operation_id: mismatch_op_id,
+        identity_fingerprint: "AABBCCDDEEFF00112233445566778899AABBCCDD".into(),
+        ..mismatched_receipt
     };
     fs::write(
         &receipt_path,
@@ -5417,5 +5482,143 @@ async fn p3g_round5_finding_14_b2_skip_propagates_checkpoint_errors_never_discar
     assert_eq!(
         exec_body["status"], "uncertain_reconciling",
         "host.configure_cli_auth skip MUST transition to uncertain_reconciling when checkpoint persistence fails: {exec_body}"
+    );
+    // Round-6 P2 #7: Because `bootstrap-checkpoint.json` write failed BEFORE evidence write,
+    // no durable `approval-evidence/<op_id>.json` may exist on disk!
+    let op_id_unc = exec_body["operation_id"].as_str().unwrap();
+    let ev_path = tmp
+        .path()
+        .join("approval-evidence")
+        .join(format!("{op_id_unc}.json"));
+    assert!(
+        !ev_path.exists(),
+        "approval-evidence MUST NOT be written if bootstrap-checkpoint.json write failed (#7)"
+    );
+}
+
+#[tokio::test]
+async fn round6_p2_6_7_8_clean_host_signing_script_atomic_b2_b3_skip_and_host_toml_ssd_floor() {
+    use tsf_bin::ui::bootstrap_ops::{
+        BootstrapHostOpBackend, BootstrapProbeRequest, LiveHostOpBackend,
+        SetupSigningKeychainPayload, format_signer_sudo_instructions,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. P2 #6: Signing instructions create missing Keychain (`security create-keychain`) AND
+    //    stage a `0600` signer-owned temporary `.p12` copy with `dd if=/dev/zero` cleanup trap!
+    let req = SetupSigningKeychainPayload {
+        project_id: "acme-ios".into(),
+        signing_user: "tsf-signer".into(),
+        signing_keychain_path: "/Users/tsf-signer/Library/Keychains/tsf-signing.keychain-db".into(),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        temp_p12_path: Some("/tmp/operator-owned.p12".into()),
+        profiles: BTreeMap::from([("org.acme.App".into(), "Acme AppStore".into())]),
+    };
+    let script = format_signer_sudo_instructions(
+        &req,
+        Some(tmp.path()),
+        Some("op-r6-p2-6"),
+        Some(&"a".repeat(64)),
+        Some(&"b".repeat(64)),
+    )
+    .expect("generate signing instructions");
+    assert!(script.contains("/usr/bin/security create-keychain"));
+    assert!(script.contains("set-keychain-settings"));
+    assert!(script.contains("mktemp /tmp/tsf-p12-import.XXXXXX.p12"));
+    assert!(script.contains("sudo chown 'tsf-signer' \"$STAGED_P12\""));
+    assert!(script.contains("dd if=/dev/zero of=\"$STAGED_P12\""));
+    assert!(script.contains("trap cleanup_staged_p12 EXIT INT TERM"));
+
+    // 2. P2 #7: `/local/v1/bootstrap/steps/skip` leaves SQLite clean when checkpoint write fails!
+    let (state, ledger) = build_test_state(tmp.path(), LiveHostOpBackend);
+    let caller = local_uds_caller();
+    // Place a directory where `bootstrap-checkpoint.json` would be written to force write failure.
+    fs::create_dir_all(tmp.path().join("bootstrap-checkpoint.json")).unwrap();
+    let bad_skip = handle_bootstrap_step_skip(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(BootstrapStepSkipRequest {
+            step_id: "B2".into(),
+            reason: Some("checkpoint failure test".into()),
+        }),
+    )
+    .await;
+    assert_eq!(bad_skip.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        ledger.lock().unwrap().list_bootstrap_steps().unwrap().is_empty(),
+        "failed checkpoint write in /steps/skip MUST NOT commit diverged B2/B3 rows in SQLite (#7)"
+    );
+    fs::remove_dir(tmp.path().join("bootstrap-checkpoint.json")).unwrap();
+
+    // 3. P2 #8: `LiveHostOpBackend::probe_status` honors `host.toml`'s `free_ssd_floor_gib`!
+    let make_host_toml = |floor: u32| {
+        format!(
+            r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1/32"]
+ui_allowed_cidrs = ["127.0.0.1/32"]
+
+[capacity]
+total_ram_gib = 64
+host_reserve_gib = 8
+linux_pool_gib = 24
+macos_slot_gib = 16
+macos_slots = 2
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 50
+run_archive_ceiling_gib = 20
+free_ssd_floor_gib = {floor}
+max_concurrent_agy = 2
+max_concurrent_claude = 1
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 20
+reserve_pct_claude_max = 20
+reserve_pct_agy_3p = 20
+reserve_pct_codex_chatgpt = 20
+
+[signing]
+committer_name = "TSF Bot"
+committer_email = "tsf@example.com"
+ssh_signing_keychain_account = "tsf-git-ssh-signing"
+codesign_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+
+[github]
+
+[observability]
+ops_repo = "acme/tsf-ops"
+desktop_notifications = true
+"#
+        )
+    };
+    let live = LiveHostOpBackend;
+    let high_toml = make_host_toml(999_999);
+    tsf_policy::config::HostConfig::from_toml_str(&high_toml).expect("valid high-floor host.toml");
+    fs::write(tmp.path().join("host.toml"), &high_toml).unwrap();
+    let high_floor_snap = live
+        .probe_status(Some(tmp.path()), &BootstrapProbeRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        !high_floor_snap.ssd_ok,
+        "probe_status MUST honor host.toml free_ssd_floor_gib=999999 (ssd_ok=false)"
+    );
+    let low_toml = make_host_toml(1);
+    tsf_policy::config::HostConfig::from_toml_str(&low_toml).expect("valid low-floor host.toml");
+    fs::write(tmp.path().join("host.toml"), &low_toml).unwrap();
+    let low_floor_snap = live
+        .probe_status(Some(tmp.path()), &BootstrapProbeRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        low_floor_snap.ssd_ok,
+        "probe_status MUST honor host.toml free_ssd_floor_gib=1 (ssd_ok=true)"
     );
 }

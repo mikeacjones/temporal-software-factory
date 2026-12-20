@@ -1028,11 +1028,21 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
         opts: &'a BootstrapProbeRequest,
     ) -> BoxBootstrapFuture<'a, Result<BootstrapProbeSnapshot, String>> {
         Box::pin(async move {
-            let ssd_floor_gib = opts.ssd_floor_gib.unwrap_or(DEFAULT_SSD_FLOOR_GIB);
-            let configured_webhook_url = state_dir
+            let host_cfg = state_dir
                 .and_then(|sd| fs::read_to_string(sd.join("host.toml")).ok())
-                .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
-                .and_then(|cfg| cfg.ingress.webhook_url)
+                .and_then(|raw| HostConfig::from_toml_str(&raw).ok());
+            // Round-6 P2 #8: Honor `host.toml` `capacity.free_ssd_floor_gib` whenever present
+            // (falling back to 80 GiB only if `host.toml` is absent) so B5 and `doctor_host`
+            // enforce the exact same SSD floor.
+            let ssd_floor_gib = opts.ssd_floor_gib.unwrap_or_else(|| {
+                host_cfg
+                    .as_ref()
+                    .map(|cfg| u64::from(cfg.capacity.free_ssd_floor_gib))
+                    .unwrap_or(DEFAULT_SSD_FLOOR_GIB)
+            });
+            let configured_webhook_url = host_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.ingress.webhook_url.clone())
                 .unwrap_or_default();
             let doctor_opts = HostDoctorOptions {
                 state_dir: state_dir.map(Path::to_path_buf),
@@ -1294,7 +1304,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                             network,
                             reason,
                         } => BootstrapSubstrateError::PostMutationUncertain(format!(
-                            "created restricted bootstrap egress network '{network}', but post-creation verification failed: {reason}"
+                            "restricted bootstrap egress network '{network}' creation/verification is uncertain: {reason}"
                         )),
                     })?;
 
@@ -2143,6 +2153,22 @@ pub async fn handle_bootstrap_step_skip(
         updated_at_ms: now_ms,
     };
 
+    // Spec #14 & Round-6 P2 #7: Persist `b2_skipped = true` in `<state_dir>/bootstrap-checkpoint.json`
+    // BEFORE committing SQLite rows so a JSON checkpoint write failure returns an explicit error
+    // without leaving SQLite out of sync with `bootstrap-checkpoint.json`!
+    if stage == "B2"
+        && let Some(state_dir) = state.state_dir.as_deref()
+        && let Err(err) = set_bootstrap_checkpoint_b2_skipped(state_dir, true, now_ms)
+    {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "error": format!("failed to persist b2_skipped in bootstrap-checkpoint.json: {err}"),
+                "code": "bootstrap_checkpoint_write_failed",
+            }),
+        );
+    }
+
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         // Round-5 #14: Atomically persist B2 skip + B3 skip inside one SQLite IMMEDIATE transaction
@@ -2178,22 +2204,6 @@ pub async fn handle_bootstrap_step_skip(
     };
     if let Err(err) = res {
         return map_session_ledger_err(err);
-    }
-
-    // Spec #14: Persist `b2_skipped = true` in `<state_dir>/bootstrap-checkpoint.json` so
-    // `DockerSessionContainerExecutor` fails closed on any B3 `BootstrapContainer` launch or
-    // Codex credential staging attempt until `host.configure_cli_auth` is explicitly completed!
-    if stage == "B2"
-        && let Some(state_dir) = state.state_dir.as_deref()
-        && let Err(err) = set_bootstrap_checkpoint_b2_skipped(state_dir, true, now_ms)
-    {
-        return json_no_store(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({
-                "error": format!("failed to persist b2_skipped in bootstrap-checkpoint.json: {err}"),
-                "code": "bootstrap_checkpoint_write_failed",
-            }),
-        );
     }
 
     json_no_store(
@@ -3666,55 +3676,95 @@ pub async fn execute_bootstrap_host_operation(
                     "op={} skipped CLI provider auth for 0-CLI deterministic bootstrap ({stage})",
                     ctx.operation_id
                 );
-                if let Err(err) = persist_post_mutation_records(
-                    &ctx,
-                    step_id,
-                    stage,
-                    op_kind,
-                    "skipped",
-                    mode,
-                    Some(verify_details),
-                    "host:cli-auth",
-                    "skipped",
-                    &summary,
-                    None,
-                    now_ms,
-                ) {
-                    return ApprovalExecutionOutcome::Uncertain {
-                        reason: format!(
-                            "op={}: failed to persist CLI auth skip checkpoint/evidence: {err}",
-                            ctx.operation_id
-                        ),
+                // Round-6 P2 #7: For B2 skip, persist BOTH B2 and B3 atomically in ONE SQLite
+                // transaction AND write `bootstrap-checkpoint.json` (`b2_skipped = true`) BEFORE
+                // writing durable `approval-evidence/<op_id>.json`!
+                let persist_res: Result<(), String> = if stage == "B2" {
+                    let b2_row = BootstrapStepRow {
+                        step_id: step_id.to_string(),
+                        stage: stage.to_string(),
+                        op_kind: op_kind.canonical_name().to_string(),
+                        status: "skipped".to_string(),
+                        mode: mode.to_string(),
+                        session_id: Some(ctx.manifest.session_id.clone()),
+                        last_approval_id: Some(ctx.manifest.approval_id.clone()),
+                        plan_json: None,
+                        verify_json: serde_json::to_string(&scrub_json_value(&verify_details)).ok(),
+                        error_message: None,
+                        updated_at_ms: now_ms,
                     };
-                }
-                // Round-5 #14: Enforce B2 skip -> B3 skip invariant on approved
-                // `host.configure_cli_auth { skip: true }`, NEVER discarding persistence errors!
-                if stage == "B2" {
                     let b3_verify = json!({
                         "skipped": true,
                         "reason": "skipped automatically because B2 identity was skipped (0-CLI deterministic mode)",
                         "origin": mode,
                         "auto_skipped_by": "B2",
                     });
-                    if let Err(err) = record_bootstrap_checkpoint(
+                    let b3_row = BootstrapStepRow {
+                        step_id: "B3".to_string(),
+                        stage: "B3".to_string(),
+                        op_kind: op_kind.canonical_name().to_string(),
+                        status: "skipped".to_string(),
+                        mode: mode.to_string(),
+                        session_id: Some(ctx.manifest.session_id.clone()),
+                        last_approval_id: Some(ctx.manifest.approval_id.clone()),
+                        plan_json: None,
+                        verify_json: serde_json::to_string(&scrub_json_value(&b3_verify)).ok(),
+                        error_message: None,
+                        updated_at_ms: now_ms,
+                    };
+                    let sql_res = {
+                        let guard = ctx
+                            .state
+                            .ledger
+                            .lock()
+                            .map_err(|_| "runs-ledger mutex poisoned".to_string());
+                        guard.and_then(|g| {
+                            tsf_adapters::session_runtime::upsert_bootstrap_steps_atomic(
+                                &g,
+                                &[b2_row, b3_row],
+                            )
+                            .map_err(|e| format!("atomic upsert bootstrap_steps B2+B3: {e}"))
+                        })
+                    };
+                    sql_res.and_then(|()| {
+                        if let Some(state_dir) = ctx.state.state_dir.as_deref() {
+                            record_bootstrap_checkpoint_file(
+                                state_dir,
+                                &ctx,
+                                step_id,
+                                stage,
+                                "skipped",
+                                &summary,
+                                None,
+                                now_ms,
+                            )?;
+                            record_bootstrap_evidence(&ctx, state_dir, "host:cli-auth", "skipped")?;
+                        }
+                        Ok(())
+                    })
+                } else {
+                    persist_post_mutation_records(
                         &ctx,
-                        "B3",
-                        "B3",
+                        step_id,
+                        stage,
                         op_kind,
                         "skipped",
                         mode,
-                        None,
-                        Some(b3_verify),
+                        Some(verify_details),
+                        "host:cli-auth",
+                        "skipped",
+                        &summary,
                         None,
                         now_ms,
-                    ) {
-                        return ApprovalExecutionOutcome::Uncertain {
-                            reason: format!(
-                                "op={}: persisted B2 CLI auth skip, but failed to persist B3 skip checkpoint: {err}",
-                                ctx.operation_id
-                            ),
-                        };
-                    }
+                    )
+                };
+                if let Err(err) = persist_res {
+                    return ApprovalExecutionOutcome::Uncertain {
+                        reason: format!(
+                            "op={}: failed to persist CLI auth skip checkpoint/evidence: {err}",
+                            ctx.operation_id
+                        ),
+                    };
                 }
                 return ApprovalExecutionOutcome::Executed { summary };
             }
@@ -5268,8 +5318,11 @@ pub fn format_signer_sudo_instructions(
     let q_receipt_path = shell_single_quote(&receipt_path.to_string_lossy())?;
 
     let mut steps = Vec::new();
+    // Round-6 P2 #6: Match `scripts/setup-ios-release-staging.sh:294-300` — create the isolated
+    // signer Keychain if it does not exist yet (mode 0600, autolock disabled), or unlock it
+    // when already present. Strictly POSIX `/bin/sh` + macOS `/bin/zsh` compatible.
     steps.push(format!(
-        "sudo -u {q_user} /usr/bin/security unlock-keychain {q_kc}"
+        "{{ KC_DIR=$(dirname {q_kc}) && sudo -u {q_user} mkdir -p \"$KC_DIR\" && if ! sudo -u {q_user} test -f {q_kc}; then {{ printf 'Signing Keychain password: '; stty -echo; IFS= read -r KC_PASS; stty echo; printf '\\n'; }} && sudo -u {q_user} /usr/bin/security create-keychain -p \"$KC_PASS\" {q_kc} && sudo -u {q_user} chmod 0600 {q_kc} && sudo -u {q_user} /usr/bin/security set-keychain-settings {q_kc} && sudo -u {q_user} /usr/bin/security unlock-keychain -p \"$KC_PASS\" {q_kc} && unset KC_PASS; else sudo -u {q_user} /usr/bin/security unlock-keychain {q_kc}; fi; }}"
     ));
     if let Some(p12) = temp_p12 {
         let expected_p12_sha = p12_sha256
@@ -5281,22 +5334,26 @@ pub fn format_signer_sudo_instructions(
             .to_ascii_lowercase();
         let q_expected_p12_sha = shell_single_quote(&expected_p12_sha)?;
         let q_p12 = shell_single_quote(p12)?;
-        // Spec #6 & #8 (Round-5):
-        // 1. Verify the `.p12` on disk matches the exact pinned 64-hex SHA-256 BEFORE invoking
-        //    `security import` so a tampered/unexpected file is NEVER imported or shredded.
-        // 2. Prompt silently using POSIX/zsh-compatible `stty -echo; IFS= read -r P12_PASS; stty echo`
+        // Spec #6 & #8 (Round-5) + Round-6 P2 #6:
+        // 1. Verify the `.p12` on disk matches the exact pinned 64-hex SHA-256 BEFORE staging or
+        //    invoking `security import` so a tampered/unexpected file is NEVER imported or shredded.
+        // 2. Stage a short-lived `0600` `{q_user}`-owned temporary copy (matching
+        //    `scripts/setup-ios-release-staging.sh:341-349`) so `sudo -u tsf-signer` can import
+        //    even when the operator's `.p12` is `0600` operator-owned, with an immediate
+        //    `EXIT INT TERM` zero-overwrite (`dd conv=notrunc`) + `rm -f` cleanup trap!
+        // 3. Prompt silently using POSIX/zsh-compatible `stty -echo; IFS= read -r P12_PASS; stty echo`
         //    (never Bash-only `read -s -p`, which fails under macOS default `/bin/zsh`).
-        // 3. Extract the leaf certificate's exact 40-hex uppercase SHA-1 fingerprint (`CERT_SHA1`)
+        // 4. Extract the leaf certificate's exact 40-hex uppercase SHA-1 fingerprint (`CERT_SHA1`)
         //    from the `.p12` and verify THAT EXACT `$CERT_SHA1` appears directly in
         //    `security find-identity -v -p codesigning` (proving a usable private key + cert pair
         //    in `{q_kc}` matching `{q_ident}` + `{q_team}`, not merely `find-certificate`).
-        // 4. Write the verified live-computed `p12_sha256` + 40-hex SHA-1 `identity_fingerprint`
+        // 5. Write the verified live-computed `p12_sha256` + 40-hex SHA-1 `identity_fingerprint`
         //    into the receipt JSON.
         steps.push(format!(
             "P12_SHA=$(/usr/bin/shasum -a 256 {q_p12} | awk '{{print $1}}' | tr '[:upper:]' '[:lower:]') && {{ [ \"$P12_SHA\" = {q_expected_p12_sha} ] || {{ echo \"ERROR: .p12 SHA-256 mismatch\"; exit 1; }}; }}"
         ));
         steps.push(format!(
-            "sudo -u {q_user} /usr/bin/security import {q_p12} -k {q_kc} -T /usr/bin/codesign"
+            "STAGED_P12=$(mktemp /tmp/tsf-p12-import.XXXXXX.p12) && cleanup_staged_p12() {{ if [ -n \"${{STAGED_P12:-}}\" ] && sudo test -e \"$STAGED_P12\"; then P12_SIZE=$(sudo stat -f%z \"$STAGED_P12\") || return 1; if [ \"$P12_SIZE\" -gt 0 ]; then sudo dd if=/dev/zero of=\"$STAGED_P12\" bs=1 count=\"$P12_SIZE\" conv=notrunc status=none || return 1; fi; sudo rm -f \"$STAGED_P12\" || return 1; fi; STAGED_P12=\"\"; }} && trap cleanup_staged_p12 EXIT INT TERM && chmod 0600 \"$STAGED_P12\" && cp {q_p12} \"$STAGED_P12\" && sudo chown {q_user} \"$STAGED_P12\" && sudo chmod 0600 \"$STAGED_P12\" && {{ IMPORT_RC=0; sudo -u {q_user} /usr/bin/security import \"$STAGED_P12\" -k {q_kc} -T /usr/bin/codesign -T /usr/bin/security || IMPORT_RC=$?; CLEANUP_RC=0; cleanup_staged_p12 || CLEANUP_RC=$?; if [ \"$CLEANUP_RC\" -eq 0 ]; then trap - EXIT INT TERM; else exit \"$CLEANUP_RC\"; fi; [ \"$IMPORT_RC\" -eq 0 ] || exit \"$IMPORT_RC\"; }}"
         ));
         steps.push(format!(
             "{{ printf 'P12 password: '; stty -echo; IFS= read -r P12_PASS; stty echo; printf '\\n'; }} && CERT_SHA1=$(P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12 -in {q_p12} -clcerts -nokeys -passin env:P12_PASS | /usr/bin/openssl x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test \"${{#CERT_SHA1}}\" -eq 40"

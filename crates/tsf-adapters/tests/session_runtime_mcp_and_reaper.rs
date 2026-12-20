@@ -5281,7 +5281,21 @@ fn p3g_bootstrap_proposals_enforce_testflight_cas_and_safe_paths() {
             operation: "release.configure_project_testflight".into(),
             target: "host:projects.toml".into(),
             summary: "Valid CAS".into(),
-            canonical_payload: json!({ "project_id": "acme-ios" }),
+            canonical_payload: json!({
+                "project_id": "acme-ios",
+                "testflight": {
+                    "enabled": true,
+                    "trigger": "explicit",
+                    "signing_user": "tsf-signer",
+                    "team_id": "TEAM123456",
+                    "signing_identity": "Apple Distribution",
+                    "asc_app_id": "6500000001",
+                    "bundle_id": "org.acme.DemoApp",
+                    "scheme": "DemoApp",
+                    "signing_mode": "manual",
+                    "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
+                }
+            }),
             diff_text: Some("+ tf\n".into()),
             base_sha: None,
             registry_revision: Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
@@ -7103,4 +7117,426 @@ async fn round5_finding_14_corrupt_checkpoint_and_sqlite_b2_skip_with_explicit_i
             "got: {err}"
         );
     }
+}
+
+#[tokio::test]
+async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and_real_host_facts() {
+    use tokio::io::AsyncWriteExt as _;
+    use tsf_adapters::host_checks::{CheckStatus, HostCheckResult};
+    use tsf_adapters::session_runtime::BootstrapHostMcpBridge;
+
+    let (tmp, ledger) = open_temp_ledger();
+    let state_dir = tmp.path();
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Round 6 MCP bridge verification",
+        "r6-mcp-bridge",
+    );
+
+    // 1. P2 #14: On a clean host missing host.toml / Keychain / Temporal / ingress,
+    //    `get_host_facts` MUST report `infrastructure_ready = false` (never true from SQLite alone)!
+    let bridge = BootstrapHostMcpBridge::bind_for_turn(
+        Some(state_dir.to_path_buf()),
+        Arc::clone(&ledger),
+        &sid,
+        &tid,
+        "device:dev_local_uds",
+        None,
+    )
+    .await
+    .expect("bind clean-host bridge");
+
+    let facts_resp = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_host_facts", "arguments": {} }
+        }))
+        .unwrap();
+    let facts_body: Value =
+        serde_json::from_str(facts_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        facts_body["infrastructure_ready"],
+        json!(false),
+        "clean host without host.toml/Keychain/Temporal/ingress MUST report infrastructure_ready=false: {facts_body}"
+    );
+    assert_eq!(
+        facts_body["doctor"]["infrastructure_ready"],
+        json!(false),
+        "doctor.infrastructure_ready MUST also be false on clean host: {facts_body}"
+    );
+
+    // 2. P2 #11: Reject malformed/empty payloads BEFORE creating approval cards!
+    let malformed_cases = [
+        ("host.configure_ingress_network", json!({})),
+        ("host.import_github_app", json!({ "owner": "acme" })),
+        ("release.import_asc_key", json!({ "project_id": "acme-ios" })),
+        ("release.setup_signing_keychain", json!({ "project_id": "acme-ios" })),
+        ("host.verify_bootstrap_substrate", json!({})),
+        ("host.configure_cli_auth", json!({ "skip": false, "providers": [] })),
+        (
+            "release.configure_project_testflight",
+            json!({ "project_id": "acme-ios" }),
+        ),
+    ];
+    for (idx, (op, payload)) in malformed_cases.iter().enumerate() {
+        let mut args = json!({
+            "proposal_kind": "host_operation",
+            "operation": op,
+            "target": "host",
+            "summary": format!("Bad payload {op}"),
+            "canonical_payload": payload,
+        });
+        if *op == "release.configure_project_testflight" {
+            args["registry_revision"] = json!("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        }
+        let resp = bridge
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": { "name": "propose_host_operation", "arguments": args }
+            }))
+            .unwrap();
+        assert!(
+            resp.get("error").is_some(),
+            "malformed payload for '{op}' MUST be rejected before creating approval card: {resp}"
+        );
+    }
+    assert!(
+        ledger.lock().unwrap().list_session_proposals(&sid).unwrap().is_empty(),
+        "malformed proposals MUST NOT create any proposal or approval card"
+    );
+
+    // 3. P2 #12: Creating two valid proposals in sequence MUST return the NEWEST proposal_id & diff!
+    let resp_first = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_host_operation",
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.probe_prerequisites",
+                    "target": "host",
+                    "summary": "First proposal",
+                    "canonical_payload": { "step": "B0", "marker": "FIRST_PROPOSAL_MARKER" }
+                }
+            }
+        }))
+        .unwrap();
+    let body_first: Value =
+        serde_json::from_str(resp_first["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let first_id = body_first["proposal_id"].as_str().unwrap().to_string();
+
+    let resp_second = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_host_operation",
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.configure_cli_auth",
+                    "target": "host:cli-auth",
+                    "summary": "Second proposal",
+                    "canonical_payload": { "skip": true }
+                }
+            }
+        }))
+        .unwrap();
+    let body_second: Value =
+        serde_json::from_str(resp_second["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let second_id = body_second["proposal_id"].as_str().unwrap().to_string();
+    let second_diff = body_second["diff_text"].as_str().unwrap_or("");
+    assert_ne!(
+        first_id, second_id,
+        "second propose_host_operation MUST return the NEWEST proposal_id, not the oldest (#12)!"
+    );
+    assert!(
+        second_diff.contains("skip CLI provider auth"),
+        "second propose_host_operation MUST return the NEWEST diff_text (#12), got: {second_diff}"
+    );
+
+    // 4. P2 #13: Hold a lingering half-open TCP connection on the bridge, close the session,
+    //    verify further proposal/question calls are FENCED (never reviving a closed session to
+    //    `waiting_approval`), and verify `bridge.shutdown()` aborts lingering connections cleanly!
+    let mut lingering = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
+    lingering
+        .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+
+    {
+        let guard = ledger.lock().unwrap();
+        let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+        let close_ts = sess.writer_lease_exp_ms.unwrap_or(sess.updated_at_ms + 1000) - 1;
+        guard
+            .close_interactive_session(&sid, "dev_local_1", sess.writer_revision, "done", close_ts)
+            .unwrap();
+    }
+    let after_close_prop = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_host_operation",
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.probe_prerequisites",
+                    "target": "host",
+                    "summary": "Late proposal on closed session",
+                    "canonical_payload": { "step": "B0" }
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(
+        after_close_prop["error"]["data"]["code"],
+        json!("turn_not_active"),
+        "closed session MUST fence propose_host_operation (#13): {after_close_prop}"
+    );
+    let after_close_q = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "request_operator_question",
+                "arguments": {
+                    "title": "Late question",
+                    "instructions_md": "Should fail closed"
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(
+        after_close_q["error"]["data"]["code"],
+        json!("turn_not_active"),
+        "closed session MUST fence request_operator_question (#13): {after_close_q}"
+    );
+    assert_eq!(
+        ledger.lock().unwrap().get_interactive_session(&sid).unwrap().unwrap().state,
+        tsf_policy::console_contracts::SessionState::Closed,
+        "fenced late MCP calls MUST NEVER revert a closed session back to waiting_approval!"
+    );
+
+    let shutdown_start = std::time::Instant::now();
+    bridge.shutdown().await;
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "bridge.shutdown() MUST abort lingering connection tasks promptly"
+    );
+    drop(lingering);
+
+    // 5. P2 #14 positive path: when injected real host checks all pass, `get_host_facts` reports
+    //    `infrastructure_ready = true` via `evaluate_host_readiness_summary`.
+    let (sid2, tid2) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Healthy host facts",
+        "r6-mcp-healthy",
+    );
+    let healthy_provider: tsf_adapters::session_runtime::BootstrapHostChecksProvider =
+        Arc::new(|_, _| {
+            vec![
+                HostCheckResult {
+                    name: "host_toml".into(),
+                    status: CheckStatus::Pass,
+                    detail: "ok".into(),
+                },
+                HostCheckResult {
+                    name: "keychain_read".into(),
+                    status: CheckStatus::Pass,
+                    detail: "ok".into(),
+                },
+                HostCheckResult {
+                    name: "temporal_grpc_endpoint".into(),
+                    status: CheckStatus::Pass,
+                    detail: "ok".into(),
+                },
+                HostCheckResult {
+                    name: "ingress_health".into(),
+                    status: CheckStatus::Pass,
+                    detail: "ok".into(),
+                },
+            ]
+        });
+    let healthy_bridge = BootstrapHostMcpBridge::bind_for_turn_with_host_checks(
+        Some(state_dir.to_path_buf()),
+        Arc::clone(&ledger),
+        &sid2,
+        &tid2,
+        "device:dev_local_uds",
+        None,
+        Some(healthy_provider),
+    )
+    .await
+    .unwrap();
+    let healthy_resp = healthy_bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_host_facts", "arguments": {} }
+        }))
+        .unwrap();
+    let healthy_body: Value =
+        serde_json::from_str(healthy_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(healthy_body["infrastructure_ready"], json!(true));
+    assert_eq!(healthy_body["doctor"]["infrastructure_ready"], json!(true));
+    healthy_bridge.shutdown().await;
+}
+
+#[test]
+fn round6_p2_10_bootstrap_container_projects_embedded_host_onboarding_skills_into_tmpfs() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_CODEX_SKILLS_DIR, BOOTSTRAP_HOME_AGENTS_SKILLS_DIR,
+        DEFAULT_BOOTSTRAP_EGRESS_NETWORK, build_cli_turn_invocation,
+        build_session_container_run_args,
+        render_bootstrap_onboarding_skills_projection_snippet_for_dirs,
+    };
+
+    // 1. Verify container launcher embeds skills projection targeting tmpfs `/run/tsf-codex/skills`
+    //    and `/run/tsf-home/.agents/skills` with ZERO host mounts!
+    let cfg = DockerSessionContainerConfig::default()
+        .with_bootstrap_image(
+            "ghcr.io/example/tsf-linux-runner@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .with_egress_network(DEFAULT_BOOTSTRAP_EGRESS_NETWORK);
+    let invocation = build_cli_turn_invocation(
+        InteractiveCliAdapterKind::CodexExecFallback,
+        "Onboard host",
+        None,
+        None,
+        60,
+    );
+    let req = ExecuteTurnAttemptRequest {
+        session_id: "ses_r6_skills".into(),
+        turn_id: "trn_r6_skills".into(),
+        profile: SessionProfile::HostOnboarding,
+        execution_mode: SessionExecutionMode::BootstrapContainer,
+        adapter_kind: InteractiveCliAdapterKind::CodexExecFallback,
+        prompt: "Onboard host".into(),
+        model: Some("gpt-6.3-astra".into()),
+        project_id: None,
+        repo: None,
+        pinned_sha: None,
+        authorized_principal: Some("device:dev_local_uds".into()),
+        cli_session_ref: None,
+        restored_continuation: None,
+        owner_workflow_id: "session-turn/ses_r6_skills/trn_r6_skills".into(),
+        container_name: "tsf-session-01J00000000000000000000001".into(),
+        resumed_from_summary: false,
+        fallback_reason: None,
+        timeout_secs: Some(60),
+        remaining_timeout: None,
+    };
+    let args = build_session_container_run_args(
+        &req,
+        &cfg,
+        &invocation,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let launcher_idx = args.iter().position(|a| a == "-c").unwrap() + 1;
+    let launcher = &args[launcher_idx];
+    assert!(launcher.contains(BOOTSTRAP_CODEX_SKILLS_DIR));
+    assert!(launcher.contains(BOOTSTRAP_HOME_AGENTS_SKILLS_DIR));
+
+    // 2. Execute the projection snippet into isolated TempDir roots and verify all 3
+    //    `InteractiveHostOnboarding` skills (`tsf-host-onboarding`, `tsf-troubleshooting`,
+    //    `wizard`) are materialized cleanly with mode 0644!
+    let tmp = TempDir::new().unwrap();
+    let codex_skills = tmp.path().join("codex-skills");
+    let home_skills = tmp.path().join("home-skills");
+    let snippet = render_bootstrap_onboarding_skills_projection_snippet_for_dirs(&[
+        codex_skills.to_str().unwrap(),
+        home_skills.to_str().unwrap(),
+    ])
+    .unwrap();
+    let out = Command::new("/bin/sh")
+        .args(["-eu", "-c", &snippet])
+        .output()
+        .expect("run skills projection snippet");
+    assert!(
+        out.status.success(),
+        "skills projection snippet failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for root in [&codex_skills, &home_skills] {
+        for skill_id in ["tsf-host-onboarding", "tsf-troubleshooting", "wizard"] {
+            let skill_md = root.join(skill_id).join("SKILL.md");
+            assert!(
+                skill_md.is_file(),
+                "expected projected skill file {}",
+                skill_md.display()
+            );
+            let mode = fs::metadata(&skill_md).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "skill file must be 0644 (non-executable)");
+        }
+        assert!(
+            !root.join("tdd").exists(),
+            "non-host-onboarding skills MUST NOT be projected into BootstrapContainer"
+        );
+    }
+}
+
+#[test]
+fn round6_p2_9_ambiguous_docker_network_create_timeout_returns_post_creation_uncertain() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tsf_adapters::session_runtime::{
+        BootstrapEgressNetworkEnsureError,
+        ensure_docker_bootstrap_egress_network_detailed_with_timeout,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let fake_docker = tmp.path().join("fake-docker-timeout.sh");
+    fs::write(
+        &fake_docker,
+        r#"#!/bin/sh
+if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
+  echo "Error: No such network: $3" >&2
+  exit 1
+fi
+if [ "$1" = "network" ] && [ "$2" = "create" ]; then
+  sleep 2
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = ensure_docker_bootstrap_egress_network_detailed_with_timeout(
+        &fake_docker,
+        "tsf-bootstrap-egress",
+        Duration::from_millis(200),
+    )
+    .expect_err("timed-out docker network create MUST return error");
+    assert!(
+        matches!(
+            err,
+            BootstrapEgressNetworkEnsureError::PostCreationVerification { .. }
+        ),
+        "timed-out docker network create MUST classify as PostCreationVerification (-> Uncertain), not PreCreation: {err:?}"
+    );
 }

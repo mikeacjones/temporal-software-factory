@@ -5,6 +5,7 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
-use tsf_policy::config::{ProjectTestFlightConfig, ProjectsConfig};
+use tsf_policy::config::{HostConfig, ProjectTestFlightConfig, ProjectsConfig};
 
 use crate::app_store_connect::{
     ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, asc_keychain_account,
@@ -135,6 +136,193 @@ pub fn evaluate_host_readiness_summary(checks: &[HostCheckResult]) -> HostReadin
         agent_providers_ready,
         active_providers,
     }
+}
+
+/// Default Keychain account name probed when `host.toml` is not yet configured.
+const DEFAULT_SSH_SIGNING_ACCOUNT_NAME: &str = "tsf-git-ssh-signing";
+
+fn parse_bind_port_sync(bind: &str) -> Option<u16> {
+    let trimmed = bind.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return (sock.port() != 0).then_some(sock.port());
+    }
+    let (_, port_str) = trimmed.rsplit_once(':')?;
+    let port: u16 = port_str.trim().parse().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn tcp_reachable_sync(addr_str: &str, timeout: Duration) -> bool {
+    let Ok(addrs) = addr_str.to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if StdTcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect synchronous, unprivileged host readiness checks (`host_toml`, `keychain_read`,
+/// `temporal_grpc_endpoint`, `ingress_health`, `runs_ledger_integrity`, and optional provider
+/// checks) and evaluate them via [`evaluate_host_readiness_summary`] (Round-6 P2 #14).
+///
+/// Guarantees a clean host missing `host.toml`, Factory Keychain, Temporal, or local ingress
+/// ALWAYS reports `infrastructure_ready = false` (never satisfied solely by SQLite integrity).
+pub fn collect_sync_host_readiness_checks(
+    state_dir: Option<&Path>,
+    ledger_ok: bool,
+) -> (HostReadinessSummary, Vec<HostCheckResult>) {
+    let mut checks = vec![HostCheckResult {
+        name: "runs_ledger_integrity".into(),
+        status: if ledger_ok {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        detail: if ledger_ok {
+            "runs-ledger SQLite integrity ok".into()
+        } else {
+            "runs-ledger SQLite integrity check failed".into()
+        },
+    }];
+
+    let host_cfg: Option<HostConfig> = match state_dir {
+        Some(sd) => {
+            let host_toml = sd.join("host.toml");
+            match fs::read_to_string(&host_toml) {
+                Ok(raw) => match HostConfig::from_toml_str(&raw) {
+                    Ok(cfg) => {
+                        checks.push(HostCheckResult {
+                            name: "host_toml".into(),
+                            status: CheckStatus::Pass,
+                            detail: format!("host.toml valid at {}", host_toml.display()),
+                        });
+                        Some(cfg)
+                    }
+                    Err(err) => {
+                        checks.push(HostCheckResult {
+                            name: "host_toml".into(),
+                            status: CheckStatus::Fail,
+                            detail: format!("host.toml invalid: {err}"),
+                        });
+                        None
+                    }
+                },
+                Err(_) => {
+                    checks.push(HostCheckResult {
+                        name: "host_toml".into(),
+                        status: CheckStatus::Fail,
+                        detail: "host.toml not configured".into(),
+                    });
+                    None
+                }
+            }
+        }
+        None => {
+            checks.push(HostCheckResult {
+                name: "host_toml".into(),
+                status: CheckStatus::Fail,
+                detail: "state_dir not configured; host.toml unavailable".into(),
+            });
+            None
+        }
+    };
+
+    let keychain_check = match state_dir {
+        Some(sd) => {
+            let ssh_account = host_cfg
+                .as_ref()
+                .map(|c| c.signing.ssh_signing_keychain_account.as_str())
+                .unwrap_or(DEFAULT_SSH_SIGNING_ACCOUNT_NAME);
+            let kc = FactoryKeychain::in_dir(sd);
+            check_keychain_read(&kc, ssh_account)
+        }
+        None => HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Fail,
+            detail: "state_dir not configured; factory Keychain unavailable".into(),
+        },
+    };
+    checks.push(keychain_check);
+
+    let probe_timeout = Duration::from_millis(250);
+    let temporal_ok = tcp_reachable_sync(DEFAULT_TEMPORAL_ADDR, probe_timeout);
+    checks.push(HostCheckResult {
+        name: "temporal_grpc_endpoint".into(),
+        status: if temporal_ok {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        detail: if temporal_ok {
+            format!("Temporal gRPC endpoint {DEFAULT_TEMPORAL_ADDR} reachable")
+        } else {
+            format!("Temporal gRPC endpoint {DEFAULT_TEMPORAL_ADDR} unreachable")
+        },
+    });
+
+    let ingress_check = match host_cfg.as_ref() {
+        None => HostCheckResult {
+            name: "ingress_health".into(),
+            status: CheckStatus::Fail,
+            detail: "host.toml not configured; local ingress health unready".into(),
+        },
+        Some(cfg) => match parse_bind_port_sync(&cfg.ingress.ui_bind) {
+            None => HostCheckResult {
+                name: "ingress_health".into(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "ingress ui_bind '{}' has no fixed port; local ingress health unverified",
+                    cfg.ingress.ui_bind
+                ),
+            },
+            Some(port) => {
+                let addr = format!("127.0.0.1:{port}");
+                if tcp_reachable_sync(&addr, probe_timeout) {
+                    HostCheckResult {
+                        name: "ingress_health".into(),
+                        status: CheckStatus::Pass,
+                        detail: format!("https://{addr}/ui/health port reachable"),
+                    }
+                } else {
+                    HostCheckResult {
+                        name: "ingress_health".into(),
+                        status: CheckStatus::Fail,
+                        detail: format!("https://{addr}/ui/health unreachable"),
+                    }
+                }
+            }
+        },
+    };
+    checks.push(ingress_check);
+
+    if let Some(sd) = state_dir {
+        let mut agy = check_agy_credentials(sd);
+        if agy.status == CheckStatus::Fail && !sd.join("auth").join("agy-runner").exists() {
+            agy.status = CheckStatus::Warn;
+            agy.detail = format!("optional CLI provider agy not configured yet (0-CLI host): {}", agy.detail);
+        }
+        checks.push(agy);
+
+        let mut codex = check_codex_credentials(sd);
+        let codex_configured = crate::codex_auth::codex_runner_auth_path(sd).exists()
+            || crate::codex_auth::codex_runner_auth_dir(sd).exists();
+        if codex.status == CheckStatus::Fail && !codex_configured {
+            codex.status = CheckStatus::Warn;
+            codex.detail = format!(
+                "optional CLI provider codex not configured yet (0-CLI host): {}",
+                codex.detail
+            );
+        }
+        checks.push(codex);
+    }
+
+    let summary = evaluate_host_readiness_summary(&checks);
+    (summary, checks)
 }
 
 /// Strictly quote a single POSIX shell argument (`'...'`, escaping embedded `'` as `'\''`)
@@ -979,11 +1167,40 @@ pub fn evaluate_codesign_identity_output(
     expected_identity: &str,
     expected_team_id: &str,
 ) -> Result<usize, String> {
+    evaluate_codesign_identity_output_with_fingerprint(
+        stdout,
+        expected_identity,
+        expected_team_id,
+        None,
+    )
+}
+
+/// Pure evaluation of `security find-identity -v -p codesigning` output checking that at least
+/// one valid unexpired identity row matches `expected_identity`, `expected_team_id`, and
+/// optionally the exact 40-hex SHA-1 `expected_fingerprint` (case-insensitive) on that SAME row.
+pub fn evaluate_codesign_identity_output_with_fingerprint(
+    stdout: &str,
+    expected_identity: &str,
+    expected_team_id: &str,
+    expected_fingerprint: Option<&str>,
+) -> Result<usize, String> {
     let id_needle = expected_identity.trim();
     let team_needle = expected_team_id.trim();
     if id_needle.is_empty() {
         return Err("configured signing_identity is empty".into());
     }
+    let fp_needle = match expected_fingerprint {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "expected signing identity_fingerprint '{trimmed}' is not a valid 40-hex SHA-1"
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let mut matches = 0usize;
     for line in stdout.lines() {
@@ -1008,13 +1225,23 @@ pub fn evaluate_codesign_identity_output(
         let subject = &trimmed[first_quote + 1..last_quote];
         let id_ok = subject.contains(id_needle);
         let team_ok = team_needle.is_empty() || subject.contains(team_needle);
-        if id_ok && team_ok {
+        let fp_ok = match fp_needle {
+            Some(fp) => trimmed[..first_quote]
+                .split_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case(fp)),
+            None => true,
+        };
+        if id_ok && team_ok && fp_ok {
             matches += 1;
         }
     }
 
     if matches > 0 {
         Ok(matches)
+    } else if let Some(fp) = fp_needle {
+        Err(format!(
+            "no valid unexpired codesigning identity row matching '{id_needle}' (team '{team_needle}') and SHA-1 fingerprint '{fp}' found"
+        ))
     } else {
         Err(format!(
             "no valid unexpired codesigning identity matching '{id_needle}' (team '{team_needle}') found"
@@ -1710,17 +1937,32 @@ pub fn check_release_staging_signing_with_expectation(
                     tf,
                     expectation,
                 ) {
-                    Ok(Some(receipt)) => HostCheckResult {
-                        name,
-                        status: CheckStatus::Pass,
-                        detail: format!(
-                            "verified isolated signing Keychain ({count} '{}' identity(ies) for team '{}') and fresh replacement .p12 receipt (identity_fingerprint={}, operation_id={}, profiles={}){warning_suffix}",
-                            tf.signing_identity,
-                            tf.team_id,
-                            receipt.identity_fingerprint,
-                            receipt.operation_id,
-                            tf.profiles.len()
-                        ),
+                    Ok(Some(receipt)) => match evaluate_codesign_identity_output_with_fingerprint(
+                        &stdout,
+                        &tf.signing_identity,
+                        &tf.team_id,
+                        Some(&receipt.identity_fingerprint),
+                    ) {
+                        Ok(fp_count) => HostCheckResult {
+                            name,
+                            status: CheckStatus::Pass,
+                            detail: format!(
+                                "verified isolated signing Keychain ({fp_count} '{}' identity(ies) for team '{}' matching live SHA-1 {}) and fresh replacement .p12 receipt (operation_id={}, profiles={}){warning_suffix}",
+                                tf.signing_identity,
+                                tf.team_id,
+                                receipt.identity_fingerprint,
+                                receipt.operation_id,
+                                tf.profiles.len()
+                            ),
+                        },
+                        Err(fp_err) => HostCheckResult {
+                            name,
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "replacement_p12_fingerprint_mismatch: live 'security find-identity -v -p codesigning' output does not match receipt identity_fingerprint '{}' ({fp_err}); refusing to authorize shredding",
+                                receipt.identity_fingerprint
+                            ),
+                        },
                     },
                     Ok(None) => HostCheckResult {
                         name,

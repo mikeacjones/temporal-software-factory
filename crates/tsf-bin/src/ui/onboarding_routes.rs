@@ -1192,6 +1192,7 @@ fn resolve_or_ensure_onboarding_session(
     requested_session_id: Option<&str>,
     repo_slug: &str,
     pinned_sha: Option<&str>,
+    enforce_pinned_sha: bool,
     now_ms: i64,
 ) -> Result<(String, i64), Response> {
     if let Some(sid) = requested_session_id
@@ -1239,6 +1240,25 @@ fn resolve_or_ensure_onboarding_session(
                             "session_repo_mismatch",
                         ));
                     }
+                }
+                // Round-6 P2 #1: Compare requested `base_sha` against the ledger session's
+                // `pinned_sha` when present so config PR proposals cannot silently drift from
+                // the session's pinned commit!
+                if enforce_pinned_sha
+                    && let Some(sess_pin) = sess
+                        .pinned_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Some(req_pin) = pinned_sha.map(str::trim).filter(|s| !s.is_empty())
+                    && !sess_pin.eq_ignore_ascii_case(req_pin)
+                {
+                    return Err(conflict_response(
+                        format!(
+                            "requested base_sha '{req_pin}' drifted from session '{sid}' pinned_sha '{sess_pin}'"
+                        ),
+                        "session_pinned_sha_mismatch",
+                    ));
                 }
 
                 // Renew or acquire writer lease for the caller device when the session is a
@@ -3210,12 +3230,60 @@ pub async fn handle_onboarding_dry_run(
         );
     };
 
+    let tsf_toml_sha256 = sha256_hex(req.tsf_toml.as_bytes());
+    let full_slug = parsed_repo.full_name();
+
+    // Round-6 P2 #3: When `<owner>/<repo>` is already enrolled in `projects.toml`, validate
+    // candidate `.tsf.toml` against the registered Project's ceilings (including
+    // `max_timeout_minutes`) AND clamp dry-run timeout against `project.max_timeout_minutes`!
+    let fallback_projects = match state.projects.load_projects() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "error": format!("failed to load projects registry before dry-run: {err}"),
+                    "code": "projects_registry_unavailable",
+                }),
+            );
+        }
+    };
+    let registered_project = match find_registered_primary_project_fail_closed(
+        Some(&state_dir),
+        Some(&fallback_projects),
+        &full_slug,
+    ) {
+        Ok(proj) => proj,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err, "code": "projects_registry_unavailable" }),
+            );
+        }
+    };
+    if let Some(ref registered_entry) = registered_project
+        && let Err(err) = repo_cfg.validate_against_project(registered_entry)
+    {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": format!(
+                    "dry-run candidate .tsf.toml exceeds registered project '{}' ceiling: {err}",
+                    registered_entry.project_id
+                ),
+                "code": "project_ceiling_exceeded",
+            }),
+        );
+    }
+    let effective_max_timeout = registered_project
+        .as_ref()
+        .map(|p| p.max_timeout_minutes.min(MAX_DRY_RUN_TIMEOUT_MINUTES))
+        .unwrap_or(MAX_DRY_RUN_TIMEOUT_MINUTES)
+        .max(1);
     let timeout_minutes = repo_cfg
         .runner
         .timeout_minutes
-        .clamp(1, MAX_DRY_RUN_TIMEOUT_MINUTES);
-    let tsf_toml_sha256 = sha256_hex(req.tsf_toml.as_bytes());
-    let full_slug = parsed_repo.full_name();
+        .clamp(1, effective_max_timeout);
 
     let exec_out = match state
         .onboarding_dry_run_executor
@@ -4957,6 +5025,7 @@ pub async fn handle_onboarding_open_config_pr(
         req.session_id.as_deref(),
         &full_slug,
         Some(&base_sha),
+        true,
         now_ms,
     ) {
         Ok(res) => res,
@@ -5755,6 +5824,7 @@ pub async fn handle_onboarding_enroll(
         req.session_id.as_deref(),
         &full_slug,
         Some(&enrolled_base_sha),
+        false,
         now_ms,
     ) {
         Ok(res) => res,
@@ -5947,7 +6017,8 @@ pub async fn handle_resolve_onboarding_approval(
     .await
 }
 
-/// Returns `true` if `manifest_target` binds `<owner>/<repo>` (optionally `@<branch>` or `:.tsf.toml`).
+/// Returns `true` if `manifest_target` binds `<owner>/<repo>` (case-insensitive) and, when
+/// `@<branch>` is present, matches `<default_branch>` strictly CASE-SENSITIVELY (Round-6 P2 #2).
 pub(crate) fn manifest_target_matches_config_pr(
     manifest_target: &str,
     repo_slug: &str,
@@ -5956,11 +6027,15 @@ pub(crate) fn manifest_target_matches_config_pr(
     let t = manifest_target.trim();
     let slug = repo_slug.trim();
     let branch = default_branch.trim();
-    if t.is_empty() || slug.is_empty() {
+    if t.is_empty() || slug.is_empty() || branch.is_empty() {
         return false;
     }
-    t.eq_ignore_ascii_case(slug)
-        || t.eq_ignore_ascii_case(&format!("{slug}@{branch}"))
-        || t.eq_ignore_ascii_case(&format!("{slug}:.tsf.toml"))
-        || t.eq_ignore_ascii_case(&format!("repo:{slug}@{branch}"))
+    if t.eq_ignore_ascii_case(slug) || t.eq_ignore_ascii_case(&format!("{slug}:.tsf.toml")) {
+        return true;
+    }
+    if let Some((lhs, rhs)) = t.split_once('@') {
+        let repo_part = lhs.strip_prefix("repo:").unwrap_or(lhs);
+        return repo_part.eq_ignore_ascii_case(slug) && rhs == branch;
+    }
+    false
 }

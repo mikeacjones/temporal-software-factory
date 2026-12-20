@@ -6550,7 +6550,40 @@ async fn p3f_round5_finding1_passing_dry_run_receipt_cannot_bypass_registered_pr
         "test fixture must be standalone schema-valid so only registered ProjectEntry ceiling rejects it"
     );
 
-    // 1. Produce a genuine passing disposable Runner dry-run receipt for `exceeding_toml`.
+    // 1a. Round-6 P2 #3: Dry-run itself MUST reject `exceeding_toml` (`35 > 20`) when
+    //     `sample-rust` is already registered in `projects.toml` with `max_timeout_minutes = 20`!
+    let (st_dry_rejected, body_dry_rejected) = post_local_json(
+        &local_router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": exceeding_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_dry_rejected,
+        StatusCode::BAD_REQUEST,
+        "dry-run MUST reject candidate .tsf.toml exceeding registered project max_timeout_minutes (P2 #3): {body_dry_rejected}"
+    );
+    assert_eq!(body_dry_rejected["code"], "project_ceiling_exceeded");
+
+    // 1b. Simulate TOCTOU where dry-run ran while `max_timeout_minutes = 40` (producing a genuine
+    //     passing receipt for `35m`), and then `projects.toml` was tightened to `max_timeout_minutes = 20`.
+    let mut looser_entry = enrolled_entry.clone();
+    looser_entry.max_timeout_minutes = 40;
+    fs::write(
+        tmp.path().join("projects.toml"),
+        (ProjectsConfig {
+            version: 1,
+            projects: vec![looser_entry],
+        })
+        .to_toml_string()
+        .unwrap(),
+    )
+    .unwrap();
     let (st_dry, body_dry) = post_local_json(
         &local_router,
         "/local/v1/onboarding/dry-run",
@@ -6565,6 +6598,8 @@ async fn p3f_round5_finding1_passing_dry_run_receipt_cannot_bypass_registered_pr
     assert_eq!(st_dry, StatusCode::OK, "dry-run failed: {body_dry}");
     let dry_res: OnboardingDryRunResponse = serde_json::from_value(body_dry).unwrap();
     let checks_sha = dry_res.dry_run_checks_sha256.expect("passing dry-run digest");
+    // Tighten projects.toml back to `max_timeout_minutes = 20`!
+    fs::write(tmp.path().join("projects.toml"), &projects_toml).unwrap();
 
     // 2. MCP `pipeline.open_pr` omitting `project_entry` MUST be rejected at proposal creation
     //    despite the passing dry-run receipt!
@@ -7326,5 +7361,218 @@ async fn p3f_round5_finding4_extra_files_allowlist_restricted_to_watches_and_age
     assert!(
         mcp_ok.get("error").is_none(),
         "MCP session_propose_action MUST accept .tsf/watches/upstream.toml and AGENTS.md: {mcp_ok}"
+    );
+}
+
+#[tokio::test]
+async fn p3f_round6_p2_1_2_session_pinned_sha_drift_and_case_sensitive_branch_target() {
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
+
+    // Produce passing dry-run receipt at INITIAL_PINNED_SHA.
+    let (st_dry, body_dry) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK, "dry-run failed: {body_dry}");
+
+    // Create a repo_onboarding session pinned to `POST_MERGE_SHA` (different from `INITIAL_PINNED_SHA`).
+    let now_ms = current_unix_ms();
+    let (drifted_sid, drifted_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(POST_MERGE_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Pinned SHA drift test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r6-p2-1-drift".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r6-p2-1-drift-t1".into(),
+                prompt: "Drift test".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+
+    // 1. P2 #1: HTTP `POST /local/v1/onboarding/open-config-pr` MUST reject `base_sha` drift from
+    //    the session's `pinned_sha` (`409 session_pinned_sha_mismatch`)!
+    let (st_drift, body_drift) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+            "session_id": drifted_sid,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_drift, StatusCode::CONFLICT, "HTTP drift must fail 409: {body_drift}");
+    assert_eq!(body_drift["code"], "session_pinned_sha_mismatch");
+
+    // 2. P2 #1: MCP `session_propose_action` MUST ALSO reject `base_sha` drift (`base_sha_pin_drift`)!
+    let ws = tmp.path().join("r6-p2-1-ws");
+    fs::create_dir_all(&ws).unwrap();
+    let drift_mcp = McpSessionServer::new(
+        McpSessionContext::new(&drifted_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&drifted_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&ws)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let mcp_drift = call_mcp_tool(
+        &drift_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "onboarding.open_config_pr",
+            "target": "mikeacjones/sample-rust@main",
+            "summary": "Drifted base_sha",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": draft_entry,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_drift["error"]["data"]["code"], "base_sha_pin_drift",
+        "MCP MUST reject base_sha drift from session pinned_sha: {mcp_drift}"
+    );
+
+    // 3. P2 #2: Branch comparison MUST be case-sensitive (`@Main` != `@main`), AND MCP derives the
+    //    canonical approval target `<owner>/<repo>@<verified_default_branch>`!
+    let (ok_sid, ok_tid) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Case-sensitive branch test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r6-p2-2-branch".into()),
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r6-p2-2-branch-t1".into(),
+                prompt: "Branch target test".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 30,
+            })
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let ok_mcp = McpSessionServer::new(
+        McpSessionContext::new(&ok_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&ok_tid)
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&ws)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    let wrong_case = call_mcp_tool(
+        &ok_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "onboarding.open_config_pr",
+            "target": "mikeacjones/sample-rust@Main",
+            "summary": "Wrong branch case",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": draft_entry,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        wrong_case["error"]["data"]["code"], "target_mismatch",
+        "branch comparison MUST be case-sensitive (`@Main` != `@main`): {wrong_case}"
+    );
+
+    // Passing target `mikeacjones/sample-rust` (without `@branch`) MUST canonicalize to
+    // `mikeacjones/sample-rust@main`!
+    let canon_ok = call_mcp_tool(
+        &ok_mcp,
+        TOOL_SESSION_PROPOSE_ACTION,
+        json!({
+            "proposal_kind": "config_change",
+            "operation": "onboarding.open_config_pr",
+            "target": "mikeacjones/sample-rust",
+            "summary": "Canonicalized target",
+            "canonical_payload": {
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": draft_entry,
+            },
+        }),
+    )
+    .await;
+    assert!(
+        canon_ok.get("error").is_none(),
+        "valid matching pin & repo MUST succeed: {canon_ok}"
+    );
+    let approvals = state.ledger.lock().unwrap().list_session_approvals(&ok_sid, true).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(
+        approvals[0].target, "mikeacjones/sample-rust@main",
+        "MCP MUST persist canonical `<owner>/<repo>@<verified_default_branch>` approval target"
     );
 }
