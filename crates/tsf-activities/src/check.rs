@@ -1760,10 +1760,11 @@ impl RunnerCheckRunExecutor {
                             outcome.result.optimize_eligible,
                         ));
                         let blocking_failed = outcome.blocking_failed;
+                        let step_name = outcome.step_result.name.clone();
                         perf_guard_results.push(outcome.result);
                         step_results.push(outcome.step_result);
                         if blocking_failed {
-                            failing_step = Some(step_label);
+                            failing_step = Some(step_name);
                             failing_exit = Some(1);
                             break;
                         }
@@ -2970,7 +2971,7 @@ pub fn evaluate_perf_guard_to_check_outcome(
         optimize_eligible,
     };
     let step_result = CheckStepResult {
-        name: format!("perf:{}", guard.name),
+        name: format!("perf-guard:{}", guard.name),
         passed: !blocking_failed,
         exit_code: Some(if blocking_failed { 1 } else { 0 }),
         duration_ms,
@@ -3002,7 +3003,7 @@ pub fn aggregate_check_run_outcome(
     let failing_step = explicit_failing_step
         .map(str::to_string)
         .or_else(|| first_failed_step.map(|s| s.name.clone()))
-        .or_else(|| first_blocking_perf.map(|r| format!("perf:{}", r.name)));
+        .or_else(|| first_blocking_perf.map(|r| format!("perf-guard:{}", r.name)));
     let failing_exit = explicit_failing_exit
         .or_else(|| first_failed_step.and_then(|s| s.exit_code))
         .or_else(|| first_blocking_perf.map(|_| 1));

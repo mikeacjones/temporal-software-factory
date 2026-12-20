@@ -471,7 +471,10 @@ struct P3hActivityState {
     approve_calls: Vec<ApproveDecomposePlanInput>,
     reconcile_calls: Vec<ReconcileFeatureFrontierInput>,
     verified_merged_prs: BTreeSet<u64>,
-    merged_children_by_parent: BTreeMap<u64, BTreeSet<u64>>,
+    /// Child issues observed as closed on GitHub (may include manually-closed unmerged issues!).
+    closed_issues: BTreeSet<u64>,
+    /// Child issues strictly verified merged onto the default branch via a merged PR.
+    verified_merged_issues: BTreeSet<u64>,
     /// Per-parent child DAG `(child_issue_number, blocked_by_issue_numbers)` created by `Decompose`.
     children_by_parent: BTreeMap<u64, Vec<(u64, Vec<u64>)>>,
     /// Exact `(WorkItemWorkflowInput, WorkItemSignal)` kickoffs emitted by production
@@ -1826,7 +1829,8 @@ impl P3hDecomposeExecutor {
         st: &P3hActivityState,
         repo: &str,
         dag: &[(u64, Vec<u64>)],
-        merged_set: &BTreeSet<u64>,
+        closed_set: &BTreeSet<u64>,
+        verified_merged_set: &BTreeSet<u64>,
     ) -> Vec<DecomposeSubIssuePromotionCandidate> {
         dag.iter()
             .map(|(num, deps)| {
@@ -1841,9 +1845,13 @@ impl P3hDecomposeExecutor {
                     .child_node_slugs
                     .get(&(repo.to_string(), *num))
                     .cloned();
-                let is_open = !merged_set.contains(num);
+                let is_open = !closed_set.contains(num);
+                // Spec §8.3: a closed-but-unmerged blocker MUST still count as an open blocker
+                // until its PR is strictly verified merged onto the default branch!
                 let open_blockers = if is_open {
-                    deps.iter().filter(|d| !merged_set.contains(d)).count() as u32
+                    deps.iter()
+                        .filter(|d| !verified_merged_set.contains(d))
+                        .count() as u32
                 } else {
                     0
                 };
@@ -2079,10 +2087,17 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                     .get(&parent_issue_number)
                     .cloned()
                     .unwrap_or_default();
-                let merged: BTreeSet<u64> =
-                    input.verified_merged_issue_numbers.iter().copied().collect();
-                let candidates =
-                    Self::build_promotion_candidates(&st, &input.repo, &dag, &merged);
+                let mut verified_merged: BTreeSet<u64> = st.verified_merged_issues.clone();
+                verified_merged.extend(input.verified_merged_issue_numbers.iter().copied());
+                let mut closed: BTreeSet<u64> = st.closed_issues.clone();
+                closed.extend(verified_merged.iter().copied());
+                let candidates = Self::build_promotion_candidates(
+                    &st,
+                    &input.repo,
+                    &dag,
+                    &closed,
+                    &verified_merged,
+                );
                 let FrontierDispatchSelection {
                     promotion,
                     ready_to_dispatch,
@@ -2091,7 +2106,7 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                     input.plan_authorization.as_ref(),
                     &input.already_dispatched_issue_numbers,
                     &input.parked_branch_issue_numbers,
-                    &merged,
+                    &verified_merged,
                     input.max_parallel_tickets,
                 );
                 (
@@ -2164,9 +2179,16 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                 if let Some(pr_num) = input.merged_pr_number
                     && !st.verified_merged_prs.contains(&pr_num)
                 {
+                    let closed_for_parent: Vec<u64> = dag
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .filter(|n| {
+                            st.closed_issues.contains(n) || st.verified_merged_issues.contains(n)
+                        })
+                        .collect();
                     (
                         vec![],
-                        vec![],
+                        closed_for_parent,
                         vec![],
                         blocked_default,
                         Some(format!("PR #{pr_num} is NOT verified merged on main")),
@@ -2174,20 +2196,27 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                 } else {
                     let mut verified_merged = Vec::new();
                     if let Some(child_num) = input.merged_child_issue_number {
-                        st.merged_children_by_parent
-                            .entry(input.parent_issue_number)
-                            .or_default()
-                            .insert(child_num);
+                        st.verified_merged_issues.insert(child_num);
+                        st.closed_issues.insert(child_num);
                         verified_merged.push(child_num);
                     }
 
-                    let merged_set = st
-                        .merged_children_by_parent
-                        .get(&input.parent_issue_number)
-                        .cloned()
-                        .unwrap_or_default();
-                    let candidates =
-                        Self::build_promotion_candidates(&st, &input.repo, &dag, &merged_set);
+                    let mut verified_merged_set = st.verified_merged_issues.clone();
+                    verified_merged_set.extend(input.verified_merged_issue_numbers.iter().copied());
+                    let mut closed_set = st.closed_issues.clone();
+                    closed_set.extend(verified_merged_set.iter().copied());
+                    let closed_for_parent: Vec<u64> = dag
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .filter(|n| closed_set.contains(n))
+                        .collect();
+                    let candidates = Self::build_promotion_candidates(
+                        &st,
+                        &input.repo,
+                        &dag,
+                        &closed_set,
+                        &verified_merged_set,
+                    );
                     // Invoke the EXACT production frontier filtering & capacity selection helper
                     // used by `LiveDecomposeExecutor::reconcile_feature_frontier`.
                     let FrontierDispatchSelection {
@@ -2198,12 +2227,12 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                         Some(&input.plan_authorization),
                         &input.already_dispatched_issue_numbers,
                         &input.parked_branch_issue_numbers,
-                        &merged_set,
+                        &verified_merged_set,
                         input.max_parallel_tickets,
                     );
                     (
                         verified_merged,
-                        merged_set.into_iter().collect(),
+                        closed_for_parent,
                         ready_to_dispatch,
                         promotion.blocked_issue_numbers,
                         None,
@@ -2220,7 +2249,7 @@ impl DecomposeExecutor for P3hDecomposeExecutor {
                     promoted_issue_numbers: vec![],
                     started_frontier_issue_numbers: vec![],
                     blocked_issue_numbers: blocked,
-                    closed_issue_numbers: vec![],
+                    closed_issue_numbers: merged_closed,
                     verified_merged_child_issues: vec![],
                 });
             }
@@ -2633,16 +2662,18 @@ max_replans = 2
         state: Arc::clone(&act_state),
     });
 
+    let decompose_exec = Arc::new(P3hDecomposeExecutor {
+        state: Arc::clone(&act_state),
+        ledger: Arc::clone(&ledger),
+        secret_store: Arc::clone(&secret_store),
+        state_dir: state_dir.clone(),
+        kickoff_trigger,
+        blocker_sync_gate: None,
+    });
+
     let orch_activities = OrchestratorActivitiesImpl::default()
         .with_ledger(Arc::clone(&ledger))
-        .with_decompose_executor(Arc::new(P3hDecomposeExecutor {
-            state: Arc::clone(&act_state),
-            ledger: Arc::clone(&ledger),
-            secret_store: Arc::clone(&secret_store),
-            state_dir: state_dir.clone(),
-            kickoff_trigger,
-            blocker_sync_gate: None,
-        }))
+        .with_decompose_executor(decompose_exec.clone())
         .with_human_blocker_verifier(Arc::new(P3hBlockerVerifier {
             secret_store: Arc::clone(&secret_store),
         }))
@@ -3855,6 +3886,80 @@ max_replans = 2
                 );
             }
 
+            // Spec §8.3 regression: mark blocker `#6061` as closed on GitHub WITHOUT a verified
+            // merged PR (`closed_issues` contains `6061`, `verified_merged_issues` does NOT!) and
+            // run `reconcile_feature_frontier` -> assert the closed-but-unmerged blocker STILL
+            // prevents dependent child `#6062` from being promoted or dispatched!
+            {
+                let mut st = act_state.lock().unwrap();
+                assert!(
+                    !st.verified_merged_issues.contains(&6061),
+                    "#6061 must not be recorded in verified_merged_issues before verified merge reconciliation"
+                );
+                st.closed_issues.insert(6061);
+            }
+            let closed_unmerged_reconcile = decompose_exec
+                .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                    run_id: tsf_policy::id::RunId::from_parts(1_797_700_006_061, 1),
+                    workitem_id: wf6_id.clone(),
+                    project_id: "demo-auto-squash".into(),
+                    owner: "mikeacjones".into(),
+                    repo: "demo-auto-squash".into(),
+                    parent_issue_number: 606,
+                    merged_child_issue_number: None,
+                    merged_pr_number: None,
+                    merged_commit_sha: None,
+                    plan_authorization: st6_active.plan_authorization.clone(),
+                    autonomy_mode: AutonomyMode::AutonomousSquash,
+                    max_project_workitems: 6,
+                    max_parallel_tickets: Some(6),
+                    default_pool: RunnerPool::LinuxStandard,
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                    operator_login: "mikeacjones".into(),
+                    already_dispatched_issue_numbers: st6_active.dispatched_child_issues.clone(),
+                    parked_branch_issue_numbers: vec![],
+                    verified_merged_issue_numbers: vec![],
+                })
+                .await
+                .expect("reconcile_feature_frontier with closed-but-unmerged #6061");
+            assert!(closed_unmerged_reconcile.merge_verified);
+            assert_eq!(
+                closed_unmerged_reconcile.closed_issue_numbers,
+                vec![6061],
+                "closed_issue_numbers must observe manually-closed #6061"
+            );
+            assert!(
+                closed_unmerged_reconcile
+                    .verified_merged_child_issues
+                    .is_empty(),
+                "manually-closed #6061 MUST NOT appear in verified_merged_child_issues"
+            );
+            assert!(
+                closed_unmerged_reconcile.promoted_issue_numbers.is_empty()
+                    && closed_unmerged_reconcile
+                        .started_frontier_issue_numbers
+                        .is_empty(),
+                "closed-but-unmerged #6061 MUST NOT promote or dispatch dependent child #6062"
+            );
+            assert_eq!(
+                closed_unmerged_reconcile.blocked_issue_numbers,
+                vec![6062],
+                "dependent child #6062 MUST stay blocked while #6061 is closed without verified merged PR"
+            );
+            {
+                let st = act_state.lock().unwrap();
+                let wf_6062_kickoffs = st
+                    .captured_kickoffs
+                    .iter()
+                    .filter(|(wf_in, _)| wf_in.workitem_id == wf_6062_id)
+                    .count();
+                assert_eq!(
+                    wf_6062_kickoffs, 0,
+                    "#6062 MUST have 0 kickoffs while #6061 is closed-but-unmerged"
+                );
+            }
+
             // Verify native DAG ordering: real autonomous merge of #6061 causes parent's
             // `reconcile_feature_frontier` to directly launch #6062 via production kickoff!
             let wf6_handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf6_id);
@@ -3922,7 +4027,20 @@ max_replans = 2
                 assert_eq!(check_outs.len(), 1);
                 let first_out = &check_outs[0];
                 assert!(!first_out.passed);
-                assert_eq!(first_out.failing_step.as_deref(), Some("perf:p3h_latency_ms"));
+                assert_eq!(
+                    first_out.failing_step.as_deref(),
+                    Some("perf-guard:p3h_latency_ms")
+                );
+                let failed_step = first_out
+                    .step_results
+                    .iter()
+                    .find(|s| !s.passed)
+                    .expect("failing Performance Guard Brake MUST record a failed CheckStepResult");
+                assert_eq!(
+                    Some(failed_step.name.as_str()),
+                    first_out.failing_step.as_deref(),
+                    "failing_step MUST match the recorded failed CheckStepResult.name"
+                );
                 assert!(
                     first_out
                         .step_results
@@ -4016,7 +4134,7 @@ max_replans = 2
                     .iter()
                     .filter(|c| c.parent_issue_number == 606)
                     .count();
-                if cell6_reconciles >= 3 {
+                if cell6_reconciles >= 4 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -4029,8 +4147,8 @@ max_replans = 2
                     .filter(|c| c.parent_issue_number == 606)
                     .collect();
                 assert!(
-                    cell6_reconciles.len() >= 3,
-                    "Cell 6 MUST execute repeated frontier reconciliation passes (got {})",
+                    cell6_reconciles.len() >= 4,
+                    "Cell 6 MUST execute closed-unmerged + repeated frontier reconciliation passes (got {})",
                     cell6_reconciles.len()
                 );
                 let last_reconcile = cell6_reconciles.last().unwrap();

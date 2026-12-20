@@ -386,6 +386,16 @@ harness_globs = ["benches/**"]
     // Hard blocking regression fails Check with PerfGuardResult + PerfEvidenceSnapshot
     assert!(!out.passed, "blocking perf regression must fail Check");
     assert_eq!(out.failing_step.as_deref(), Some("perf-guard:search-latency"));
+    let failed_step = out
+        .step_results
+        .iter()
+        .find(|s| !s.passed)
+        .expect("blocking perf regression must record a failed CheckStepResult");
+    assert_eq!(
+        Some(failed_step.name.as_str()),
+        out.failing_step.as_deref(),
+        "failing_step must match the recorded failed CheckStepResult.name"
+    );
     assert_eq!(out.perf_guard_results.len(), 1);
     let res = &out.perf_guard_results[0];
     assert_eq!(res.name, "search-latency");
