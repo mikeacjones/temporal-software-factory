@@ -8273,7 +8273,7 @@ async fn round9_p1_5_onboarding_enroll_rejects_bad_testflight_at_proposal_and_ex
                     diff_text: Some(diff),
                     canonical_payload: canonical_payload.clone(),
                     validation_evidence_sha256: Some("a".repeat(64)),
-                    registry_revision: Some(format!("sha256:{}", sha256_hex(b""))),
+                    registry_revision: Some(tsf_adapters::crypto::projects_registry_revision(None)),
                     policy_revision: Some(policy_rev),
                     summary: format!("Bad TF {label}"),
                     authorized_principal: caller.principal(),

@@ -17,7 +17,7 @@ use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
 use tsf_adapters::git_mirror::{
-    BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists, read_blob_from_git_dir,
+    BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists,
     read_remote_blob_at_commit_ephemeral, resolve_remote_default_head,
 };
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
@@ -28,8 +28,8 @@ use tsf_policy::config::{
 use tsf_policy::readiness::{ProjectReadinessReport, RungReadinessVerdict};
 
 use crate::project::{
-    ProjectCliError, load_optional_host_app_ids, local_git_dir_from_url,
-    read_projects_config_with_revision, resolve_onboard_git_auth,
+    ProjectCliError, load_optional_host_app_ids, read_projects_config_with_revision,
+    resolve_onboard_git_auth,
 };
 use crate::project_readiness::evaluate_enrolled_project_readiness_with_pinned_configs;
 
@@ -52,6 +52,17 @@ pub struct ProjectSetAutonomyArgs {
     /// Emit structured JSON instead of human-readable output.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SetProjectAutonomyOptions {
+    /// Test-only root directory under which local bare repository remotes
+    /// (`{root}/{owner}/{repo}[.git]` or `file://{root}/{owner}/{repo}[.git]`)
+    /// are trusted as enrolled repository identity (P1 #6).
+    ///
+    /// Production CLI (`tsf ctl project set-autonomy`) ALWAYS leaves this `None`,
+    /// rejecting all local filesystem paths and `file://` URLs fail-closed.
+    pub trusted_local_remotes_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,23 +110,86 @@ fn collect_failed_rung_criteria(verdicts: &[&RungReadinessVerdict]) -> Vec<Strin
     failed
 }
 
-fn strip_git_suffix_ci(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
-        &s[..s.len() - 4]
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
     } else {
-        s
+        None
     }
 }
 
-/// Strictly verify that `remote_url` identifies the enrolled repository `{owner}/{name}` (P1 #2).
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(start..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        s.get(..start)
+    } else {
+        None
+    }
+}
+
+fn strip_git_suffix_ci(s: &str) -> &str {
+    strip_suffix_ascii_ci(s, ".git").unwrap_or(s)
+}
+
+/// Redact embedded credentials (`userinfo@`), query strings, fragments, and control characters
+/// from a remote URL before embedding it in diagnostics or error messages (P2 #4).
+pub(crate) fn sanitize_remote_url_for_diagnostics(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_qf = trimmed
+        .split_once('?')
+        .map_or(trimmed, |(before, _)| before);
+    let without_qf = without_qf
+        .split_once('#')
+        .map_or(without_qf, |(before, _)| before);
+
+    let sanitized = if let Some((scheme, rest)) = without_qf.split_once("://") {
+        let (authority, path_opt) = match rest.split_once('/') {
+            Some((auth, path)) => (auth, Some(path)),
+            None => (rest, None),
+        };
+        let clean_authority = match authority.rsplit_once('@') {
+            Some((_, host_port)) => format!("<redacted>@{host_port}"),
+            None => authority.to_string(),
+        };
+        match path_opt {
+            Some(path) => format!("{scheme}://{clean_authority}/{path}"),
+            None => format!("{scheme}://{clean_authority}"),
+        }
+    } else if !without_qf.starts_with('/')
+        && let Some((_, after_at)) = without_qf.rsplit_once('@')
+    {
+        format!("<redacted>@{after_at}")
+    } else {
+        without_qf.to_string()
+    };
+
+    sanitized
+        .chars()
+        .map(|c| if c.is_ascii_control() { '?' } else { c })
+        .collect()
+}
+
+/// Strictly verify that `remote_url` identifies the enrolled repository `{owner}/{name}` (P1 #2, P1 #6, P2 #3).
 ///
-/// Accepts canonical GitHub HTTPS (`https://github.com/{owner}/{name}[.git]`), GitHub SSH
-/// (`git@github.com:{owner}/{name}[.git]`, `ssh://[git@]github.com/{owner}/{name}[.git]`), and
-/// local/test absolute paths (`file:///...` or `/...`) whose final path identity matches
-/// `{owner}/{name}`, `{owner}__{name}`, or `origin-{owner}-{name}` (with optional `.git` suffix).
-/// Rejects any URL pointing to a different repository, spoofed host/userinfo, query/fragment, or
-/// `..` traversal.
-pub(crate) fn remote_url_matches_enrolled_repo(url: &str, owner: &str, name: &str) -> bool {
+/// - When `trusted_local_remotes_root` is `None` (ALL production invocations): ONLY canonical
+///   GitHub HTTPS (`https://github.com/{owner}/{name}[.git]`) and GitHub SSH
+///   (`git@github.com:{owner}/{name}[.git]`, `ssh://[git@]github.com/{owner}/{name}[.git]`)
+///   remotes for the exact enrolled `{owner}/{name}` are accepted; ALL local filesystem paths
+///   and `file://` URLs are rejected fail-closed.
+/// - When `trusted_local_remotes_root` is `Some(root)` (test fixtures only): local paths and
+///   `file://` URLs are additionally accepted ONLY if canonicalizing both `root` and the remote
+///   path proves the remote resides strictly inside `canonical_root` with exact relative path
+///   `{owner}/{name}[.git]`.
+/// - Rejects spoofed hosts/userinfo, query/fragment, control characters, and `..` traversal,
+///   and never slices on non-UTF-8 boundaries.
+pub(crate) fn remote_url_matches_enrolled_repo(
+    url: &str,
+    owner: &str,
+    name: &str,
+    trusted_local_remotes_root: Option<&Path>,
+) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed.contains('?')
@@ -126,8 +200,7 @@ pub(crate) fn remote_url_matches_enrolled_repo(url: &str, owner: &str, name: &st
     }
 
     // 1. Canonical GitHub HTTPS URL: https://github.com/<owner>/<repo>(.git)?
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        let rest = &trimmed[8..];
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "https://") {
         let Some((authority, raw_path)) = rest.split_once('/') else {
             return false;
         };
@@ -142,12 +215,11 @@ pub(crate) fn remote_url_matches_enrolled_repo(url: &str, owner: &str, name: &st
     }
 
     // 2. Canonical GitHub SSH URL: ssh://[git@]github.com/<owner>/<repo>(.git)?
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("ssh://") {
-        let rest = &trimmed[6..];
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "ssh://") {
         let Some((authority, raw_path)) = rest.split_once('/') else {
             return false;
         };
-        let host = authority.strip_prefix("git@").unwrap_or(authority);
+        let host = strip_prefix_ascii_ci(authority, "git@").unwrap_or(authority);
         if host.contains('@') || !host.eq_ignore_ascii_case("github.com") {
             return false;
         }
@@ -159,8 +231,7 @@ pub(crate) fn remote_url_matches_enrolled_repo(url: &str, owner: &str, name: &st
     }
 
     // 3. SCP-style GitHub SSH URL: git@github.com:<owner>/<repo>(.git)?
-    if trimmed.len() >= 15 && trimmed[..15].eq_ignore_ascii_case("git@github.com:") {
-        let raw_path = &trimmed[15..];
+    if let Some(raw_path) = strip_prefix_ascii_ci(trimmed, "git@github.com:") {
         let path = strip_git_suffix_ci(raw_path.trim_end_matches('/'));
         let segments: Vec<&str> = path.split('/').collect();
         return segments.len() == 2
@@ -168,9 +239,13 @@ pub(crate) fn remote_url_matches_enrolled_repo(url: &str, owner: &str, name: &st
             && segments[1].eq_ignore_ascii_case(name);
     }
 
-    // 4. Local filesystem / file:// path (used in local test harnesses).
-    let local_path_str = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let rest = &trimmed[7..];
+    // 4. Local filesystem / file:// path: ONLY allowed when test fixture explicitly supplies
+    //    `trusted_local_remotes_root` (ALWAYS `None` in production CLI).
+    let Some(trusted_root) = trusted_local_remotes_root else {
+        return false;
+    };
+
+    let local_path_str = if let Some(rest) = strip_prefix_ascii_ci(trimmed, "file://") {
         if !rest.starts_with('/') {
             return false;
         }
@@ -182,43 +257,71 @@ pub(crate) fn remote_url_matches_enrolled_repo(url: &str, owner: &str, name: &st
     };
 
     let path = Path::new(local_path_str);
-    let mut normal_segments: Vec<&str> = Vec::new();
     for comp in path.components() {
         match comp {
-            std::path::Component::RootDir => {}
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                if seg.to_str().is_none() {
+                    return false;
+                }
+            }
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+
+    let Ok(canonical_root) = std::fs::canonicalize(trusted_root) else {
+        return false;
+    };
+    let Ok(canonical_remote) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(rel) = canonical_remote.strip_prefix(&canonical_root) else {
+        return false;
+    };
+
+    let mut rel_segments: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
             std::path::Component::Normal(seg) => {
                 let Some(s) = seg.to_str() else {
                     return false;
                 };
-                normal_segments.push(s);
+                rel_segments.push(s);
             }
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return false,
+            _ => return false,
         }
     }
-    let Some(last_raw) = normal_segments.last().copied() else {
+    if rel_segments.len() != 2 {
         return false;
-    };
-    let last_stem = strip_git_suffix_ci(last_raw);
+    }
+    rel_segments[0].eq_ignore_ascii_case(owner)
+        && strip_git_suffix_ci(rel_segments[1]).eq_ignore_ascii_case(name)
+}
 
-    if normal_segments.len() >= 2 {
-        let parent = normal_segments[normal_segments.len() - 2];
-        if parent.eq_ignore_ascii_case(owner) && last_stem.eq_ignore_ascii_case(name) {
-            return true;
+fn derive_canonical_enrolled_remote_url(
+    owner: &str,
+    name: &str,
+    trusted_local_remotes_root: Option<&Path>,
+) -> String {
+    if let Some(root) = trusted_local_remotes_root {
+        let bare_candidate = root.join(owner).join(format!("{name}.git"));
+        if bare_candidate.exists() {
+            return format!("file://{}", bare_candidate.display());
         }
+        let plain_candidate = root.join(owner).join(name);
+        if plain_candidate.exists() {
+            return format!("file://{}", plain_candidate.display());
+        }
+        return format!("file://{}", bare_candidate.display());
     }
-    let mirror_style = format!("{owner}__{name}");
-    if last_stem.eq_ignore_ascii_case(&mirror_style) {
-        return true;
-    }
-    let fixture_style = format!("origin-{owner}-{name}");
-    last_stem.eq_ignore_ascii_case(&fixture_style)
+    format!("https://github.com/{owner}/{name}.git")
 }
 
 fn resolve_and_verify_mirror_remote_url(
     mirror_dir: &Path,
     owner: &str,
     name: &str,
+    trusted_local_remotes_root: Option<&Path>,
 ) -> Result<String, ProjectCliError> {
     if mirror_dir.exists()
         && let Ok(out) = Command::new("git")
@@ -231,16 +334,20 @@ fn resolve_and_verify_mirror_remote_url(
     {
         let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !url.is_empty() {
-            if !remote_url_matches_enrolled_repo(&url, owner, name) {
+            if !remote_url_matches_enrolled_repo(&url, owner, name, trusted_local_remotes_root) {
                 return Err(ProjectCliError::MirrorRemoteIdentityMismatch {
                     repo: format!("{owner}/{name}"),
-                    remote_url: url,
+                    remote_url: sanitize_remote_url_for_diagnostics(&url),
                 });
             }
             return Ok(url);
         }
     }
-    Ok(format!("https://github.com/{owner}/{name}.git"))
+    Ok(derive_canonical_enrolled_remote_url(
+        owner,
+        name,
+        trusted_local_remotes_root,
+    ))
 }
 
 fn validate_tsf_toml_at_pinned_sha(
@@ -258,14 +365,7 @@ fn validate_tsf_toml_at_pinned_sha(
             repo: slug.clone(),
             source,
         })?;
-    let bytes = if let Some(local_git_dir) = local_git_dir_from_url(remote_url) {
-        read_blob_from_git_dir(&local_git_dir, pinned_sha, ".tsf.toml").map_err(|source| {
-            ProjectCliError::Mirror {
-                repo: slug.clone(),
-                source,
-            }
-        })?
-    } else if git_commit_exists(&mirror_path, pinned_sha) {
+    let bytes = if git_commit_exists(&mirror_path, pinned_sha) {
         mirror_store
             .read_blob(&repo.owner, &repo.name, pinned_sha, ".tsf.toml")
             .map_err(|source| ProjectCliError::Mirror {
@@ -273,8 +373,8 @@ fn validate_tsf_toml_at_pinned_sha(
                 source,
             })?
     } else {
-        // P2 #3: Read newer remote commits read-only via an ephemeral temporary bare clone
-        // without creating or mutating the persistent host bare mirror!
+        // P2 #3 & P2 #7: Read remote commits read-only via an ephemeral `0700` temporary bare
+        // clone without creating or mutating the persistent host bare mirror!
         read_remote_blob_at_commit_ephemeral(remote_url, auth, pinned_sha, ".tsf.toml").map_err(
             |source| ProjectCliError::Mirror {
                 repo: slug.clone(),
@@ -417,6 +517,17 @@ pub fn set_project_autonomy(
     state_dir: &Path,
     args: ProjectSetAutonomyArgs,
 ) -> Result<SetProjectAutonomyReport, ProjectCliError> {
+    set_project_autonomy_with_options(state_dir, args, SetProjectAutonomyOptions::default())
+}
+
+/// Variant of [`set_project_autonomy`] accepting explicit [`SetProjectAutonomyOptions`]
+/// (used by hermetic integration tests to scope trusted local bare remotes; production CLI
+/// ALWAYS passes `SetProjectAutonomyOptions::default()` with `trusted_local_remotes_root: None`).
+pub fn set_project_autonomy_with_options(
+    state_dir: &Path,
+    args: ProjectSetAutonomyArgs,
+    options: SetProjectAutonomyOptions,
+) -> Result<SetProjectAutonomyReport, ProjectCliError> {
     let target_mode = parse_autonomy_mode_arg(&args.mode)?;
     // P1 #3 & P2 #11: Snapshot `projects.toml` and its SHA-256 CAS revision BEFORE network ops
     // (read-only without lock in `--dry-run`; under `RegistryFlockGuard` in live mode).
@@ -462,40 +573,46 @@ pub fn set_project_autonomy(
                     source,
                 })?;
             if args.dry_run {
-                if mirror_path.exists() {
-                    let remote_url = resolve_and_verify_mirror_remote_url(
-                        &mirror_path,
-                        &repo.owner,
-                        &repo.name,
-                    )?;
-                    let auth = resolve_onboard_git_auth(
-                        state_dir,
-                        &remote_url,
-                        &repo.owner,
-                        &repo.name,
-                        args.gh_bin.as_deref(),
-                    );
-                    let pinned_sha =
-                        resolve_remote_default_head(&remote_url, &auth).map_err(|source| {
-                            ProjectCliError::Mirror {
-                                repo: slug.clone(),
-                                source,
-                            }
-                        })?;
-                    let repo_cfg = validate_tsf_toml_at_pinned_sha(
-                        &mirror_store,
-                        project,
-                        repo,
-                        &remote_url,
-                        &auth,
-                        &pinned_sha,
-                    )?;
-                    pinned_revs.insert(slug.to_ascii_lowercase(), pinned_sha);
-                    pinned_configs.insert(slug.to_ascii_lowercase(), repo_cfg);
-                }
+                // P2 #7: Even when the persistent local mirror directory does not exist yet,
+                // derive the canonical enrolled remote URL, resolve remote HEAD, and validate
+                // `.tsf.toml` ephemerally (zero persistent mirror created!).
+                let remote_url = resolve_and_verify_mirror_remote_url(
+                    &mirror_path,
+                    &repo.owner,
+                    &repo.name,
+                    options.trusted_local_remotes_root.as_deref(),
+                )?;
+                let auth = resolve_onboard_git_auth(
+                    state_dir,
+                    &remote_url,
+                    &repo.owner,
+                    &repo.name,
+                    args.gh_bin.as_deref(),
+                );
+                let pinned_sha =
+                    resolve_remote_default_head(&remote_url, &auth).map_err(|source| {
+                        ProjectCliError::Mirror {
+                            repo: slug.clone(),
+                            source,
+                        }
+                    })?;
+                let repo_cfg = validate_tsf_toml_at_pinned_sha(
+                    &mirror_store,
+                    project,
+                    repo,
+                    &remote_url,
+                    &auth,
+                    &pinned_sha,
+                )?;
+                pinned_revs.insert(slug.to_ascii_lowercase(), pinned_sha);
+                pinned_configs.insert(slug.to_ascii_lowercase(), repo_cfg);
             } else {
-                let remote_url =
-                    resolve_and_verify_mirror_remote_url(&mirror_path, &repo.owner, &repo.name)?;
+                let remote_url = resolve_and_verify_mirror_remote_url(
+                    &mirror_path,
+                    &repo.owner,
+                    &repo.name,
+                    options.trusted_local_remotes_root.as_deref(),
+                )?;
                 let auth = resolve_onboard_git_auth(
                     state_dir,
                     &remote_url,
@@ -577,7 +694,7 @@ pub fn set_project_autonomy(
     let (_host_lock, registry_lock, host_app_ids) = if !args.dry_run {
         let host_lock = HostConfigFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
-        let app_ids = load_optional_host_app_ids(state_dir);
+        let app_ids = load_optional_host_app_ids(state_dir)?;
         let lock = RegistryFlockGuard::acquire(state_dir)
             .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
         let (_, live_rev) = read_projects_config_with_revision(state_dir)?;
@@ -596,7 +713,7 @@ pub fn set_project_autonomy(
         }
         (Some(host_lock), Some(lock), app_ids)
     } else {
-        (None, None, load_optional_host_app_ids(state_dir))
+        (None, None, load_optional_host_app_ids(state_dir)?)
     };
 
     let mut repo_reports = Vec::with_capacity(repos_snapshot.len());
@@ -612,6 +729,13 @@ pub fn set_project_autonomy(
         let app_integration_id = host_app_ids
             .get(&repo_entry.owner.to_ascii_lowercase())
             .copied();
+        // P1 #1: Record `repo_entry` BEFORE calling `reconcile_repo_protections` so if a partial
+        // failure occurs mid-reconciliation (e.g. `tsf-default-branch` relaxed to 0 approvals,
+        // then `immutable-releases` failed), rollback STILL reconciles this repo back to
+        // `previous_autonomy_mode` AND verifies restoration via `dry_run: true`!
+        if !args.dry_run {
+            mutated_repos.push(repo_entry);
+        }
         let protections = match gh_client.reconcile_repo_protections(
             &ReconcileRepoProtectionsRequest {
                 owner: repo_entry.owner.clone(),
@@ -640,9 +764,6 @@ pub fn set_project_autonomy(
                 return Err(err);
             }
         };
-        if !args.dry_run {
-            mutated_repos.push(repo_entry);
-        }
         repo_reports.push(SetAutonomyRepoReport {
             repo: slug,
             role: repo_entry.role,
@@ -757,43 +878,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_r3_p1_2_remote_url_identity_matching_enforces_exact_enrolled_repo() {
+    fn codex_r3_p1_2_and_r4_p1_6_remote_url_identity_matching_enforces_exact_enrolled_repo() {
         // Canonical GitHub HTTPS & SSH URLs for enrolled `mikeacjones/demo-pin`
         assert!(remote_url_matches_enrolled_repo(
             "https://github.com/mikeacjones/demo-pin.git",
             "mikeacjones",
-            "demo-pin"
+            "demo-pin",
+            None
         ));
         assert!(remote_url_matches_enrolled_repo(
             "https://github.com/MikeACJones/Demo-Pin",
             "mikeacjones",
-            "demo-pin"
+            "demo-pin",
+            None
         ));
         assert!(remote_url_matches_enrolled_repo(
             "git@github.com:mikeacjones/demo-pin.git",
             "mikeacjones",
-            "demo-pin"
+            "demo-pin",
+            None
         ));
         assert!(remote_url_matches_enrolled_repo(
             "ssh://git@github.com/mikeacjones/demo-pin.git",
             "mikeacjones",
-            "demo-pin"
+            "demo-pin",
+            None
         ));
-        // Local test fixture paths matching enrolled identity
-        assert!(remote_url_matches_enrolled_repo(
+
+        // P1 #6: In production (`trusted_local_remotes_root == None`), ALL local paths and
+        // `file://` URLs MUST be rejected fail-closed even if named `{owner}/{repo}.git`!
+        for local_in_prod in [
             "file:///tmp/state/origin-mikeacjones-demo-pin.git",
-            "mikeacjones",
-            "demo-pin"
-        ));
-        assert!(remote_url_matches_enrolled_repo(
             "file:///tmp/repos/mikeacjones/demo-pin.git",
+            "/tmp/backup/mikeacjones/demo-pin.git",
+            "/tmp/mirrors/mikeacjones__demo-pin.git",
+        ] {
+            assert!(
+                !remote_url_matches_enrolled_repo(local_in_prod, "mikeacjones", "demo-pin", None),
+                "P1 #6: local remote '{local_in_prod}' MUST be rejected when trusted_local_remotes_root is None!"
+            );
+        }
+
+        // P1 #6: With `trusted_local_remotes_root = Some(root)`, ONLY canonicalized paths
+        // strictly inside `root` matching `{owner}/{repo}[.git]` are accepted!
+        let tmp = tempfile::TempDir::new().unwrap();
+        let trusted_root = tmp.path().join("trusted-remotes");
+        let enrolled_local = trusted_root.join("mikeacjones").join("demo-pin.git");
+        let outside_backup = tmp
+            .path()
+            .join("unrelated-backup")
+            .join("mikeacjones")
+            .join("demo-pin.git");
+        let nested_spoof = trusted_root
+            .join("sub")
+            .join("mikeacjones")
+            .join("demo-pin.git");
+        let decoy_inside = trusted_root.join("mikeacjones").join("other-repo.git");
+        std::fs::create_dir_all(&enrolled_local).unwrap();
+        std::fs::create_dir_all(&outside_backup).unwrap();
+        std::fs::create_dir_all(&nested_spoof).unwrap();
+        std::fs::create_dir_all(&decoy_inside).unwrap();
+
+        assert!(remote_url_matches_enrolled_repo(
+            &format!("file://{}", enrolled_local.display()),
             "mikeacjones",
-            "demo-pin"
+            "demo-pin",
+            Some(&trusted_root),
         ));
         assert!(remote_url_matches_enrolled_repo(
-            "/tmp/mirrors/mikeacjones__demo-pin.git",
+            &enrolled_local.display().to_string(),
             "mikeacjones",
-            "demo-pin"
+            "demo-pin",
+            Some(&trusted_root),
+        ));
+        assert!(
+            !remote_url_matches_enrolled_repo(
+                &format!("file://{}", outside_backup.display()),
+                "mikeacjones",
+                "demo-pin",
+                Some(&trusted_root),
+            ),
+            "P1 #6: backup outside trusted_local_remotes_root MUST be rejected even with matching owner/repo name!"
+        );
+        assert!(
+            !remote_url_matches_enrolled_repo(
+                &format!("file://{}", nested_spoof.display()),
+                "mikeacjones",
+                "demo-pin",
+                Some(&trusted_root),
+            ),
+            "P1 #6: nested subdirectory inside trusted_local_remotes_root MUST be rejected!"
+        );
+        assert!(!remote_url_matches_enrolled_repo(
+            &format!("file://{}", decoy_inside.display()),
+            "mikeacjones",
+            "demo-pin",
+            Some(&trusted_root),
         ));
 
         // Mismatched repos, spoofed hosts/userinfo, extra segments, queries, or traversal MUST fail closed
@@ -815,9 +995,90 @@ mod tests {
             "file://github.com/mikeacjones/demo-pin.git",
         ] {
             assert!(
-                !remote_url_matches_enrolled_repo(bad, "mikeacjones", "demo-pin"),
+                !remote_url_matches_enrolled_repo(bad, "mikeacjones", "demo-pin", Some(&trusted_root)),
                 "P1 #2: mismatched/spoofed remote URL '{bad}' MUST be rejected!"
             );
         }
+    }
+
+    #[test]
+    fn codex_r4_p2_3_unicode_mirror_urls_never_panic_during_validation() {
+        let unicode_urls = [
+            "file:///日本語/mikeacjones/demo-rb.git",
+            "日本語://github.com/mikeacjones/demo-rb.git",
+            "https://github.com/mikeacjones/日本語",
+            "日本語日本語日本語日本語",
+            "🦀🦀🦀🦀🦀",
+            "git@日本語:mikeacjones/demo-rb.git",
+            "ssh://日本語/mikeacjones/demo-rb.git",
+            "éééééééééééééééé",
+            "a日本語",
+        ];
+        for url in unicode_urls {
+            assert!(
+                !remote_url_matches_enrolled_repo(url, "mikeacjones", "demo-rb", None),
+                "P2 #3: Unicode URL '{url}' must be cleanly rejected without panicking"
+            );
+            let sanitized = sanitize_remote_url_for_diagnostics(url);
+            assert!(!sanitized.is_empty());
+        }
+        assert_eq!(strip_git_suffix_ci("日本語"), "日本語");
+        assert_eq!(strip_git_suffix_ci("日本語.GIT"), "日本語");
+        assert_eq!(strip_git_suffix_ci("🦀"), "🦀");
+    }
+
+    #[test]
+    fn codex_r4_p2_4_rejected_mirror_urls_redact_embedded_credentials_in_diagnostics() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mirror_dir = tmp.path().join("mirror.git");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare"])
+                .arg(&mirror_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let secret_url =
+            "https://x-access-token:ghs_SECRET123@github.com/other/repo.git?token=query_secret#frag_secret";
+        assert!(
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(&mirror_dir)
+                .args(["remote", "add", "origin", secret_url])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let err = resolve_and_verify_mirror_remote_url(&mirror_dir, "mikeacjones", "demo-rb", None)
+            .expect_err("mismatched remote URL with credentials must fail closed");
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("ghs_SECRET123"),
+            "P2 #4: error diagnostic MUST NOT leak token secret: {rendered}"
+        );
+        assert!(
+            !rendered.contains("x-access-token"),
+            "P2 #4: error diagnostic MUST NOT leak userinfo username: {rendered}"
+        );
+        assert!(
+            !rendered.contains("query_secret") && !rendered.contains("frag_secret"),
+            "P2 #4: error diagnostic MUST NOT leak query/fragment: {rendered}"
+        );
+        assert!(
+            rendered.contains("https://<redacted>@github.com/other/repo.git"),
+            "P2 #4: expected sanitized URL in diagnostic, got: {rendered}"
+        );
+
+        // Also test password containing `@` and SCP-style credentials.
+        let at_pw = sanitize_remote_url_for_diagnostics(
+            "https://user:p@ss_SECRET@github.com/other/repo.git",
+        );
+        assert_eq!(at_pw, "https://<redacted>@github.com/other/repo.git");
+        let scp_secret = sanitize_remote_url_for_diagnostics(
+            "x-access-token:ghs_SECRET123@github.com:other/repo.git",
+        );
+        assert_eq!(scp_secret, "<redacted>@github.com:other/repo.git");
     }
 }

@@ -29,7 +29,7 @@ use serde_json::json;
 use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use tokio::sync::oneshot;
 use tsf_adapters::console_auth::ConsoleAuthError;
-use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::crypto::{projects_registry_revision, sha256_hex};
 use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{
@@ -3123,19 +3123,19 @@ pub async fn build_onboarding_enroll_approval_params(
                 )
                 .map_err(|errs| errs.join("; "))?;
 
-                let projects_path = state_dir.join("projects.toml");
-                let (mut cfg, current_raw, current_rev) = if projects_path.exists() {
-                    read_projects_toml_raw_and_rev(&state_dir).map_err(|(_, m)| m)?
-                } else {
-                    (
-                        ProjectsConfig {
-                            version: 1,
-                            projects: Vec::new(),
-                        },
-                        String::new(),
-                        format!("sha256:{}", sha256_hex(b"")),
-                    )
-                };
+                let (mut cfg, current_raw, current_rev) =
+                    match read_projects_toml_raw_and_rev(&state_dir) {
+                        Ok(v) => v,
+                        Err((StatusCode::NOT_FOUND, _)) => (
+                            ProjectsConfig {
+                                version: 1,
+                                projects: Vec::new(),
+                            },
+                            String::new(),
+                            projects_registry_revision(None),
+                        ),
+                        Err((_, m)) => return Err(m),
+                    };
                 if cfg
                     .projects
                     .iter()
@@ -4058,7 +4058,7 @@ pub(crate) fn read_projects_toml_raw_and_rev(
             )
         }
     })?;
-    let rev = format!("sha256:{}", sha256_hex(raw.as_bytes()));
+    let rev = projects_registry_revision(Some(raw.as_bytes()));
     let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -5449,10 +5449,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     });
                                 }
                             };
-                            let current_rev = format!(
-                                "sha256:{}",
-                                sha256_hex(pre_bytes_opt.as_deref().unwrap_or(b""))
-                            );
+                            let current_rev =
+                                projects_registry_revision(pre_bytes_opt.as_deref());
                             if manifest_rev != current_rev {
                                 return Err(ProjectsMutationError::PreCommit {
                                     status: StatusCode::CONFLICT,
@@ -6000,10 +5998,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     });
                                 }
                             };
-                            let fresh_rev = format!(
-                                "sha256:{}",
-                                sha256_hex(live_bytes_opt.as_deref().unwrap_or(b""))
-                            );
+                            let fresh_rev =
+                                projects_registry_revision(live_bytes_opt.as_deref());
                             if fresh_rev != manifest_rev {
                                 return Err(ProjectsMutationError::PostCommitUncertainConflict {
                                     code: "registry_conflict",

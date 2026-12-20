@@ -39,7 +39,7 @@ use tsf_policy::console_contracts::{
     SessionEventKind, SessionProfile,
 };
 
-use crate::crypto::sha256_hex;
+use crate::crypto::{projects_registry_revision, sha256_hex};
 use crate::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
@@ -4052,7 +4052,7 @@ fn synthesize_enroll_proposal_metadata(
                 projects: Vec::new(),
             },
             String::new(),
-            format!("sha256:{}", sha256_hex(b"")),
+            projects_registry_revision(None),
         ),
         Err(e) => {
             return Err(ToolCallFailure::new(
@@ -4076,7 +4076,7 @@ fn synthesize_enroll_proposal_metadata(
                     format!("failed to parse {}: {e}", projects_path.display()),
                 )
             })?;
-            let rev = format!("sha256:{}", sha256_hex(raw.as_bytes()));
+            let rev = projects_registry_revision(Some(raw.as_bytes()));
             (parsed_cfg, raw, rev)
         }
     };

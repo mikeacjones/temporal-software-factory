@@ -1247,7 +1247,7 @@ tier = "hermetic"
         );
         assert_eq!(
             approvals[0].registry_revision.as_deref(),
-            Some(format!("sha256:{}", tsf_adapters::crypto::sha256_hex(b"")).as_str())
+            Some(tsf_adapters::crypto::projects_registry_revision(None).as_str())
         );
 
         // 12: question.requested persisted & session moved to waiting_input
@@ -8975,7 +8975,7 @@ tier = "hermetic"
     assert_eq!(approvals[0].base_sha.as_deref(), Some(base_sha));
     assert_eq!(
         approvals[0].registry_revision.as_deref(),
-        Some(format!("sha256:{}", tsf_adapters::crypto::sha256_hex(b"")).as_str())
+        Some(tsf_adapters::crypto::projects_registry_revision(None).as_str())
     );
     assert!(approvals[0].validation_evidence_sha256.as_deref().is_some_and(|s| s.len() == 64 && s != "spoofed"));
     assert!(approvals[0].policy_revision.as_deref().is_some_and(|s| s.starts_with("sha256:")));

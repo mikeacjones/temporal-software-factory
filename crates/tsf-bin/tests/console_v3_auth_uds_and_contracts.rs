@@ -9032,4 +9032,174 @@ role = "primary"
         malformed_toml,
         "P2 #8: malformed concurrent projects.toml MUST NOT be overwritten!"
     );
+
+    // ── Codex R4 P2 #8: First enrollment (absent `projects.toml`) MUST distinguish `NotFound`
+    //    from an existing 0-byte `projects.toml` and return HTTP 409 (`code = "registry_conflict"`)
+    //    if a concurrent actor creates a 0-byte `projects.toml` during reconciliation!
+    let first_dir = tempfile::tempdir().unwrap();
+    let first_state_dir = first_dir.path().to_path_buf();
+    let first_projects_path = first_state_dir.join("projects.toml");
+    assert!(
+        !first_projects_path.exists(),
+        "precondition: projects.toml must be absent for first enrollment"
+    );
+    let absent_rev = tsf_adapters::crypto::projects_registry_revision(None);
+    let zero_byte_rev = tsf_adapters::crypto::projects_registry_revision(Some(b""));
+    assert_ne!(
+        absent_rev, zero_byte_rev,
+        "P2 #8: absent projects.toml revision must differ from 0-byte file revision"
+    );
+
+    let first_dry_checks_sha = write_onboarding_dry_run_check_receipt(
+        &first_state_dir,
+        &OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/p27-primary".into(),
+            base_sha: primary_sha.into(),
+            repo_toml_sha256: toml_sha.clone(),
+            pool: "linux-standard".into(),
+            runner_isolation: "disposable_runner".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["unit".into()],
+            completed_at_ms: current_unix_ms(),
+            attempt_generation: 0,
+        },
+    )
+    .unwrap();
+
+    let mut first_after_cfg = ProjectsConfig {
+        version: 1,
+        projects: Vec::new(),
+    };
+    first_after_cfg.projects.push(entry.clone());
+    let first_after_toml = first_after_cfg.to_toml_string().unwrap();
+    let first_diff = render_projects_toml_canonical_diff("", &first_after_toml);
+    let first_dry_run_sha = dry_run_onboarding_registry_merge(&first_state_dir, &entry).unwrap();
+    let first_validation_sha = compute_enrollment_validation_evidence_with_companions(
+        VALID_TSF,
+        &entry,
+        &ruleset_preview,
+        &first_dry_run_sha,
+        &first_dry_checks_sha,
+        &companion_evidence,
+    )
+    .unwrap();
+
+    fs::write(&gh_mode_path, "initial").unwrap();
+    *reconciler.hook.lock().unwrap() =
+        ReconcileHook::CorruptProjectsToml(first_projects_path.clone(), String::new());
+
+    let first_ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let first_state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&first_ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(first_state_dir.clone())
+        .with_app_ids_by_owner(BTreeMap::from([("mikeacjones".to_string(), 111111_u64)]))
+        .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+        .with_repo_head_verifier(
+            Arc::new(LiveGhOnboardingRepoHeadVerifier::new(&fake_gh))
+                as Arc<dyn OnboardingRepoHeadVerifier>,
+        ),
+    );
+
+    let (sid_first, apr_first, nonce_first, rev_first) = {
+        let guard = first_ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: Some("p27-proj".into()),
+                repo: Some("mikeacjones/p27-primary".into()),
+                workitem_id: None,
+                pinned_sha: Some(primary_sha.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "R4 P2 #8 concurrent 0-byte projects.toml on first enrollment".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r4-p2-8-first-sess".into()),
+                now_ms: now_ms + 40,
+            })
+            .unwrap();
+        let (_prop, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.enroll".into(),
+                target: "p27-proj:mikeacjones/p27-primary".into(),
+                summary: "First enrollment of p27-proj".into(),
+                diff_text: Some(first_diff.clone()),
+                canonical_payload: enroll_payload.clone(),
+                base_sha: Some(primary_sha.into()),
+                validation_evidence_sha256: Some(first_validation_sha.clone()),
+                registry_revision: Some(absent_rev.clone()),
+                policy_revision: Some(policy_rev.clone()),
+                required_authority: RequiredAuthority::LocalUds,
+                authorized_principal: local_caller.principal(),
+                now_ms: now_ms + 50,
+            })
+            .unwrap();
+        (sess.session_id, apr.approval_id, apr.nonce, att.writer_revision)
+    };
+
+    let router_first =
+        tsf_bin::ui::helper_uds::build_local_helper_router(Arc::clone(&first_state), cap.clone());
+    let dec_first = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: nonce_first,
+        expected_diff_sha256: sha256_hex(first_diff.as_bytes()),
+        expected_base_sha: Some(primary_sha.into()),
+        expected_validation_evidence_sha256: Some(first_validation_sha.clone()),
+        expected_registry_revision: Some(absent_rev.clone()),
+        expected_policy_revision: Some(policy_rev.clone()),
+        writer_revision: rev_first,
+    };
+    let resp_first = router_first
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/local/v1/sessions/{sid_first}/approvals/{apr_first}"
+                ))
+                .header("x-tsf-local-capability", cap.as_str())
+                .header("idempotency-key", "idemp-r4-p2-8-first")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&dec_first).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_first.status(),
+        StatusCode::CONFLICT,
+        "R4 P2 #8: concurrent 0-byte projects.toml during first enrollment MUST return HTTP 409 Conflict!"
+    );
+    let body_first: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_first.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body_first["code"], "registry_conflict",
+        "R4 P2 #8: response body MUST carry code=\"registry_conflict\", got: {body_first}"
+    );
+    assert_eq!(
+        body_first["status"], "uncertain_reconciling",
+        "R4 P2 #8: response body MUST preserve uncertain_reconciling, got: {body_first}"
+    );
+    assert_eq!(
+        fs::read(&first_projects_path).unwrap(),
+        b"",
+        "R4 P2 #8: concurrent 0-byte projects.toml MUST NOT be overwritten!"
+    );
 }

@@ -440,16 +440,17 @@ impl RunsLedger {
 
     /// Open an existing file-backed `runs-ledger.db` strictly read-only
     /// (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`) with zero file creation and zero
-    /// schema migration writes (P2 #6, P2 #4).
+    /// schema migration writes (P2 #6, P2 #4, P2 #5).
     ///
-    /// - When `-wal` does NOT exist or is 0 bytes: opens via SQLite URI
+    /// - When BOTH `-wal` AND `-shm` exist: opens standard `SQLITE_OPEN_READ_ONLY` (even when
+    ///   `-wal` is currently 0 bytes, because an active writer with `-shm` may commit after open).
+    /// - Else when `-wal` exists with `len > 0` (and `-shm` does NOT exist): copies `<db>` and
+    ///   `<db>-wal` into a private `0700` `tempfile::TempDir` held on `RunsLedger`, replays WAL
+    ///   against the private copy, and enforces `PRAGMA query_only = ON` so read-only callers
+    ///   observe the latest WAL state while creating ZERO `-shm` sidecar next to the live DB.
+    /// - Else (`-wal` does NOT exist, or 0-byte `-wal` without `-shm`): opens via SQLite URI
     ///   `file:<encoded>?mode=ro&immutable=1` (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI`) so
     ///   SQLite creates ZERO `-wal`/`-shm` sidecar files on `--dry-run`.
-    /// - When non-empty `-wal` AND `-shm` both exist: opens standard `SQLITE_OPEN_READ_ONLY`.
-    /// - When non-empty `-wal` exists WITHOUT `-shm`: copies `<db>` and `<db>-wal` into a private
-    ///   `0700` `tempfile::TempDir` held on `RunsLedger`, replays WAL against the private copy,
-    ///   and enforces `PRAGMA query_only = ON` so read-only callers observe the latest WAL state
-    ///   while creating ZERO `-shm` sidecar next to the live database.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let path = path.as_ref();
         let mut wal_os = path.as_os_str().to_os_string();
@@ -458,25 +459,16 @@ impl RunsLedger {
         shm_os.push("-shm");
         let wal_path = Path::new(&wal_os);
         let shm_path = Path::new(&shm_os);
-        let wal_len = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
+        let wal_meta = std::fs::metadata(wal_path).ok();
+        let wal_exists = wal_meta.is_some();
+        let wal_len = wal_meta.map(|m| m.len()).unwrap_or(0);
         let shm_exists = shm_path.exists();
 
-        let (conn, temp_snapshot_dir) = if wal_len == 0 {
-            let conn = if let Some(uri) = sqlite_read_only_immutable_uri(path) {
-                Connection::open_with_flags(
-                    uri,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-                )?
-            } else {
-                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            };
-            (conn, None)
-        } else if shm_exists {
+        let (conn, temp_snapshot_dir) = if wal_exists && shm_exists {
             let conn =
                 Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             (conn, None)
-        } else {
+        } else if wal_exists && wal_len > 0 {
             let tmp = tempfile::TempDir::new()?;
             #[cfg(unix)]
             {
@@ -505,6 +497,17 @@ impl RunsLedger {
             conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
             let _: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
             (conn, Some(tmp))
+        } else {
+            let conn = if let Some(uri) = sqlite_read_only_immutable_uri(path) {
+                Connection::open_with_flags(
+                    uri,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                )?
+            } else {
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            };
+            (conn, None)
         };
         conn.execute_batch(
             "PRAGMA query_only = ON;
@@ -2941,6 +2944,59 @@ mod wal_read_only_tests {
         assert!(
             !zero_wal_dir.path().join("runs-ledger.db-shm").exists(),
             "P2 #4: 0-byte -wal without -shm must not create -shm"
+        );
+    }
+
+    #[test]
+    fn codex_r4_p2_5_open_read_only_sees_commits_when_active_wal_is_zero_bytes_with_shm() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("runs-ledger.db");
+        let wal_path = dir.path().join("runs-ledger.db-wal");
+        let shm_path = dir.path().join("runs-ledger.db-shm");
+
+        // Open an active WAL writer and truncate-checkpoint so `-wal` exists with 0 bytes
+        // while `-shm` ALSO exists (active WAL session).
+        let writer = RunsLedger::open(&db_path).unwrap();
+        writer
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        assert!(wal_path.exists(), "precondition: -wal must exist");
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            0,
+            "precondition: active -wal must currently be 0 bytes"
+        );
+        assert!(shm_path.exists(), "precondition: -shm must exist");
+
+        // Open read-only while `-wal` is 0 bytes AND `-shm` exists, and prime a read query.
+        // Previously this mistakenly opened with `immutable=1`, caching stale pages and missing
+        // subsequent commits by the active writer!
+        let reader = RunsLedger::open_read_only(&db_path).unwrap();
+        assert!(reader._temp_snapshot_dir.is_none());
+        let before = reader
+            .query_project_readiness_metrics("active-zero-wal", true, true, true)
+            .unwrap();
+        assert_eq!(before.merged_delivery_prs, 0);
+
+        // Active writer commits a new row AFTER `reader` was opened.
+        writer
+            .record_merged_delivery_pr(
+                "active-zero-wal",
+                "workitem/mikeacjones/active-zero-wal/issue/1",
+                42,
+                true,
+                1_780_000_000_000,
+            )
+            .unwrap();
+
+        // Read-only connection MUST observe the newly committed row!
+        let after = reader
+            .query_project_readiness_metrics("active-zero-wal", true, true, true)
+            .unwrap();
+        assert_eq!(
+            after.merged_delivery_prs, 1,
+            "P2 #5: read-only connection opened while active -wal was 0 bytes with -shm MUST see subsequent commits!"
         );
     }
 }

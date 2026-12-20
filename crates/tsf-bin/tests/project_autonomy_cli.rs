@@ -7,16 +7,32 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::ledger::{CiHealthRow, RunRecord, RunsLedger, TicketDedupeRow};
+use tsf_bin::project::ProjectCliError;
+use tsf_bin::project_autonomy::{
+    ProjectSetAutonomyArgs, SetProjectAutonomyOptions, SetProjectAutonomyReport,
+    set_project_autonomy_with_options,
+};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig};
 use tsf_policy::readiness::SCOUT_DEDUPE_SOURCE_KIND;
 
 const TSF_BIN: &str = env!("CARGO_BIN_EXE_tsf");
 
-fn seed_origin_and_mirror(state_dir: &Path, owner: &str, repo: &str, tsf_toml: &str) {
-    let remote_bare = state_dir.join(format!("origin-{owner}-{repo}.git"));
+fn trusted_remotes_root(state_dir: &Path) -> PathBuf {
+    state_dir.join("trusted-remotes")
+}
+
+fn seed_local_remote_only(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    tsf_toml: &str,
+) -> (PathBuf, String) {
+    let remotes_root = trusted_remotes_root(state_dir);
+    let remote_bare = remotes_root.join(owner).join(format!("{repo}.git"));
     if remote_bare.exists() {
         fs::remove_dir_all(&remote_bare).unwrap();
     }
+    fs::create_dir_all(remote_bare.parent().unwrap()).unwrap();
     let work = state_dir.join(format!("work-{owner}-{repo}"));
     if work.exists() {
         fs::remove_dir_all(&work).unwrap();
@@ -88,7 +104,11 @@ fn seed_origin_and_mirror(state_dir: &Path, owner: &str, repo: &str, tsf_toml: &
             .unwrap()
             .success()
     );
+    (remote_bare, remote_url)
+}
 
+fn seed_origin_and_mirror(state_dir: &Path, owner: &str, repo: &str, tsf_toml: &str) {
+    let (_remote_bare, remote_url) = seed_local_remote_only(state_dir, owner, repo, tsf_toml);
     BareMirrorStore::in_state_dir(state_dir)
         .sync_repo(&MirrorSyncRequest {
             owner: owner.into(),
@@ -99,6 +119,28 @@ fn seed_origin_and_mirror(state_dir: &Path, owner: &str, repo: &str, tsf_toml: &
             target_rev: None,
         })
         .unwrap();
+}
+
+fn run_set_autonomy_with_trusted_root(
+    state_dir: &Path,
+    project_id: &str,
+    mode: &str,
+    dry_run: bool,
+    gh_bin: &Path,
+) -> Result<SetProjectAutonomyReport, ProjectCliError> {
+    set_project_autonomy_with_options(
+        state_dir,
+        ProjectSetAutonomyArgs {
+            project_id: project_id.into(),
+            mode: mode.into(),
+            dry_run,
+            gh_bin: Some(gh_bin.to_path_buf()),
+            json: true,
+        },
+        SetProjectAutonomyOptions {
+            trusted_local_remotes_root: Some(trusted_remotes_root(state_dir)),
+        },
+    )
 }
 
 fn create_fake_gh(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -289,25 +331,10 @@ probe = "always"
 
     // 1. Attempting `set-autonomy demo autonomous_squash` before Rung 3 passes MUST fail,
     //    make ZERO `gh` calls, and leave `projects.toml` at `human_merge`.
-    let refused = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
-            "demo",
-            "autonomous_squash",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !refused.status.success(),
-        "expected set-autonomy to refuse graduation when Rung 3 fails"
-    );
-    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let refused_err =
+        run_set_autonomy_with_trusted_root(&state_dir, "demo", "autonomous_squash", false, &fake_gh)
+            .expect_err("expected set-autonomy to refuse graduation when Rung 3 fails");
+    let stderr = refused_err.to_string();
     assert!(
         stderr.contains("Rung 3")
             || stderr.contains("rung3")
@@ -481,29 +508,16 @@ probe = "always"
     }
 
     // 3. Graduate to `autonomous_squash`!
-    let graduated = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
-            "demo",
-            "autonomous_squash",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        graduated.status.success(),
-        "expected set-autonomy graduation to succeed, stderr: {}",
-        String::from_utf8_lossy(&graduated.stderr)
-    );
-    let grad_json: Value = serde_json::from_slice(&graduated.stdout).unwrap();
-    assert_eq!(grad_json["autonomy_mode"], "autonomous_squash");
-    assert_eq!(grad_json["previous_autonomy_mode"], "human_merge");
+    let grad_report = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "demo",
+        "autonomous_squash",
+        false,
+        &fake_gh,
+    )
+    .expect("expected set-autonomy graduation to succeed");
+    assert_eq!(grad_report.autonomy_mode, AutonomyMode::AutonomousSquash);
+    assert_eq!(grad_report.previous_autonomy_mode, AutonomyMode::HumanMerge);
 
     // Verify `projects.toml` updated to `autonomous_squash`.
     let after_grad = ProjectsConfig::from_toml_str(
@@ -754,32 +768,40 @@ role = "primary"
 "#;
     fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
     let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+    seed_local_remote_only(&state_dir, "mikeacjones", "fresh-demo", valid_tsf);
 
     // 1. Fresh state_dir without `runs-ledger.db`: `set-autonomy --dry-run fresh-demo autonomous_squash`
     //    MUST evaluate readiness as 0 runs (refusing graduation) AND create ZERO `runs-ledger.db`!
-    let out = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
-            "fresh-demo",
-            "autonomous_squash",
-            "--dry-run",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("spawn set-autonomy --dry-run");
-    assert!(
-        !out.status.success(),
-        "0-run project must fail Rung-3 readiness gate, stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let err = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "fresh-demo",
+        "autonomous_squash",
+        true,
+        &fake_gh,
+    )
+    .expect_err("0-run project must fail Rung-3 readiness gate");
+    let stderr = err.to_string();
     assert!(
         stderr.contains("Rung 3 SQL readiness failed"),
         "expected Rung-3 readiness failure diagnostic, got: {stderr}"
@@ -798,23 +820,15 @@ role = "primary"
         let _ledger = RunsLedger::open(&ledger_path).unwrap();
     }
     fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o444)).unwrap();
-    let out_ro = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
-            "fresh-demo",
-            "autonomous_squash",
-            "--dry-run",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("spawn set-autonomy --dry-run on read-only db");
-    let stderr_ro = String::from_utf8_lossy(&out_ro.stderr);
+    let err_ro = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "fresh-demo",
+        "autonomous_squash",
+        true,
+        &fake_gh,
+    )
+    .expect_err("0-run read-only ledger must fail Rung-3 readiness gate");
+    let stderr_ro = err_ro.to_string();
     assert!(
         stderr_ro.contains("Rung 3 SQL readiness failed") && !stderr_ro.contains("readonly database"),
         "P2 #6: set-autonomy --dry-run MUST read existing 0444 runs-ledger.db without write/migration errors, got: {stderr_ro}"
@@ -1059,22 +1073,15 @@ probe = "always"
             .success()
     );
 
-    let failed_removed = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
-            "demo-pin",
-            "autonomous_squash",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let failed_removed = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "demo-pin",
+        "autonomous_squash",
+        false,
+        &fake_gh,
+    );
     assert!(
-        !failed_removed.status.success(),
+        failed_removed.is_err(),
         "P1 #4: removing .tsf.toml on remote MUST fail closed before graduating!"
     );
     assert!(
@@ -1139,22 +1146,17 @@ exec '{inner}' "$@"
     .unwrap();
     fs::set_permissions(&gating_gh, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let child = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
+    let state_dir_bg = state_dir.clone();
+    let gating_gh_bg = gating_gh.clone();
+    let child = std::thread::spawn(move || {
+        run_set_autonomy_with_trusted_root(
+            &state_dir_bg,
             "demo-pin",
             "autonomous_squash",
-            "--gh-bin",
-            gating_gh.to_str().unwrap(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+            false,
+            &gating_gh_bg,
+        )
+    });
 
     let start = Instant::now();
     while !gh_entered.exists() {
@@ -1189,13 +1191,11 @@ exec '{inner}' "$@"
     );
 
     fs::write(&gh_release, "go").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        !out.status.success(),
-        "P1 #4: removing .tsf.toml on remote during graduation MUST fail closed! stdout={}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let err = child
+        .join()
+        .unwrap()
+        .expect_err("P1 #4: removing .tsf.toml on remote during graduation MUST fail closed!");
+    let stderr = err.to_string();
     assert!(
         stderr.contains("remote default branch HEAD") && stderr.contains("changed"),
         "expected remote HEAD drift error, got: {stderr}"
@@ -1254,23 +1254,38 @@ role = "primary"
     );
 
     let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
-    let out = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
-            "wal-demo",
-            "autonomous_squash",
-            "--dry-run",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("spawn set-autonomy --dry-run");
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+    seed_local_remote_only(&state_dir, "mikeacjones", "wal-demo", valid_tsf);
+
+    let err = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "wal-demo",
+        "autonomous_squash",
+        true,
+        &fake_gh,
+    )
+    .expect_err("0-run project must fail Rung 3 readiness");
+    let stderr = err.to_string();
     assert!(
         stderr.contains("Rung 3 SQL readiness failed"),
         "expected Rung 3 readiness evaluation to succeed read-only, got: {stderr}"
@@ -1398,22 +1413,17 @@ exec '{inner}' "$@"
     .unwrap();
     fs::set_permissions(&gating_gh, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let child = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
+    let state_dir_bg = state_dir.clone();
+    let gating_gh_bg = gating_gh.clone();
+    let child = std::thread::spawn(move || {
+        run_set_autonomy_with_trusted_root(
+            &state_dir_bg,
             "demo-rb",
             "autonomous_squash",
-            "--gh-bin",
-            gating_gh.to_str().unwrap(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+            false,
+            &gating_gh_bg,
+        )
+    });
 
     let start = Instant::now();
     while !gh_entered.exists() {
@@ -1449,9 +1459,9 @@ exec '{inner}' "$@"
     );
 
     fs::write(&gh_release, "go").unwrap();
-    let out = child.wait_with_output().unwrap();
+    let res = child.join().unwrap();
     assert!(
-        !out.status.success(),
+        res.is_err(),
         "P1 #1: graduation MUST fail when remote HEAD moved during GitHub reconciliation"
     );
 
@@ -1612,7 +1622,10 @@ probe = "always"
         .unwrap();
     let decoy_remote_url = format!(
         "file://{}",
-        state_dir.join("origin-mikeacjones-decoy-valid.git").display()
+        trusted_remotes_root(&state_dir)
+            .join("mikeacjones")
+            .join("decoy-valid.git")
+            .display()
     );
     assert!(
         Command::new("git")
@@ -1625,26 +1638,16 @@ probe = "always"
     );
 
     // Both `--dry-run` and live graduation MUST fail closed and make ZERO `gh` calls!
-    for extra_args in [&["--dry-run"][..], &[][..]] {
-        let mut cmd = Command::new(TSF_BIN);
-        cmd.args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
+    for dry_run in [true, false] {
+        let err = run_set_autonomy_with_trusted_root(
+            &state_dir,
             "enrolled-no-toml",
             "autonomous_squash",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-        ]);
-        cmd.args(extra_args);
-        let out = cmd.output().unwrap();
-        assert!(
-            !out.status.success(),
-            "P1 #2: graduation with repointed mirror origin MUST fail closed (extra_args={extra_args:?})!"
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
+            dry_run,
+            &fake_gh,
+        )
+        .expect_err("P1 #2: graduation with repointed mirror origin MUST fail closed!");
+        let stderr = err.to_string();
         assert!(
             stderr.contains("mismatched remote") && stderr.contains("enrolled-no-toml"),
             "P1 #2: expected MirrorRemoteIdentityMismatch diagnostic, got: {stderr}"
@@ -1766,38 +1769,23 @@ probe = "always"
         "precondition: persistent local mirror must NOT contain newer remote commit C2 yet"
     );
 
-    let out = Command::new(TSF_BIN)
-        .args([
-            "ctl",
-            "project",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "set-autonomy",
-            "dry-newer",
-            "autonomous_squash",
-            "--dry-run",
-            "--gh-bin",
-            fake_gh.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "P2 #3: --dry-run MUST pass readiness for valid newer remote commit absent from persistent mirror! stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["dry_run"], true);
-    assert_eq!(report["readiness"]["rung3"]["passed"], true);
-    let non_empty_checks_passed = report["readiness"]["rung1"]["criteria"]
-        .as_array()
-        .unwrap()
+    let report = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "dry-newer",
+        "autonomous_squash",
+        true,
+        &fake_gh,
+    )
+    .expect("P2 #3: --dry-run MUST pass readiness for valid newer remote commit absent from persistent mirror!");
+    assert!(report.dry_run);
+    let readiness = report.readiness.as_ref().expect("readiness report");
+    assert!(readiness.rung3.passed);
+    let non_empty_checks_passed = readiness
+        .rung1
+        .criteria
         .iter()
-        .find(|c| c["name"] == "non_empty_checks")
-        .and_then(|c| c["passed"].as_bool())
-        .unwrap_or(false);
+        .find(|c| c.name == "non_empty_checks")
+        .is_some_and(|c| c.passed);
     assert!(
         non_empty_checks_passed,
         "P2 #3: non_empty_checks must be true for valid newer remote commit in --dry-run!"
@@ -1900,32 +1888,580 @@ probe = "always"
     let live_shm = state_dir.join("runs-ledger.db-shm");
     assert!(!live_shm.exists());
 
-    let out = Command::new(TSF_BIN)
+    let report = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "wal-noshm",
+        "autonomous_squash",
+        true,
+        &fake_gh,
+    )
+    .expect("P2 #4: set-autonomy --dry-run MUST read uncheckpointed Rung-3 rows from -wal without -shm!");
+    assert!(report.readiness.as_ref().unwrap().rung3.passed);
+    assert!(
+        !live_shm.exists(),
+        "P2 #4: set-autonomy --dry-run MUST NOT create runs-ledger.db-shm in state_dir!"
+    );
+}
+
+#[test]
+fn codex_r4_p1_1_partial_reconciliation_failure_rolls_back_and_verifies_same_repo() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, gh_state_path, gh_log_path) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo-partial"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-partial"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "demo-partial", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "demo-partial", "mikeacjones/demo-partial");
+
+    // Pre-seed GitHub protections at `human_merge` (`required_approving_review_count == 1`),
+    // then flip `immutable_releases` to `false` so live graduation executes `PUT rulesets/<id>`
+    // (0 approvals) FIRST and then `PUT immutable-releases` SECOND.
+    run_set_autonomy_with_trusted_root(&state_dir, "demo-partial", "human_merge", false, &fake_gh)
+        .unwrap();
+    {
+        let mut st: Value =
+            serde_json::from_str(&fs::read_to_string(&gh_state_path).unwrap()).unwrap();
+        st["repos"]["mikeacjones/demo-partial"]["immutable_releases"] = serde_json::json!(false);
+        fs::write(&gh_state_path, serde_json::to_string(&st).unwrap()).unwrap();
+    }
+    fs::write(&gh_log_path, "").unwrap();
+
+    // Wrapper `gh` that lets `tsf-default-branch` PUT(0 approvals) succeed, then FAILS ONCE on
+    // `PUT .../immutable-releases` (simulating partial mid-reconciliation failure on the same repo!).
+    // Subsequent rollback calls (`PUT` restoring 1 approval + `PUT immutable-releases` +
+    // `dry_run: true` verification GETs) delegate normally to `fake_gh`.
+    let fail_once_marker = tmp.path().join("partial-imm-rel-failed.marker");
+    let partial_fail_gh = tmp.path().join("partial-fail-gh.sh");
+    fs::write(
+        &partial_fail_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{marker}' ]; then
+    is_put=0
+    is_imm=0
+    for arg in "$@"; do
+        if [ "$arg" = "PUT" ]; then is_put=1; fi
+        case "$arg" in
+            *immutable-releases*) is_imm=1 ;;
+        esac
+    done
+    if [ "$is_put" = "1" ] && [ "$is_imm" = "1" ]; then
+        touch '{marker}'
+        echo "simulated transient immutable-releases PUT failure" >&2
+        exit 1
+    fi
+fi
+exec '{inner}' "$@"
+"#,
+            marker = fail_once_marker.display(),
+            inner = fake_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&partial_fail_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "demo-partial",
+        "autonomous_squash",
+        false,
+        &partial_fail_gh,
+    )
+    .expect_err("P1 #1: partial mid-reconciliation failure MUST fail graduation");
+    assert!(
+        matches!(err, ProjectCliError::GitHubProtections { .. }),
+        "P1 #1: expected clean GitHubProtections error after successful rollback & verification, got: {err}"
+    );
+    assert!(
+        fail_once_marker.exists(),
+        "precondition: immutable-releases failure must have been triggered"
+    );
+
+    // 1. Live GitHub state for `mikeacjones/demo-partial` MUST be restored to 1 required approval!
+    let gh_state: Value =
+        serde_json::from_str(&fs::read_to_string(&gh_state_path).unwrap()).unwrap();
+    let rulesets = gh_state["repos"]["mikeacjones/demo-partial"]["rulesets"]
+        .as_object()
+        .unwrap();
+    let default_branch_rs = rulesets
+        .values()
+        .find(|rs| rs["name"] == "tsf-default-branch")
+        .expect("tsf-default-branch ruleset must exist");
+    let pr_rule = default_branch_rs["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "pull_request")
+        .expect("pull_request rule must exist");
+    assert_eq!(
+        pr_rule["parameters"]["required_approving_review_count"], 1,
+        "P1 #1: rollback MUST restore 1 approval on the repository whose reconciliation partially failed!"
+    );
+
+    // 2. Call log MUST show PUT(0) -> rollback PUT(1) -> verification GETs AFTER rollback PUT!
+    let calls = read_calls(&gh_log_path);
+    let mut put_approval_counts: Vec<(usize, u64)> = Vec::new();
+    for (idx, call) in calls.iter().enumerate() {
+        if call["method"] == "PUT"
+            && call["endpoint"]
+                .as_str()
+                .is_some_and(|e| e.contains("/rulesets/"))
+            && call["body"]["name"] == "tsf-default-branch"
+            && let Some(pr) = call["body"]["rules"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["type"] == "pull_request"))
+            && let Some(cnt) = pr["parameters"]["required_approving_review_count"].as_u64()
+        {
+            put_approval_counts.push((idx, cnt));
+        }
+    }
+    assert_eq!(
+        put_approval_counts.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+        vec![0, 1],
+        "P1 #1: expected PUT(0) followed by rollback PUT(1) on partial failure, got: {put_approval_counts:?}"
+    );
+    let rollback_put_idx = put_approval_counts[1].0;
+    let verified_after_rollback = calls[rollback_put_idx + 1..].iter().any(|c| {
+        c["method"] == "GET"
+            && c["endpoint"]
+                .as_str()
+                .is_some_and(|e| e.contains("repos/mikeacjones/demo-partial/rulesets"))
+    });
+    assert!(
+        verified_after_rollback,
+        "P1 #1: rollback MUST verify remote restoration via dry-run GETs after restoring 1 approval!"
+    );
+
+    // 3. `projects.toml` remains `human_merge`.
+    let after = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+}
+
+#[test]
+fn codex_r4_p2_2_malformed_host_toml_aborts_graduation_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "bad-host"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "bad-host"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    // Write malformed `host.toml` -> MUST fail closed instead of silently dropping App bindings!
+    fs::write(
+        state_dir.join("host.toml"),
+        "[[[broken host.toml syntax ====\n",
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "bad-host", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "bad-host", "mikeacjones/bad-host");
+
+    for dry_run in [true, false] {
+        let err = run_set_autonomy_with_trusted_root(
+            &state_dir,
+            "bad-host",
+            "autonomous_squash",
+            dry_run,
+            &fake_gh,
+        )
+        .expect_err("P2 #2: malformed host.toml MUST fail graduation closed!");
+        assert!(
+            matches!(err, ProjectCliError::Config(_)),
+            "P2 #2: expected Config parse error for malformed host.toml (dry_run={dry_run}), got: {err}"
+        );
+    }
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P2 #2: zero gh API calls allowed when host.toml is malformed!"
+    );
+    let after = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after.projects[0].autonomy_mode, AutonomyMode::HumanMerge);
+}
+
+#[test]
+fn codex_r4_p1_6_unrelated_local_backup_named_owner_repo_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "backup-spoof"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "backup-spoof"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    // Seed a valid enrolled repo inside `trusted-remotes`, AND create an UNRELATED local backup
+    // directory outside `trusted-remotes` that ALSO has the exact `{owner}/{repo}.git` tail name!
+    seed_origin_and_mirror(&state_dir, "mikeacjones", "backup-spoof", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "backup-spoof", "mikeacjones/backup-spoof");
+
+    let backup_bare = tmp
+        .path()
+        .join("unrelated-backup")
+        .join("mikeacjones")
+        .join("backup-spoof.git");
+    fs::create_dir_all(backup_bare.parent().unwrap()).unwrap();
+    let backup_work = tmp.path().join("backup-work");
+    fs::create_dir_all(&backup_work).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(&backup_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "--initial-branch=main"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (k, v) in [
+        ("user.name", "Backup Seeder"),
+        ("user.email", "backup@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&backup_work)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(backup_work.join(".tsf.toml"), valid_tsf).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "backup commit"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let backup_url = format!("file://{}", backup_bare.display());
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin", &backup_url])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(&backup_work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 1. Production CLI (`trusted_local_remotes_root == None`) MUST reject even a local remote
+    //    inside `trusted-remotes` with exact `{owner}/{repo}.git` naming!
+    let prod_out = Command::new(TSF_BIN)
         .args([
             "ctl",
             "project",
             "--state-dir",
             state_dir.to_str().unwrap(),
             "set-autonomy",
-            "wal-noshm",
+            "backup-spoof",
             "autonomous_squash",
-            "--dry-run",
             "--gh-bin",
             fake_gh.to_str().unwrap(),
-            "--json",
         ])
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
-        "P2 #4: set-autonomy --dry-run MUST read uncheckpointed Rung-3 rows from -wal without -shm! stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        !prod_out.status.success(),
+        "P1 #6: production CLI MUST reject local file:// mirror remote fail-closed!"
     );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["readiness"]["rung3"]["passed"], true);
+    let prod_stderr = String::from_utf8_lossy(&prod_out.stderr);
     assert!(
-        !live_shm.exists(),
-        "P2 #4: set-autonomy --dry-run MUST NOT create runs-ledger.db-shm in state_dir!"
+        prod_stderr.contains("mismatched remote"),
+        "P1 #6: expected MirrorRemoteIdentityMismatch in production CLI, got: {prod_stderr}"
+    );
+
+    // 2. Point mirror at the unrelated backup directory `{backup}/mikeacjones/backup-spoof.git`
+    //    outside `trusted_local_remotes_root` -> MUST fail closed for BOTH `None` AND `Some(root)`!
+    let mirror_dir = BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "backup-spoof")
+        .unwrap();
+    assert!(
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(&mirror_dir)
+            .args(["remote", "set-url", "origin", &backup_url])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for trusted_root in [None, Some(trusted_remotes_root(&state_dir))] {
+        let err = set_project_autonomy_with_options(
+            &state_dir,
+            ProjectSetAutonomyArgs {
+                project_id: "backup-spoof".into(),
+                mode: "autonomous_squash".into(),
+                dry_run: false,
+                gh_bin: Some(fake_gh.clone()),
+                json: true,
+            },
+            SetProjectAutonomyOptions {
+                trusted_local_remotes_root: trusted_root.clone(),
+            },
+        )
+        .expect_err("P1 #6: unrelated local backup named {owner}/{repo}.git MUST fail closed!");
+        assert!(
+            matches!(err, ProjectCliError::MirrorRemoteIdentityMismatch { .. }),
+            "P1 #6: expected MirrorRemoteIdentityMismatch (trusted_root={trusted_root:?}), got: {err}"
+        );
+    }
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "P1 #6: zero gh API calls allowed when mirror remote fails identity verification!"
+    );
+}
+
+#[test]
+fn codex_r4_p2_7_dry_run_without_persistent_mirror_validates_remote_ephemerally() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "no-mirror-dry"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "no-mirror-dry"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let valid_tsf = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "always"
+"#;
+
+    // Seed ONLY the remote bare repo under `trusted-remotes` — DO NOT create a persistent mirror!
+    seed_local_remote_only(&state_dir, "mikeacjones", "no-mirror-dry", valid_tsf);
+    seed_full_rung3_ledger(&state_dir, "no-mirror-dry", "mikeacjones/no-mirror-dry");
+
+    let mirror_path = BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "no-mirror-dry")
+        .unwrap();
+    assert!(
+        !mirror_path.exists(),
+        "precondition: persistent mirror directory must NOT exist before --dry-run"
+    );
+
+    let report = run_set_autonomy_with_trusted_root(
+        &state_dir,
+        "no-mirror-dry",
+        "autonomous_squash",
+        true,
+        &fake_gh,
+    )
+    .expect("P2 #7: --dry-run with missing persistent mirror MUST validate remote ephemerally and succeed!");
+    assert!(report.dry_run);
+    let readiness = report.readiness.as_ref().expect("readiness report");
+    assert!(readiness.rung3.passed);
+    let non_empty_checks_passed = readiness
+        .rung1
+        .criteria
+        .iter()
+        .find(|c| c.name == "non_empty_checks")
+        .is_some_and(|c| c.passed);
+    assert!(
+        non_empty_checks_passed,
+        "P2 #7: non_empty_checks MUST be true when validating remote ephemerally without a persistent mirror!"
+    );
+    assert!(
+        !mirror_path.exists(),
+        "P2 #7: --dry-run MUST NOT create persistent mirror directory!"
+    );
+    assert!(
+        !state_dir.join("mirrors").exists(),
+        "P2 #7: --dry-run MUST NOT create persistent mirrors/ directory!"
     );
 }

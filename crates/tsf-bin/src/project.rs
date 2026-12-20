@@ -13,7 +13,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use temporalio_client::WorkflowStartOptions;
 use thiserror::Error;
-use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::crypto::projects_registry_revision;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, GhRulesetsError, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
@@ -39,8 +39,8 @@ use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTi
 use crate::temporal::connect_temporal_client;
 
 pub use crate::project_autonomy::{
-    ProjectSetAutonomyArgs, SetProjectAutonomyReport, run_ctl_project_set_autonomy,
-    set_project_autonomy,
+    ProjectSetAutonomyArgs, SetProjectAutonomyOptions, SetProjectAutonomyReport,
+    run_ctl_project_set_autonomy, set_project_autonomy, set_project_autonomy_with_options,
 };
 pub use crate::project_new::{NewProjectReport, ProjectNewArgs, run_project_new_with_io};
 pub use crate::project_readiness::{
@@ -717,7 +717,7 @@ pub fn onboard_project(
     // Validate candidate registry state before touching mirrors, GitHub, or disk.
     let mut upsert_outcome = projects_cfg.upsert_project(entry.clone())?;
 
-    let host_app_ids = load_optional_host_app_ids(state_dir);
+    let host_app_ids = load_optional_host_app_ids(state_dir)?;
     let mirror_store = BareMirrorStore::in_state_dir(state_dir);
     let gh_client = match &args.gh_bin {
         Some(path) => GhCliRulesetClient::new(path),
@@ -1092,13 +1092,13 @@ pub(crate) fn read_projects_config_with_revision(
                 version: 1,
                 projects: Vec::new(),
             },
-            format!("sha256:{}", sha256_hex(b"")),
+            projects_registry_revision(None),
         )),
         Err(e) => Err(ProjectCliError::Io(e)),
         Ok(_) => {
             let raw = fs::read_to_string(&path)?;
             let cfg = ProjectsConfig::from_toml_str(&raw)?;
-            let rev = format!("sha256:{}", sha256_hex(raw.as_bytes()));
+            let rev = projects_registry_revision(Some(raw.as_bytes()));
             Ok((cfg, rev))
         }
     }
@@ -1208,15 +1208,19 @@ fn try_gh_auth_token(gh_bin: Option<&Path>) -> Option<GitAuth> {
     None
 }
 
-pub(crate) fn load_optional_host_app_ids(state_dir: &Path) -> BTreeMap<String, u64> {
+pub(crate) fn load_optional_host_app_ids(
+    state_dir: &Path,
+) -> Result<BTreeMap<String, u64>, ProjectCliError> {
     let path = state_dir.join("host.toml");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(cfg) = HostConfig::from_toml_str(&raw) else {
-        return BTreeMap::new();
-    };
-    cfg.github.app_ids_by_owner()
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(ProjectCliError::Io(e)),
+        Ok(_) => {
+            let raw = fs::read_to_string(&path)?;
+            let cfg = HostConfig::from_toml_str(&raw)?;
+            Ok(cfg.github.app_ids_by_owner())
+        }
+    }
 }
 
 fn format_role(role: RepoRole) -> &'static str {

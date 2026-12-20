@@ -10,6 +10,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(sum.as_ref())
 }
 
+/// Domain-separated SHA-256 input representing an absent (`NotFound`) `projects.toml`.
+///
+/// Distinct from an existing 0-byte `projects.toml` (`sha256_hex(b"")` = `e3b0c442...`) so
+/// first-enrollment CAS checks fail closed with `registry_conflict` if a concurrent actor creates
+/// a 0-byte `projects.toml` before commit.
+pub const ABSENT_PROJECTS_REGISTRY_DIGEST_INPUT: &[u8] = b"tsf:projects_registry:absent:v1";
+
+/// Compute the canonical `sha256:<64-hex>` CAS `registry_revision` for `projects.toml`.
+///
+/// - `Some(bytes)`: hashes the exact on-disk file bytes (`sha256:<sha256_hex(bytes)>`), including
+///   existing 0-byte files (`sha256:e3b0c442...`).
+/// - `None`: file does not exist (`NotFound`), hashed with [`ABSENT_PROJECTS_REGISTRY_DIGEST_INPUT`].
+pub fn projects_registry_revision(bytes_opt: Option<&[u8]>) -> String {
+    match bytes_opt {
+        Some(bytes) => format!("sha256:{}", sha256_hex(bytes)),
+        None => format!("sha256:{}", sha256_hex(ABSENT_PROJECTS_REGISTRY_DIGEST_INPUT)),
+    }
+}
+
 /// Compute a GitHub `X-Hub-Signature-256` header value (`sha256=<hex>`) over raw webhook bytes
 /// using `aws-lc-rs` HMAC-SHA256.
 pub fn compute_github_webhook_signature(secret: &[u8], payload: &[u8]) -> String {
@@ -98,7 +117,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::sha256_hex;
+    use super::{projects_registry_revision, sha256_hex};
 
     #[test]
     fn sha256_hex_matches_known_nist_test_vector() {
@@ -106,6 +125,21 @@ mod tests {
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn codex_r4_p2_8_projects_registry_revision_distinguishes_absent_from_zero_byte_file() {
+        let absent = projects_registry_revision(None);
+        let zero_byte = projects_registry_revision(Some(b""));
+        assert!(absent.starts_with("sha256:") && absent.len() == 71);
+        assert_eq!(
+            zero_byte,
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_ne!(
+            absent, zero_byte,
+            "P2 #8: absent projects.toml revision MUST differ from an existing 0-byte file!"
         );
     }
 }
