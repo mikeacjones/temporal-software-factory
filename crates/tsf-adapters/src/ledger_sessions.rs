@@ -1729,6 +1729,44 @@ impl RunsLedger {
             )));
         }
 
+        // Round-7 P2 #11: Enforce active-turn ownership atomically inside the shared
+        // `create_proposal_with_approval` transaction whenever `origin == ProposalOrigin::AgentTurn`
+        // (or any `turn_id` is supplied): the referenced turn MUST belong to `p.session_id` AND
+        // MUST currently be in `'running'` state (not `'queued'`, `'interrupted'`, `'completed'`,
+        // or `'failed'`) BEFORE inserting the proposal or moving session state to `waiting_approval`!
+        if p.origin == ProposalOrigin::AgentTurn || p.turn_id.is_some() {
+            let tid = p.turn_id.as_deref().ok_or_else(|| {
+                SessionLedgerError::InvalidInput(
+                    "proposal with origin='agent_turn' MUST provide turn_id".into(),
+                )
+            })?;
+            let turn_row: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT session_id, state FROM interactive_turns WHERE turn_id = ?1",
+                    params![tid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((turn_session_id, turn_state)) = turn_row else {
+                return Err(SessionLedgerError::NotFound(format!(
+                    "turn '{tid}' does not exist for session '{}'",
+                    p.session_id
+                )));
+            };
+            if turn_session_id != p.session_id {
+                return Err(SessionLedgerError::Conflict(format!(
+                    "turn '{tid}' belongs to session '{turn_session_id}', not '{}'",
+                    p.session_id
+                )));
+            }
+            if turn_state != "running" {
+                return Err(SessionLedgerError::Conflict(format!(
+                    "turn '{tid}' is '{turn_state}' (must be 'running' to emit an agent_turn proposal)"
+                )));
+            }
+        }
+
         let proposal_id = mint_prefixed_id("prp")?;
         let approval_id = mint_prefixed_id("apr")?;
         let nonce = mint_prefixed_id("nce")?;

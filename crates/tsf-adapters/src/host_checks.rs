@@ -4,7 +4,7 @@
 
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -166,15 +166,169 @@ fn tcp_reachable_sync(addr_str: &str, timeout: Duration) -> bool {
     false
 }
 
-/// Collect synchronous, unprivileged host readiness checks (`host_toml`, `keychain_read`,
-/// `temporal_grpc_endpoint`, `ingress_health`, `runs_ledger_integrity`, and optional provider
-/// checks) and evaluate them via [`evaluate_host_readiness_summary`] (Round-6 P2 #14).
+#[derive(Debug)]
+struct SyncLoopbackHealthProbeVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for SyncLoopbackHealthProbeVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls_pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Synchronously probe `https://127.0.0.1:<port>/ui/health` over loopback TLS, requiring an
+/// actual `HTTP/1.x 200` status line (matching `doctor_host::probe_local_ingress_health_port`,
+/// Round-7 P2 #7).
+pub fn probe_local_ingress_health_port_sync(port: u16, timeout: Duration) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(tcp) = StdTcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let io_timeout = timeout.max(Duration::from_millis(500));
+    let _ = tcp.set_read_timeout(Some(io_timeout));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
+
+    let Ok(builder) = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions() else {
+        return false;
+    };
+    let tls_cfg = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(SyncLoopbackHealthProbeVerifier))
+        .with_no_client_auth();
+    let Ok(server_name) = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()) else {
+        return false;
+    };
+    let Ok(conn) = rustls::ClientConnection::new(Arc::new(tls_cfg), server_name) else {
+        return false;
+    };
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let req = format!(
+        "GET /ui/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if tls.write_all(req.as_bytes()).is_err() || tls.flush().is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let Ok(n) = tls.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+/// Resolve the Temporal gRPC endpoint from `temporal.toml` (`[profile.<profile>].address`)
+/// using the profile configured in `host.toml`, falling back to `DEFAULT_TEMPORAL_ADDR`.
+pub fn resolve_temporal_address_sync(
+    state_dir: Option<&Path>,
+    temporal_config_override: Option<&Path>,
+    profile: &str,
+) -> String {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = temporal_config_override {
+        candidates.push(p.to_path_buf());
+    }
+    if let Some(env_p) = std::env::var_os("TEMPORAL_CONFIG_FILE")
+        && !env_p.is_empty()
+    {
+        candidates.push(PathBuf::from(env_p));
+    }
+    if let Some(sd) = state_dir {
+        candidates.push(sd.join("temporal.toml"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("temporalio")
+                .join("temporal.toml"),
+        );
+    }
+
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(table) = toml::from_str::<toml::Table>(&raw)
+            && let Some(addr) = table
+                .get("profile")
+                .and_then(|v| v.as_table())
+                .and_then(|profiles| profiles.get(profile))
+                .and_then(|v| v.as_table())
+                .and_then(|prof| prof.get("address"))
+                .and_then(|v| v.as_str())
+        {
+            let trimmed = addr.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+
+    DEFAULT_TEMPORAL_ADDR.to_string()
+}
+
+/// Collect synchronous, unprivileged host readiness checks aligned with B5 & `tsf doctor`
+/// (`host_toml`, `keychain_read`, `temporal_grpc_endpoint`, `ingress_health` via real
+/// `GET /ui/health`, `free_ssd_floor`, `orbstack`, `softnet_suid`, `runs_ledger_integrity`,
+/// and optional provider checks) and evaluate them via [`evaluate_host_readiness_summary`]
+/// (Round-6 P2 #14, Round-7 P2 #7).
 ///
-/// Guarantees a clean host missing `host.toml`, Factory Keychain, Temporal, or local ingress
-/// ALWAYS reports `infrastructure_ready = false` (never satisfied solely by SQLite integrity).
+/// Guarantees a clean host missing `host.toml`, Factory Keychain, Temporal, local ingress,
+/// SSD headroom, OrbStack, or SUID `softnet` ALWAYS reports `infrastructure_ready = false`
+/// (never satisfied solely by SQLite integrity).
 pub fn collect_sync_host_readiness_checks(
     state_dir: Option<&Path>,
     ledger_ok: bool,
+) -> (HostReadinessSummary, Vec<HostCheckResult>) {
+    collect_sync_host_readiness_checks_with_options(
+        state_dir,
+        ledger_ok,
+        None,
+        Path::new(DEFAULT_SOFTNET_PATH),
+    )
+}
+
+/// Injectable variant of [`collect_sync_host_readiness_checks`] allowing tests to supply an
+/// explicit `temporal.toml` and `softnet` binary path without mutating process-global env vars.
+pub fn collect_sync_host_readiness_checks_with_options(
+    state_dir: Option<&Path>,
+    ledger_ok: bool,
+    temporal_config_override: Option<&Path>,
+    softnet_path: &Path,
 ) -> (HostReadinessSummary, Vec<HostCheckResult>) {
     let mut checks = vec![HostCheckResult {
         name: "runs_ledger_integrity".into(),
@@ -250,7 +404,14 @@ pub fn collect_sync_host_readiness_checks(
     checks.push(keychain_check);
 
     let probe_timeout = Duration::from_millis(250);
-    let temporal_ok = tcp_reachable_sync(DEFAULT_TEMPORAL_ADDR, probe_timeout);
+    let temporal_profile = host_cfg
+        .as_ref()
+        .map(|c| c.temporal.profile.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("factory");
+    let temporal_addr =
+        resolve_temporal_address_sync(state_dir, temporal_config_override, temporal_profile);
+    let temporal_ok = tcp_reachable_sync(&temporal_addr, probe_timeout);
     checks.push(HostCheckResult {
         name: "temporal_grpc_endpoint".into(),
         status: if temporal_ok {
@@ -259,9 +420,11 @@ pub fn collect_sync_host_readiness_checks(
             CheckStatus::Fail
         },
         detail: if temporal_ok {
-            format!("Temporal gRPC endpoint {DEFAULT_TEMPORAL_ADDR} reachable")
+            format!("Temporal gRPC endpoint {temporal_addr} reachable (profile={temporal_profile})")
         } else {
-            format!("Temporal gRPC endpoint {DEFAULT_TEMPORAL_ADDR} unreachable")
+            format!(
+                "Temporal gRPC endpoint {temporal_addr} unreachable (profile={temporal_profile})"
+            )
         },
     });
 
@@ -281,18 +444,17 @@ pub fn collect_sync_host_readiness_checks(
                 ),
             },
             Some(port) => {
-                let addr = format!("127.0.0.1:{port}");
-                if tcp_reachable_sync(&addr, probe_timeout) {
+                if probe_local_ingress_health_port_sync(port, probe_timeout) {
                     HostCheckResult {
                         name: "ingress_health".into(),
                         status: CheckStatus::Pass,
-                        detail: format!("https://{addr}/ui/health port reachable"),
+                        detail: format!("https://127.0.0.1:{port}/ui/health reachable"),
                     }
                 } else {
                     HostCheckResult {
                         name: "ingress_health".into(),
                         status: CheckStatus::Fail,
-                        detail: format!("https://{addr}/ui/health unreachable"),
+                        detail: format!("https://127.0.0.1:{port}/ui/health unreachable"),
                     }
                 }
             }
@@ -300,11 +462,26 @@ pub fn collect_sync_host_readiness_checks(
     };
     checks.push(ingress_check);
 
+    // Round-7 P2 #7: Align sync host readiness with B5 (`free_ssd_floor`, `orbstack`, `softnet_suid`).
+    let ssd_floor_gib = host_cfg
+        .as_ref()
+        .map(|c| u64::from(c.capacity.free_ssd_floor_gib))
+        .unwrap_or(DEFAULT_SSD_FLOOR_GIB);
+    let ssd_probe_path = state_dir
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| Path::new("/"));
+    checks.push(check_free_ssd_floor(ssd_probe_path, ssd_floor_gib));
+    checks.push(check_orbstack_runtime());
+    checks.push(check_softnet_suid(softnet_path));
+
     if let Some(sd) = state_dir {
         let mut agy = check_agy_credentials(sd);
         if agy.status == CheckStatus::Fail && !sd.join("auth").join("agy-runner").exists() {
             agy.status = CheckStatus::Warn;
-            agy.detail = format!("optional CLI provider agy not configured yet (0-CLI host): {}", agy.detail);
+            agy.detail = format!(
+                "optional CLI provider agy not configured yet (0-CLI host): {}",
+                agy.detail
+            );
         }
         checks.push(agy);
 
@@ -1710,8 +1887,12 @@ pub fn check_release_staging_signing_with_expectation(
         if is_signer_owned_path && allow_sudo_probes {
             use_signer_sudo = true;
         } else if !allow_sudo_probes {
-            // Check safe Keychain file metadata when visible without sudo.
-            let kc_meta_note: Option<Result<(), String>> = match fs::symlink_metadata(kc_path) {
+            // Round-7 P1 #1: Inspect Keychain file metadata FIRST. If the OS reports
+            // `ErrorKind::NotFound`, IMMEDIATELY return `CheckStatus::Fail` unconditionally —
+            // NEVER trust a signing receipt or authorize `.p12` shredding when the Keychain file
+            // does not exist! Only `PermissionDenied` on an inaccessible signer-owned Keychain may
+            // fall back to operator receipt verification.
+            match fs::symlink_metadata(kc_path) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                         return HostCheckResult {
@@ -1732,26 +1913,46 @@ pub fn check_release_staging_signing_with_expectation(
                             ),
                         };
                     }
-                    Some(Ok(()))
+                    if let Err(err) = fs::metadata(kc_path)
+                        && err.kind() == std::io::ErrorKind::NotFound
+                    {
+                        return HostCheckResult {
+                            name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "isolated signing Keychain '{kc_path}' does not exist (run scripts/setup-ios-release-staging.sh)"
+                            ),
+                        };
+                    }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    Some(Err(format!("NotFound: {err}")))
+                    return HostCheckResult {
+                        name,
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "isolated signing Keychain '{kc_path}' does not exist (run scripts/setup-ios-release-staging.sh)"
+                        ),
+                    };
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                     // Parent directory owned by isolated signer user (e.g. /Users/tsf-signer/Library 0700).
-                    None
                 }
-                Err(err) => Some(Err(err.to_string())),
-            };
+                Err(err) => {
+                    return HostCheckResult {
+                        name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "unprivileged_check_required: cannot inspect signing Keychain '{kc_path}' without sudo ({err})"
+                        ),
+                    };
+                }
+            }
 
             match fs::File::open(kc_path) {
                 Ok(_) => {
                     // Readable by the current unprivileged user; invoke `security_bin` directly without sudo.
                 }
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::PermissionDenied
-                        || (err.kind() == std::io::ErrorKind::NotFound && is_signer_owned_path) =>
-                {
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                     // Check for a valid operator-written verification receipt before falling back to Warn!
                     if let Some(sd) = state_dir {
                         // Ensure reverse-DNS profile bundle IDs are valid before accepting receipt.
@@ -1763,17 +1964,6 @@ pub fn check_release_staging_signing_with_expectation(
                                 detail: format!(
                                     "signing profile bundle ID validation failed: {}",
                                     profile_warnings.join("; ")
-                                ),
-                            };
-                        }
-                        // If the keychain path was visible on disk and definitively missing outside
-                        // an unreadable signer home, fail closed rather than trusting a stale receipt.
-                        if matches!(kc_meta_note, Some(Err(_))) && !is_signer_owned_path {
-                            return HostCheckResult {
-                                name,
-                                status: CheckStatus::Fail,
-                                detail: format!(
-                                    "isolated signing Keychain '{kc_path}' does not exist"
                                 ),
                             };
                         }

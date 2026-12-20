@@ -3902,6 +3902,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "toml",
  "tracing",
  "tsf-policy",
  "zeroize",

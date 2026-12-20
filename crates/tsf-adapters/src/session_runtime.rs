@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
@@ -34,19 +34,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::process::Command as TokioCommand;
-use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::sync::{Notify, mpsc};
 use zeroize::Zeroizing;
-use tsf_policy::config::ProjectTestFlightConfig;
+use tsf_policy::config::{HostConfig, ProjectTestFlightConfig, ProjectsConfig, RepoConfig};
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ApprovalManifest, ProposalKind, ProposalOrigin,
     SessionEventKind, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionTurnDto,
@@ -111,14 +108,33 @@ pub const BOOTSTRAP_CODEX_REASONING_EFFORT: &str = "high";
 /// Container-local tmpfs path where `BootstrapContainer` writes `CODEX_HOME/config.toml` (Round-5 #7).
 pub const BOOTSTRAP_CODEX_CONFIG_PATH: &str = "/run/tsf-codex/config.toml";
 
-/// Container-local tmpfs path where `BootstrapContainer` writes the inline stdio-to-HTTP MCP shim (Round-5 #7).
+/// Container-local tmpfs path where `BootstrapContainer` writes the inline stdio-to-UDS MCP shim
+/// (ZERO TCP sockets, ZERO host mounts, Round-7 P1 #2).
 pub const BOOTSTRAP_HOST_MCP_SHIM_PATH: &str = "/run/tsf-codex/tsf-host-mcp-shim.py";
 
-/// Container-local tmpfs path (`0600`) holding the per-turn MCP bridge endpoint URL + bearer token (Round-5 #7).
-pub const BOOTSTRAP_HOST_MCP_CREDS_PATH: &str = "/run/tsf-codex/mcp.json";
+/// Container-local tmpfs path where `BootstrapContainer` writes the reverse-pipe stdio MCP
+/// multiplexer wrapping the container CLI process (ZERO TCP sockets, ZERO host mounts, Round-7 P1 #2).
+pub const BOOTSTRAP_HOST_MCP_MUX_PATH: &str = "/run/tsf-codex/tsf-host-mcp-mux.py";
 
-/// Scoped MCP tool names exposed by `BootstrapHostMcpBridge` (`[mcp_servers.tsf_host]`) (Round-5 #7).
+/// Container-local tmpfs Unix domain socket path (`0600`) served by `tsf-host-mcp-mux.py` inside
+/// `BootstrapContainer` (ZERO host mounts, ZERO TCP sockets, Round-7 P1 #2).
+pub const BOOTSTRAP_HOST_MCP_SOCKET_PATH: &str = "/run/tsf-codex/mcp.sock";
+
+/// Line prefix on `docker run -i` stdout carrying a JSON-RPC 2.0 MCP request from container to host.
+pub const BOOTSTRAP_MCP_REQ_PREFIX: &str = "TSF_MCP_REQ ";
+
+/// Line prefix on `docker run -i` stdin carrying a JSON-RPC 2.0 MCP response from host to container.
+pub const BOOTSTRAP_MCP_RESP_PREFIX: &str = "TSF_MCP_RESP ";
+
+/// Control line on `docker run -i` stdin instructing the container mux to close child stdin while
+/// keeping the reverse MCP pipe open for the remainder of the turn.
+pub const BOOTSTRAP_MCP_CHILD_STDIN_EOF_FRAME: &str = "TSF_CHILD_STDIN_EOF";
+
+/// Scoped MCP tool names exposed by `BootstrapHostMcpBridgeCore` / `BootstrapStdioMcpMux`
+/// (`[mcp_servers.tsf_host]`) (Spec §1.4, Round-5 #7, Round-7 P2 #8).
+pub const BOOTSTRAP_MCP_TOOL_GET_SESSION_CONTEXT: &str = "get_session_context";
 pub const BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS: &str = "get_host_facts";
+pub const BOOTSTRAP_MCP_TOOL_VALIDATE_CONFIGURATION: &str = "validate_configuration";
 pub const BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION: &str = "propose_host_operation";
 pub const BOOTSTRAP_MCP_TOOL_REQUEST_OPERATOR_QUESTION: &str = "request_operator_question";
 
@@ -241,54 +257,203 @@ pub fn render_bootstrap_codex_config_toml() -> String {
     )
 }
 
-/// Self-contained Python 3 stdlib stdio JSON-RPC 2.0 <-> authenticated HTTP `POST /mcp` shim
-/// materialized inside `/run/tsf-codex/tsf-host-mcp-shim.py` (ZERO host mounts, ZERO single
-/// quotes so POSIX `sh -c` materialization requires zero escaping) (Round-5 #7).
+/// Self-contained Python 3 stdlib stdio JSON-RPC 2.0 <-> container-local Unix domain socket
+/// (`/run/tsf-codex/mcp.sock`) shim materialized inside `/run/tsf-codex/tsf-host-mcp-shim.py`
+/// (ZERO TCP sockets, ZERO host mounts, ZERO single quotes so POSIX `sh -c` materialization
+/// requires zero escaping) (Spec §§1.4 & 5.3, Round-7 P1 #2).
 pub const BOOTSTRAP_HOST_MCP_SHIM_PYTHON: &str = r#"import json
 import os
+import socket
 import sys
-import urllib.error
-import urllib.request
 
-CREDS_PATH = os.environ.get("TSF_BOOTSTRAP_MCP_CREDS_FILE", "/run/tsf-codex/mcp.json")
-with open(CREDS_PATH, "r", encoding="utf-8") as fh:
-    CREDS = json.load(fh)
-MCP_URL = CREDS["url"]
-MCP_TOKEN = CREDS["token"]
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SOCK_PATH = os.environ.get("TSF_BOOTSTRAP_MCP_SOCK", "/run/tsf-codex/mcp.sock")
 
-for raw_line in sys.stdin:
+for raw_line in iter(sys.stdin.readline, ""):
     line = raw_line.strip()
     if not line:
         continue
-    req = urllib.request.Request(
-        MCP_URL,
-        data=line.encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + MCP_TOKEN,
-        },
-        method="POST",
-    )
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        with OPENER.open(req, timeout=30) as resp:
-            body = resp.read().decode("utf-8").strip()
-            if body:
-                sys.stdout.write(body + "\n")
-                sys.stdout.flush()
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace").strip()
-        if body:
+        sock.settimeout(30.0)
+        sock.connect(SOCK_PATH)
+        sock.sendall((line + "\n").encode("utf-8"))
+        sock.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+        body = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if body and body != "null":
             sys.stdout.write(body + "\n")
             sys.stdout.flush()
-        else:
-            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"mcp bridge HTTP {exc.code}"}}
-            sys.stdout.write(json.dumps(err) + "\n")
-            sys.stdout.flush()
     except Exception as exc:
-        err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"mcp bridge error: {exc}"}}
+        err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": f"mcp reverse-pipe error: {exc}"}}
         sys.stdout.write(json.dumps(err) + "\n")
         sys.stdout.flush()
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+"#;
+
+/// Self-contained Python 3 stdlib in-container reverse-pipe stdio MCP multiplexer materialized
+/// inside `/run/tsf-codex/tsf-host-mcp-mux.py` (ZERO TCP sockets, ZERO host mounts, ZERO single
+/// quotes) (Spec §§1.4 & 5.3, Round-7 P1 #2).
+///
+/// Serves container-local `0600` Unix domain socket `/run/tsf-codex/mcp.sock` and tunnels every
+/// JSON-RPC 2.0 request from `tsf-host-mcp-shim.py` over `docker run -i` stdout/stdin using
+/// `TSF_MCP_REQ <json>\n` / `TSF_MCP_RESP <json>\n` while transparently forwarding CLI stdio!
+pub const BOOTSTRAP_HOST_MCP_MUX_PYTHON: &str = r#"import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+
+SOCK_PATH = os.environ.get("TSF_BOOTSTRAP_MCP_SOCK", "/run/tsf-codex/mcp.sock")
+REQ_PREFIX = "TSF_MCP_REQ "
+RESP_PREFIX = "TSF_MCP_RESP "
+CHILD_EOF_FRAME = "TSF_CHILD_STDIN_EOF"
+
+try:
+    os.unlink(SOCK_PATH)
+except FileNotFoundError:
+    pass
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+old_umask = os.umask(0o177)
+try:
+    srv.bind(SOCK_PATH)
+    os.chmod(SOCK_PATH, 0o600)
+finally:
+    os.umask(old_umask)
+srv.listen(32)
+srv.settimeout(0.2)
+
+stdout_lock = threading.Lock()
+rpc_lock = threading.Lock()
+resp_queue = queue.Queue()
+stop_event = threading.Event()
+
+child = subprocess.Popen(
+    sys.argv[1:],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    bufsize=0,
+)
+
+def emit_stdout_line(line_text):
+    with stdout_lock:
+        sys.stdout.write(line_text)
+        sys.stdout.flush()
+
+def pump_child_stdout():
+    try:
+        assert child.stdout is not None
+        for raw in iter(child.stdout.readline, b""):
+            text = raw.decode("utf-8", errors="replace")
+            if not text.endswith("\n"):
+                text += "\n"
+            emit_stdout_line(text)
+    except OSError:
+        pass
+
+def pump_host_stdin():
+    try:
+        for raw in iter(sys.stdin.readline, ""):
+            stripped = raw.rstrip("\r\n")
+            if stripped.startswith(RESP_PREFIX):
+                resp_queue.put(stripped[len(RESP_PREFIX):])
+            elif stripped == CHILD_EOF_FRAME:
+                if child.stdin is not None:
+                    try:
+                        child.stdin.close()
+                    except OSError:
+                        pass
+            else:
+                if child.stdin is not None:
+                    try:
+                        child.stdin.write(raw.encode("utf-8"))
+                        child.stdin.flush()
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    finally:
+        if child.stdin is not None:
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
+        stop_event.set()
+        resp_queue.put("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"host reverse pipe closed\"}}")
+
+def handle_uds_conn(conn):
+    try:
+        conn.settimeout(30.0)
+        chunks = []
+        total = 0
+        while total < 262144:
+            data = conn.recv(16384)
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+        req_line = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not req_line:
+            return
+        one_line = req_line.replace("\r", " ").replace("\n", " ")
+        with rpc_lock:
+            if stop_event.is_set():
+                resp_text = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"mcp reverse pipe closed\"}}"
+            else:
+                emit_stdout_line(REQ_PREFIX + one_line + "\n")
+                try:
+                    resp_text = resp_queue.get(timeout=30.0)
+                except queue.Empty:
+                    resp_text = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"mcp reverse pipe timeout\"}}"
+        if resp_text and resp_text != "null":
+            conn.sendall((resp_text + "\n").encode("utf-8"))
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+def accept_uds_loop():
+    while not stop_event.is_set():
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        threading.Thread(target=handle_uds_conn, args=(conn,), daemon=True).start()
+
+t_out = threading.Thread(target=pump_child_stdout, daemon=True)
+t_in = threading.Thread(target=pump_host_stdin, daemon=True)
+t_uds = threading.Thread(target=accept_uds_loop, daemon=True)
+t_out.start()
+t_in.start()
+t_uds.start()
+
+rc = child.wait()
+t_out.join(timeout=2.0)
+stop_event.set()
+try:
+    srv.close()
+except OSError:
+    pass
+try:
+    os.unlink(SOCK_PATH)
+except OSError:
+    pass
+sys.exit(rc)
 "#;
 
 /// Enforce Spec §5.2 `gpt-6.3-astra` model policy for `BootstrapContainer` turns (Round-5 #7).
@@ -487,6 +652,11 @@ pub fn validate_bootstrap_container_run_args(args: &[String]) -> Result<(), Sess
         {
             return Err(SessionRuntimeError::Executor(format!(
                 "BootstrapContainer launch validation rejected host mount flag '{arg}'"
+            )));
+        }
+        if arg == "--add-host" || arg.starts_with("--add-host=") {
+            return Err(SessionRuntimeError::Executor(format!(
+                "BootstrapContainer launch validation rejected host-gateway flag '{arg}' (zero host loopback access allowed)"
             )));
         }
         if arg.starts_with("HTTPS_PROXY=")
@@ -1040,11 +1210,36 @@ impl BootstrapHostMcpBridgeCore {
                     json!({
                         "tools": [
                             {
+                                "name": BOOTSTRAP_MCP_TOOL_GET_SESSION_CONTEXT,
+                                "description": "Return sanitized session metadata (session_id, turn_id, profile, state, open proposals, pending questions, bootstrap steps).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {},
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
                                 "name": BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS,
                                 "description": "Return sanitized, secret-free host onboarding facts, doctor status, and ops status.",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {},
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
+                                "name": BOOTSTRAP_MCP_TOOL_VALIDATE_CONFIGURATION,
+                                "description": "Validate candidate host.toml, projects.toml, or .tsf.toml content via tsf-policy without mutating host files.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "required": ["target_kind", "content"],
+                                    "properties": {
+                                        "target_kind": {
+                                            "type": "string",
+                                            "enum": ["host_config", "host_toml", "host.toml", "projects_config", "projects_toml", "projects.toml", "repo_config", "tsf_toml", ".tsf.toml"]
+                                        },
+                                        "content": { "type": "string" }
+                                    },
                                     "additionalProperties": false
                                 }
                             },
@@ -1104,7 +1299,13 @@ impl BootstrapHostMcpBridgeCore {
                 };
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 match tool_name {
+                    BOOTSTRAP_MCP_TOOL_GET_SESSION_CONTEXT => {
+                        Some(self.tool_get_session_context(id_val))
+                    }
                     BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS => Some(self.tool_get_host_facts(id_val)),
+                    BOOTSTRAP_MCP_TOOL_VALIDATE_CONFIGURATION => {
+                        Some(self.tool_validate_configuration(id_val, &args))
+                    }
                     BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION => {
                         Some(self.tool_propose_host_operation(id_val, &args))
                     }
@@ -1184,6 +1385,133 @@ impl BootstrapHostMcpBridgeCore {
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
         })
         .unwrap_or(Value::Null)
+    }
+
+    fn tool_get_session_context(&self, id: Value) -> Value {
+        let Ok(guard) = self.ledger.lock() else {
+            return Self::jsonrpc_error(
+                id,
+                -32603,
+                "runs-ledger mutex poisoned",
+                Some(json!({ "code": "ledger_lock_poisoned" })),
+            );
+        };
+        let session = guard
+            .get_interactive_session(&self.session_id)
+            .ok()
+            .flatten();
+        let proposals = guard
+            .list_session_proposals(&self.session_id)
+            .unwrap_or_default();
+        let approvals = guard
+            .list_session_approvals(&self.session_id, false)
+            .unwrap_or_default();
+        let bootstrap_steps = guard.list_bootstrap_steps().unwrap_or_default();
+        let payload = scrub_json_value(&json!({
+            "session_id": self.session_id,
+            "turn_id": self.turn_id,
+            "profile": SessionProfile::HostOnboarding.as_db_str(),
+            "session": session,
+            "proposals": proposals,
+            "approvals": approvals,
+            "bootstrap_steps": bootstrap_steps,
+        }));
+        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        Self::jsonrpc_result(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false,
+            }),
+        )
+    }
+
+    fn tool_validate_configuration(&self, id: Value, args: &Value) -> Value {
+        let Some(obj) = args.as_object() else {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "validate_configuration arguments must be a JSON object",
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "target_kind" | "content") {
+                return Self::jsonrpc_error(
+                    id,
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    format!("validate_configuration rejected unknown field '{key}'"),
+                    Some(json!({ "code": "invalid_params" })),
+                );
+            }
+        }
+        let Some(target_kind_raw) = obj
+            .get("target_kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "validate_configuration requires non-empty string 'target_kind'",
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        let Some(content) = obj.get("content").and_then(Value::as_str) else {
+            return Self::jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "validate_configuration requires string 'content'",
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        let kind = target_kind_raw.to_ascii_lowercase();
+        let mut errors = Vec::new();
+        let normalized_kind = match kind.as_str() {
+            "host_config" | "host_toml" | "host.toml" => {
+                if let Err(err) = HostConfig::from_toml_str(content) {
+                    errors.push(scrub_secrets(&err.to_string()));
+                }
+                "host_config"
+            }
+            "projects_config" | "projects_toml" | "projects.toml" | "host_projects_toml" => {
+                if let Err(err) = ProjectsConfig::from_toml_str(content) {
+                    errors.push(scrub_secrets(&err.to_string()));
+                }
+                "projects_config"
+            }
+            "repo_config" | "repo_tsf_toml" | "tsf_toml" | ".tsf.toml" => {
+                if let Err(err) = RepoConfig::from_toml_str(content) {
+                    errors.push(scrub_secrets(&err.to_string()));
+                }
+                "repo_config"
+            }
+            other => {
+                return Self::jsonrpc_error(
+                    id,
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    format!(
+                        "unsupported target_kind '{other}'; expected host_config, projects_config, or repo_config"
+                    ),
+                    Some(json!({ "code": "unsupported_validation_target" })),
+                );
+            }
+        };
+        let payload = scrub_json_value(&json!({
+            "valid": errors.is_empty(),
+            "target_kind": normalized_kind,
+            "errors": errors,
+            "content_sha256": sha256_hex(content.as_bytes()),
+        }));
+        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        Self::jsonrpc_result(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false,
+            }),
+        )
     }
 
     fn tool_get_host_facts(&self, id: Value) -> Value {
@@ -1508,34 +1836,30 @@ impl BootstrapHostMcpBridgeCore {
     }
 }
 
-/// Authenticated in-process loopback HTTP JSON-RPC 2.0 MCP bridge for zero-mount
-/// `BootstrapContainer` turns (`[mcp_servers.tsf_host]`) (Round-5 #7, Round-6 #12–#14).
+/// Zero-TCP, zero-mount in-process reverse-pipe stdio MCP multiplexer for `BootstrapContainer`
+/// turns (`[mcp_servers.tsf_host]`) (Spec §§1.4 & 5.3, Round-7 P1 #2).
 ///
-/// Binds strictly on `127.0.0.1:0` with a fresh per-turn 256-bit bearer secret verified in
-/// constant time (`Authorization: Bearer <token>`), and delegates exclusively to
-/// [`BootstrapHostMcpBridgeCore`] (`get_host_facts`, `propose_host_operation`,
-/// `request_operator_question` backed by [`McpSessionServer`]).
-pub struct BootstrapHostMcpBridge {
-    addr: SocketAddr,
-    auth_token: Zeroizing<String>,
+/// Binds **ZERO TCP sockets** and mounts **ZERO host paths**: inside the container's isolated
+/// tmpfs, `/run/tsf-codex/tsf-host-mcp-mux.py` serves `/run/tsf-codex/mcp.sock` (`0600`) for
+/// `/run/tsf-codex/tsf-host-mcp-shim.py` and tunnels every JSON-RPC 2.0 request over `docker run -i`'s
+/// stdout/stdin pipes (`TSF_MCP_REQ <json>\n` -> [`BootstrapHostMcpBridgeCore`] ->
+/// `TSF_MCP_RESP <json>\n`) with active-turn and shutdown fencing!
+pub struct BootstrapStdioMcpMux {
     core: Arc<BootstrapHostMcpBridgeCore>,
     shutdown: Arc<AtomicBool>,
-    active_conn_aborts: Arc<Mutex<Vec<AbortHandle>>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    server_task: Option<JoinHandle<()>>,
 }
 
-impl BootstrapHostMcpBridge {
-    /// Start an authenticated per-turn `BootstrapHostMcpBridge` bound on `127.0.0.1:0`.
-    pub async fn bind_for_turn(
+impl BootstrapStdioMcpMux {
+    /// Construct a per-turn reverse-pipe stdio MCP multiplexer (binds ZERO TCP sockets!).
+    pub fn new_for_turn(
         state_dir: Option<PathBuf>,
         ledger: Arc<Mutex<RunsLedger>>,
         session_id: impl Into<String>,
         turn_id: impl Into<String>,
         authorized_principal: impl Into<String>,
         yield_signal: Option<TurnYieldSignal>,
-    ) -> Result<Self, SessionRuntimeError> {
-        Self::bind_for_turn_with_host_checks(
+    ) -> Self {
+        Self::new_for_turn_with_host_checks(
             state_dir,
             ledger,
             session_id,
@@ -1544,12 +1868,11 @@ impl BootstrapHostMcpBridge {
             yield_signal,
             None,
         )
-        .await
     }
 
-    /// Start an authenticated per-turn `BootstrapHostMcpBridge` with an optional custom host
+    /// Construct a per-turn reverse-pipe stdio MCP multiplexer with an optional custom host
     /// readiness checks provider (defaults to real [`collect_sync_host_readiness_checks`]).
-    pub async fn bind_for_turn_with_host_checks(
+    pub fn new_for_turn_with_host_checks(
         state_dir: Option<PathBuf>,
         ledger: Arc<Mutex<RunsLedger>>,
         session_id: impl Into<String>,
@@ -1557,8 +1880,7 @@ impl BootstrapHostMcpBridge {
         authorized_principal: impl Into<String>,
         yield_signal: Option<TurnYieldSignal>,
         host_checks_provider: Option<BootstrapHostChecksProvider>,
-    ) -> Result<Self, SessionRuntimeError> {
-        let auth_token = generate_256bit_hex_secret()?;
+    ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let core = Arc::new(BootstrapHostMcpBridgeCore::new_with_shutdown_and_checks(
             state_dir,
@@ -1570,296 +1892,58 @@ impl BootstrapHostMcpBridge {
             Arc::clone(&shutdown),
             host_checks_provider,
         ));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
-            SessionRuntimeError::Executor(format!(
-                "failed to bind loopback BootstrapHostMcpBridge: {e}"
-            ))
-        })?;
-        let addr = listener.local_addr().map_err(|e| {
-            SessionRuntimeError::Executor(format!(
-                "failed to inspect BootstrapHostMcpBridge local_addr: {e}"
-            ))
-        })?;
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let core_bg = Arc::clone(&core);
-        let token_bg = auth_token.clone();
-        let shutdown_bg = Arc::clone(&shutdown);
-        let active_conn_aborts: Arc<Mutex<Vec<AbortHandle>>> = Arc::new(Mutex::new(Vec::new()));
-        let active_aborts_bg = Arc::clone(&active_conn_aborts);
-
-        let server_task = tokio::spawn(async move {
-            let mut conn_tasks: JoinSet<()> = JoinSet::new();
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        shutdown_bg.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
-                        if let Ok(mut list) = active_aborts_bg.lock() {
-                            list.retain(|h| !h.is_finished());
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        if shutdown_bg.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
-                        };
-                        let core_conn = Arc::clone(&core_bg);
-                        let tok_conn = token_bg.clone();
-                        let abort_handle = conn_tasks.spawn(async move {
-                            let _ = serve_bootstrap_mcp_http_conn(stream, core_conn, tok_conn).await;
-                        });
-                        if let Ok(mut list) = active_aborts_bg.lock() {
-                            list.retain(|h| !h.is_finished());
-                            list.push(abort_handle);
-                        }
-                    }
-                }
-            }
-            conn_tasks.abort_all();
-            while conn_tasks.join_next().await.is_some() {}
-            if let Ok(mut list) = active_aborts_bg.lock() {
-                for h in list.drain(..) {
-                    h.abort();
-                }
-            }
-        });
-
-        Ok(Self {
-            addr,
-            auth_token,
-            core,
-            shutdown,
-            active_conn_aborts,
-            shutdown_tx: Some(shutdown_tx),
-            server_task: Some(server_task),
-        })
+        Self { core, shutdown }
     }
 
-    pub fn port(&self) -> u16 {
-        self.addr.port()
+    pub fn core(&self) -> &Arc<BootstrapHostMcpBridgeCore> {
+        &self.core
     }
 
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn is_shut_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
     }
 
-    pub fn auth_token(&self) -> &str {
-        self.auth_token.as_str()
-    }
-
-    pub fn endpoint_url(&self) -> String {
-        format!("http://127.0.0.1:{}/mcp", self.addr.port())
+    /// Immediately fence all subsequent reverse-pipe MCP calls for this turn.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
     }
 
     pub fn handle_jsonrpc_request(&self, req: &Value) -> Option<Value> {
+        if self.is_shut_down() {
+            return Some(BootstrapHostMcpBridgeCore::jsonrpc_error(
+                req.get("id").cloned().unwrap_or(Value::Null),
+                JSONRPC_ERR_PROFILE_DENIED,
+                "bootstrap host MCP bridge has been shut down for this turn",
+                Some(json!({ "code": "bridge_shutting_down" })),
+            ));
+        }
         self.core.handle_jsonrpc_request(req)
     }
 
-    fn abort_all_active_connections(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Ok(mut list) = self.active_conn_aborts.lock() {
-            for handle in list.drain(..) {
-                handle.abort();
-            }
-        }
+    /// Extract the raw JSON-RPC payload from a `TSF_MCP_REQ <json>` container stdout frame.
+    pub fn parse_req_line(line: &str) -> Option<&str> {
+        line.strip_prefix(BOOTSTRAP_MCP_REQ_PREFIX)
     }
 
-    pub async fn shutdown(mut self) {
-        self.abort_all_active_connections();
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(mut handle) = self.server_task.take()
-            && tokio::time::timeout(Duration::from_secs(2), &mut handle)
-                .await
-                .is_err()
-        {
-            handle.abort();
-        }
-    }
-}
-
-impl Drop for BootstrapHostMcpBridge {
-    fn drop(&mut self) {
-        self.abort_all_active_connections();
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(handle) = self.server_task.take() {
-            handle.abort();
-        }
-    }
-}
-
-async fn write_simple_http_response(
-    stream: &mut tokio::net::TcpStream,
-    status_line: &str,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
-}
-
-async fn serve_bootstrap_mcp_http_conn(
-    mut stream: tokio::net::TcpStream,
-    core: Arc<BootstrapHostMcpBridgeCore>,
-    expected_token: Zeroizing<String>,
-) -> std::io::Result<()> {
-    const MAX_HEADER_BYTES: usize = 16 * 1024;
-    const MAX_BODY_BYTES: usize = 256 * 1024;
-
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 2048];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return write_simple_http_response(
-                &mut stream,
-                "431 Request Header Fields Too Large",
-                "text/plain",
-                b"headers too large",
-            )
-            .await;
-        }
-        let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp)).await {
-            Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(n)) => n,
-            _ => return Ok(()),
+    /// Format a host response line (`TSF_MCP_RESP <json>\n` or `TSF_MCP_RESP null\n`).
+    pub fn format_resp_line(resp: Option<&Value>) -> String {
+        let encoded = match resp {
+            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
+            None => "null".to_string(),
         };
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let head = match std::str::from_utf8(&buf[..header_end]) {
-        Ok(s) => s,
-        Err(_) => {
-            return write_simple_http_response(
-                &mut stream,
-                "400 Bad Request",
-                "text/plain",
-                b"invalid header encoding",
-            )
-            .await;
-        }
-    };
-    let mut lines = head.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    if method != "POST" {
-        return write_simple_http_response(
-            &mut stream,
-            "405 Method Not Allowed",
-            "text/plain",
-            b"POST required",
-        )
-        .await;
-    }
-    if path != "/mcp" {
-        return write_simple_http_response(
-            &mut stream,
-            "404 Not Found",
-            "text/plain",
-            b"not found",
-        )
-        .await;
+        format!("{BOOTSTRAP_MCP_RESP_PREFIX}{encoded}\n")
     }
 
-    let mut content_length: Option<usize> = None;
-    let mut auth_ok = false;
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let k_lower = k.trim().to_ascii_lowercase();
-            let v_trimmed = v.trim();
-            if k_lower == "content-length" {
-                content_length = v_trimmed.parse::<usize>().ok();
-            } else if k_lower == "authorization"
-                && let Some(tok) = v_trimmed.strip_prefix("Bearer ")
-            {
-                auth_ok =
-                    verify_slices_are_equal(tok.trim().as_bytes(), expected_token.as_bytes())
-                        .is_ok();
-            }
-        }
-    }
-    if !auth_ok {
-        return write_simple_http_response(
-            &mut stream,
-            "401 Unauthorized",
-            "application/json",
-            br#"{"error":"unauthorized"}"#,
-        )
-        .await;
-    }
-    let Some(cl) = content_length else {
-        return write_simple_http_response(
-            &mut stream,
-            "411 Length Required",
-            "text/plain",
-            b"content-length required",
-        )
-        .await;
-    };
-    if cl > MAX_BODY_BYTES {
-        return write_simple_http_response(
-            &mut stream,
-            "413 Payload Too Large",
-            "text/plain",
-            b"body exceeds 256 KiB limit",
-        )
-        .await;
-    }
-
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < cl {
-        let remaining = cl - body.len();
-        let to_read = remaining.min(tmp.len());
-        let n = match tokio::time::timeout(
-            Duration::from_secs(10),
-            stream.read(&mut tmp[..to_read]),
-        )
-        .await
-        {
-            Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(n)) => n,
-            _ => return Ok(()),
-        };
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(cl);
-
-    if core.is_shut_down() {
-        return write_simple_http_response(
-            &mut stream,
-            "503 Service Unavailable",
-            "application/json",
-            br#"{"error":"bridge_shutting_down"}"#,
-        )
-        .await;
-    }
-
-    let parsed = serde_json::from_slice::<Value>(&body);
-    let resp_opt = match parsed {
-        Ok(req_val) => {
-            tokio::task::spawn_blocking(move || {
-                if core.is_shut_down() {
+    /// Process a single stdout line from the container using shared core + shutdown flag.
+    fn handle_reverse_pipe_line_inner(
+        core: &BootstrapHostMcpBridgeCore,
+        shutdown: &AtomicBool,
+        line: &str,
+    ) -> Option<String> {
+        let json_str = Self::parse_req_line(line)?;
+        let resp = match serde_json::from_str::<Value>(json_str.trim()) {
+            Ok(req_val) => {
+                if shutdown.load(Ordering::SeqCst) {
                     Some(BootstrapHostMcpBridgeCore::jsonrpc_error(
                         req_val.get("id").cloned().unwrap_or(Value::Null),
                         JSONRPC_ERR_PROFILE_DENIED,
@@ -1869,31 +1953,86 @@ async fn serve_bootstrap_mcp_http_conn(
                 } else {
                     core.handle_jsonrpc_request(&req_val)
                 }
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Some(BootstrapHostMcpBridgeCore::jsonrpc_error(
+            }
+            Err(err) => Some(BootstrapHostMcpBridgeCore::jsonrpc_error(
+                Value::Null,
+                JSONRPC_ERR_PARSE_ERROR,
+                format!("invalid JSON-RPC payload: {err}"),
+                Some(json!({ "code": "parse_error" })),
+            )),
+        };
+        Some(Self::format_resp_line(resp.as_ref()))
+    }
+
+    /// Process a single stdout line from the container; returns `Some("TSF_MCP_RESP ...\n")` if
+    /// the line was a `TSF_MCP_REQ` reverse-pipe frame, or `None` for normal CLI output.
+    pub fn handle_reverse_pipe_line(&self, line: &str) -> Option<String> {
+        Self::handle_reverse_pipe_line_inner(&self.core, &self.shutdown, line)
+    }
+
+    /// Async wrapper running [`Self::handle_reverse_pipe_line`] on a blocking thread so SQLite
+    /// and host readiness checks never stall the Tokio runtime.
+    pub async fn handle_reverse_pipe_line_async(&self, line: String) -> Option<String> {
+        if !line.starts_with(BOOTSTRAP_MCP_REQ_PREFIX) {
+            return None;
+        }
+        let core = Arc::clone(&self.core);
+        let shutdown = Arc::clone(&self.shutdown);
+        match tokio::task::spawn_blocking(move || {
+            Self::handle_reverse_pipe_line_inner(&core, &shutdown, &line)
+        })
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => Some(Self::format_resp_line(Some(
+                &BootstrapHostMcpBridgeCore::jsonrpc_error(
                     Value::Null,
                     -32603,
                     "bridge worker task failed",
                     None,
-                ))
-            })
+                ),
+            ))),
         }
-        Err(err) => Some(BootstrapHostMcpBridgeCore::jsonrpc_error(
-            Value::Null,
-            JSONRPC_ERR_PARSE_ERROR,
-            format!("invalid JSON-RPC payload: {err}"),
-            Some(json!({ "code": "parse_error" })),
-        )),
-    };
+    }
 
-    match resp_opt {
-        Some(resp_val) => {
-            let encoded = serde_json::to_vec(&resp_val).unwrap_or_else(|_| b"{}".to_vec());
-            write_simple_http_response(&mut stream, "200 OK", "application/json", &encoded).await
+    /// Drive a pair of reverse stdio pipes (`container_stdout -> host -> container_stdin`),
+    /// returning all non-MCP CLI stdout lines once the reader reaches EOF.
+    pub async fn serve_stdio_pipes<R, W>(
+        &self,
+        reader: R,
+        mut writer: W,
+    ) -> Result<Vec<String>, SessionRuntimeError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut lines = reader.lines();
+        let mut passthrough = Vec::new();
+        while let Some(line) = lines.next_line().await.map_err(|e| {
+            SessionRuntimeError::Executor(format!("error reading reverse-pipe stdout: {e}"))
+        })? {
+            if let Some(resp_line) = self.handle_reverse_pipe_line_async(line.clone()).await {
+                writer.write_all(resp_line.as_bytes()).await.map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "error writing reverse-pipe MCP response: {e}"
+                    ))
+                })?;
+                writer.flush().await.map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "error flushing reverse-pipe MCP response: {e}"
+                    ))
+                })?;
+            } else {
+                passthrough.push(line);
+            }
         }
-        None => write_simple_http_response(&mut stream, "204 No Content", "application/json", b"").await,
+        Ok(passthrough)
+    }
+}
+
+impl Drop for BootstrapStdioMcpMux {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -2597,6 +2736,17 @@ pub fn validate_bootstrap_proposal_payload(
     let Some(obj) = payload.as_object() else {
         return Err("canonical_payload must be a JSON object".into());
     };
+    let reject_unknown_fields = |allowed: &[&str]| -> Result<(), String> {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!(
+                    "{operation} rejected unknown field '{key}' (allowed: {})",
+                    allowed.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    };
     let req_non_empty_str = |field: &str| -> Result<&str, String> {
         obj.get(field)
             .and_then(Value::as_str)
@@ -2604,20 +2754,155 @@ pub fn validate_bootstrap_proposal_payload(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("{operation} requires non-empty string '{field}'"))
     };
+    let opt_non_empty_str = |field: &str| -> Result<Option<&str>, String> {
+        match obj.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim())),
+            _ => Err(format!(
+                "{operation} field '{field}' must be a non-empty string when provided"
+            )),
+        }
+    };
+    let opt_bool = |field: &str| -> Result<Option<bool>, String> {
+        match obj.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            _ => Err(format!(
+                "{operation} field '{field}' must be a boolean when provided"
+            )),
+        }
+    };
     let req_positive_u64 = |field: &str| -> Result<u64, String> {
         obj.get(field)
             .and_then(Value::as_u64)
             .filter(|&v| v > 0)
             .ok_or_else(|| format!("{operation} requires positive integer '{field}'"))
     };
+    let opt_port = |field: &str| -> Result<Option<u16>, String> {
+        match obj.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&p| p > 0)
+                .map(Some)
+                .ok_or_else(|| format!("{operation} field '{field}' must be a valid TCP port (1..=65535)")),
+        }
+    };
 
     match operation.trim() {
+        "host.probe_prerequisites" | "bootstrap.probe_prerequisites" => {
+            reject_unknown_fields(&["ssd_floor_gib", "tart_base_image", "bootstrap_image"])?;
+            if let Some(v) = obj.get("ssd_floor_gib")
+                && !v.is_null()
+                && v.as_u64().is_none_or(|n| n == 0)
+            {
+                return Err(format!("{operation} field 'ssd_floor_gib' must be a positive integer"));
+            }
+            opt_non_empty_str("tart_base_image")?;
+            if let Some(img) = opt_non_empty_str("bootstrap_image")?
+                && !is_digest_pinned_image(img)
+            {
+                return Err(format!(
+                    "{operation} field 'bootstrap_image' must be digest-pinned (@sha256:<64-hex>), got '{img}'"
+                ));
+            }
+        }
         "host.verify_bootstrap_substrate" | "bootstrap.verify_bootstrap_substrate" => {
-            req_non_empty_str("image_ref")?;
+            reject_unknown_fields(&[
+                "image_ref",
+                "bootstrap_image",
+                "expected_digest_sha256",
+                "pull_if_missing",
+                "egress_network",
+            ])?;
+            let img_ref = match (
+                opt_non_empty_str("image_ref")?,
+                opt_non_empty_str("bootstrap_image")?,
+            ) {
+                (Some(ir), None) => ir,
+                (None, Some(bi)) => bi,
+                (Some(ir), Some(bi)) => {
+                    if !is_digest_pinned_image(bi) {
+                        return Err(format!(
+                            "{operation} field 'bootstrap_image' must be digest-pinned (@sha256:<64-hex>), got '{bi}'"
+                        ));
+                    }
+                    if ir != bi {
+                        return Err(format!(
+                            "{operation} 'image_ref' and 'bootstrap_image' must match when both are supplied"
+                        ));
+                    }
+                    ir
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "{operation} requires non-empty digest-pinned string 'image_ref'"
+                    ));
+                }
+            };
+            if !is_digest_pinned_image(img_ref) {
+                return Err(format!(
+                    "{operation} requires digest-pinned image reference (@sha256:<64-hex>), got '{img_ref}'"
+                ));
+            }
+            if let Some(exp) = opt_non_empty_str("expected_digest_sha256")? {
+                let norm = exp.strip_prefix("sha256:").unwrap_or(exp).to_ascii_lowercase();
+                if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "{operation} field 'expected_digest_sha256' must be 64-hex (optional sha256: prefix), got '{exp}'"
+                    ));
+                }
+                if let Some((_, pinned)) = img_ref.split_once("@sha256:")
+                    && !pinned.eq_ignore_ascii_case(&norm)
+                {
+                    return Err(format!(
+                        "{operation} 'expected_digest_sha256' does not match digest in '{img_ref}'"
+                    ));
+                }
+            }
+            opt_bool("pull_if_missing")?;
+            if let Some(net) = opt_non_empty_str("egress_network")?
+                && !is_valid_bootstrap_egress_network(net)
+            {
+                return Err(format!(
+                    "{operation} field 'egress_network' '{net}' is invalid"
+                ));
+            }
+        }
+        "host.verify_softnet_and_temporal_pin"
+        | "bootstrap.verify_softnet_and_temporal_pin"
+        | "host.install_softnet_helper" => {
+            reject_unknown_fields(&["softnet_path", "pin_temporal"])?;
+            if let Some(sp) = opt_non_empty_str("softnet_path")? {
+                validate_allowlisted_softnet_path(sp)?;
+            }
+            opt_bool("pin_temporal")?;
         }
         "host.configure_ingress_network" | "bootstrap.configure_ingress_network" => {
-            req_non_empty_str("bind_host")?;
-            req_non_empty_str("lan_ip")?;
+            reject_unknown_fields(&[
+                "bind_host",
+                "bind_port",
+                "webhook_port",
+                "lan_ip",
+                "allowed_cidrs",
+                "webhook_url",
+                "mirror_nas_host",
+                "trusted_webhook_proxies",
+                "ops_repo",
+                "committer_name",
+                "committer_email",
+            ])?;
+            let bind_host = req_non_empty_str("bind_host")?;
+            bind_host.parse::<IpAddr>().map_err(|_| {
+                format!("{operation} field 'bind_host' must be a valid IP address, got '{bind_host}'")
+            })?;
+            let lan_ip = req_non_empty_str("lan_ip")?;
+            lan_ip.parse::<IpAddr>().map_err(|_| {
+                format!("{operation} field 'lan_ip' must be a valid IP address, got '{lan_ip}'")
+            })?;
+            opt_port("bind_port")?;
+            opt_port("webhook_port")?;
             let cidrs = obj
                 .get("allowed_cidrs")
                 .and_then(Value::as_array)
@@ -2633,30 +2918,164 @@ pub fn validate_bootstrap_proposal_payload(
                     "{operation} requires 'allowed_cidrs' to contain at least one non-empty CIDR string"
                 ));
             }
+            if let Some(val) = obj.get("webhook_url")
+                && !val.is_null()
+                && !val.is_string()
+            {
+                return Err(format!("{operation} field 'webhook_url' must be a string"));
+            }
+            if let Some(nas) = obj.get("mirror_nas_host")
+                && !nas.is_null()
+            {
+                let s = nas
+                    .as_str()
+                    .ok_or_else(|| format!("{operation} field 'mirror_nas_host' must be a string"))?;
+                if !s.trim().is_empty() && s.trim().parse::<IpAddr>().is_err() {
+                    return Err(format!(
+                        "{operation} field 'mirror_nas_host' must be a valid IP address, got '{s}'"
+                    ));
+                }
+            }
+            if let Some(proxies) = obj.get("trusted_webhook_proxies")
+                && !proxies.is_null()
+            {
+                let arr = proxies.as_array().ok_or_else(|| {
+                    format!("{operation} field 'trusted_webhook_proxies' must be an array of IP strings")
+                })?;
+                for p in arr {
+                    let s = p.as_str().map(str::trim).ok_or_else(|| {
+                        format!("{operation} 'trusted_webhook_proxies' entries must be strings")
+                    })?;
+                    if s.parse::<IpAddr>().is_err() {
+                        return Err(format!(
+                            "{operation} invalid IP '{s}' in 'trusted_webhook_proxies'"
+                        ));
+                    }
+                }
+            }
+            opt_non_empty_str("ops_repo")?;
+            opt_non_empty_str("committer_name")?;
+            if let Some(email) = opt_non_empty_str("committer_email")?
+                && !email.contains('@')
+            {
+                return Err(format!(
+                    "{operation} field 'committer_email' must be a valid email address"
+                ));
+            }
+        }
+        "host.init_keychain_and_signing" | "bootstrap.init_keychain_and_signing" => {
+            reject_unknown_fields(&[
+                "committer_name",
+                "committer_email",
+                "ops_repo",
+                "san_ips",
+                "skip_codesign",
+            ])?;
+            opt_non_empty_str("committer_name")?;
+            if let Some(email) = opt_non_empty_str("committer_email")?
+                && !email.contains('@')
+            {
+                return Err(format!(
+                    "{operation} field 'committer_email' must be a valid email address"
+                ));
+            }
+            opt_non_empty_str("ops_repo")?;
+            opt_bool("skip_codesign")?;
+            if let Some(san_ips) = obj.get("san_ips")
+                && !san_ips.is_null()
+            {
+                let arr = san_ips.as_array().ok_or_else(|| {
+                    format!("{operation} field 'san_ips' must be an array of IP strings")
+                })?;
+                for ip in arr {
+                    let s = ip.as_str().map(str::trim).ok_or_else(|| {
+                        format!("{operation} 'san_ips' entries must be strings")
+                    })?;
+                    if s.parse::<IpAddr>().is_err() {
+                        return Err(format!("{operation} invalid IP '{s}' in 'san_ips'"));
+                    }
+                }
+            }
+        }
+        "host.verify_github_ssh_signing_key" | "bootstrap.verify_github_ssh_signing_key" => {
+            reject_unknown_fields(&["public_key_path", "expected_public_key"])?;
+            if let Some(exp) = obj.get("expected_public_key")
+                && !exp.is_null()
+            {
+                return Err(format!(
+                    "{operation} forbids caller-supplied 'expected_public_key'"
+                ));
+            }
+            if let Some(p) = opt_non_empty_str("public_key_path")?
+                && !p.to_ascii_lowercase().ends_with(".pub")
+            {
+                return Err(format!(
+                    "{operation} field 'public_key_path' must have a '.pub' extension"
+                ));
+            }
         }
         "host.import_github_app" | "bootstrap.import_github_app" => {
+            reject_unknown_fields(&[
+                "owner",
+                "app_slug",
+                "app_id",
+                "installation_id",
+                "pem_path",
+                "delete_pem",
+            ])?;
             req_non_empty_str("owner")?;
             req_non_empty_str("app_slug")?;
             req_positive_u64("app_id")?;
             req_positive_u64("installation_id")?;
-            req_non_empty_str("pem_path")?;
+            let pem = req_non_empty_str("pem_path")?;
+            if !pem.to_ascii_lowercase().ends_with(".pem") {
+                return Err(format!(
+                    "{operation} field 'pem_path' must have a '.pem' extension"
+                ));
+            }
+            opt_bool("delete_pem")?;
         }
         "host.configure_cli_auth" | "bootstrap.configure_cli_auth" => {
-            let skip = obj.get("skip").and_then(Value::as_bool).unwrap_or(false);
-            if !skip {
-                let providers = obj
-                    .get("providers")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        format!(
-                            "{operation} requires non-empty array 'providers' when 'skip' is not true"
-                        )
-                    })?;
-                if providers.is_empty() {
-                    return Err(format!(
-                        "{operation} requires at least one provider in 'providers' when 'skip' is not true"
-                    ));
+            reject_unknown_fields(&[
+                "skip",
+                "providers",
+                "stage",
+                "codex_device_auth",
+                "agy_token_src",
+                "agy_scope_src",
+                "skip_probe",
+            ])?;
+            let skip = opt_bool("skip")?.unwrap_or(false);
+            let normalized_stage = match obj.get("stage") {
+                None | Some(Value::Null) => "B2",
+                Some(Value::String(s)) => match s.trim() {
+                    "" | "B2" | "b2" => "B2",
+                    "B4" | "b4" => "B4",
+                    other => {
+                        return Err(format!(
+                            "invalid stage '{other}' for {operation}; expected 'B2' or 'B4'"
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(format!("{operation} field 'stage' must be a string"));
                 }
+            };
+            if skip && normalized_stage != "B2" {
+                return Err(format!(
+                    "{operation} rejects skip=true for stage '{normalized_stage}' (skip is only permitted for stage 'B2')"
+                ));
+            }
+            opt_bool("codex_device_auth")?;
+            opt_bool("skip_probe")?;
+            opt_non_empty_str("agy_token_src")?;
+            opt_non_empty_str("agy_scope_src")?;
+            if let Some(providers_val) = obj.get("providers")
+                && !providers_val.is_null()
+            {
+                let providers = providers_val.as_array().ok_or_else(|| {
+                    format!("{operation} field 'providers' must be an array of provider names")
+                })?;
                 for p in providers {
                     let Some(name) = p.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                         return Err(format!(
@@ -2672,21 +3091,110 @@ pub fn validate_bootstrap_proposal_payload(
                         ));
                     }
                 }
+                if !skip && providers.is_empty() {
+                    return Err(format!(
+                        "{operation} requires at least one provider in 'providers' when 'skip' is not true"
+                    ));
+                }
+            } else if !skip {
+                return Err(format!(
+                    "{operation} requires non-empty array 'providers' when 'skip' is not true"
+                ));
             }
         }
+        "host.install_and_start_services" | "bootstrap.install_and_start_services" => {
+            reject_unknown_fields(&[
+                "temporal_address",
+                "temporal_namespace",
+                "temporal_profile",
+                "launch_agents_dir",
+                "logs_dir",
+                "temporal_config_path",
+            ])?;
+            opt_non_empty_str("temporal_address")?;
+            opt_non_empty_str("temporal_namespace")?;
+            opt_non_empty_str("temporal_profile")?;
+            opt_non_empty_str("launch_agents_dir")?;
+            opt_non_empty_str("logs_dir")?;
+            opt_non_empty_str("temporal_config_path")?;
+        }
         "release.setup_signing_keychain" | "bootstrap.setup_signing_keychain" => {
+            reject_unknown_fields(&[
+                "project_id",
+                "signing_user",
+                "signing_keychain_path",
+                "signing_identity",
+                "team_id",
+                "temp_p12_path",
+                "profiles",
+            ])?;
             req_non_empty_str("project_id")?;
-            req_non_empty_str("signing_keychain_path")?;
+            let kc = req_non_empty_str("signing_keychain_path")?;
+            if kc.ends_with("login.keychain") || kc.ends_with("login.keychain-db") {
+                return Err(format!(
+                    "{operation} refuses operator login Keychain '{kc}'"
+                ));
+            }
             req_non_empty_str("team_id")?;
+            if let Some(user) = opt_non_empty_str("signing_user")?
+                && !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(format!("{operation} invalid signing_user '{user}'"));
+            }
+            opt_non_empty_str("signing_identity")?;
+            if let Some(p12) = opt_non_empty_str("temp_p12_path")?
+                && !p12.to_ascii_lowercase().ends_with(".p12")
+            {
+                return Err(format!(
+                    "{operation} field 'temp_p12_path' must have a '.p12' extension"
+                ));
+            }
+            if let Some(profiles) = obj.get("profiles")
+                && !profiles.is_null()
+            {
+                let map = profiles.as_object().ok_or_else(|| {
+                    format!("{operation} field 'profiles' must be an object map")
+                })?;
+                for (k, v) in map {
+                    if k.trim().is_empty()
+                        || v.as_str().map(str::trim).is_none_or(str::is_empty)
+                    {
+                        return Err(format!(
+                            "{operation} 'profiles' entries must have non-empty string keys and values"
+                        ));
+                    }
+                }
+            }
         }
         "release.import_asc_key" | "bootstrap.import_asc_key" => {
+            reject_unknown_fields(&[
+                "project_id",
+                "key_id",
+                "issuer_id",
+                "p8_path",
+                "asc_app_id",
+                "shred_source",
+            ])?;
             req_non_empty_str("project_id")?;
             req_non_empty_str("key_id")?;
             req_non_empty_str("issuer_id")?;
             req_non_empty_str("asc_app_id")?;
-            req_non_empty_str("p8_path")?;
+            let p8 = req_non_empty_str("p8_path")?;
+            if !p8.to_ascii_lowercase().ends_with(".p8") {
+                return Err(format!(
+                    "{operation} field 'p8_path' must have a '.p8' extension"
+                ));
+            }
+            opt_bool("shred_source")?;
         }
         "release.configure_project_testflight" | "bootstrap.configure_project_testflight" => {
+            reject_unknown_fields(&[
+                "project_id",
+                "testflight",
+                "expected_registry_revision",
+            ])?;
             req_non_empty_str("project_id")?;
             let tf_val = obj.get("testflight").ok_or_else(|| {
                 format!("{operation} requires object 'testflight' configuration")
@@ -2694,18 +3202,8 @@ pub fn validate_bootstrap_proposal_payload(
             serde_json::from_value::<ProjectTestFlightConfig>(tf_val.clone()).map_err(|e| {
                 format!("{operation} 'testflight' object is invalid: {e}")
             })?;
+            opt_non_empty_str("expected_registry_revision")?;
         }
-        "host.probe_prerequisites"
-        | "bootstrap.probe_prerequisites"
-        | "host.verify_softnet_and_temporal_pin"
-        | "bootstrap.verify_softnet_and_temporal_pin"
-        | "host.install_softnet_helper"
-        | "host.init_keychain_and_signing"
-        | "bootstrap.init_keychain_and_signing"
-        | "host.verify_github_ssh_signing_key"
-        | "bootstrap.verify_github_ssh_signing_key"
-        | "host.install_and_start_services"
-        | "bootstrap.install_and_start_services" => {}
         other => {
             return Err(format!("unsupported host bootstrap operation '{other}'"));
         }
@@ -3617,9 +4115,9 @@ pub fn is_allowed_egress_resolved_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Self-contained strict `CONNECT chatgpt.com:443`-only HTTPS proxy + optional authenticated
-/// `POST /mcp` host-bridge relay executed inside the per-turn dual-homed
-/// `BootstrapEgressProxySidecar` container via `python3 -u -c` (ZERO host mounts!) (#7).
+/// Self-contained strict `CONNECT chatgpt.com:443`-only HTTPS proxy executed inside the per-turn
+/// dual-homed `BootstrapEgressProxySidecar` container via `python3 -u -c` (ZERO host mounts, ZERO
+/// host loopback access!) (Spec §§1.4 & 5.3, Round-7 P1 #2).
 pub const BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT: &str = r#"
 import base64
 import hmac
@@ -3633,12 +4131,8 @@ ALLOWED_PORT = int(os.environ.get("TSF_PROXY_ALLOWED_PORT", "443"))
 LISTEN_PORT = int(os.environ.get("TSF_PROXY_PORT", "8888"))
 AUTH_USER = os.environ["TSF_PROXY_AUTH_USER"]
 AUTH_TOKEN = os.environ["TSF_PROXY_AUTH_TOKEN"]
-MCP_UPSTREAM_HOST = os.environ.get("TSF_MCP_UPSTREAM_HOST", "").strip()
-MCP_UPSTREAM_PORT = int(os.environ.get("TSF_MCP_UPSTREAM_PORT", "0") or "0")
-MCP_AUTH_TOKEN = os.environ.get("TSF_MCP_AUTH_TOKEN", "").strip()
 EXPECTED_B64 = base64.b64encode(f"{AUTH_USER}:{AUTH_TOKEN}".encode("utf-8")).decode("ascii")
 FORBIDDEN = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-UNAUTHORIZED = b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
 def ip_allowed(raw_ip):
     ip = ipaddress.ip_address(raw_ip)
@@ -3669,64 +4163,6 @@ def pump(src, dst):
         except OSError:
             pass
 
-def handle_mcp_relay(client, lines, body_prefix):
-    if not MCP_UPSTREAM_HOST or MCP_UPSTREAM_PORT <= 0 or not MCP_AUTH_TOKEN:
-        client.sendall(FORBIDDEN)
-        return
-    auth_ok = False
-    content_length = None
-    for hdr in lines[1:]:
-        if ":" in hdr:
-            k, v = hdr.split(":", 1)
-            kl = k.strip().lower()
-            vt = v.strip()
-            if kl == "authorization" and vt.startswith("Bearer "):
-                auth_ok = hmac.compare_digest(vt[7:].strip(), MCP_AUTH_TOKEN)
-            elif kl == "content-length" and vt.isdigit():
-                content_length = int(vt)
-    if not auth_ok:
-        client.sendall(UNAUTHORIZED)
-        return
-    if content_length is None or content_length > 262144:
-        client.sendall(FORBIDDEN)
-        return
-    body = body_prefix
-    while len(body) < content_length:
-        chunk = client.recv(min(16384, content_length - len(body)))
-        if not chunk:
-            return
-        body += chunk
-    body = body[:content_length]
-    upstream = None
-    try:
-        upstream = socket.create_connection((MCP_UPSTREAM_HOST, MCP_UPSTREAM_PORT), timeout=15.0)
-        upstream.settimeout(30.0)
-        req_head = (
-            f"POST /mcp HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{MCP_UPSTREAM_PORT}\r\n"
-            f"Authorization: Bearer {MCP_AUTH_TOKEN}\r\n"
-            f"Content-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            f"Connection: close\r\n\r\n"
-        ).encode("ascii")
-        upstream.sendall(req_head + body)
-        while True:
-            resp_chunk = upstream.recv(65536)
-            if not resp_chunk:
-                break
-            client.sendall(resp_chunk)
-    except OSError:
-        try:
-            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-        except OSError:
-            pass
-    finally:
-        if upstream is not None:
-            try:
-                upstream.close()
-            except OSError:
-                pass
-
 def handle(client):
     upstream = None
     try:
@@ -3740,13 +4176,9 @@ def handle(client):
         if b"\r\n\r\n" not in buf:
             client.sendall(FORBIDDEN)
             return
-        head_bytes, body_prefix = buf.split(b"\r\n\r\n", 1)
-        head = head_bytes.decode("latin-1", errors="strict")
+        head = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="strict")
         lines = head.split("\r\n")
         parts = lines[0].split(" ")
-        if len(parts) == 3 and parts[0] == "POST" and parts[1] == "/mcp" and parts[2] in ("HTTP/1.1", "HTTP/1.0"):
-            handle_mcp_relay(client, lines, body_prefix)
-            return
         if len(parts) != 3 or parts[0] != "CONNECT" or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
             client.sendall(FORBIDDEN)
             return
@@ -3882,7 +4314,7 @@ fn generate_256bit_hex_secret() -> Result<Zeroizing<String>, SessionRuntimeError
 /// Build the hardened `docker run -d` argv for a per-turn dual-homed
 /// [`BootstrapEgressProxySidecar`] using the exact same digest-pinned B1 bootstrap image,
 /// `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user 65534:65534`,
-/// and ZERO host mounts (#7).
+/// ZERO host mounts, and ZERO `--add-host` host loopback access (Spec §§1.4 & 5.3, Round-7 P1 #2).
 #[allow(clippy::too_many_arguments)]
 pub fn build_egress_proxy_sidecar_run_args(
     proxy_container_name: &str,
@@ -3894,34 +4326,6 @@ pub fn build_egress_proxy_sidecar_run_args(
     run_id: &RunId,
     proxy_env_file: &Path,
 ) -> Result<Vec<String>, SessionRuntimeError> {
-    build_egress_proxy_sidecar_run_args_with_mcp(
-        proxy_container_name,
-        pinned_image,
-        internal_network,
-        owner_workflow_id,
-        session_id,
-        turn_id,
-        run_id,
-        proxy_env_file,
-        false,
-    )
-}
-
-/// Variant of [`build_egress_proxy_sidecar_run_args`] that enables `--add-host=host.docker.internal:host-gateway`
-/// so the sidecar can relay authenticated `POST /mcp` requests strictly to the host's per-turn
-/// loopback [`BootstrapHostMcpBridge`] (Round-5 #7).
-#[allow(clippy::too_many_arguments)]
-pub fn build_egress_proxy_sidecar_run_args_with_mcp(
-    proxy_container_name: &str,
-    pinned_image: &str,
-    internal_network: &str,
-    owner_workflow_id: &str,
-    session_id: &str,
-    turn_id: &str,
-    run_id: &RunId,
-    proxy_env_file: &Path,
-    enable_host_mcp_relay: bool,
-) -> Result<Vec<String>, SessionRuntimeError> {
     if !is_digest_pinned_image(pinned_image) {
         return Err(SessionRuntimeError::Executor(format!(
             "BootstrapEgressProxySidecar requires a digest-pinned image reference (@sha256:<64-hex>), got '{pinned_image}'"
@@ -3932,7 +4336,7 @@ pub fn build_egress_proxy_sidecar_run_args_with_mcp(
             "BootstrapEgressProxySidecar requires a dedicated restricted internal egress_network, rejecting '{internal_network}'"
         )));
     }
-    let mut args = vec![
+    Ok(vec![
         "run".to_string(),
         "-d".to_string(),
         "--rm".to_string(),
@@ -3965,11 +4369,6 @@ pub fn build_egress_proxy_sidecar_run_args_with_mcp(
         "--tmpfs".to_string(),
         "/tmp:rw,noexec,nosuid,size=16m".to_string(),
         format!("--network={internal_network}"),
-    ];
-    if enable_host_mcp_relay {
-        args.push("--add-host=host.docker.internal:host-gateway".to_string());
-    }
-    args.extend([
         "--env-file".to_string(),
         proxy_env_file.display().to_string(),
         pinned_image.to_string(),
@@ -3977,8 +4376,7 @@ pub fn build_egress_proxy_sidecar_run_args_with_mcp(
         "-u".to_string(),
         "-c".to_string(),
         BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT.to_string(),
-    ]);
-    Ok(args)
+    ])
 }
 
 /// RAII guard for a per-turn dual-homed strict `CONNECT chatgpt.com:443`-only HTTPS proxy sidecar
@@ -4025,7 +4423,6 @@ impl BootstrapEgressProxySidecar {
             session_id,
             turn_id,
             DEFAULT_SIDECAR_DOCKER_CMD_TIMEOUT,
-            None,
         )
     }
 
@@ -4054,14 +4451,14 @@ impl BootstrapEgressProxySidecar {
             session_id,
             turn_id,
             cmd_timeout,
-            None,
         )
     }
 
     /// Create an exclusive per-turn isolated Docker network (`tsf-bootstrap-turn-<short_turn_id>`,
     /// `--internal` + `gateway_mode_ipv4=isolated`) AND launch the per-turn egress proxy sidecar
     /// attached exclusively to that network + `bridge`, with bounded per-subprocess timeouts and
-    /// deterministic RAII cleanup of both container and network (#7, #10, #11, #12).
+    /// deterministic RAII cleanup of both container and network (strictly `CONNECT chatgpt.com:443`
+    /// ONLY — zero host loopback access!) (#7, #10, #11, #12, Round-7 P1 #2).
     #[allow(clippy::too_many_arguments)]
     pub fn start_for_turn_with_timeout(
         docker_bin: &Path,
@@ -4072,33 +4469,6 @@ impl BootstrapEgressProxySidecar {
         session_id: &str,
         turn_id: &str,
         cmd_timeout: Duration,
-    ) -> Result<Self, SessionRuntimeError> {
-        Self::start_for_turn_with_timeout_and_mcp(
-            docker_bin,
-            scratch_root,
-            pinned_image,
-            container_base_name,
-            owner_workflow_id,
-            session_id,
-            turn_id,
-            cmd_timeout,
-            None,
-        )
-    }
-
-    /// Variant of [`Self::start_for_turn_with_timeout`] that also wires authenticated `POST /mcp`
-    /// relay strictly to the host's per-turn loopback [`BootstrapHostMcpBridge`] (Round-5 #7).
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_for_turn_with_timeout_and_mcp(
-        docker_bin: &Path,
-        scratch_root: Option<&Path>,
-        pinned_image: &str,
-        container_base_name: &str,
-        owner_workflow_id: &str,
-        session_id: &str,
-        turn_id: &str,
-        cmd_timeout: Duration,
-        mcp_upstream: Option<(u16, &str)>,
     ) -> Result<Self, SessionRuntimeError> {
         let turn_net = format_bootstrap_turn_network_name(turn_id);
         Self::start_inner(
@@ -4112,7 +4482,6 @@ impl BootstrapEgressProxySidecar {
             session_id,
             turn_id,
             cmd_timeout,
-            mcp_upstream,
         )
     }
 
@@ -4128,7 +4497,6 @@ impl BootstrapEgressProxySidecar {
         session_id: &str,
         turn_id: &str,
         cmd_timeout: Duration,
-        mcp_upstream: Option<(u16, &str)>,
     ) -> Result<Self, SessionRuntimeError> {
         let proxy_token = generate_256bit_hex_secret()?;
         let proxy_name = format!("{container_base_name}-egress-proxy");
@@ -4227,7 +4595,7 @@ impl BootstrapEgressProxySidecar {
             env_dir: env_dir.clone(),
         };
 
-        let mut env_contents = Zeroizing::new(format!(
+        let env_contents = Zeroizing::new(format!(
             "TSF_PROXY_AUTH_USER={BOOTSTRAP_EGRESS_PROXY_USER}\n\
              TSF_PROXY_AUTH_TOKEN={}\n\
              TSF_PROXY_PORT={BOOTSTRAP_EGRESS_PROXY_PORT}\n\
@@ -4235,20 +4603,13 @@ impl BootstrapEgressProxySidecar {
              TSF_PROXY_ALLOWED_PORT={BOOTSTRAP_EGRESS_ALLOWED_PORT}\n",
             proxy_token.as_str()
         ));
-        if let Some((mcp_port, mcp_token)) = mcp_upstream {
-            env_contents.push_str(&format!(
-                "TSF_MCP_UPSTREAM_HOST=host.docker.internal\n\
-                 TSF_MCP_UPSTREAM_PORT={mcp_port}\n\
-                 TSF_MCP_AUTH_TOKEN={mcp_token}\n"
-            ));
-        }
         let proxy_env_guard = create_exclusive_ephemeral_secret_file_with_writer(
             &env_dir,
             "proxy.env",
             |f| f.write_all(env_contents.as_bytes()),
         )?;
 
-        let run_args = build_egress_proxy_sidecar_run_args_with_mcp(
+        let run_args = build_egress_proxy_sidecar_run_args(
             &proxy_name,
             pinned_image,
             internal_network,
@@ -4257,7 +4618,6 @@ impl BootstrapEgressProxySidecar {
             turn_id,
             &run_id,
             proxy_env_guard.path(),
-            mcp_upstream.is_some(),
         )?;
         let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
         // Round-5 #10: Mark container as possibly created BEFORE calling `docker run -d` so an
@@ -8496,12 +8856,12 @@ fn build_session_container_run_args_with_egress_proxy(
     args.push(image);
 
     if req.execution_mode == SessionExecutionMode::BootstrapContainer {
-        // Round-5 #7 & Round-6 P2 #10: Enforce Spec §5.2 `gpt-6.3-astra` High, materialize
-        // `CODEX_HOME/config.toml` (`[mcp_servers.tsf_host]`) + inline stdio-to-HTTP MCP shim +
-        // `0600` per-turn MCP creds + refreshless `auth.json` + embedded
-        // `SkillResolutionProfile::InteractiveHostOnboarding` skills strictly inside
-        // container-local tmpfs `/run/tsf-codex` & `/run/tsf-home` (ZERO host mounts, unsetting
-        // transport env vars BEFORE `exec codex`!).
+        // Round-5 #7, Round-6 P2 #10 & Round-7 P1 #2: Enforce Spec §5.2 `gpt-6.3-astra` High,
+        // materialize `CODEX_HOME/config.toml` (`[mcp_servers.tsf_host]`) + inline stdio-to-UDS
+        // MCP shim + container-local reverse-pipe MCP multiplexer (`/run/tsf-codex/mcp.sock`, 0600)
+        // + refreshless `auth.json` + embedded `SkillResolutionProfile::InteractiveHostOnboarding`
+        // skills strictly inside container-local tmpfs `/run/tsf-codex` & `/run/tsf-home`
+        // (ZERO TCP sockets, ZERO host mounts, unsetting transport env vars BEFORE `exec`!).
         enforce_bootstrap_codex_model(req.model.as_deref())?;
         let codex_config_toml = render_bootstrap_codex_config_toml();
         let skills_projection_snippet = render_bootstrap_onboarding_skills_projection_snippet()?;
@@ -8512,24 +8872,23 @@ printf '%s\\n' \"$TSF_BOOTSTRAP_CODEX_AUTH_JSON\" > /run/tsf-codex/auth.json; \
 chmod 600 /run/tsf-codex/auth.json; \
 unset TSF_BOOTSTRAP_CODEX_AUTH_JSON; \
 fi; \
-if [ -n \"${{TSF_BOOTSTRAP_MCP_CONFIG_JSON:-}}\" ]; then \
-printf '%s\\n' \"$TSF_BOOTSTRAP_MCP_CONFIG_JSON\" > {BOOTSTRAP_HOST_MCP_CREDS_PATH}; \
-chmod 600 {BOOTSTRAP_HOST_MCP_CREDS_PATH}; \
-unset TSF_BOOTSTRAP_MCP_CONFIG_JSON; \
-fi; \
 printf '%s' '{codex_config_toml}' > {BOOTSTRAP_CODEX_CONFIG_PATH}; \
 chmod 600 {BOOTSTRAP_CODEX_CONFIG_PATH}; \
 printf '%s' '{BOOTSTRAP_HOST_MCP_SHIM_PYTHON}' > {BOOTSTRAP_HOST_MCP_SHIM_PATH}; \
 chmod 600 {BOOTSTRAP_HOST_MCP_SHIM_PATH}; \
+printf '%s' '{BOOTSTRAP_HOST_MCP_MUX_PYTHON}' > {BOOTSTRAP_HOST_MCP_MUX_PATH}; \
+chmod 600 {BOOTSTRAP_HOST_MCP_MUX_PATH}; \
 {skills_projection_snippet} \
-export HOME=/run/tsf-home CODEX_HOME=/run/tsf-codex; "
+export HOME=/run/tsf-home CODEX_HOME=/run/tsf-codex TSF_BOOTSTRAP_MCP_SOCK={BOOTSTRAP_HOST_MCP_SOCKET_PATH}; "
         );
         for var in &invocation.env_unset {
             if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 launcher.push_str(&format!("unset {var}; "));
             }
         }
-        launcher.push_str("exec \"$@\"");
+        launcher.push_str(&format!(
+            "exec python3 -u {BOOTSTRAP_HOST_MCP_MUX_PATH} \"$@\""
+        ));
         args.push("sh".to_string());
         args.push("-c".to_string());
         args.push(launcher);
@@ -8848,10 +9207,11 @@ where
 }
 
 /// RAII cleanup guard for an ephemeral `0600` zero-shredded `--env-file` delivering per-turn
-/// authenticated egress proxy URLs (`HTTPS_PROXY` / `https_proxy`), authenticated MCP bridge
-/// credentials (`TSF_BOOTSTRAP_MCP_CONFIG_JSON`), and optional refreshless short-lived Codex
-/// credentials into a zero-mount `BootstrapContainer` (never contains `refresh_token`, never
-/// bind-mounted into the container, zero-shredded and unlinked on Drop) (#7, #10, #11, #14).
+/// authenticated egress proxy URLs (`HTTPS_PROXY` / `https_proxy`) and optional refreshless
+/// short-lived Codex credentials into a zero-mount `BootstrapContainer` (never contains
+/// `refresh_token`, never bind-mounted into the container, zero-shredded and unlinked on Drop;
+/// MCP flows strictly over reverse stdio pipes with ZERO TCP/HTTP secrets) (#7, #10, #11, #14,
+/// Round-7 P1 #2).
 pub struct EphemeralBootstrapEnvFile {
     path: PathBuf,
 }
@@ -8865,27 +9225,24 @@ impl EphemeralBootstrapEnvFile {
         turn_id: &str,
         egress_proxy: Option<&BootstrapEgressProxyEndpoint>,
     ) -> Result<Option<Self>, SessionRuntimeError> {
-        Self::create_for_bootstrap_turn_with_mcp(
+        Self::create_for_bootstrap_turn_with_ledger(
             scratch_root,
             state_dir,
             session_id,
             turn_id,
             egress_proxy,
             None,
-            None,
         )
     }
 
     /// Variant of [`Self::create_for_bootstrap_turn`] that also enforces fail-closed B2 skip checks
-    /// against `ledger` and optionally stages authenticated `TSF_BOOTSTRAP_MCP_CONFIG_JSON`
-    /// (Round-5 #7, #11, #14).
-    pub fn create_for_bootstrap_turn_with_mcp(
+    /// against `ledger` (Round-5 #11, #14, Round-7 P1 #2).
+    pub fn create_for_bootstrap_turn_with_ledger(
         scratch_root: Option<&Path>,
         state_dir: Option<&Path>,
         session_id: &str,
         turn_id: &str,
         egress_proxy: Option<&BootstrapEgressProxyEndpoint>,
-        mcp_endpoint: Option<(&str, &str)>,
         ledger: Option<&Arc<Mutex<RunsLedger>>>,
     ) -> Result<Option<Self>, SessionRuntimeError> {
         ensure_b3_not_disabled_by_b2_skip(state_dir, ledger)?;
@@ -8917,20 +9274,6 @@ impl EphemeralBootstrapEnvFile {
             let proxy_url = proxy.proxy_url();
             lines.push_str(&format!("HTTPS_PROXY={}\n", proxy_url.as_str()));
             lines.push_str(&format!("https_proxy={}\n", proxy_url.as_str()));
-        }
-        if let Some((mcp_url, mcp_token)) = mcp_endpoint {
-            let mcp_json = Zeroizing::new(
-                serde_json::to_string(&json!({
-                    "url": mcp_url,
-                    "token": mcp_token,
-                }))
-                .map_err(|e| {
-                    SessionRuntimeError::Executor(format!(
-                        "failed to serialize TSF_BOOTSTRAP_MCP_CONFIG_JSON: {e}"
-                    ))
-                })?,
-            );
-            lines.push_str(&format!("TSF_BOOTSTRAP_MCP_CONFIG_JSON={}\n", mcp_json.as_str()));
         }
         if lines.is_empty() {
             return Ok(None);
@@ -9421,7 +9764,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             let mut staging: Option<EphemeralTurnStagingDir> = None;
             let mut staged_workspace: Option<PathBuf> = None;
             let mut broker_guard: Option<McpSessionHostBroker> = None;
-            let mut bootstrap_mcp_bridge: Option<BootstrapHostMcpBridge> = None;
+            let mut bootstrap_mcp_mux: Option<BootstrapStdioMcpMux> = None;
             let mut bootstrap_env_file: Option<EphemeralBootstrapEnvFile> = None;
             let mut egress_proxy_guard: Option<BootstrapEgressProxySidecar> = None;
             let yield_signal = TurnYieldSignal::new();
@@ -9493,37 +9836,36 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     }
                 }
 
-                // Round-5 #7: Start authenticated in-process loopback `BootstrapHostMcpBridge`
-                // scoped strictly to `SessionProfile::HostOnboarding` (`get_host_facts`,
+                // Round-7 P1 #2 (Spec §§1.4 & 5.3): Construct zero-TCP in-process reverse-pipe
+                // `BootstrapStdioMcpMux` scoped strictly to `SessionProfile::HostOnboarding`
+                // (`get_session_context`, `get_host_facts`, `validate_configuration`,
                 // `propose_host_operation`, `request_operator_question`) backed by
-                // `McpSessionServer` (ZERO host mounts!).
+                // `McpSessionServer` (ZERO TCP sockets, ZERO host mounts!).
                 if let Some(ledger) = self.config.ledger.as_ref() {
                     let principal = req
                         .authorized_principal
                         .clone()
                         .unwrap_or_else(|| LOCAL_UDS_OPERATOR_PRINCIPAL.to_string());
-                    let bridge = BootstrapHostMcpBridge::bind_for_turn(
+                    bootstrap_mcp_mux = Some(BootstrapStdioMcpMux::new_for_turn(
                         self.config.state_dir.clone(),
                         Arc::clone(ledger),
                         &req.session_id,
                         &req.turn_id,
                         principal,
                         Some(yield_signal.clone()),
-                    )
-                    .await?;
-                    bootstrap_mcp_bridge = Some(bridge);
+                    ));
                 }
 
-                // Spec #7, #10, #11, #12: Create an exclusive per-turn isolated Docker network
-                // (`tsf-bootstrap-turn-<short_turn_id>`, `--internal` + `gateway_mode_ipv4=isolated`)
-                // and start the per-turn dual-homed strict `CONNECT chatgpt.com:443`-only egress
-                // proxy sidecar (with authenticated `POST /mcp` host-bridge relay when `ledger` is
-                // configured), verifying post-sidecar network membership BEFORE staging credentials!
+                // Spec #7, #10, #11, #12 & Round-7 P1 #2: Create an exclusive per-turn isolated
+                // Docker network (`tsf-bootstrap-turn-<short_turn_id>`, `--internal` +
+                // `gateway_mode_ipv4=isolated`) and start the per-turn dual-homed strict
+                // `CONNECT chatgpt.com:443`-only egress proxy sidecar (ZERO host loopback access!),
+                // verifying post-sidecar network membership BEFORE staging credentials!
                 let remaining_for_proxy =
                     attempt_deadline.saturating_duration_since(Instant::now());
                 if remaining_for_proxy.is_zero() {
-                    if let Some(bridge) = bootstrap_mcp_bridge.take() {
-                        bridge.shutdown().await;
+                    if let Some(mux) = bootstrap_mcp_mux.take() {
+                        mux.shutdown();
                     }
                     return Ok(ExecuteTurnAttemptOutput {
                         timed_out: true,
@@ -9538,11 +9880,8 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 let proxy_owner_wf = req.owner_workflow_id.clone();
                 let proxy_sid = req.session_id.clone();
                 let proxy_tid = req.turn_id.clone();
-                let proxy_mcp_upstream: Option<(u16, String)> = bootstrap_mcp_bridge
-                    .as_ref()
-                    .map(|b| (b.port(), b.auth_token().to_string()));
                 let proxy_task = tokio::task::spawn_blocking(move || {
-                    BootstrapEgressProxySidecar::start_for_turn_with_timeout_and_mcp(
+                    BootstrapEgressProxySidecar::start_for_turn_with_timeout(
                         &proxy_docker_bin,
                         proxy_scratch.as_deref(),
                         &proxy_image,
@@ -9551,9 +9890,6 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         &proxy_sid,
                         &proxy_tid,
                         proxy_cmd_timeout,
-                        proxy_mcp_upstream
-                            .as_ref()
-                            .map(|(p, t)| (*p, t.as_str())),
                     )
                 });
                 match tokio::time::timeout(remaining_for_proxy, proxy_task).await {
@@ -9561,22 +9897,22 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         egress_proxy_guard = Some(sidecar);
                     }
                     Ok(Ok(Err(err))) => {
-                        if let Some(bridge) = bootstrap_mcp_bridge.take() {
-                            bridge.shutdown().await;
+                        if let Some(mux) = bootstrap_mcp_mux.take() {
+                            mux.shutdown();
                         }
                         return Err(err);
                     }
                     Ok(Err(join_err)) => {
-                        if let Some(bridge) = bootstrap_mcp_bridge.take() {
-                            bridge.shutdown().await;
+                        if let Some(mux) = bootstrap_mcp_mux.take() {
+                            mux.shutdown();
                         }
                         return Err(SessionRuntimeError::Executor(format!(
                             "bootstrap egress proxy startup task failed: {join_err}"
                         )));
                     }
                     Err(_elapsed) => {
-                        if let Some(bridge) = bootstrap_mcp_bridge.take() {
-                            bridge.shutdown().await;
+                        if let Some(mux) = bootstrap_mcp_mux.take() {
+                            mux.shutdown();
                         }
                         return Ok(ExecuteTurnAttemptOutput {
                             timed_out: true,
@@ -9585,25 +9921,10 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     }
                 }
 
-                // Spec #7, #10, #11, #14: Stage authenticated HTTPS_PROXY / https_proxy,
-                // authenticated MCP bridge credentials (`TSF_BOOTSTRAP_MCP_CONFIG_JSON`), and
+                // Spec #7, #10, #11, #14: Stage authenticated HTTPS_PROXY / https_proxy and
                 // optional refreshless Codex auth strictly inside an exclusive `O_NOFOLLOW` 0600
-                // zero-shredded `--env-file`!
-                let mcp_container_endpoint: Option<(String, &str)> =
-                    match (bootstrap_mcp_bridge.as_ref(), egress_proxy_guard.as_ref()) {
-                        (Some(bridge), Some(sidecar)) => {
-                            let ep = sidecar.endpoint();
-                            Some((
-                                format!("http://{}:{}/mcp", ep.proxy_ip, ep.proxy_port),
-                                bridge.auth_token(),
-                            ))
-                        }
-                        (Some(bridge), None) => {
-                            Some((bridge.endpoint_url(), bridge.auth_token()))
-                        }
-                        (None, _) => None,
-                    };
-                bootstrap_env_file = EphemeralBootstrapEnvFile::create_for_bootstrap_turn_with_mcp(
+                // zero-shredded `--env-file`! (MCP uses reverse stdio pipes — zero HTTP secrets.)
+                bootstrap_env_file = EphemeralBootstrapEnvFile::create_for_bootstrap_turn_with_ledger(
                     self.config.scratch_root.as_deref(),
                     self.config.state_dir.as_deref(),
                     &req.session_id,
@@ -9611,9 +9932,6 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     egress_proxy_guard
                         .as_ref()
                         .map(BootstrapEgressProxySidecar::endpoint),
-                    mcp_container_endpoint
-                        .as_ref()
-                        .map(|(url, tok)| (url.as_str(), *tok)),
                     self.config.ledger.as_ref(),
                 )?;
             } else {
@@ -9781,8 +10099,8 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 if let Some(broker) = broker_guard.take() {
                     broker.shutdown().await;
                 }
-                if let Some(bridge) = bootstrap_mcp_bridge.take() {
-                    bridge.shutdown().await;
+                if let Some(mux) = bootstrap_mcp_mux.take() {
+                    mux.shutdown();
                 }
                 drop(egress_proxy_guard.take());
                 drop(bootstrap_env_file.take());
@@ -9984,6 +10302,16 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                                 next = lines_reader.next_line() => {
                                     match next {
                                         Ok(Some(line)) => {
+                                            if let Some(ref mux) = bootstrap_mcp_mux
+                                                && let Some(resp_line) =
+                                                    mux.handle_reverse_pipe_line_async(line.clone()).await
+                                            {
+                                                if let Some(stdin) = stdin_opt.as_mut() {
+                                                    let _ = stdin.write_all(resp_line.as_bytes()).await;
+                                                    let _ = stdin.flush().await;
+                                                }
+                                                continue;
+                                            }
                                             let _ = line_tx.send(line.clone());
                                             stdout_lines.push(line.clone());
 
@@ -10123,7 +10451,17 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                                                         ) || (val.get("id") == Some(&json!(3))
                                                             && val.get("error").is_some());
                                                         if is_terminal {
-                                                            drop(stdin_opt.take());
+                                                            if is_bootstrap && bootstrap_mcp_mux.is_some() {
+                                                                if let Some(stdin) = stdin_opt.as_mut() {
+                                                                    let eof_frame = format!(
+                                                                        "{BOOTSTRAP_MCP_CHILD_STDIN_EOF_FRAME}\n"
+                                                                    );
+                                                                    let _ = stdin.write_all(eof_frame.as_bytes()).await;
+                                                                    let _ = stdin.flush().await;
+                                                                }
+                                                            } else {
+                                                                drop(stdin_opt.take());
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -10142,8 +10480,28 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         drop(stdin_opt.take());
                     } else {
                         // Non-app-server adapters (`codex exec`, `agy`, `claude`): write one-shot
-                        // stdin payload (if any), close stdin, and stream stdout line-by-line.
-                        if let Some(mut stdin) = stdin_opt.take() {
+                        // stdin payload (if any), signal child stdin EOF (keeping reverse-pipe
+                        // container stdin open for BootstrapContainer MCP responses!), and stream
+                        // stdout line-by-line.
+                        if is_bootstrap && bootstrap_mcp_mux.is_some() {
+                            if let Some(stdin) = stdin_opt.as_mut() {
+                                if let Some(payload) = invocation.stdin_payload.as_deref() {
+                                    stdin.write_all(payload.as_bytes()).await.map_err(|e| {
+                                        SessionRuntimeError::Executor(format!(
+                                            "failed to write CLI stdin to container '{}': {e}",
+                                            req.container_name
+                                        ))
+                                    })?;
+                                    if !payload.ends_with('\n') {
+                                        let _ = stdin.write_all(b"\n").await;
+                                    }
+                                }
+                                let eof_frame =
+                                    format!("{BOOTSTRAP_MCP_CHILD_STDIN_EOF_FRAME}\n");
+                                let _ = stdin.write_all(eof_frame.as_bytes()).await;
+                                let _ = stdin.flush().await;
+                            }
+                        } else if let Some(mut stdin) = stdin_opt.take() {
                             if let Some(payload) = invocation.stdin_payload.as_deref() {
                                 stdin.write_all(payload.as_bytes()).await.map_err(|e| {
                                     SessionRuntimeError::Executor(format!(
@@ -10168,6 +10526,16 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                                 next = lines_reader.next_line() => {
                                     match next {
                                         Ok(Some(line)) => {
+                                            if let Some(ref mux) = bootstrap_mcp_mux
+                                                && let Some(resp_line) =
+                                                    mux.handle_reverse_pipe_line_async(line.clone()).await
+                                            {
+                                                if let Some(stdin) = stdin_opt.as_mut() {
+                                                    let _ = stdin.write_all(resp_line.as_bytes()).await;
+                                                    let _ = stdin.flush().await;
+                                                }
+                                                continue;
+                                            }
                                             let _ = line_tx.send(line.clone());
                                             stdout_lines.push(line);
                                         }
@@ -10219,8 +10587,8 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     if let Some(broker) = broker_guard.take() {
                         broker.shutdown().await;
                     }
-                    if let Some(bridge) = bootstrap_mcp_bridge.take() {
-                        bridge.shutdown().await;
+                    if let Some(mux) = bootstrap_mcp_mux.take() {
+                        mux.shutdown();
                     }
                     drop(egress_proxy_guard.take());
                     drop(bootstrap_env_file.take());
@@ -10314,8 +10682,8 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             if let Some(broker) = broker_guard.take() {
                 broker.shutdown().await;
             }
-            if let Some(bridge) = bootstrap_mcp_bridge.take() {
-                bridge.shutdown().await;
+            if let Some(mux) = bootstrap_mcp_mux.take() {
+                mux.shutdown();
             }
             drop(egress_proxy_guard.take());
             drop(bootstrap_env_file.take());

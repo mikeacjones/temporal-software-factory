@@ -332,6 +332,7 @@ pub struct BootstrapStatusResponse {
 
 /// Request body for `POST /local/v1/bootstrap/probe` and `host.probe_prerequisites`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootstrapProbeRequest {
     #[serde(default)]
     pub ssd_floor_gib: Option<u64>,
@@ -422,6 +423,7 @@ pub struct CreateBootstrapProposalResponse {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyBootstrapSubstratePayload {
     pub image_ref: String,
     #[serde(default)]
@@ -433,6 +435,7 @@ pub struct VerifyBootstrapSubstratePayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifySoftnetAndTemporalPinPayload {
     #[serde(default)]
     pub softnet_path: Option<String>,
@@ -441,6 +444,7 @@ pub struct VerifySoftnetAndTemporalPinPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigureIngressNetworkPayload {
     pub bind_host: String,
     #[serde(default = "default_ui_bind_port")]
@@ -464,6 +468,7 @@ pub struct ConfigureIngressNetworkPayload {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InitKeychainAndSigningPayload {
     #[serde(default)]
     pub committer_name: Option<String>,
@@ -478,6 +483,7 @@ pub struct InitKeychainAndSigningPayload {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyGitHubSshSigningKeyPayload {
     #[serde(default)]
     pub public_key_path: Option<String>,
@@ -486,6 +492,7 @@ pub struct VerifyGitHubSshSigningKeyPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportGitHubAppPayload {
     pub owner: String,
     pub app_slug: String,
@@ -497,6 +504,7 @@ pub struct ImportGitHubAppPayload {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigureCliAuthPayload {
     #[serde(default)]
     pub skip: bool,
@@ -515,6 +523,7 @@ pub struct ConfigureCliAuthPayload {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstallAndStartServicesPayload {
     #[serde(default)]
     pub temporal_address: Option<String>,
@@ -531,6 +540,7 @@ pub struct InstallAndStartServicesPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetupSigningKeychainPayload {
     pub project_id: String,
     #[serde(default = "default_signing_user_str")]
@@ -558,6 +568,7 @@ pub struct ImportAscKeyPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigureProjectTestFlightPayload {
     pub project_id: String,
     pub testflight: ProjectTestFlightConfig,
@@ -2036,6 +2047,18 @@ pub async fn handle_bootstrap_probe(
             &json!({ "error": "ssd_floor_gib must be > 0" }),
         );
     }
+    if let Some(ref img) = req.bootstrap_image
+        && parse_pinned_image_digest(img).is_err()
+    {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": format!(
+                    "bootstrap_image must be digest-pinned (@sha256:<64-hex>), got '{img}'"
+                )
+            }),
+        );
+    }
 
     let now_ms = current_unix_ms();
     let snapshot = match state
@@ -2407,6 +2430,9 @@ fn validate_and_prepare_bootstrap_proposal(
             {
                 return Err((StatusCode::BAD_REQUEST, "ssd_floor_gib must be > 0".into()));
             }
+            if let Some(ref img) = parsed.bootstrap_image {
+                parse_pinned_image_digest(img).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+            }
             let canonical_payload = canonical_json_string(&parsed)?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated B0 probe request");
             Ok(PreparedBootstrapProposal {
@@ -2509,17 +2535,8 @@ fn validate_and_prepare_bootstrap_proposal(
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid host.configure_ingress_network payload: {e}")))?;
             let candidate_cfg = build_candidate_ingress_host_config(&parsed, state_dir)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-            let after_toml = toml::to_string_pretty(&candidate_cfg)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("render host.toml: {e}")))?;
-            let before_toml = state_dir
-                .and_then(|sd| fs::read_to_string(sd.join("host.toml")).ok())
-                .unwrap_or_default();
-            let diff_text = render_projects_toml_canonical_diff(&before_toml, &after_toml);
-            let diff_text = if diff_text.is_empty() {
-                format!("# host.toml ingress already matches target\n+ ui_bind = \"{}\"\n", candidate_cfg.ingress.ui_bind)
-            } else {
-                diff_text
-            };
+            let diff_text = render_ingress_host_config_diff(state_dir, &candidate_cfg)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let canonical_payload = canonical_json_string(&parsed)?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated parameterized host.toml ingress");
             Ok(PreparedBootstrapProposal {
@@ -3206,6 +3223,38 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            // Round-7 P1 #3: Enforce `manifest.diff_sha256` against the CURRENT live `host.toml`
+            // BEFORE writing so any intervening modification to `host.toml` (e.g., tightened CIDR
+            // restriction or proxy list) fails closed instead of silently clobbering `host.toml`!
+            let live_diff = match render_ingress_host_config_diff(Some(state_dir), &cfg) {
+                Ok(d) => d,
+                Err(e) => {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B4",
+                        op_kind,
+                        mode,
+                        e,
+                        now_ms,
+                    );
+                }
+            };
+            let live_diff_sha256 = sha256_hex(scrub_secrets(&live_diff).as_bytes());
+            if live_diff_sha256 != ctx.manifest.diff_sha256 {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    format!(
+                        "host.toml drift detected before write: approved diff_sha256 '{}' does not match live diff_sha256 '{}'; re-draft and re-approve host.configure_ingress_network",
+                        ctx.manifest.diff_sha256, live_diff_sha256
+                    ),
+                    now_ms,
+                );
+            }
             if let Err(e) = write_host_config_atomic_0600(state_dir, &cfg) {
                 return fail_and_checkpoint(
                     &ctx,
@@ -5334,29 +5383,31 @@ pub fn format_signer_sudo_instructions(
             .to_ascii_lowercase();
         let q_expected_p12_sha = shell_single_quote(&expected_p12_sha)?;
         let q_p12 = shell_single_quote(p12)?;
-        // Spec #6 & #8 (Round-5) + Round-6 P2 #6:
-        // 1. Verify the `.p12` on disk matches the exact pinned 64-hex SHA-256 BEFORE staging or
-        //    invoking `security import` so a tampered/unexpected file is NEVER imported or shredded.
-        // 2. Stage a short-lived `0600` `{q_user}`-owned temporary copy (matching
-        //    `scripts/setup-ios-release-staging.sh:341-349`) so `sudo -u tsf-signer` can import
-        //    even when the operator's `.p12` is `0600` operator-owned, with an immediate
-        //    `EXIT INT TERM` zero-overwrite (`dd conv=notrunc`) + `rm -f` cleanup trap!
-        // 3. Prompt silently using POSIX/zsh-compatible `stty -echo; IFS= read -r P12_PASS; stty echo`
-        //    (never Bash-only `read -s -p`, which fails under macOS default `/bin/zsh`).
-        // 4. Extract the leaf certificate's exact 40-hex uppercase SHA-1 fingerprint (`CERT_SHA1`)
-        //    from the `.p12` and verify THAT EXACT `$CERT_SHA1` appears directly in
-        //    `security find-identity -v -p codesigning` (proving a usable private key + cert pair
-        //    in `{q_kc}` matching `{q_ident}` + `{q_team}`, not merely `find-certificate`).
-        // 5. Write the verified live-computed `p12_sha256` + 40-hex SHA-1 `identity_fingerprint`
-        //    into the receipt JSON.
+        // Spec #6 & #8 (Round-5), Round-6 P2 #6, Round-7 P1 #4 & P2 #5:
+        // 1. Wrap entire signing command in a subshell `( set -eu; ... )` so
+        //    `trap cleanup_staged_p12 EXIT INT TERM` fires IMMEDIATELY on ANY intermediate
+        //    failure (never lingering until the operator's interactive shell exits!).
+        // 2. Use macOS-safe `/usr/bin/mktemp /tmp/tsf-p12-import.XXXXXX` (trailing `XXXXXX` —
+        //    NO `.p12` suffix after `XXXXXX`!).
+        // 3. Copy the operator's `.p12` into `$STAGED_P12` FIRST, set `0600` & `{q_user}`
+        //    ownership, THEN hash `$STAGED_P12` ITSELF (`P12_SHA`), verify exact match against
+        //    `expected_p12_sha`, import `$STAGED_P12`, and extract `CERT_SHA1` from `$STAGED_P12`
+        //    ITSELF (zero TOCTOU — never reopening the unchecked original source path!).
+        // 4. Prompt silently using POSIX/zsh-compatible `stty -echo; IFS= read -r P12_PASS; stty echo`
+        //    (never Bash-only `read -s -p`).
+        // 5. Verify leaf `$CERT_SHA1` appears directly in `security find-identity -v -p codesigning`
+        //    matching `{q_ident}` + `{q_team}` and write the verified receipt JSON.
         steps.push(format!(
-            "P12_SHA=$(/usr/bin/shasum -a 256 {q_p12} | awk '{{print $1}}' | tr '[:upper:]' '[:lower:]') && {{ [ \"$P12_SHA\" = {q_expected_p12_sha} ] || {{ echo \"ERROR: .p12 SHA-256 mismatch\"; exit 1; }}; }}"
+            "STAGED_P12=$(/usr/bin/mktemp /tmp/tsf-p12-import.XXXXXX) && cleanup_staged_p12() {{ if [ -n \"${{STAGED_P12:-}}\" ] && sudo test -e \"$STAGED_P12\"; then P12_SIZE=$(sudo stat -f%z \"$STAGED_P12\") || return 1; if [ \"$P12_SIZE\" -gt 0 ]; then sudo dd if=/dev/zero of=\"$STAGED_P12\" bs=1 count=\"$P12_SIZE\" conv=notrunc status=none || return 1; fi; sudo rm -f \"$STAGED_P12\" || return 1; fi; STAGED_P12=\"\"; }} && trap cleanup_staged_p12 EXIT INT TERM && chmod 0600 \"$STAGED_P12\" && cp {q_p12} \"$STAGED_P12\" && sudo chown {q_user} \"$STAGED_P12\" && sudo chmod 0600 \"$STAGED_P12\""
         ));
         steps.push(format!(
-            "STAGED_P12=$(mktemp /tmp/tsf-p12-import.XXXXXX.p12) && cleanup_staged_p12() {{ if [ -n \"${{STAGED_P12:-}}\" ] && sudo test -e \"$STAGED_P12\"; then P12_SIZE=$(sudo stat -f%z \"$STAGED_P12\") || return 1; if [ \"$P12_SIZE\" -gt 0 ]; then sudo dd if=/dev/zero of=\"$STAGED_P12\" bs=1 count=\"$P12_SIZE\" conv=notrunc status=none || return 1; fi; sudo rm -f \"$STAGED_P12\" || return 1; fi; STAGED_P12=\"\"; }} && trap cleanup_staged_p12 EXIT INT TERM && chmod 0600 \"$STAGED_P12\" && cp {q_p12} \"$STAGED_P12\" && sudo chown {q_user} \"$STAGED_P12\" && sudo chmod 0600 \"$STAGED_P12\" && {{ IMPORT_RC=0; sudo -u {q_user} /usr/bin/security import \"$STAGED_P12\" -k {q_kc} -T /usr/bin/codesign -T /usr/bin/security || IMPORT_RC=$?; CLEANUP_RC=0; cleanup_staged_p12 || CLEANUP_RC=$?; if [ \"$CLEANUP_RC\" -eq 0 ]; then trap - EXIT INT TERM; else exit \"$CLEANUP_RC\"; fi; [ \"$IMPORT_RC\" -eq 0 ] || exit \"$IMPORT_RC\"; }}"
+            "P12_SHA=$(sudo -u {q_user} /usr/bin/shasum -a 256 \"$STAGED_P12\" | awk '{{print $1}}' | tr '[:upper:]' '[:lower:]') && {{ [ \"$P12_SHA\" = {q_expected_p12_sha} ] || {{ echo \"ERROR: .p12 SHA-256 mismatch\"; exit 1; }}; }}"
         ));
         steps.push(format!(
-            "{{ printf 'P12 password: '; stty -echo; IFS= read -r P12_PASS; stty echo; printf '\\n'; }} && CERT_SHA1=$(P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12 -in {q_p12} -clcerts -nokeys -passin env:P12_PASS | /usr/bin/openssl x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test \"${{#CERT_SHA1}}\" -eq 40"
+            "sudo -u {q_user} /usr/bin/security import \"$STAGED_P12\" -k {q_kc} -T /usr/bin/codesign -T /usr/bin/security"
+        ));
+        steps.push(format!(
+            "{{ printf 'P12 password: '; stty -echo; IFS= read -r P12_PASS; stty echo; printf '\\n'; }} && CERT_SHA1=$(sudo -u {q_user} /bin/cat \"$STAGED_P12\" | P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12 -clcerts -nokeys -passin env:P12_PASS | /usr/bin/openssl x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test \"${{#CERT_SHA1}}\" -eq 40"
         ));
         steps.push(format!(
             "sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v fp=\"$CERT_SHA1\" -v id={q_ident} -v team={q_team} 'index(toupper($0), fp) && index($0, id) && index($0, team) {{found=1; exit}} END {{exit !found}}'"
@@ -5369,7 +5420,7 @@ pub fn format_signer_sudo_instructions(
             "mkdir -p {q_receipt_dir} && FP=$(sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v id={q_ident} -v team={q_team} 'index($0, id) && index($0, team) {{print toupper($2); exit}}') && test \"${{#FP}}\" -eq 40 && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":null,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$FP\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
         ));
     }
-    Ok(steps.join(" && "))
+    Ok(format!("( set -eu; {} )", steps.join(" && ")))
 }
 
 /// Strict host path validator shared across BOTH wizard HTTP endpoints and agent-originated
@@ -5722,6 +5773,11 @@ fn validate_configure_cli_auth_payload(
             ));
         }
     };
+    if req.skip && stage != "B2" {
+        return Err(format!(
+            "host.configure_cli_auth rejects skip=true for stage '{stage}' (skip is only permitted for stage 'B2')"
+        ));
+    }
     for p in &req.providers {
         if !matches!(
             p.trim().to_ascii_lowercase().as_str(),
@@ -6036,6 +6092,52 @@ fn build_candidate_ingress_host_config(
 
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)
+}
+
+/// Public helper computing the exact canonical `host.toml` unified diff for a
+/// `ConfigureIngressNetworkPayload` against live `<state_dir>/host.toml` (Round-7 P1 #3).
+pub fn preview_ingress_host_config_diff(
+    state_dir: Option<&Path>,
+    req: &ConfigureIngressNetworkPayload,
+) -> Result<String, String> {
+    let cfg = build_candidate_ingress_host_config(req, state_dir)?;
+    render_ingress_host_config_diff(state_dir, &cfg)
+}
+
+/// Render the canonical unified diff between the current live `host.toml` in `state_dir` and
+/// `candidate_cfg` (shared identically by proposal preview and execution-time `diff_sha256`
+/// verification so intervening `host.toml` edits fail closed, Round-7 P1 #3).
+fn render_ingress_host_config_diff(
+    state_dir: Option<&Path>,
+    candidate_cfg: &HostConfig,
+) -> Result<String, String> {
+    let after_toml = toml::to_string_pretty(candidate_cfg)
+        .map_err(|e| format!("render host.toml: {e}"))?;
+    let before_toml = match state_dir {
+        Some(sd) => {
+            let host_toml_path = sd.join("host.toml");
+            match fs::read_to_string(&host_toml_path) {
+                Ok(raw) => raw,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => {
+                    return Err(format!(
+                        "failed to read live '{}': {err}",
+                        host_toml_path.display()
+                    ));
+                }
+            }
+        }
+        None => String::new(),
+    };
+    let diff_text = render_projects_toml_canonical_diff(&before_toml, &after_toml);
+    Ok(if diff_text.is_empty() {
+        format!(
+            "# host.toml ingress already matches target\n+ ui_bind = \"{}\"\n",
+            candidate_cfg.ingress.ui_bind
+        )
+    } else {
+        diff_text
+    })
 }
 
 /// Build a completely neutral, parameterized [`HostConfig`] with ZERO hardcoded personal IPs,

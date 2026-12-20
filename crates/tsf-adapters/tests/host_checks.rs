@@ -912,3 +912,247 @@ fn round5_finding_13_evaluate_host_readiness_summary_rejects_ingress_skip_and_mi
     assert!(!evaluate_host_readiness_summary(&make(CheckStatus::Pass, CheckStatus::Fail)).infrastructure_ready);
     assert!(!evaluate_host_readiness_summary(&make(CheckStatus::Pass, CheckStatus::Skip)).infrastructure_ready);
 }
+
+#[test]
+fn round7_p1_1_nonexistent_signer_keychain_with_fresh_receipt_fails_closed() {
+    use std::collections::BTreeMap;
+    use tsf_adapters::host_checks::{
+        SigningKeychainVerificationReceipt, check_release_staging_signing_with_expectation,
+        signing_keychain_receipt_path,
+    };
+    use tsf_policy::config::{
+        AppleSigningMode, ProjectTestFlightConfig, ReleaseStagingTrigger,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let fake_sec = dir.path().join("fake-security-never-run.sh");
+    fs::write(&fake_sec, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&fake_sec, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let now_ms = 1_800_000_000_000i64;
+    let payload_sha = "c".repeat(64);
+    let p12_sha = "d".repeat(64);
+    let allowed_ops = vec!["op-r7-p1-1".to_string()];
+    let expect = SigningReceiptExpectation {
+        allowed_operation_ids: Some(&allowed_ops),
+        expected_payload_sha256: Some(&payload_sha),
+        expected_p12_sha256: Some(&p12_sha),
+        require_p12_sha256: true,
+        min_verified_at_ms: Some(now_ms - 5_000),
+        now_ms: Some(now_ms),
+        max_age_ms: None,
+    };
+
+    // 1. Nonexistent Keychain path (even under `/Users/tsf-signer*`) MUST return `CheckStatus::Fail`
+    //    unconditionally even when a fresh, validly-bound receipt exists on disk!
+    let missing_kc = "/Users/tsf-signer-nonexistent-r7-test/Library/Keychains/tsf-release.keychain-db";
+    let tf_missing = ProjectTestFlightConfig {
+        enabled: true,
+        trigger: ReleaseStagingTrigger::Explicit,
+        signing_user: "tsf-signer-nonexistent-r7-test".into(),
+        signing_keychain_path: Some(missing_kc.into()),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        asc_app_id: "6500000001".into(),
+        asc_key_id: None,
+        asc_issuer_id: None,
+        asc_key_keychain_account: None,
+        bundle_id: "org.acme.DemoApp".into(),
+        scheme: "DemoApp".into(),
+        signing_mode: AppleSigningMode::Manual,
+        profiles: BTreeMap::from([("org.acme.DemoApp".into(), "Acme AppStore".into())]),
+        internal_only: false,
+        internal_group_ids: vec![],
+        processing_timeout_minutes: 45,
+        build_number_floor: 1,
+        export_method: "app-store-connect".into(),
+    };
+    let receipt_path = signing_keychain_receipt_path(dir.path(), "acme-app", missing_kc);
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    let fresh_receipt = SigningKeychainVerificationReceipt {
+        project_id: "acme-app".into(),
+        keychain_path: missing_kc.into(),
+        signer_user: "tsf-signer-nonexistent-r7-test".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        operation_id: "op-r7-p1-1".into(),
+        payload_sha256: payload_sha.clone(),
+        p12_sha256: Some(p12_sha.clone()),
+        verified_at_ms: now_ms,
+    };
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&fresh_receipt).unwrap()).unwrap();
+
+    let missing_res = check_release_staging_signing_with_expectation(
+        "acme-app",
+        &tf_missing,
+        &fake_sec,
+        false,
+        Some(dir.path()),
+        &expect,
+    );
+    assert_eq!(
+        missing_res.status,
+        CheckStatus::Fail,
+        "nonexistent Keychain MUST fail closed even with a fresh receipt: {missing_res:?}"
+    );
+    assert!(
+        missing_res.detail.contains("does not exist"),
+        "expected missing Keychain error detail, got: {}",
+        missing_res.detail
+    );
+
+    // 2. Existing INACCESSIBLE (`0000` -> PermissionDenied) regular Keychain file WITH a fresh
+    //    matching receipt IS allowed to verify via operator receipt!
+    let locked_kc = dir.path().join("tsf-release-locked.keychain-db");
+    fs::write(&locked_kc, b"existing-inaccessible-keychain").unwrap();
+    fs::set_permissions(&locked_kc, fs::Permissions::from_mode(0o000)).unwrap();
+    let locked_kc_str = locked_kc.display().to_string();
+    let mut tf_locked = tf_missing;
+    tf_locked.signing_user = "tsf-signer".into();
+    tf_locked.signing_keychain_path = Some(locked_kc_str.clone());
+    let locked_receipt_path = signing_keychain_receipt_path(dir.path(), "acme-app", &locked_kc_str);
+    let locked_receipt = SigningKeychainVerificationReceipt {
+        keychain_path: locked_kc_str,
+        signer_user: "tsf-signer".into(),
+        ..fresh_receipt
+    };
+    fs::write(
+        &locked_receipt_path,
+        serde_json::to_vec_pretty(&locked_receipt).unwrap(),
+    )
+    .unwrap();
+
+    let locked_res = check_release_staging_signing_with_expectation(
+        "acme-app",
+        &tf_locked,
+        &fake_sec,
+        false,
+        Some(dir.path()),
+        &expect,
+    );
+    // Restore perms so TempDir cleanup succeeds cleanly.
+    let _ = fs::set_permissions(&locked_kc, fs::Permissions::from_mode(0o600));
+    assert_eq!(
+        locked_res.status,
+        CheckStatus::Pass,
+        "existing inaccessible (PermissionDenied) Keychain with valid fresh receipt MUST pass: {locked_res:?}"
+    );
+}
+
+#[test]
+fn round7_p2_7_sync_host_readiness_aligns_with_b5_temporal_ssd_floor_tls_health_orbstack_and_softnet()
+{
+    use std::net::TcpListener;
+    use tsf_adapters::host_checks::collect_sync_host_readiness_checks_with_options;
+
+    let dir = TempDir::new().unwrap();
+
+    // Start a live local TCP listener for the custom Temporal profile endpoint.
+    let temporal_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let temporal_addr = temporal_listener.local_addr().unwrap();
+
+    // Start a raw non-TLS TCP listener on the ingress port to prove `ingress_health` probes
+    // actual TLS `GET /ui/health -> 200 OK` (NEVER passing on a raw TCP connect!).
+    let raw_ingress_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let raw_ingress_port = raw_ingress_listener.local_addr().unwrap().port();
+    let _accept_raw = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = raw_ingress_listener.accept() {
+            use std::io::Write as _;
+            let _ = s.write_all(b"NOT_TLS_RAW_TCP\r\n");
+        }
+    });
+
+    // Write `host.toml` with custom Temporal profile, custom impossible `free_ssd_floor_gib`, and raw port.
+    let host_toml = format!(
+        r#"version = 1
+
+[temporal]
+profile = "custom_r7"
+
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:{raw_ingress_port}"
+trusted_webhook_proxies = ["127.0.0.1/32"]
+ui_allowed_cidrs = ["127.0.0.1/32"]
+
+[capacity]
+total_ram_gib = 64
+host_reserve_gib = 16
+linux_pool_gib = 24
+macos_slot_gib = 12
+macos_slots = 2
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 50
+free_ssd_floor_gib = 999999
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 15
+reserve_pct_agy_3p = 15
+
+[signing]
+committer_name = "Test Operator"
+committer_email = "test@example.com"
+ssh_signing_keychain_account = "tsf-git-ssh-signing"
+codesign_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+
+[github]
+[github.apps]
+
+[observability]
+ops_repo = "acme/tsf-ops"
+desktop_notifications = true
+"#
+    );
+    fs::write(dir.path().join("host.toml"), host_toml).unwrap();
+
+    // Write custom `temporal.toml` resolving `[profile.custom_r7]` to our ephemeral listener.
+    let temporal_toml_path = dir.path().join("temporal.toml");
+    fs::write(
+        &temporal_toml_path,
+        format!("[profile.custom_r7]\naddress = \"{temporal_addr}\"\n"),
+    )
+    .unwrap();
+
+    let missing_softnet = dir.path().join("missing-softnet");
+    let (summary, checks) = collect_sync_host_readiness_checks_with_options(
+        Some(dir.path()),
+        true,
+        Some(&temporal_toml_path),
+        &missing_softnet,
+    );
+
+    let find = |n: &str| {
+        checks
+            .iter()
+            .find(|c| c.name == n)
+            .unwrap_or_else(|| panic!("expected check '{n}' in {checks:?}"))
+    };
+
+    // 1. Temporal endpoint resolved from `host.toml` profile -> `temporal.toml` (not hardcoded default)!
+    let temp_check = find("temporal_grpc_endpoint");
+    assert_eq!(temp_check.status, CheckStatus::Pass, "{temp_check:?}");
+    assert!(temp_check.detail.contains(&temporal_addr.to_string()));
+
+    // 2. Raw TCP listener without TLS `GET /ui/health -> 200 OK` MUST FAIL `ingress_health`!
+    let ing_check = find("ingress_health");
+    assert_eq!(
+        ing_check.status,
+        CheckStatus::Fail,
+        "raw TCP listener without TLS GET /ui/health MUST fail ingress_health: {ing_check:?}"
+    );
+
+    // 3. `free_ssd_floor` honors `host.toml`'s `capacity.free_ssd_floor_gib = 999999` and fails!
+    let ssd_check = find("free_ssd_floor");
+    assert_eq!(ssd_check.status, CheckStatus::Fail, "{ssd_check:?}");
+    assert!(ssd_check.detail.contains("999999"));
+
+    // 4. `orbstack` and `softnet_suid` are included to align with B5!
+    let _orb = find("orbstack");
+    let softnet = find("softnet_suid");
+    assert_eq!(softnet.status, CheckStatus::Fail, "{softnet:?}");
+
+    assert!(!summary.infrastructure_ready);
+}

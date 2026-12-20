@@ -245,6 +245,42 @@ pub(crate) fn find_registered_primary_project_fail_closed(
     Ok(None)
 }
 
+/// Look up the registered `ProjectEntry` for ANY enrolled working repository (`RepoRole::Primary`
+/// OR `RepoRole::CompanionWorking`, i.e. any non-`PublicRelease` repo in `projects.toml`), failing
+/// closed on any `<state_dir>/projects.toml` read/parse/access error (Round-7 P2 #9).
+///
+/// Used by disposable dry-runs so enrolled companion repos enforce the exact same host-owned
+/// project ceilings (`max_timeout_minutes`, runner pool/caches, etc.) as primary repos.
+pub(crate) fn find_registered_runnable_project_fail_closed(
+    state_dir: Option<&Path>,
+    fallback_projects: Option<&ProjectsConfig>,
+    full_slug: &str,
+) -> Result<Option<ProjectEntry>, String> {
+    let find_in = |cfg: &ProjectsConfig| -> Option<ProjectEntry> {
+        cfg.projects
+            .iter()
+            .find(|p| {
+                p.repos.iter().any(|r| {
+                    r.full_name().eq_ignore_ascii_case(full_slug)
+                        && r.role != RepoRole::PublicRelease
+                })
+            })
+            .cloned()
+    };
+    if let Some(sd) = state_dir
+        && let Some(cfg) = load_projects_toml_from_state_dir_fail_closed(sd)?
+        && let Some(found) = find_in(&cfg)
+    {
+        return Ok(Some(found));
+    }
+    if let Some(cfg) = fallback_projects
+        && let Some(found) = find_in(cfg)
+    {
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
 /// Fail-closed ADR-0011 guard: configuration PRs (`.tsf.toml`, `.tsf/watches/*`, `AGENTS.md`) MUST NEVER
 /// target any repository registered in `<state_dir>/projects.toml` (or the live registry) with a
 /// non-`Primary` role (especially `RepoRole::PublicRelease`), even if `project_entry` is omitted.
@@ -1962,6 +1998,28 @@ pub async fn handle_onboarding_inspect(
         } else {
             tsf_adapters::mcp_session::touch_onboarding_snapshot_access(&pinned_ws);
         }
+        // Round-7 P2 #10: Persist verified `default_branch` metadata outside the checkout dir
+        // so MCP `session_propose_action` can verify `default_branch` case-sensitively at
+        // proposal creation time before minting an approval card.
+        if let Some(meta_path) = tsf_adapters::mcp_session::onboarding_pinned_workspace_meta_path(
+            sd,
+            &parsed_repo.owner,
+            &parsed_repo.name,
+            &pinned_sha,
+        ) {
+            if let Some(parent) = meta_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(
+                &meta_path,
+                serde_json::to_vec(&json!({
+                    "repo": full_slug,
+                    "default_branch": snapshot.default_branch,
+                    "pinned_sha": pinned_sha,
+                }))
+                .unwrap_or_default(),
+            );
+        }
     }
     let already_enrolled = is_repo_already_enrolled(&state, &full_slug, &parsed_repo.name);
 
@@ -2663,43 +2721,63 @@ fn run_command_bounded(
             timed_out: true,
         });
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
+    use std::os::unix::process::CommandExt as _;
+
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn disposable runner command: {e}"))?;
+    let pgid = child.id() as libc::pid_t;
+    let kill_pgid_and_reap = |child: &mut std::process::Child| {
+        if pgid > 0 {
+            // SAFETY: `pgid` was created as the child's own process group via `process_group(0)`,
+            // so `killpg(pgid, SIGKILL)` strictly targets this disposable runner subprocess tree.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.take((MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2) as u64).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.take((MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2) as u64).read_to_end(&mut buf);
-        }
-        buf
-    });
+    // Round-7 P2 #12: Drain stdout/stderr ALL THE WAY TO EOF discarding bytes past the capture
+    // cap (never dropping pipes early and sending `SIGPIPE` to verbose runners!), and send
+    // captured buffers over bounded `sync_channel`s so reader joins can NEVER outlive `deadline`!
+    let capture_cap = MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2;
+    let spawn_drainer = |pipe: Option<Box<dyn std::io::Read + Send>>| -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < capture_cap {
+                                let take = (capture_cap - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let stdout_rx = spawn_drainer(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let stderr_rx = spawn_drainer(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
 
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // Do NOT block on `stdout_thread`/`stderr_thread` joins here so callers
-                    // (e.g. `DockerContainerCleanupGuard` running `docker rm -f <name>`) can
-                    // immediately terminate the underlying container without deadlocking on an
-                    // inherited pipe fd held open by a container grandchild process.
-                    drop(stdout_thread);
-                    drop(stderr_thread);
+                    kill_pgid_and_reap(&mut child);
                     return Ok(BoundedCommandResult {
                         exit_code: 124,
                         output: "disposable runner step timed out before completing".to_string(),
@@ -2710,20 +2788,38 @@ fn run_command_bounded(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_pgid_and_reap(&mut child);
                 return Err(format!("failed waiting on disposable runner process: {err}"));
             }
         }
     };
 
     let mut combined = String::new();
-    if let Ok(out) = stdout_thread.join()
+    let recv_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Result<Vec<u8>, ()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(bytes) => Ok(bytes),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+        }
+    };
+    let out_res = recv_bounded(stdout_rx);
+    let err_res = recv_bounded(stderr_rx);
+    if out_res.is_err() || err_res.is_err() {
+        kill_pgid_and_reap(&mut child);
+        return Ok(BoundedCommandResult {
+            exit_code: 124,
+            output: "disposable runner step timed out waiting for output pipes to close (lingering descendant process)".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            timed_out: true,
+        });
+    }
+    if let Ok(out) = out_res
         && !out.is_empty()
     {
         combined.push_str(&String::from_utf8_lossy(&out));
     }
-    if let Ok(err) = stderr_thread.join()
+    if let Ok(err) = err_res
         && !err.is_empty()
     {
         if !combined.is_empty() && !combined.ends_with('\n') {
@@ -3233,8 +3329,9 @@ pub async fn handle_onboarding_dry_run(
     let tsf_toml_sha256 = sha256_hex(req.tsf_toml.as_bytes());
     let full_slug = parsed_repo.full_name();
 
-    // Round-6 P2 #3: When `<owner>/<repo>` is already enrolled in `projects.toml`, validate
-    // candidate `.tsf.toml` against the registered Project's ceilings (including
+    // Round-6 P2 #3 & Round-7 P2 #9: When `<owner>/<repo>` is enrolled in `projects.toml`
+    // (as EITHER `Primary` OR `CompanionWorking` — any non-`PublicRelease` working repo!),
+    // validate candidate `.tsf.toml` against the registered Project's ceilings (including
     // `max_timeout_minutes`) AND clamp dry-run timeout against `project.max_timeout_minutes`!
     let fallback_projects = match state.projects.load_projects() {
         Ok(cfg) => cfg,
@@ -3248,7 +3345,7 @@ pub async fn handle_onboarding_dry_run(
             );
         }
     };
-    let registered_project = match find_registered_primary_project_fail_closed(
+    let registered_project = match find_registered_runnable_project_fail_closed(
         Some(&state_dir),
         Some(&fallback_projects),
         &full_slug,
@@ -5117,6 +5214,9 @@ pub async fn handle_onboarding_open_config_pr(
             "operation requires Local Mac UDS authority",
             ERROR_CODE_LOCAL_UDS_REQUIRED,
         ),
+        Err(SessionLedgerError::Conflict(msg)) | Err(SessionLedgerError::NotFound(msg)) => {
+            conflict_response(msg, "turn_not_active")
+        }
         Err(err) => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": format!("failed to create onboarding.open_config_pr approval: {err}") }),
@@ -5910,6 +6010,9 @@ pub async fn handle_onboarding_enroll(
             "operation requires Local Mac UDS authority",
             ERROR_CODE_LOCAL_UDS_REQUIRED,
         ),
+        Err(SessionLedgerError::Conflict(msg)) | Err(SessionLedgerError::NotFound(msg)) => {
+            conflict_response(msg, "turn_not_active")
+        }
         Err(err) => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": format!("failed to create onboarding.enroll approval: {err}") }),

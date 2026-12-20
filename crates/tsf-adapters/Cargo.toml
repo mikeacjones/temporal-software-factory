@@ -25,6 +25,7 @@ ssh-key.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tsf-policy.workspace = true
 zeroize.workspace = true

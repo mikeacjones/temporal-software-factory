@@ -1244,6 +1244,9 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
                 now_ms: now_ms + 50,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&sess.session_id, &turn.turn_id, "codex", None, "app_server", None, false, None, now_ms + 55)
+            .unwrap();
         let payload = OpenConfigPrPayload {
             repo: "mikeacjones/sample-rust".to_string(),
             default_branch: "main".to_string(),
@@ -1908,6 +1911,9 @@ async fn p3f_finding3_tsf_toml_forbidden_in_extra_files_at_proposal_and_executio
                     now_ms: now_ms + 5,
                 })
                 .unwrap();
+            guard
+                .mark_turn_running(&sess.session_id, &turn.turn_id, "codex", None, "app_server", None, false, None, now_ms + 6)
+                .unwrap();
             let payload = OpenConfigPrPayload {
                 repo: "mikeacjones/sample-rust".into(),
                 default_branch: "main".into(),
@@ -2243,6 +2249,9 @@ async fn p3f_finding5_card1_enforces_real_diff_validation_evidence_and_policy_re
                 writer_revision: 1,
                 now_ms: now_ms + 5,
             })
+            .unwrap();
+        guard
+            .mark_turn_running(&sess.session_id, &turn.turn_id, "codex", None, "app_server", None, false, None, now_ms + 6)
             .unwrap();
         let payload = OpenConfigPrPayload {
             repo: "mikeacjones/sample-rust".into(),
@@ -3354,6 +3363,9 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
                 now_ms: now_ms + 10,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&s1.session_id, &t1.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
+            .unwrap();
         let (s2, a2) = guard
             .create_interactive_session(&CreateSessionParams {
                 profile: SessionProfile::PipelineAuthoring,
@@ -3382,6 +3394,9 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
                 writer_revision: a2.writer_revision,
                 now_ms: now_ms + 30,
             })
+            .unwrap();
+        guard
+            .mark_turn_running(&s2.session_id, &t2.turn_id, "codex", None, "app_server", None, false, None, now_ms + 31)
             .unwrap();
         (
             s1.session_id,
@@ -4326,6 +4341,9 @@ async fn p3f_round3_finding2_config_pr_forbids_public_release_repo_at_proposal_a
                 now_ms: now_ms + 10,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
+            .unwrap();
         (s.session_id, t.turn_id)
     };
 
@@ -4524,6 +4542,9 @@ async fn p3f_round3_finding3_remote_pipeline_authoring_config_pr_rejected_remote
                 writer_revision: a.writer_revision,
                 now_ms: now_ms + 30,
             })
+            .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 31)
             .unwrap();
         (s.session_id, t.turn_id, a.writer_revision)
     };
@@ -4793,6 +4814,9 @@ async fn p3f_round3_finding4_pre_enrollment_inspect_persists_pinned_snapshot_for
                 writer_revision: a.writer_revision,
                 now_ms: now_ms + 10,
             })
+            .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
             .unwrap();
         (s.session_id, t.turn_id, a.writer_revision)
     };
@@ -5751,6 +5775,9 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
                 now_ms: now_ms + 10,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
+            .unwrap();
         let diff = render_config_pr_canonical_diff(&BTreeMap::new(), Some(&draft_toml), &BTreeMap::new());
         let policy_rev = compute_config_pr_policy_revision(
             "mikeacjones/sample-rust",
@@ -6297,6 +6324,9 @@ async fn p3f_round4_finding5_remote_pipeline_authoring_schema_validated_open_pr_
                 now_ms: now_ms + 20,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 21)
+            .unwrap();
         (s.session_id, t.turn_id, a.writer_revision)
     };
 
@@ -6637,6 +6667,9 @@ async fn p3f_round5_finding1_passing_dry_run_receipt_cannot_bypass_registered_pr
                 now_ms: now_ms + 10,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
+            .unwrap();
         (s.session_id, t.turn_id, a.writer_revision)
     };
     let pa_mcp = McpSessionServer::new(
@@ -6929,6 +6962,9 @@ async fn p3f_round5_finding2_approval_diff_explicitly_represents_newly_created_e
                 writer_revision: a.writer_revision,
                 now_ms: now_ms + 10,
             })
+            .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
             .unwrap();
         (s.session_id, t.turn_id)
     };
@@ -7250,6 +7286,9 @@ async fn p3f_round5_finding4_extra_files_allowlist_restricted_to_watches_and_age
                 now_ms: now_ms + 10,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
+            .unwrap();
         (s.session_id, t.turn_id)
     };
     let workspace = tmp.path().join("r5-f4-ws");
@@ -7512,6 +7551,9 @@ async fn p3f_round6_p2_1_2_session_pinned_sha_drift_and_case_sensitive_branch_ta
                 now_ms: now_ms + 30,
             })
             .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t.turn_id, "codex", None, "app_server", None, false, None, now_ms + 31)
+            .unwrap();
         (s.session_id, t.turn_id)
     };
     let ok_mcp = McpSessionServer::new(
@@ -7574,5 +7616,368 @@ async fn p3f_round6_p2_1_2_session_pinned_sha_drift_and_case_sensitive_branch_ta
     assert_eq!(
         approvals[0].target, "mikeacjones/sample-rust@main",
         "MCP MUST persist canonical `<owner>/<repo>@<verified_default_branch>` approval target"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-7 Regression Tests (P2 #9, P2 #10, P2 #11, P2 #12)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_check_turn_ownership_and_safe_pipe_drain()
+{
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use tsf_adapters::git_mirror::BareMirrorStore;
+    use tsf_adapters::mcp_session::{McpSessionContext, McpSessionServer, TOOL_SESSION_PROPOSE_ACTION};
+    use tsf_bin::ui::onboarding_routes::LiveDisposableOnboardingDryRunExecutor;
+    use tsf_policy::config::{ProjectRepoEntry, RepoRole, RunnerPool};
+    use tsf_policy::console_contracts::SessionState;
+
+    let h = build_test_harness();
+    let tmp = &h.tmp;
+    let state = Arc::clone(&h.state);
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // 1. P2 #9: Enroll a project with a `CompanionWorking` repo (`max_timeout_minutes = 12`).
+    //    Disposable dry-runs targeting the companion repo MUST enforce its host-owned ceiling!
+    let mut entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 12);
+    entry.max_timeout_minutes = 12;
+    entry.repos.push(ProjectRepoEntry {
+        owner: "mikeacjones".into(),
+        name: "sample-companion".into(),
+        role: RepoRole::CompanionWorking,
+    });
+    let projects_toml = tsf_policy::config::ProjectsConfig {
+        version: 1,
+        projects: vec![entry.clone()],
+    }
+    .to_toml_string()
+    .unwrap();
+    fs::write(tmp.path().join("projects.toml"), &projects_toml).unwrap();
+
+    let base_rust_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let excessive_companion_toml =
+        base_rust_toml.replace("timeout_minutes = 25", "timeout_minutes = 30");
+    let within_ceiling_toml =
+        base_rust_toml.replace("timeout_minutes = 25", "timeout_minutes = 10");
+    let (st_excess, body_excess) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-companion",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": excessive_companion_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_excess,
+        StatusCode::BAD_REQUEST,
+        "companion repo dry-run exceeding project max_timeout_minutes MUST fail 400: {body_excess}"
+    );
+    assert_eq!(body_excess["code"], "project_ceiling_exceeded");
+
+    let (st_ok, body_ok) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-companion",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": within_ceiling_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_ok,
+        StatusCode::OK,
+        "companion repo dry-run within project ceiling MUST succeed: {body_ok}"
+    );
+
+    // 2. P2 #10: Populate a host bare mirror for `mikeacjones/sample-rust` whose authoritative
+    //    `HEAD` symref is `refs/heads/main`. MCP `session_propose_action` MUST reject mismatched
+    //    `default_branch` (`"Main"` and `"develop"`) case-sensitively at proposal creation time!
+    let mirror_path = BareMirrorStore::in_state_dir(tmp.path())
+        .repo_mirror_path("mikeacjones", "sample-rust")
+        .unwrap();
+    fs::create_dir_all(mirror_path.parent().unwrap()).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&mirror_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Run a valid dry-run for `mikeacjones/sample-rust` so dry-run receipt exists.
+    let (st_dr, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": within_ceiling_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dr, StatusCode::OK);
+
+    let now_ms = tsf_adapters::time::current_unix_ms();
+    let (sid, tid_running, tid_interrupted) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Round 7 branch & turn ownership".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r7-p2-10-11".into()),
+                now_ms,
+            })
+            .unwrap();
+        let t1 = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r7-t1".into(),
+                prompt: "Interrupted turn".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 5,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t1.turn_id, "codex", None, "app_server", None, false, None, now_ms + 6)
+            .unwrap();
+        guard
+            .interrupt_interactive_turn(&s.session_id, "dev_local_uds", a.writer_revision, "stop", now_ms + 7)
+            .unwrap();
+        let t2 = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r7-t2".into(),
+                prompt: "Running turn".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(&s.session_id, &t2.turn_id, "codex", None, "app_server", None, false, None, now_ms + 11)
+            .unwrap();
+        (s.session_id, t2.turn_id, t1.turn_id)
+    };
+
+    let ws = tmp.path().join("r7-p2-10-ws");
+    fs::create_dir_all(&ws).unwrap();
+    let mcp = McpSessionServer::new(
+        McpSessionContext::new(&sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
+            .with_turn_id(&tid_running)
+            .with_repo("mikeacjones/sample-rust")
+            .with_workspace_root(&ws)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&state.ledger),
+    );
+    for wrong_branch in ["Main", "develop"] {
+        let resp = call_mcp_tool(
+            &mcp,
+            TOOL_SESSION_PROPOSE_ACTION,
+            json!({
+                "proposal_kind": "config_change",
+                "operation": "pipeline.open_pr",
+                "target": format!("mikeacjones/sample-rust@{wrong_branch}"),
+                "summary": "Wrong default branch",
+                "canonical_payload": {
+                    "repo": "mikeacjones/sample-rust",
+                    "default_branch": wrong_branch,
+                    "base_sha": INITIAL_PINNED_SHA,
+                    "tsf_toml": within_ceiling_toml,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["error"]["data"]["code"], "default_branch_mismatch",
+            "MCP MUST reject mismatched default_branch '{wrong_branch}' at proposal creation time: {resp}"
+        );
+    }
+    assert!(
+        state.ledger.lock().unwrap().list_session_proposals(&sid).unwrap().is_empty(),
+        "rejected branch proposals MUST NOT create any approval card"
+    );
+
+    // 3. P2 #11: HTTP `/local/v1/onboarding/open-config-pr` supplying an interrupted `turn_id`
+    //    MUST fail closed (`409 turn_not_active`) without creating a proposal or moving session to waiting_approval!
+    let _ = fs::remove_file(tmp.path().join("projects.toml"));
+    let (onb_sid, onb_tid_interrupted) = {
+        let guard = state.ledger.lock().unwrap();
+        let (s, a) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Round 7 interrupted turn test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r7-p2-11-onb".into()),
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        let t = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: s.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "r7-onb-t1".into(),
+                prompt: "Interrupted onboarding turn".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: a.writer_revision,
+                now_ms: now_ms + 21,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &s.session_id,
+                &t.turn_id,
+                "codex",
+                None,
+                "app_server",
+                None,
+                false,
+                None,
+                now_ms + 22,
+            )
+            .unwrap();
+        guard
+            .interrupt_interactive_turn(
+                &s.session_id,
+                "dev_local_uds",
+                a.writer_revision,
+                "stop",
+                now_ms + 23,
+            )
+            .unwrap();
+        (s.session_id, t.turn_id)
+    };
+    let (st_stale_turn, body_stale_turn) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": within_ceiling_toml,
+            "project_entry": entry,
+            "session_id": onb_sid,
+            "turn_id": onb_tid_interrupted,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_stale_turn,
+        StatusCode::CONFLICT,
+        "interrupted turn_id MUST be rejected with 409: {body_stale_turn}"
+    );
+    assert_eq!(
+        body_stale_turn["code"], "turn_not_active",
+        "expected turn_not_active, got: {body_stale_turn}"
+    );
+    assert_ne!(
+        state
+            .ledger
+            .lock()
+            .unwrap()
+            .get_interactive_session(&onb_sid)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::WaitingApproval
+    );
+    let _ = tid_interrupted;
+
+    // 4. P2 #12: Safe non-blocking output draining (NO SIGPIPE on verbose runner > 200 KiB!)
+    //    AND bounded reader join timeout when a lingering descendant holds pipes open!
+    let fake_docker_verbose = tmp.path().join("fake-docker-verbose.sh");
+    fs::write(
+        &fake_docker_verbose,
+        "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  python3 -c 'import sys; sys.stdout.write(\"A\" * 262144); sys.stdout.flush()'\n  exit $?\nfi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker_verbose, fs::Permissions::from_mode(0o755)).unwrap();
+    let verbose_exec = LiveDisposableOnboardingDryRunExecutor {
+        docker_bin: fake_docker_verbose,
+        ..Default::default()
+    };
+    let (code_v, out_v, _dur_v, timed_out_v, _) = verbose_exec
+        .run_disposable_docker_step(
+            &ws,
+            RunnerPool::LinuxStandard,
+            "echo verbose",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("verbose step succeeds without SIGPIPE");
+    assert_eq!(code_v, 0, "verbose runner > capture cap MUST NOT die with SIGPIPE (141)");
+    assert!(!timed_out_v);
+    assert!(!out_v.is_empty());
+
+    let rm_log = tmp.path().join("rm-lingering.log");
+    let fake_docker_linger = tmp.path().join("fake-docker-linger.sh");
+    fs::write(
+        &fake_docker_linger,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  sleep 3 &\n  echo fast-exit\n  exit 0\nfi\nif [ \"$1\" = \"rm\" ]; then\n  printf '%s\\n' \"$*\" >> {:?}\n  exit 0\nfi\nexit 0\n",
+            rm_log
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker_linger, fs::Permissions::from_mode(0o755)).unwrap();
+    let linger_exec = LiveDisposableOnboardingDryRunExecutor {
+        docker_bin: fake_docker_linger,
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let (code_l, _out_l, _dur_l, timed_out_l, cname_l) = linger_exec
+        .run_disposable_docker_step(
+            &ws,
+            RunnerPool::LinuxStandard,
+            "echo linger",
+            Instant::now() + Duration::from_millis(250),
+        )
+        .expect("lingering descendant returns bounded timeout");
+    let elapsed = started.elapsed();
+    assert!(timed_out_l, "lingering descendant holding stdout MUST time out under deadline");
+    assert_eq!(code_l, 124);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "reader join MUST be bounded by deadline (took {elapsed:?})"
+    );
+    let rm_recorded = fs::read_to_string(&rm_log).unwrap_or_default();
+    assert!(
+        rm_recorded.contains(&cname_l),
+        "timed-out lingering reader MUST trigger docker rm -f <container>: {rm_recorded}"
     );
 }

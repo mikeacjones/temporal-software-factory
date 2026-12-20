@@ -42,7 +42,7 @@ use crate::crypto::sha256_hex;
 use crate::keychain::random_hex;
 use crate::ledger::RunsLedger;
 use crate::ledger_sessions::{
-    CreateProposalAndApprovalParams, scrub_json_value, scrub_secrets,
+    CreateProposalAndApprovalParams, SessionLedgerError, scrub_json_value, scrub_secrets,
 };
 use crate::time::current_unix_ms;
 
@@ -1648,12 +1648,19 @@ impl McpSessionServer {
                     required_authority,
                     now_ms,
                 })
-                .map_err(|e| {
-                    ToolCallFailure::new(
+                .map_err(|e| match e {
+                    SessionLedgerError::Conflict(msg) | SessionLedgerError::NotFound(msg) => {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_PROFILE_DENIED,
+                            "turn_not_active",
+                            msg,
+                        )
+                    }
+                    other => ToolCallFailure::new(
                         JSONRPC_ERR_INTERNAL,
                         "proposal_persist_failed",
-                        e.to_string(),
-                    )
+                        other.to_string(),
+                    ),
                 })?
         };
 
@@ -2118,6 +2125,100 @@ pub fn onboarding_pinned_workspace_dir(
             .join(repo_hash)
             .join(sha),
     )
+}
+
+/// Sidecar metadata path (`<state_dir>/onboarding-workspaces/<repo_hash>/<sha>.meta.json`)
+/// recording the verified repository `default_branch` captured during `onboarding/inspect`
+/// (kept outside the checkout directory so it never pollutes repository files, Round-7 P2 #10).
+pub fn onboarding_pinned_workspace_meta_path(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Option<PathBuf> {
+    let dir = onboarding_pinned_workspace_dir(state_dir, owner, repo, pinned_sha)?;
+    let parent = dir.parent()?;
+    let sha = dir.file_name()?.to_str()?;
+    Some(parent.join(format!("{sha}.meta.json")))
+}
+
+/// Resolve the authoritative repository `default_branch` for MCP config-PR proposal validation
+/// (Round-7 P2 #10) from host-owned sources:
+/// 1. Host bare mirror (`<state_dir>/mirrors/<owner>/<repo>.git` `HEAD` symref)
+/// 2. Pinned onboarding snapshot metadata (`<sha>.meta.json`)
+/// 3. Checked-out `workspace_root` git `refs/remotes/origin/HEAD` (or attached `HEAD`) symref
+fn resolve_authoritative_default_branch_for_mcp(
+    state_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> Option<String> {
+    if let Some(sd) = state_dir {
+        if let Ok(mirror) =
+            crate::git_mirror::BareMirrorStore::in_state_dir(sd).repo_mirror_path(owner, repo)
+            && mirror.exists()
+            && let Ok(out) = Command::new("git")
+                .arg("--git-dir")
+                .arg(&mirror)
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .output()
+            && out.status.success()
+            && let Ok(branch) = String::from_utf8(out.stdout)
+        {
+            let trimmed = branch.trim();
+            if !trimmed.is_empty() && is_safe_git_branch_name(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+
+        if let Some(meta_path) =
+            onboarding_pinned_workspace_meta_path(sd, owner, repo, base_sha)
+            && let Ok(raw) = fs::read_to_string(&meta_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(branch) = val
+                .get("default_branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_safe_git_branch_name(s))
+        {
+            return Some(branch.to_string());
+        }
+    }
+
+    if let Some(ws) = workspace_root
+        && ws.join(".git").exists()
+    {
+        if let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .output()
+            && out.status.success()
+            && let Ok(sym) = String::from_utf8(out.stdout)
+        {
+            let trimmed = sym.trim();
+            let branch = trimmed.strip_prefix("origin/").unwrap_or(trimmed).trim();
+            if !branch.is_empty() && is_safe_git_branch_name(branch) {
+                return Some(branch.to_string());
+            }
+        }
+        if let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .output()
+            && out.status.success()
+            && let Ok(branch) = String::from_utf8(out.stdout)
+        {
+            let trimmed = branch.trim();
+            if !trimmed.is_empty() && is_safe_git_branch_name(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    None
 }
 
 fn workspace_has_checked_out_repo(root: &Path) -> bool {
@@ -2817,6 +2918,26 @@ fn synthesize_config_pr_proposal_metadata(
             "base_sha_pin_drift",
             format!(
                 "proposal base_sha '{base_sha}' drifted from session pinned_sha '{pinned}'"
+            ),
+        ));
+    }
+
+    // Round-7 P2 #10: Verify payload `default_branch` against authoritative repository default
+    // branch (host bare mirror HEAD, onboarding pinned snapshot metadata, or workspace git
+    // origin/HEAD / HEAD) strictly CASE-SENSITIVELY before creating an unexecutable approval card!
+    if let Some(authoritative_branch) = resolve_authoritative_default_branch_for_mcp(
+        state_dir,
+        workspace_root,
+        &parsed_repo.owner,
+        &parsed_repo.name,
+        &base_sha,
+    ) && verified_default_branch != authoritative_branch
+    {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "default_branch_mismatch",
+            format!(
+                "payload default_branch '{verified_default_branch}' does not match repository default branch '{authoritative_branch}' (comparison is case-sensitive)"
             ),
         ));
     }

@@ -1038,6 +1038,12 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         .with_state_dir(tmp.path());
     let server = McpSessionServer::new(ctx, Arc::clone(&ledger));
 
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(&sid, &tid, "agy", None, "stream_json", None, false, None, 1_750_000_000_000)
+        .unwrap();
+
     let resps = run_stdio_exchange(
         &server,
         &[
@@ -2382,6 +2388,12 @@ async fn mcp_session_enforces_strict_project_scoping_and_per_profile_operation_c
         "workitem.create_issue"
     ));
 
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(&sid_pa, &tid_pa, "codex", None, "app_server", None, false, None, 1_750_000_000_000)
+        .unwrap();
+
     let pa_prop_resps = run_stdio_exchange(
         &pa_server,
         &[
@@ -2430,6 +2442,11 @@ async fn mcp_session_enforces_strict_project_scoping_and_per_profile_operation_c
         "Configure ingress",
         "scope-host",
     );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(&sid_host, &tid_host, "codex", None, "app_server", None, false, None, 1_750_000_000_000)
+        .unwrap();
     let host_server = McpSessionServer::new(
         McpSessionContext::new(&sid_host, SessionProfile::HostOnboarding, "device:dev_local_1")
             .with_turn_id(&tid_host)
@@ -3609,11 +3626,12 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
     assert!(!turn_frame.contains("rt_BOOTSTRAP_SECRET_MUST_NOT_LEAK"));
     assert!(!turn_frame.contains("acc_boot_short_lived"));
 
-    // `--env-file` ALSO carries authenticated `TSF_BOOTSTRAP_MCP_CONFIG_JSON` (ZERO host mounts!),
+    // Round-7 P1 #2: `--env-file` carries ONLY proxy + refreshless Codex auth (ZERO HTTP/TCP
+    // `TSF_BOOTSTRAP_MCP_CONFIG_JSON` secrets — MCP flows over reverse stdio pipes!),
     // while raw textual `TSF_BOOTSTRAP_PROPOSAL:` on stdout is NOT scraped into `RunsLedger`!
     assert!(
-        env_file_raw.contains("TSF_BOOTSTRAP_MCP_CONFIG_JSON="),
-        "BootstrapContainer --env-file MUST carry authenticated MCP bridge config: {env_file_raw}"
+        !env_file_raw.contains("TSF_BOOTSTRAP_MCP_CONFIG_JSON="),
+        "BootstrapContainer --env-file MUST NOT carry TCP/HTTP MCP bridge credentials: {env_file_raw}"
     );
     let guard = ledger.lock().unwrap();
     let proposals = guard.list_session_proposals(&sid).unwrap();
@@ -4187,9 +4205,10 @@ fn bootstrap_container_argv_materializes_auth_in_tmpfs_and_unsets_env_var() {
     assert!(script.contains("/run/tsf-codex/config.toml"));
     assert!(script.contains("[mcp_servers.tsf_host]"));
     assert!(script.contains("/run/tsf-codex/tsf-host-mcp-shim.py"));
-    assert!(script.contains("unset TSF_BOOTSTRAP_MCP_CONFIG_JSON"));
+    assert!(script.contains("/run/tsf-codex/tsf-host-mcp-mux.py"));
+    assert!(script.contains("/run/tsf-codex/mcp.sock"));
     assert!(script.contains("CODEX_HOME=/run/tsf-codex"));
-    assert!(script.contains("exec \"$@\""));
+    assert!(script.contains("exec python3 -u /run/tsf-codex/tsf-host-mcp-mux.py \"$@\""));
     assert_eq!(
         args.get(img_idx + 4).map(String::as_str),
         Some("tsf-bootstrap-launcher")
@@ -4647,7 +4666,7 @@ fn bootstrap_proposal_envelope_enforces_host_onboarding_target_confinement() {
         operation: "bootstrap.probe_prerequisites".into(),
         target: target.into(),
         summary: format!("Probe {target}"),
-        canonical_payload: json!({ "target": target }),
+        canonical_payload: json!({}),
         base_sha: None,
         diff_text: None,
         registry_revision: None,
@@ -4670,6 +4689,9 @@ fn bootstrap_proposal_envelope_enforces_host_onboarding_target_confinement() {
     ];
 
     let guard = ledger.lock().unwrap();
+    guard
+        .mark_turn_running(&sid, &tid, "codex", None, "app_server", None, false, None, 1_750_000_000_000)
+        .unwrap();
     let persisted = persist_bootstrap_proposals_to_ledger(
         &guard,
         &sid,
@@ -5302,6 +5324,9 @@ fn p3g_bootstrap_proposals_enforce_testflight_cas_and_safe_paths() {
             policy_revision: None,
         },
     ];
+    ledger
+        .mark_turn_running(&sess.session_id, &turn.turn_id, "codex", None, "app_server", None, false, None, now_ms)
+        .unwrap();
     let persisted = persist_bootstrap_proposals_to_ledger(
         &ledger,
         &sess.session_id,
@@ -5423,6 +5448,9 @@ async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_
 
     {
         let guard = ledger.lock().unwrap();
+        guard
+            .mark_turn_running(&sid, &tid, "codex", None, "app_server", None, false, None, now_ms)
+            .unwrap();
         let persisted = persist_bootstrap_proposals_to_ledger(
             &guard,
             &sid,
@@ -6485,12 +6513,13 @@ async fn round4_finding_14_b2_skipped_blocks_b3_bootstrap_container_and_credenti
 
 #[tokio::test]
 async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e2e() {
-    use std::io::Write as _;
     use std::process::Stdio;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::process::Command as TokioCommand;
     use tsf_adapters::session_runtime::{
-        BOOTSTRAP_CODEX_MODEL, BOOTSTRAP_CODEX_REASONING_EFFORT, BOOTSTRAP_HOST_MCP_SHIM_PYTHON,
-        BootstrapHostMcpBridge, TurnYieldSignal, enforce_bootstrap_codex_cli_args,
+        BOOTSTRAP_CODEX_MODEL, BOOTSTRAP_CODEX_REASONING_EFFORT,
+        BOOTSTRAP_HOST_MCP_MUX_PYTHON, BOOTSTRAP_HOST_MCP_SHIM_PYTHON,
+        BootstrapStdioMcpMux, TurnYieldSignal, enforce_bootstrap_codex_cli_args,
         enforce_bootstrap_codex_model, render_bootstrap_codex_config_toml,
     };
 
@@ -6532,8 +6561,14 @@ async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e
     assert!(cfg_toml.contains("model_reasoning_effort = \"high\""));
     assert!(cfg_toml.contains("[mcp_servers.tsf_host]"));
     assert!(cfg_toml.contains("/run/tsf-codex/tsf-host-mcp-shim.py"));
+    assert!(!BOOTSTRAP_HOST_MCP_SHIM_PYTHON.contains('\''));
+    assert!(!BOOTSTRAP_HOST_MCP_MUX_PYTHON.contains('\''));
 
-    // 3. End-to-end live `BootstrapHostMcpBridge` + real `python3` stdio-to-HTTP shim!
+    // 3. End-to-end ZERO-TCP reverse-pipe stdio MCP test (Round-7 P1 #2 & P2 #8):
+    //    Spawns real `tsf-host-mcp-mux.py` serving a local `0600` Unix domain socket (`mcp.sock`)
+    //    wrapping a child that drives the real `tsf-host-mcp-shim.py` across ALL 5 scoped tools
+    //    (`get_session_context`, `get_host_facts`, `validate_configuration`,
+    //    `propose_host_operation`, `request_operator_question`) + denied `session_read_file`!
     let (tmp, ledger) = open_temp_ledger();
     let state_dir = tmp.path();
     let (sid, tid) = create_test_session_and_turn(
@@ -6544,53 +6579,40 @@ async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e
         "Inspect host and propose probe",
         "r5-7-mcp-bridge",
     );
+    // Mark turn running so P2 #11 active-turn ownership succeeds.
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(&sid, &tid, "codex", None, "app_server", None, false, None, 1_750_000_000_000)
+        .unwrap();
+
     let yield_sig = TurnYieldSignal::new();
-    let bridge = BootstrapHostMcpBridge::bind_for_turn(
+    let mux = BootstrapStdioMcpMux::new_for_turn(
         Some(state_dir.to_path_buf()),
         Arc::clone(&ledger),
         &sid,
         &tid,
         "device:dev_local_uds",
         Some(yield_sig.clone()),
-    )
-    .await
-    .expect("bind BootstrapHostMcpBridge");
+    );
 
-    // 3a. Unauthorized HTTP POST /mcp (wrong Bearer token) MUST return 401 Unauthorized!
-    {
-        let mut tcp = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
-        let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-        tcp.write_all(req.as_bytes()).await.unwrap();
-        let mut resp = String::new();
-        tcp.read_to_string(&mut resp).await.unwrap();
-        assert!(
-            resp.starts_with("HTTP/1.1 401 Unauthorized"),
-            "missing/wrong Bearer token MUST fail with 401: {resp}"
-        );
-    }
-
-    // 3b. Run the REAL `BOOTSTRAP_HOST_MCP_SHIM_PYTHON` over stdio JSON-RPC 2.0!
     let shim_path = state_dir.join("tsf-host-mcp-shim.py");
-    let creds_path = state_dir.join("mcp.json");
+    let mux_path = state_dir.join("tsf-host-mcp-mux.py");
+    let sock_path = state_dir.join("mcp.sock");
+    let driver_path = state_dir.join("child-driver.py");
     fs::write(&shim_path, BOOTSTRAP_HOST_MCP_SHIM_PYTHON).unwrap();
-    fs::write(
-        &creds_path,
-        serde_json::to_vec(&json!({
-            "url": bridge.endpoint_url(),
-            "token": bridge.auth_token(),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    fs::write(&mux_path, BOOTSTRAP_HOST_MCP_MUX_PYTHON).unwrap();
 
     let rpc_requests = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex","version":"1.0"}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_read_file","arguments":{"path":"Cargo.toml"}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_host_facts","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_session_context","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_host_facts","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"validate_configuration","arguments":{"target_kind":"host.toml","content":"invalid = ["}}}),
         json!({
             "jsonrpc":"2.0",
-            "id":5,
+            "id":7,
             "method":"tools/call",
             "params":{
                 "name":"propose_host_operation",
@@ -6600,13 +6622,13 @@ async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e
                     "target":"host",
                     "summary":"Probe Mac host prerequisites",
                     "diff_text":"SPOOFED_AGENT_DIFF_MUST_BE_IGNORED",
-                    "canonical_payload":{"step":"B0"}
+                    "canonical_payload":{}
                 }
             }
         }),
         json!({
             "jsonrpc":"2.0",
-            "id":6,
+            "id":8,
             "method":"tools/call",
             "params":{
                 "name":"request_operator_question",
@@ -6618,54 +6640,83 @@ async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e
             }
         }),
     ];
-    let stdin_payload = rpc_requests
+    let requests_path = state_dir.join("requests.jsonl");
+    let requests_payload = rpc_requests
         .iter()
         .map(|v| serde_json::to_string(v).unwrap())
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
+    fs::write(&requests_path, &requests_payload).unwrap();
 
-    let shim_out = tokio::task::spawn_blocking(move || {
-        let mut child = Command::new("python3")
-            .args(["-u", shim_path.to_str().unwrap()])
-            .env("TSF_BOOTSTRAP_MCP_CREDS_FILE", creds_path.to_str().unwrap())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn python3 MCP shim");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin_payload.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(
-        shim_out.status.success(),
-        "MCP shim failed: stderr={}",
-        String::from_utf8_lossy(&shim_out.stderr)
+    // Child process inside the container mux invokes `tsf-host-mcp-shim.py` and prints every
+    // response line back to stdout (proving CLI stdout passthrough and reverse-pipe MCP
+    // coexist cleanly on `docker run -i`'s single stdin/stdout pair!).
+    let responses_out_path = state_dir.join("responses.jsonl");
+    let driver_script = format!(
+        "import subprocess, sys\nwith open({req:?}, \"rb\") as fh:\n    data = fh.read()\nproc = subprocess.run([sys.executable, \"-u\", {shim:?}], input=data, capture_output=True, check=True)\nwith open({out:?}, \"wb\") as fh:\n    fh.write(proc.stdout)\nprint(\"CHILD_DONE\", flush=True)\n",
+        req = requests_path.to_str().unwrap(),
+        shim = shim_path.to_str().unwrap(),
+        out = responses_out_path.to_str().unwrap(),
     );
-    let responses: Vec<Value> = String::from_utf8_lossy(&shim_out.stdout)
+    fs::write(&driver_path, driver_script).unwrap();
+
+    let mut child = TokioCommand::new("python3")
+        .args([
+            "-u",
+            mux_path.to_str().unwrap(),
+            "python3",
+            "-u",
+            driver_path.to_str().unwrap(),
+        ])
+        .env("TSF_BOOTSTRAP_MCP_SOCK", sock_path.to_str().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 reverse-pipe MCP mux");
+
+    let mut child_stdin = child.stdin.take().unwrap();
+    let child_stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(child_stdout).lines();
+    let mut passthrough = Vec::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        if let Some(resp_line) = mux.handle_reverse_pipe_line_async(line.clone()).await {
+            child_stdin.write_all(resp_line.as_bytes()).await.unwrap();
+            child_stdin.flush().await.unwrap();
+        } else {
+            passthrough.push(line);
+        }
+    }
+    drop(child_stdin);
+    let status = child.wait_with_output().await.unwrap();
+    assert!(
+        status.status.success(),
+        "reverse-pipe MCP mux failed: stderr={}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert_eq!(passthrough, vec!["CHILD_DONE".to_string()]);
+
+    let responses_raw = fs::read_to_string(&responses_out_path).unwrap();
+    let responses: Vec<Value> = responses_raw
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
         .collect();
-    assert_eq!(responses.len(), 6, "expected 6 JSON-RPC responses: {responses:?}");
+    assert_eq!(responses.len(), 8, "expected 8 JSON-RPC responses: {responses:?}");
 
-    // id=2: `tools/list` exposes ONLY the 3 host_onboarding tools!
+    // id=2: `tools/list` exposes ALL 5 Spec §1.4 host_onboarding tools!
     let tool_names: Vec<&str> = responses[1]["result"]["tools"]
         .as_array()
-        .unwrap()
+        .unwrap_or_else(|| panic!("expected result.tools in responses[1], got: {responses:?}"))
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(
         tool_names,
         vec![
+            "get_session_context",
             "get_host_facts",
+            "validate_configuration",
             "propose_host_operation",
             "request_operator_question"
         ]
@@ -6674,18 +6725,32 @@ async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e
     // id=3: `session_read_file` denied fail-closed (`-32003`)!
     assert_eq!(responses[2]["error"]["code"].as_i64(), Some(-32003));
 
-    // id=4: `get_host_facts` returns sanitized host facts JSON!
-    let facts_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
+    // id=4: `get_session_context` returns sanitized session metadata!
+    let ctx_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let ctx_json: Value = serde_json::from_str(ctx_text).unwrap();
+    assert_eq!(ctx_json["session_id"], json!(sid));
+    assert_eq!(ctx_json["turn_id"], json!(tid));
+    assert_eq!(ctx_json["profile"], json!("host_onboarding"));
+
+    // id=5: `get_host_facts` returns sanitized host facts JSON!
+    let facts_text = responses[4]["result"]["content"][0]["text"].as_str().unwrap();
     let facts_json: Value = serde_json::from_str(facts_text).unwrap();
     assert_eq!(facts_json["host_facts"]["state_dir_present"], json!(true));
 
-    // id=5: `propose_host_operation` persists server-canonicalized proposal + LocalUds approval
+    // id=6: `validate_configuration` validates candidate TOML via `tsf-policy`!
+    let val_text = responses[5]["result"]["content"][0]["text"].as_str().unwrap();
+    let val_json: Value = serde_json::from_str(val_text).unwrap();
+    assert_eq!(val_json["valid"], json!(false));
+    assert_eq!(val_json["target_kind"], json!("host_config"));
+    assert!(!val_json["errors"].as_array().unwrap().is_empty());
+
+    // id=7: `propose_host_operation` persists server-canonicalized proposal + LocalUds approval
     //       (ignoring spoofed `diff_text`) and fires `TurnYieldReason::ApprovalRequested`!
-    assert_eq!(responses[4]["result"]["isError"], json!(false));
+    assert_eq!(responses[6]["result"]["isError"], json!(false));
     assert_eq!(yield_sig.reason(), Some(TurnYieldReason::ApprovalRequested));
 
-    // id=6: `request_operator_question` persists `question.requested` event!
-    assert_eq!(responses[5]["result"]["isError"], json!(false));
+    // id=8: `request_operator_question` persists `question.requested` event!
+    assert_eq!(responses[7]["result"]["isError"], json!(false));
 
     {
         let guard = ledger.lock().unwrap();
@@ -6714,7 +6779,8 @@ async fn round5_finding_7_bootstrap_astra_high_enforcement_and_live_mcp_bridge_e
         );
     }
 
-    bridge.shutdown().await;
+    mux.shutdown();
+    assert!(!sock_path.exists(), "container mux MUST unlink mcp.sock on exit");
 }
 
 #[test]
@@ -7121,9 +7187,8 @@ async fn round5_finding_14_corrupt_checkpoint_and_sqlite_b2_skip_with_explicit_i
 
 #[tokio::test]
 async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and_real_host_facts() {
-    use tokio::io::AsyncWriteExt as _;
     use tsf_adapters::host_checks::{CheckStatus, HostCheckResult};
-    use tsf_adapters::session_runtime::BootstrapHostMcpBridge;
+    use tsf_adapters::session_runtime::BootstrapStdioMcpMux;
 
     let (tmp, ledger) = open_temp_ledger();
     let state_dir = tmp.path();
@@ -7135,19 +7200,22 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
         "Round 6 MCP bridge verification",
         "r6-mcp-bridge",
     );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(&sid, &tid, "codex", None, "app_server", None, false, None, 1_750_000_000_000)
+        .unwrap();
 
     // 1. P2 #14: On a clean host missing host.toml / Keychain / Temporal / ingress,
     //    `get_host_facts` MUST report `infrastructure_ready = false` (never true from SQLite alone)!
-    let bridge = BootstrapHostMcpBridge::bind_for_turn(
+    let bridge = BootstrapStdioMcpMux::new_for_turn(
         Some(state_dir.to_path_buf()),
         Arc::clone(&ledger),
         &sid,
         &tid,
         "device:dev_local_uds",
         None,
-    )
-    .await
-    .expect("bind clean-host bridge");
+    );
 
     let facts_resp = bridge
         .handle_jsonrpc_request(&json!({
@@ -7170,14 +7238,34 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
         "doctor.infrastructure_ready MUST also be false on clean host: {facts_body}"
     );
 
-    // 2. P2 #11: Reject malformed/empty payloads BEFORE creating approval cards!
+    // 2. P2 #11 & Round-7 P2 #6: Reject malformed/empty/unknown-field payloads BEFORE creating approval cards!
     let malformed_cases = [
         ("host.configure_ingress_network", json!({})),
         ("host.import_github_app", json!({ "owner": "acme" })),
         ("release.import_asc_key", json!({ "project_id": "acme-ios" })),
         ("release.setup_signing_keychain", json!({ "project_id": "acme-ios" })),
         ("host.verify_bootstrap_substrate", json!({})),
+        (
+            "host.verify_bootstrap_substrate",
+            json!({ "image_ref": "ghcr.io/example/tsf-linux-runner:latest" }),
+        ),
+        (
+            "host.verify_bootstrap_substrate",
+            json!({ "bootstrap_image": "ghcr.io/example/tsf-linux-runner:unpinned" }),
+        ),
         ("host.configure_cli_auth", json!({ "skip": false, "providers": [] })),
+        (
+            "host.configure_cli_auth",
+            json!({ "skip": true, "stage": "B5" }),
+        ),
+        (
+            "host.configure_cli_auth",
+            json!({ "skip": true, "stage": "B4" }),
+        ),
+        (
+            "host.install_and_start_services",
+            json!({ "unknown_field": "evil" }),
+        ),
         (
             "release.configure_project_testflight",
             json!({ "project_id": "acme-ios" }),
@@ -7204,7 +7292,7 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
             .unwrap();
         assert!(
             resp.get("error").is_some(),
-            "malformed payload for '{op}' MUST be rejected before creating approval card: {resp}"
+            "malformed payload for '{op}' ({payload}) MUST be rejected before creating approval card: {resp}"
         );
     }
     assert!(
@@ -7225,7 +7313,7 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
                     "operation": "host.probe_prerequisites",
                     "target": "host",
                     "summary": "First proposal",
-                    "canonical_payload": { "step": "B0", "marker": "FIRST_PROPOSAL_MARKER" }
+                    "canonical_payload": { "ssd_floor_gib": 80 }
                 }
             }
         }))
@@ -7264,15 +7352,8 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
         "second propose_host_operation MUST return the NEWEST diff_text (#12), got: {second_diff}"
     );
 
-    // 4. P2 #13: Hold a lingering half-open TCP connection on the bridge, close the session,
-    //    verify further proposal/question calls are FENCED (never reviving a closed session to
-    //    `waiting_approval`), and verify `bridge.shutdown()` aborts lingering connections cleanly!
-    let mut lingering = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
-    lingering
-        .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
-        .await
-        .unwrap();
-
+    // 4. P2 #13: Closing the session MUST fence further proposal/question calls (never reviving
+    //    a closed session to `waiting_approval`), and `mux.shutdown()` immediately fences all calls!
     {
         let guard = ledger.lock().unwrap();
         let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
@@ -7293,7 +7374,7 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
                     "operation": "host.probe_prerequisites",
                     "target": "host",
                     "summary": "Late proposal on closed session",
-                    "canonical_payload": { "step": "B0" }
+                    "canonical_payload": {}
                 }
             }
         }))
@@ -7328,13 +7409,19 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
         "fenced late MCP calls MUST NEVER revert a closed session back to waiting_approval!"
     );
 
-    let shutdown_start = std::time::Instant::now();
-    bridge.shutdown().await;
-    assert!(
-        shutdown_start.elapsed() < Duration::from_secs(2),
-        "bridge.shutdown() MUST abort lingering connection tasks promptly"
+    bridge.shutdown();
+    let after_shutdown = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "tools/call",
+            "params": { "name": "get_host_facts", "arguments": {} }
+        }))
+        .unwrap();
+    assert_eq!(
+        after_shutdown["error"]["data"]["code"],
+        json!("bridge_shutting_down")
     );
-    drop(lingering);
 
     // 5. P2 #14 positive path: when injected real host checks all pass, `get_host_facts` reports
     //    `infrastructure_ready = true` via `evaluate_host_readiness_summary`.
@@ -7371,7 +7458,7 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
                 },
             ]
         });
-    let healthy_bridge = BootstrapHostMcpBridge::bind_for_turn_with_host_checks(
+    let healthy_bridge = BootstrapStdioMcpMux::new_for_turn_with_host_checks(
         Some(state_dir.to_path_buf()),
         Arc::clone(&ledger),
         &sid2,
@@ -7379,9 +7466,7 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
         "device:dev_local_uds",
         None,
         Some(healthy_provider),
-    )
-    .await
-    .unwrap();
+    );
     let healthy_resp = healthy_bridge
         .handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
@@ -7395,7 +7480,7 @@ async fn round6_p2_11_12_13_14_mcp_bridge_newest_proposal_validation_fencing_and
             .unwrap();
     assert_eq!(healthy_body["infrastructure_ready"], json!(true));
     assert_eq!(healthy_body["doctor"]["infrastructure_ready"], json!(true));
-    healthy_bridge.shutdown().await;
+    healthy_bridge.shutdown();
 }
 
 #[test]
@@ -7539,4 +7624,299 @@ exit 1
         ),
         "timed-out docker network create MUST classify as PostCreationVerification (-> Uncertain), not PreCreation: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn round7_p1_2_p2_6_p2_8_p2_11_reverse_pipe_stdio_mcp_zero_tcp_typed_validation_and_turn_ownership()
+{
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tsf_adapters::ledger_sessions::CreateProposalAndApprovalParams;
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT, BootstrapStdioMcpMux,
+        build_egress_proxy_sidecar_run_args, validate_bootstrap_proposal_payload,
+    };
+    use tsf_policy::console_contracts::{ProposalKind, ProposalOrigin, RequiredAuthority, SessionState};
+    use tsf_policy::id::RunId;
+
+    // 1. P1 #2: Egress proxy sidecar NEVER receives `--add-host=host.docker.internal:host-gateway`
+    //    and has ZERO `POST /mcp` host loopback relay!
+    let dummy_env = TempDir::new().unwrap();
+    let proxy_args = build_egress_proxy_sidecar_run_args(
+        "tsf-proxy-r7",
+        "ghcr.io/example/tsf-linux-runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "tsf-bootstrap-egress",
+        "wf-r7",
+        "ses-r7",
+        "trn-r7",
+        &RunId::from_parts(1_760_000_000_000, 1),
+        &dummy_env.path().join("proxy.env"),
+    )
+    .unwrap();
+    assert!(
+        !proxy_args
+            .iter()
+            .any(|a| a.contains("host.docker.internal") || a.starts_with("--add-host")),
+        "egress proxy MUST NOT include --add-host / host.docker.internal: {proxy_args:?}"
+    );
+    assert!(
+        !BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT.contains("/mcp")
+            && !BOOTSTRAP_EGRESS_PROXY_PYTHON_SCRIPT.contains("TSF_MCP_UPSTREAM"),
+        "egress proxy script MUST be strictly CONNECT chatgpt.com:443 ONLY"
+    );
+
+    // 2. P1 #2 & P2 #8: Drive `BootstrapStdioMcpMux::serve_stdio_pipes` over in-memory duplex
+    //    reverse pipes (ZERO TCP sockets!) covering all 5 Spec §1.4 tools!
+    let (tmp, ledger) = open_temp_ledger();
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Reverse-pipe stdio MCP test",
+        "r7-reverse-pipe",
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(
+            &sid,
+            &tid,
+            "codex",
+            None,
+            "app_server",
+            None,
+            false,
+            None,
+            1_760_000_000_000,
+        )
+        .unwrap();
+
+    let mux = BootstrapStdioMcpMux::new_for_turn(
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&ledger),
+        &sid,
+        &tid,
+        "device:dev_local_uds",
+        None,
+    );
+
+    let (mut container_stdout_w, host_stdout_r) = tokio::io::duplex(32 * 1024);
+    let (host_stdin_w, container_stdin_r) = tokio::io::duplex(32 * 1024);
+
+    let serve_handle = tokio::spawn(async move {
+        let passthrough = mux
+            .serve_stdio_pipes(BufReader::new(host_stdout_r), host_stdin_w)
+            .await
+            .expect("serve_stdio_pipes succeeds");
+        (passthrough, mux)
+    });
+
+    let valid_repo_toml = r#"version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 15
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "echo ok"
+"#;
+    let pipe_requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex","version":"1.0"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_session_context","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_host_facts","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"validate_configuration","arguments":{"target_kind":".tsf.toml","content":valid_repo_toml}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"validate_configuration","arguments":{"target_kind":"projects.toml","content":"version = 999\n"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"propose_host_operation","arguments":{"proposal_kind":"host_operation","operation":"host.probe_prerequisites","target":"host","summary":"Probe","canonical_payload":{"ssd_floor_gib":80}}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"request_operator_question","arguments":{"title":"LAN IP","instructions_md":"Enter LAN IP","input_kind":"text"}}}),
+    ];
+    let mut stdin_lines = BufReader::new(container_stdin_r).lines();
+    let mut pipe_responses = Vec::new();
+    container_stdout_w
+        .write_all(b"{\"cli_passthrough\":true}\n")
+        .await
+        .unwrap();
+    for req in &pipe_requests {
+        let frame = format!("TSF_MCP_REQ {}\n", serde_json::to_string(req).unwrap());
+        container_stdout_w.write_all(frame.as_bytes()).await.unwrap();
+        container_stdout_w.flush().await.unwrap();
+        let resp_line = stdin_lines.next_line().await.unwrap().unwrap();
+        let json_str = resp_line
+            .strip_prefix("TSF_MCP_RESP ")
+            .expect("must carry TSF_MCP_RESP prefix");
+        pipe_responses.push(serde_json::from_str::<Value>(json_str).unwrap());
+    }
+    drop(container_stdout_w);
+    let (passthrough, mux) = serve_handle.await.unwrap();
+    assert_eq!(passthrough, vec!["{\"cli_passthrough\":true}".to_string()]);
+    assert_eq!(pipe_responses.len(), 8);
+
+    // Check `validate_configuration` valid + invalid responses
+    let valid_cfg: Value = serde_json::from_str(
+        pipe_responses[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(valid_cfg["valid"], json!(true));
+    assert_eq!(valid_cfg["target_kind"], json!("repo_config"));
+
+    let invalid_cfg: Value = serde_json::from_str(
+        pipe_responses[5]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(invalid_cfg["valid"], json!(false));
+    assert_eq!(invalid_cfg["target_kind"], json!("projects_config"));
+    mux.shutdown();
+
+    // 3. P2 #6: Exhaustive typed payload validation across all 12 ops!
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.configure_cli_auth",
+            &json!({ "skip": true, "stage": "B5" })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.configure_cli_auth",
+            &json!({ "skip": true, "stage": "B4" })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.configure_cli_auth",
+            &json!({ "skip": true, "unknown": 1 })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.verify_bootstrap_substrate",
+            &json!({ "bootstrap_image": "ghcr.io/example/boot:latest" })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.verify_bootstrap_substrate",
+            &json!({ "image_ref": "ghcr.io/example/boot:latest" })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.probe_prerequisites",
+            &json!({ "bootstrap_image": "ghcr.io/example/boot:latest" })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.install_and_start_services",
+            &json!({ "extra_unknown_key": "nope" })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.verify_github_ssh_signing_key",
+            &json!({ "expected_public_key": "ssh-ed25519 AAAA..." })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.init_keychain_and_signing",
+            &json!({ "san_ips": ["not-an-ip"] })
+        )
+        .is_err()
+    );
+    // Valid digest-pinned substrate payload succeeds
+    assert!(
+        validate_bootstrap_proposal_payload(
+            "host.verify_bootstrap_substrate",
+            &json!({ "image_ref": "ghcr.io/example/boot@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })
+        )
+        .is_ok()
+    );
+
+    // 4. P2 #11: `RunsLedger::create_proposal_with_approval` enforces active-turn ownership
+    //    (turn MUST belong to `session_id` AND be in `'running'` status — rejecting `'queued'`,
+    //    `'interrupted'`, `'completed'`, `'failed'`, nonexistent, and cross-session turns!).
+    let (sid_a, tid_a_queued) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Turn ownership A",
+        "r7-p2-11-a",
+    );
+    let (sid_b, tid_b_running) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Turn ownership B",
+        "r7-p2-11-b",
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .mark_turn_running(
+                &sid_b,
+                &tid_b_running,
+                "codex",
+                None,
+                "app_server",
+                None,
+                false,
+                None,
+                1_760_000_010_000,
+            )
+            .unwrap();
+        let make_params = |session_id: &str, turn_id: &str| CreateProposalAndApprovalParams {
+            session_id: session_id.into(),
+            turn_id: Some(turn_id.into()),
+            origin: ProposalOrigin::AgentTurn,
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "host.probe_prerequisites".into(),
+            target: "host".into(),
+            base_sha: None,
+            diff_text: Some("+ probe\n".into()),
+            canonical_payload: "{}".into(),
+            validation_evidence_sha256: None,
+            registry_revision: None,
+            policy_revision: None,
+            summary: "Ownership test".into(),
+            authorized_principal: "device:dev_local_uds".into(),
+            required_authority: RequiredAuthority::LocalUds,
+            now_ms: 1_760_000_020_000,
+        };
+        // Queued turn rejected
+        assert!(guard.create_proposal_with_approval(&make_params(&sid_a, &tid_a_queued)).is_err());
+        // Cross-session running turn (belongs to sid_b, submitted under sid_a) rejected
+        assert!(guard.create_proposal_with_approval(&make_params(&sid_a, &tid_b_running)).is_err());
+        // Nonexistent turn rejected
+        assert!(guard.create_proposal_with_approval(&make_params(&sid_a, "trn_nonexistent")).is_err());
+        // Session A MUST NOT have transitioned to waiting_approval
+        assert_ne!(
+            guard.get_interactive_session(&sid_a).unwrap().unwrap().state,
+            SessionState::WaitingApproval
+        );
+        // Interrupt sid_b's running turn -> subsequent proposal on sid_b MUST fail!
+        let sess_b = guard.get_interactive_session(&sid_b).unwrap().unwrap();
+        let int_ts = sess_b.writer_lease_exp_ms.unwrap_or(sess_b.updated_at_ms + 1000) - 1;
+        guard
+            .interrupt_interactive_turn(&sid_b, "dev_local_1", sess_b.writer_revision, "stop", int_ts)
+            .unwrap();
+        assert!(guard.create_proposal_with_approval(&make_params(&sid_b, &tid_b_running)).is_err());
+        assert!(guard.list_session_proposals(&sid_b).unwrap().is_empty());
+    }
 }
