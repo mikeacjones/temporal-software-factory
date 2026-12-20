@@ -3408,6 +3408,8 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
         )
     };
 
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
+
     let onb_server = McpSessionServer::new(
         McpSessionContext::new(&onb_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
             .with_turn_id(&onb_tid)
@@ -4551,6 +4553,7 @@ async fn p3f_round3_finding3_remote_pipeline_authoring_config_pr_rejected_remote
 
     // 2. MCP turn executes with the remote session creator's principal (`device:<remote_device_id>`)
     //    and proposes `pipeline.open_pr`!
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     let workspace = tmp.path().join("remote-pa-ws");
     fs::create_dir_all(&workspace).unwrap();
     let pa_mcp = McpSessionServer::new(
@@ -5140,6 +5143,7 @@ async fn p3f_round3_finding6_and_10_branch_validation_parity_and_tart_image_defa
             .unwrap();
         (s.session_id, t.turn_id)
     };
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     let mcp = McpSessionServer::new(
         McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
             .with_turn_id(&pa_tid)
@@ -5311,6 +5315,7 @@ async fn p3f_round4_finding1_extra_files_path_normalization_collisions_and_stage
             .unwrap();
         (s.session_id, t.turn_id)
     };
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     let mcp = McpSessionServer::new(
         McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
             .with_turn_id(&pa_tid)
@@ -5831,6 +5836,7 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
             .unwrap();
         (s.session_id, t.turn_id, a.writer_revision, manifest)
     };
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     let mcp = McpSessionServer::new(
         McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
             .with_turn_id(&pa_tid)
@@ -6330,6 +6336,7 @@ async fn p3f_round4_finding5_remote_pipeline_authoring_schema_validated_open_pr_
         (s.session_id, t.turn_id, a.writer_revision)
     };
 
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     let workspace = tmp.path().join("r4-f5-ws");
     fs::create_dir_all(&workspace).unwrap();
     let pa_mcp = McpSessionServer::new(
@@ -6633,6 +6640,7 @@ async fn p3f_round5_finding1_passing_dry_run_receipt_cannot_bypass_registered_pr
 
     // 2. MCP `pipeline.open_pr` omitting `project_entry` MUST be rejected at proposal creation
     //    despite the passing dry-run receipt!
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     let workspace = tmp.path().join("r5-f1-ws");
     fs::create_dir_all(&workspace).unwrap();
     let now_ms = current_unix_ms();
@@ -7302,6 +7310,7 @@ async fn p3f_round5_finding4_extra_files_allowlist_restricted_to_watches_and_age
         Arc::clone(&state.ledger),
     );
 
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     // 1. Arbitrary `.tsf/*` paths outside `.tsf/watches/*` MUST be rejected by BOTH HTTP and MCP!
     for forbidden_path in [
         ".tsf/skills/poison.md",
@@ -7556,6 +7565,7 @@ async fn p3f_round6_p2_1_2_session_pinned_sha_drift_and_case_sensitive_branch_ta
             .unwrap();
         (s.session_id, t.turn_id)
     };
+    seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
     let ok_mcp = McpSessionServer::new(
         McpSessionContext::new(&ok_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
             .with_turn_id(&ok_tid)
@@ -7979,5 +7989,70 @@ async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_che
     assert!(
         rm_recorded.contains(&cname_l),
         "timed-out lingering reader MUST trigger docker rm -f <container>: {rm_recorded}"
+    );
+}
+
+fn seed_onboarding_default_branch_meta(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    default_branch: &str,
+) {
+    let meta_path = tsf_adapters::mcp_session::onboarding_pinned_workspace_meta_path(
+        state_dir, owner, repo, base_sha,
+    )
+    .expect("valid onboarding meta path");
+    fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+    fs::write(
+        &meta_path,
+        json!({ "default_branch": default_branch }).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn round8_p2_11_docker_cleanup_stays_armed_on_signal_terminated_cli() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+    use tsf_bin::ui::onboarding_routes::LiveDisposableOnboardingDryRunExecutor;
+    use tsf_policy::config::RunnerPool;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let log_path = tmp.path().join("docker-signal-death.log");
+    let fake_docker = tmp.path().join("fake-docker-sigterm.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  printf 'RUN %s\\n' \"$*\" >> {0:?}\n  kill -TERM $$\n  sleep 1\nfi\nif [ \"$1\" = \"rm\" ]; then\n  printf 'RM %s\\n' \"$*\" >> {0:?}\n  exit 0\nfi\nexit 0\n",
+            log_path
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let exec = LiveDisposableOnboardingDryRunExecutor {
+        docker_bin: fake_docker,
+        ..Default::default()
+    };
+    let (exit_code, _output, _dur_ms, timed_out, container_name) = exec
+        .run_disposable_docker_step(
+            &ws,
+            RunnerPool::LinuxStandard,
+            "echo signal-death",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("signal-terminated docker CLI returns exit_code=-1 cleanly");
+
+    assert_eq!(exit_code, -1, "signal-terminated docker CLI must report exit_code=-1");
+    assert!(!timed_out, "signal-terminated docker CLI did not time out");
+
+    let recorded = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        recorded.contains(&format!("RM rm -f {container_name}")),
+        "DockerContainerCleanupGuard MUST stay armed and run `docker rm -f {container_name}` on signal death (exit_code=-1), got log:\n{recorded}"
     );
 }

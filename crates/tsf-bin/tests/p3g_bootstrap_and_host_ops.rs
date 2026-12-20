@@ -4705,7 +4705,8 @@ async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receip
         AscKeyImportResult, BootstrapHostOpBackend, BootstrapProbeRequest, BoxBootstrapFuture,
         GitHubAppKeychainImportResult, HostOpVerifyResult, InitKeychainAndSigningPayload,
         InstallAndStartServicesPayload, SigningKeychainVerifyBinding,
-        VerifyGitHubSshSigningKeyPayload, verify_release_signing_keychain_with_security_bin,
+        VerifyGitHubSshSigningKeyPayload,
+        verify_release_signing_keychain_with_security_bin_and_policy,
     };
 
     /// Backend delegating `verify_release_signing_keychain` to the exact live implementation
@@ -4714,6 +4715,9 @@ async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receip
         security_bin: PathBuf,
     }
     impl BootstrapHostOpBackend for FakeSecurityLiveBackend {
+        fn allow_test_keychain_path_in_state_dir(&self) -> bool {
+            true
+        }
         fn probe_status<'a>(
             &'a self,
             state_dir: Option<&'a Path>,
@@ -4784,7 +4788,9 @@ async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receip
         ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
             let sec = self.security_bin.clone();
             Box::pin(async move {
-                verify_release_signing_keychain_with_security_bin(state_dir, req, None, &sec)
+                verify_release_signing_keychain_with_security_bin_and_policy(
+                    state_dir, req, None, &sec, true,
+                )
             })
         }
         fn verify_release_signing_keychain_with_binding<'a>(
@@ -4795,11 +4801,12 @@ async fn p3g_round4_finding_9_and_13_readable_keychain_requires_fresh_p12_receip
         ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
             let sec = self.security_bin.clone();
             Box::pin(async move {
-                verify_release_signing_keychain_with_security_bin(
+                verify_release_signing_keychain_with_security_bin_and_policy(
                     state_dir,
                     req,
                     Some(binding),
                     &sec,
+                    true,
                 )
             })
         }
@@ -5558,11 +5565,12 @@ async fn round6_p2_6_7_8_clean_host_signing_script_atomic_b2_b3_skip_and_host_to
     .expect("generate signing instructions");
     assert!(script.contains("/usr/bin/security create-keychain"));
     assert!(script.contains("set-keychain-settings"));
-    assert!(script.contains("/usr/bin/mktemp /tmp/tsf-p12-import.XXXXXX"));
+    assert!(script.contains("sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX"));
     assert!(!script.contains(".XXXXXX.p12"));
-    assert!(script.contains("sudo chown 'tsf-signer' \"$STAGED_P12\""));
-    assert!(script.contains("dd if=/dev/zero of=\"$STAGED_P12\""));
-    assert!(script.contains("trap cleanup_staged_p12 EXIT INT TERM"));
+    assert!(script.contains("sudo chown root:\"$SIGNER_GRP\" \"$STAGED_P12\""));
+    assert!(script.contains("sudo chmod 0440 \"$STAGED_P12\""));
+    assert!(script.contains("/bin/dd if=/dev/zero of=\"$STAGED_P12\""));
+    assert!(script.contains("trap shred_staged_p12 EXIT INT TERM"));
 
     // 2. P2 #7: `/local/v1/bootstrap/steps/skip` leaves SQLite clean when checkpoint write fails!
     let (state, ledger) = build_test_state(tmp.path(), LiveHostOpBackend);
@@ -5928,28 +5936,51 @@ fn round7_p1_4_p2_5_zero_toctou_staged_p12_subshell_trap_and_macos_mktemp() {
         "signing script MUST be wrapped in a subshell `( set -eu; ... )`: {script}"
     );
 
-    // 2. macOS-safe trailing `XXXXXX` mktemp (NO `.p12` suffix after `XXXXXX`!)
-    assert!(script.contains("/usr/bin/mktemp /tmp/tsf-p12-import.XXXXXX"));
+    // 2. macOS-safe trailing `XXXXXX` mktemp -d (NO `.p12` suffix after `XXXXXX`!)
+    assert!(script.contains("sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX"));
     assert!(!script.contains(".XXXXXX.p12"));
 
-    // 3. Zero-TOCTOU ordering: cp source -> chown+chmod 0600 -> shasum on "$STAGED_P12" ->
-    //    security import "$STAGED_P12" -> openssl pkcs12 from "$STAGED_P12" (NEVER reopening source!)
+    // 3. Zero-TOCTOU & immutable staging ordering:
+    //    root:wheel 0711 dir -> cp source -> chown root:$SIGNER_GRP + chmod 0440 ->
+    //    root shasum on "$STAGED_P12" -> security import "$STAGED_P12" ->
+    //    root openssl pkcs12 -in "$STAGED_P12" -> shred_staged_p12 -> receipt write!
+    let dir_chmod_pos = script
+        .find("sudo chmod 0711 \"$STAGED_DIR\"")
+        .expect("0711 STAGED_DIR present");
     let cp_pos = script
-        .find(&format!("cp '{p12_src}' \"$STAGED_P12\""))
+        .find(&format!("sudo cp '{p12_src}' \"$STAGED_P12\""))
         .expect("cp source to STAGED_P12 present");
     let chown_pos = script
-        .find("sudo chown 'tsf-signer' \"$STAGED_P12\"")
-        .expect("chown STAGED_P12 present");
+        .find("sudo chown root:\"$SIGNER_GRP\" \"$STAGED_P12\"")
+        .expect("chown root:$SIGNER_GRP STAGED_P12 present");
+    let chmod_pos = script
+        .find("sudo chmod 0440 \"$STAGED_P12\"")
+        .expect("chmod 0440 STAGED_P12 present");
     let sha_pos = script
-        .find("/usr/bin/shasum -a 256 \"$STAGED_P12\"")
-        .expect("shasum on STAGED_P12 present");
+        .find("sudo /usr/bin/shasum -a 256 \"$STAGED_P12\"")
+        .expect("root shasum on STAGED_P12 present");
     let import_pos = script
         .find("/usr/bin/security import \"$STAGED_P12\"")
         .expect("security import STAGED_P12 present");
     let openssl_pos = script
-        .find("/bin/cat \"$STAGED_P12\" | P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12")
-        .expect("openssl pkcs12 reads from STAGED_P12");
-    assert!(cp_pos < chown_pos && chown_pos < sha_pos && sha_pos < import_pos && import_pos < openssl_pos);
+        .find("sudo /usr/bin/openssl pkcs12 -in \"$STAGED_P12\"")
+        .expect("root openssl pkcs12 reads from STAGED_P12");
+    let shred_call_pos = script
+        .find("&& shred_staged_p12 &&")
+        .expect("explicit shred_staged_p12 before receipt write");
+    let receipt_pos = script
+        .rfind("mkdir -p")
+        .expect("receipt write present");
+    assert!(
+        dir_chmod_pos < cp_pos
+            && cp_pos < chown_pos
+            && chown_pos < chmod_pos
+            && chmod_pos < sha_pos
+            && sha_pos < import_pos
+            && import_pos < openssl_pos
+            && openssl_pos < shred_call_pos
+            && shred_call_pos < receipt_pos
+    );
     // Original source path MUST appear ONCE ONLY (in `cp`), NEVER reopened afterwards!
     assert_eq!(
         script.matches(p12_src).count(),
@@ -6044,4 +6075,579 @@ async fn round7_p2_6_bootstrap_http_proposals_reject_invalid_cli_stage_unpinned_
             "operation '{op}' with invalid payload {payload} MUST return 400"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Round-8 Regression Tests (P1 #1/#2/#3, P2 #4/#6/#7)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn round8_p1_1_p2_6_mcp_agent_ingress_proposal_executes_cleanly_through_default_executor_with_evidence()
+{
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION, BootstrapHostMcpBridgeCore,
+    };
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let (state, ledger) = build_test_state(tmp.path(), LiveHostOpBackend);
+    let caller = AuthenticatedCaller::local_uds();
+    let now_ms = tsf_adapters::time::current_unix_ms();
+
+    // Seed an existing host.toml to verify live diff against existing file matches byte-for-byte!
+    let initial_host_toml = r#"
+version = 1
+[temporal]
+profile = "factory"
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+[signing]
+committer_name = "TSF Operator"
+committer_email = "operator@localhost.invalid"
+ssh_signing_keychain_account = "github-ssh-signing-ed25519"
+codesign_cert_sha1 = ""
+[github]
+[observability]
+ops_repo = "local-operator/tsf-ops"
+desktop_notifications = true
+"#;
+    fs::write(tmp.path().join("host.toml"), initial_host_toml).unwrap();
+
+    // 1. Create a host_onboarding agent session + running turn.
+    let (sid, tid, writer_rev) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::HostOnboarding,
+                project_id: None,
+                repo: None,
+                workitem_id: None,
+                pinned_sha: None,
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                title: "Round-8 MCP Ingress E2E".into(),
+                created_by_device: caller.device_id.clone(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("r8-p1-1-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: caller.device_id.clone(),
+                idempotency_key: "r8-p1-1-turn".into(),
+                prompt: "Configure host.toml ingress network".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms: now_ms + 1,
+            })
+            .unwrap();
+        guard
+            .mark_turn_running(
+                &sess.session_id,
+                &turn.turn_id,
+                "codex",
+                None,
+                "app_server",
+                None,
+                false,
+                None,
+                now_ms + 2,
+            )
+            .unwrap();
+        (sess.session_id, turn.turn_id, att.writer_revision)
+    };
+
+    // 2. Agent proposes `host.configure_ingress_network` via `BootstrapHostMcpBridgeCore`!
+    let bridge = BootstrapHostMcpBridgeCore::new(
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&ledger),
+        &sid,
+        &tid,
+        caller.principal(),
+        None,
+    );
+    let resp = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.configure_ingress_network",
+                    "target": "host:host.toml",
+                    "summary": "Configure LAN ingress CIDR",
+                    "canonical_payload": {
+                        "bind_host": "127.0.0.1",
+                        "bind_port": 7334,
+                        "webhook_port": 7335,
+                        "lan_ip": "198.51.100.25",
+                        "allowed_cidrs": ["127.0.0.0/8", "198.51.100.0/24"],
+                        "ops_repo": "acme/tsf-ops",
+                        "committer_name": "Acme Factory",
+                        "committer_email": "factory@example.com"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+
+    let manifest = {
+        let guard = ledger.lock().unwrap();
+        let approvals = guard.list_session_approvals(&sid, true).unwrap();
+        assert_eq!(approvals.len(), 1);
+        approvals[0].clone()
+    };
+    assert!(
+        manifest
+            .validation_evidence_sha256
+            .as_deref()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        "MCP-generated bootstrap approval MUST carry non-empty 64-hex validation_evidence_sha256: {manifest:?}"
+    );
+
+    // 3. Approve & execute through `DefaultApprovalOperationExecutor` (via `handle_resolve_bootstrap_approval`)!
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", HeaderValue::from_static("r8-p1-1-exec"));
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        headers,
+        AxumPath(manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &manifest,
+            writer_rev,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let exec_body = read_body_json(exec_resp).await;
+    assert_eq!(
+        exec_body["status"], "executed",
+        "MCP agent-generated host.configure_ingress_network MUST execute cleanly through DefaultApprovalOperationExecutor: {exec_body}"
+    );
+    let updated_raw = fs::read_to_string(tmp.path().join("host.toml")).unwrap();
+    let updated_cfg = HostConfig::from_toml_str(&updated_raw).unwrap();
+    assert_eq!(updated_cfg.ingress.lan_ip.as_deref(), Some("198.51.100.25"));
+    assert_eq!(
+        updated_cfg.ingress.ui_allowed_cidrs,
+        vec!["127.0.0.0/8".to_string(), "198.51.100.0/24".to_string()]
+    );
+}
+
+#[test]
+fn round8_p1_2_p2_4_immutable_root_p12_staging_and_fail_closed_shred_before_receipt() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    let p12_src = tmp.path().join("operator-release.p12");
+    fs::write(&p12_src, b"REAL_PKCS12_SECRET_PAYLOAD_BYTES_R8").unwrap();
+    let expected_p12_sha = sha256_hex(b"REAL_PKCS12_SECRET_PAYLOAD_BYTES_R8");
+    let expected_payload_sha = "d".repeat(64);
+    let kc_path = "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db";
+
+    let req = SetupSigningKeychainPayload {
+        project_id: "acme-ios".into(),
+        signing_user: "tsf-signer".into(),
+        signing_keychain_path: kc_path.into(),
+        signing_identity: "Apple Distribution".into(),
+        team_id: "TEAM123456".into(),
+        temp_p12_path: Some(p12_src.display().to_string()),
+        profiles: BTreeMap::from([("org.acme.App".into(), "Acme AppStore".into())]),
+    };
+
+    let raw_script = format_signer_sudo_instructions(
+        &req,
+        Some(tmp.path()),
+        Some("op-r8-p1-2"),
+        Some(&expected_payload_sha),
+        Some(&expected_p12_sha),
+    )
+    .expect("generate Round-8 immutable staging signing script");
+
+    // 1. Raw unmodified script passes `/bin/sh -n` and `/bin/zsh -n`!
+    for shell in ["/bin/sh", "/bin/zsh"] {
+        if Path::new(shell).exists() {
+            let out = Command::new(shell)
+                .args(["-n", "-c", &raw_script])
+                .output()
+                .expect("syntax check shell");
+            assert!(
+                out.status.success(),
+                "{shell} -n syntax check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // 2. Build a hermetic mock bin directory intercepting ONLY external tools (`sudo`, `id`,
+    //    `security`, `openssl`, `stty`) while running the EXACT generated control flow,
+    //    `shred_staged_p12`, `trap`, and receipt write!
+    let mock_bin = tmp.path().join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    let stage_root = tmp.path().join("mock-tmp");
+    fs::create_dir_all(&stage_root).unwrap();
+
+    // Mock `sudo`: strips `-u <user>`, ignores `chown`, intercepts failure modes via env var
+    // `MOCK_FAIL_CMD` (`dd`, `rm`, `test`), and runs everything else locally without root!
+    let mock_sudo = mock_bin.join("sudo");
+    fs::write(
+        &mock_sudo,
+        r#"#!/bin/sh
+if [ "${1:-}" = "-u" ]; then
+    shift 2
+fi
+cmd="${1:-}"
+case "$cmd" in
+    chown)
+        exit 0
+        ;;
+    /bin/dd|dd)
+        if [ "${MOCK_FAIL_CMD:-}" = "dd" ]; then
+            echo "mock dd failure" >&2
+            exit 1
+        fi
+        exec "$@"
+        ;;
+    /bin/rm|rm)
+        if [ "${MOCK_FAIL_CMD:-}" = "rm" ]; then
+            echo "mock rm failure" >&2
+            exit 1
+        fi
+        exec "$@"
+        ;;
+    /bin/test|test)
+        if [ "${MOCK_FAIL_CMD:-}" = "test" ]; then
+            exit 1
+        fi
+        exec "$@"
+        ;;
+    *)
+        exec "$@"
+        ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_sudo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_id = mock_bin.join("id");
+    fs::write(&mock_id, "#!/bin/sh\necho staff\n").unwrap();
+    fs::set_permissions(&mock_id, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_stty = mock_bin.join("stty");
+    fs::write(&mock_stty, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&mock_stty, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_security = mock_bin.join("security");
+    fs::write(
+        &mock_security,
+        r#"#!/bin/sh
+case "${1:-}" in
+    find-identity)
+        echo '  1) AABBCCDDEEFF00112233445566778899AABBCCDD "Apple Distribution: Acme Inc (TEAM123456)"'
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_security, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_openssl = mock_bin.join("openssl");
+    fs::write(
+        &mock_openssl,
+        r#"#!/bin/sh
+case "${1:-}" in
+    pkcs12)
+        echo "MOCK-CERT-PEM"
+        exit 0
+        ;;
+    x509)
+        echo "SHA1 Fingerprint=AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD"
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_openssl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let receipt_path =
+        tsf_adapters::host_checks::signing_keychain_receipt_path(tmp.path(), "acme-ios", kc_path);
+    let fake_kc = tmp.path().join("mock-kc-exists");
+    fs::write(&fake_kc, b"kc").unwrap();
+
+    // Rewrite ONLY the hardcoded tool paths & mock keychain existence check in the test runner
+    // while keeping every single line of control flow, `shred_staged_p12`, `trap`, and receipt write intact!
+    let harness_script = raw_script
+        .replace("/usr/bin/id", &mock_id.display().to_string())
+        .replace("/usr/bin/security", &mock_security.display().to_string())
+        .replace("/usr/bin/openssl", &mock_openssl.display().to_string())
+        .replace("/tmp/tsf-p12-stage.XXXXXX", &format!("{}/tsf-p12-stage.XXXXXX", stage_root.display()))
+        .replace(&format!("test -f '{kc_path}'"), &format!("test -f '{}'", fake_kc.display()))
+        .replace("mkdir -p \"$KC_DIR\"", "true");
+
+    let run_with_fail_mode = |fail_mode: &str| {
+        let _ = fs::remove_file(&receipt_path);
+        // Clean any leftover stage dirs from prior failure tests
+        if let Ok(entries) = fs::read_dir(&stage_root) {
+            for e in entries.flatten() {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &harness_script])
+            .env("PATH", format!("{}:/usr/bin:/bin", mock_bin.display()))
+            .env("MOCK_FAIL_CMD", fail_mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn signing script");
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"mock-p12-pass\n").unwrap();
+        }
+        child.wait_with_output().expect("wait signing script")
+    };
+
+    // Case A: Mocked `dd` zero-overwrite failure -> MUST exit non-zero WITHOUT writing receipt!
+    let dd_out = run_with_fail_mode("dd");
+    assert!(
+        !dd_out.status.success(),
+        "dd failure MUST exit non-zero: stdout={} stderr={}",
+        String::from_utf8_lossy(&dd_out.stdout),
+        String::from_utf8_lossy(&dd_out.stderr)
+    );
+    assert!(
+        !receipt_path.exists(),
+        "receipt JSON MUST NOT be written when dd zero-overwrite fails!"
+    );
+
+    // Case B: Mocked `rm -rf` failure -> MUST exit non-zero WITHOUT writing receipt!
+    let rm_out = run_with_fail_mode("rm");
+    assert!(
+        !rm_out.status.success(),
+        "rm -rf failure MUST exit non-zero: stdout={} stderr={}",
+        String::from_utf8_lossy(&rm_out.stdout),
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    assert!(
+        !receipt_path.exists(),
+        "receipt JSON MUST NOT be written when rm -rf fails!"
+    );
+
+    // Case C: Mocked `sudo /bin/test` failure -> MUST exit non-zero WITHOUT writing receipt!
+    let test_out = run_with_fail_mode("test");
+    assert!(
+        !test_out.status.success(),
+        "sudo test failure MUST exit non-zero: stdout={} stderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    assert!(
+        !receipt_path.exists(),
+        "receipt JSON MUST NOT be written when sudo test fails!"
+    );
+
+    // Case D: Happy path -> exits 0, removes staged dir completely, and writes verified receipt!
+    let ok_out = run_with_fail_mode("");
+    assert!(
+        ok_out.status.success(),
+        "happy path signing script MUST succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(receipt_path.is_file(), "happy path MUST write receipt JSON");
+    assert_eq!(
+        fs::read_dir(&stage_root).unwrap().count(),
+        0,
+        "staged p12 directory MUST be completely removed after shred_staged_p12"
+    );
+}
+
+#[tokio::test]
+async fn round8_p1_3_bootstrap_ops_rejects_root_operator_and_non_signer_keychains() {
+    use tsf_adapters::host_checks::current_operator_usernames;
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let (state, _ledger) = build_test_state(tmp.path(), LiveHostOpBackend);
+    let caller = local_uds_caller();
+    let op_user = current_operator_usernames()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "operator".into());
+
+    let bad_pairs: Vec<(&str, String)> = vec![
+        ("root", "/Users/root/Library/Keychains/tsf-release.keychain-db".into()),
+        ("ROOT", "/Users/ROOT/Library/Keychains/tsf-release.keychain-db".into()),
+        ("wheel", "/Users/wheel/Library/Keychains/tsf-release.keychain-db".into()),
+        ("admin", "/Users/admin/Library/Keychains/tsf-release.keychain-db".into()),
+        ("nobody", "/Users/nobody/Library/Keychains/tsf-release.keychain-db".into()),
+        ("daemon", "/Users/daemon/Library/Keychains/tsf-release.keychain-db".into()),
+        (
+            op_user.as_str(),
+            format!("/Users/{op_user}/Library/Keychains/tsf-release.keychain-db"),
+        ),
+        (
+            "tsf-signer",
+            "/Users/other-user/Library/Keychains/tsf-release.keychain-db".into(),
+        ),
+        (
+            "tsf-signer",
+            "/Library/Keychains/System.keychain".into(),
+        ),
+        (
+            "tsf-signer",
+            "/Users/tsf-signer/Library/Keychains/login.keychain-db".into(),
+        ),
+        (
+            "tsf-signer",
+            tmp.path().join("tsf-release.keychain-db").display().to_string(),
+        ),
+    ];
+
+    for (user, kc) in bad_pairs {
+        let resp = handle_create_bootstrap_proposal(
+            State(Arc::clone(&state)),
+            Extension(caller.clone()),
+            axum::Json(CreateBootstrapProposalRequest {
+                operation: "release.setup_signing_keychain".into(),
+                target: None,
+                summary: None,
+                canonical_payload: json!({
+                    "project_id": "acme-ios",
+                    "signing_user": user,
+                    "signing_keychain_path": kc,
+                    "signing_identity": "Apple Distribution",
+                    "team_id": "TEAM123456",
+                }),
+                session_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "bootstrap proposal MUST reject signing_user='{user}', signing_keychain_path='{kc}'"
+        );
+
+        let direct = format_signer_sudo_instructions(
+            &SetupSigningKeychainPayload {
+                project_id: "acme-ios".into(),
+                signing_user: user.into(),
+                signing_keychain_path: kc.clone(),
+                signing_identity: "Apple Distribution".into(),
+                team_id: "TEAM123456".into(),
+                temp_p12_path: None,
+                profiles: BTreeMap::new(),
+            },
+            Some(tmp.path()),
+            Some("op-reject"),
+            Some(&"a".repeat(64)),
+            None,
+        );
+        assert!(
+            direct.is_err(),
+            "format_signer_sudo_instructions MUST reject signing_user='{user}', kc='{kc}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn round8_p2_7_doctor_host_and_mcp_readiness_agree_on_temporal_precedence() {
+    use std::net::TcpListener;
+    use tsf_adapters::host_checks::collect_sync_host_readiness_checks_with_options;
+    use tsf_bin::doctor_host::{HostDoctorOptions, collect_host_checks_unprivileged};
+
+    let tmp = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = listener.local_addr().unwrap();
+
+    // Plant a stray `<state_dir>/temporal.toml` pointing to a dead port AND an authoritative
+    // `temporal.toml` pointing to `live_addr`.
+    fs::write(
+        tmp.path().join("temporal.toml"),
+        "[profile.factory]\naddress = \"127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    let auth_temporal = tmp.path().join("canonical-temporal.toml");
+    fs::write(
+        &auth_temporal,
+        format!("[profile.factory]\naddress = \"{live_addr}\"\n"),
+    )
+    .unwrap();
+
+    let missing_softnet = tmp.path().join("missing-softnet");
+    let doctor_checks = collect_host_checks_unprivileged(&HostDoctorOptions {
+        state_dir: Some(tmp.path().to_path_buf()),
+        softnet_path: Some(missing_softnet.clone()),
+        gh_bin: Some(tmp.path().join("missing-gh")),
+        tart_bin: Some(tmp.path().join("missing-tart")),
+        tart_base_image: None,
+        ssd_floor_gib: Some(1),
+        temporal_address: None,
+        temporal_config_path: Some(auth_temporal.clone()),
+        verify_live: false,
+        github_api_base_url: None,
+        swag_webhook_url: String::new(),
+        json: true,
+    })
+    .await
+    .unwrap();
+
+    let (_mcp_summary, mcp_checks) = collect_sync_host_readiness_checks_with_options(
+        Some(tmp.path()),
+        true,
+        Some(&auth_temporal),
+        &missing_softnet,
+    );
+
+    let doc_temp = doctor_checks
+        .iter()
+        .find(|c| c.name == "temporal_grpc_endpoint")
+        .unwrap();
+    let mcp_temp = mcp_checks
+        .iter()
+        .find(|c| c.name == "temporal_grpc_endpoint")
+        .unwrap();
+    assert_eq!(doc_temp.status, CheckStatus::Pass, "{doc_temp:?}");
+    assert_eq!(mcp_temp.status, CheckStatus::Pass, "{mcp_temp:?}");
+    assert!(doc_temp.detail.contains(&live_addr.to_string()));
+    assert!(mcp_temp.detail.contains(&live_addr.to_string()));
 }

@@ -2706,6 +2706,7 @@ struct BoundedCommandResult {
     output: String,
     duration_ms: u64,
     timed_out: bool,
+    terminated_by_signal: bool,
 }
 
 fn run_command_bounded(
@@ -2719,6 +2720,7 @@ fn run_command_bounded(
             output: "disposable runner step exceeded bounded timeout ceiling".to_string(),
             duration_ms: 0,
             timed_out: true,
+            terminated_by_signal: false,
         });
     }
     use std::os::unix::process::CommandExt as _;
@@ -2783,6 +2785,7 @@ fn run_command_bounded(
                         output: "disposable runner step timed out before completing".to_string(),
                         duration_ms: started.elapsed().as_millis() as u64,
                         timed_out: true,
+                        terminated_by_signal: false,
                     });
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -2812,6 +2815,7 @@ fn run_command_bounded(
             output: "disposable runner step timed out waiting for output pipes to close (lingering descendant process)".to_string(),
             duration_ms: started.elapsed().as_millis() as u64,
             timed_out: true,
+            terminated_by_signal: false,
         });
     }
     if let Ok(out) = out_res
@@ -2827,6 +2831,8 @@ fn run_command_bounded(
         }
         combined.push_str(&String::from_utf8_lossy(&err));
     }
+    use std::os::unix::process::ExitStatusExt as _;
+    let terminated_by_signal = status.signal().is_some();
     let exit_code = status.code().unwrap_or(-1);
     let duration_ms = started.elapsed().as_millis() as u64;
     Ok(BoundedCommandResult {
@@ -2834,6 +2840,7 @@ fn run_command_bounded(
         output: truncate_and_scrub(&combined, MAX_DRY_RUN_CHECK_OUTPUT_BYTES),
         duration_ms,
         timed_out: false,
+        terminated_by_signal,
     })
 }
 
@@ -2982,10 +2989,14 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let mut cmd = Command::new(&self.docker_bin);
         cmd.args(&args);
         let res = run_command_bounded(&mut cmd, deadline)?;
-        if res.timed_out {
-            cleanup.force_remove_now();
-        } else {
+        // Round-8 P2 #11: ONLY disarm cleanup when `docker run` exited cleanly with a real
+        // non-signal exit status (`!timed_out && exit_code >= 0 && !terminated_by_signal`).
+        // On timeout OR abnormal Docker CLI death (signal / `exit_code == -1`), force-remove
+        // the named container unconditionally in case the daemon workload is still running!
+        if !res.timed_out && res.exit_code >= 0 && !res.terminated_by_signal {
             cleanup.disarm();
+        } else {
+            cleanup.force_remove_now();
         }
         Ok((
             res.exit_code,

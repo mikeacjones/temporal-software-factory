@@ -1534,16 +1534,16 @@ impl McpSessionServer {
             .policy_revision
             .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}")));
 
-        // P1 #2: Configuration PRs (`onboarding.open_config_pr`, `config.open_pr`,
-        // `pipeline.open_pr`) MUST NEVER target a repository registered with a non-`Primary` role
-        // (especially `public_release`, ADR-0011) even when `canonical_payload` is unstructured or
-        // omits `project_entry`.
+        // P1 #2 & Round-8 P2 #9/#10: Configuration PRs (`onboarding.open_config_pr`,
+        // `config.open_pr`, `pipeline.open_pr`) MUST ALWAYS pass structured payload validation and
+        // metadata synthesis — NEVER skipping synthesis for unstructured payloads like
+        // `{"file": ".tsf.toml"}`! Check non-primary repo restriction first so `public_release`
+        // repos always fail with `public_release_repo_forbidden`.
         let is_config_pr_op = matches!(
             operation.as_str(),
             "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr"
         );
         if is_config_pr_op
-            && !is_structured_config_pr_payload(&scrubbed_payload_val)
             && let Some(candidate_slug) = self
                 .ctx
                 .repo
@@ -1557,15 +1557,7 @@ impl McpSessionServer {
         }
 
         let mut effective_target = target;
-        // P1 #2 & Round-6 P2 #1/#2: For structured config PR proposals (`onboarding.open_config_pr`,
-        // `config.open_pr`, `pipeline.open_pr`), validate `.tsf.toml`, enforce session `pinned_sha`
-        // (rejecting drift), compare branch names case-sensitively and canonicalize target to
-        // `<owner>/<repo>@<verified_default_branch>`, reject `.tsf.toml` or unsafe paths in
-        // `extra_files`, verify the durable disposable Runner dry-run receipt in `state_dir` when
-        // modifying `.tsf.toml`, and compute canonical server-verified `validation_evidence_sha256`,
-        // `diff_text`, `base_sha`, and `policy_revision`. NEVER trust caller-supplied
-        // `validation_evidence_sha256`.
-        if is_config_pr_op && is_structured_config_pr_payload(&scrubbed_payload_val) {
+        if is_config_pr_op {
             let session_pinned_sha: Option<String> = {
                 let guard = self.ledger.lock().map_err(|_| {
                     ToolCallFailure::new(
@@ -2085,17 +2077,6 @@ struct McpDryRunReceipt {
     completed_at_ms: i64,
 }
 
-fn is_structured_config_pr_payload(val: &Value) -> bool {
-    val.as_object().is_some_and(|obj| {
-        obj.contains_key("repo")
-            || obj.contains_key("default_branch")
-            || obj.contains_key("base_sha")
-            || obj.contains_key("tsf_toml")
-            || obj.contains_key("extra_files")
-            || obj.contains_key("project_entry")
-    })
-}
-
 fn is_valid_40_hex_sha_mcp(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
@@ -2143,9 +2124,9 @@ pub fn onboarding_pinned_workspace_meta_path(
 }
 
 /// Resolve the authoritative repository `default_branch` for MCP config-PR proposal validation
-/// (Round-7 P2 #10) from host-owned sources:
-/// 1. Host bare mirror (`<state_dir>/mirrors/<owner>/<repo>.git` `HEAD` symref)
-/// 2. Pinned onboarding snapshot metadata (`<sha>.meta.json`)
+/// (Round-7 P2 #10, Round-8 P2 #10) from host-owned sources in strict freshness order:
+/// 1. Fresh pinned onboarding snapshot metadata (`<sha>.meta.json`) captured during `onboarding/inspect`
+/// 2. Host bare mirror (`<state_dir>/mirrors/<owner>/<repo>.git` `HEAD` symref)
 /// 3. Checked-out `workspace_root` git `refs/remotes/origin/HEAD` (or attached `HEAD`) symref
 fn resolve_authoritative_default_branch_for_mcp(
     state_dir: Option<&Path>,
@@ -2155,6 +2136,20 @@ fn resolve_authoritative_default_branch_for_mcp(
     base_sha: &str,
 ) -> Option<String> {
     if let Some(sd) = state_dir {
+        // 1. Prefer FRESH pinned onboarding inspection metadata over potentially stale bare mirror HEAD.
+        if let Some(meta_path) =
+            onboarding_pinned_workspace_meta_path(sd, owner, repo, base_sha)
+            && let Ok(raw) = fs::read_to_string(&meta_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(branch) = val
+                .get("default_branch")
+                .and_then(Value::as_str)
+                .filter(|s| *s == s.trim() && !s.is_empty() && is_safe_git_branch_name(s))
+        {
+            return Some(branch.to_string());
+        }
+
+        // 2. Host bare mirror HEAD symref.
         if let Ok(mirror) =
             crate::git_mirror::BareMirrorStore::in_state_dir(sd).repo_mirror_path(owner, repo)
             && mirror.exists()
@@ -2166,23 +2161,10 @@ fn resolve_authoritative_default_branch_for_mcp(
             && out.status.success()
             && let Ok(branch) = String::from_utf8(out.stdout)
         {
-            let trimmed = branch.trim();
-            if !trimmed.is_empty() && is_safe_git_branch_name(trimmed) {
+            let trimmed = branch.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() && trimmed == trimmed.trim() && is_safe_git_branch_name(trimmed) {
                 return Some(trimmed.to_string());
             }
-        }
-
-        if let Some(meta_path) =
-            onboarding_pinned_workspace_meta_path(sd, owner, repo, base_sha)
-            && let Ok(raw) = fs::read_to_string(&meta_path)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(branch) = val
-                .get("default_branch")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && is_safe_git_branch_name(s))
-        {
-            return Some(branch.to_string());
         }
     }
 
@@ -2197,9 +2179,9 @@ fn resolve_authoritative_default_branch_for_mcp(
             && out.status.success()
             && let Ok(sym) = String::from_utf8(out.stdout)
         {
-            let trimmed = sym.trim();
-            let branch = trimmed.strip_prefix("origin/").unwrap_or(trimmed).trim();
-            if !branch.is_empty() && is_safe_git_branch_name(branch) {
+            let line = sym.trim_end_matches(['\r', '\n']);
+            let branch = line.strip_prefix("origin/").unwrap_or(line);
+            if !branch.is_empty() && branch == branch.trim() && is_safe_git_branch_name(branch) {
                 return Some(branch.to_string());
             }
         }
@@ -2211,9 +2193,9 @@ fn resolve_authoritative_default_branch_for_mcp(
             && out.status.success()
             && let Ok(branch) = String::from_utf8(out.stdout)
         {
-            let trimmed = branch.trim();
-            if !trimmed.is_empty() && is_safe_git_branch_name(trimmed) {
-                return Some(trimmed.to_string());
+            let line = branch.trim_end_matches(['\r', '\n']);
+            if !line.is_empty() && line == line.trim() && is_safe_git_branch_name(line) {
+                return Some(line.to_string());
             }
         }
     }
@@ -2874,18 +2856,26 @@ fn synthesize_config_pr_proposal_metadata(
         )
     })?;
     let full_slug = parsed_repo.full_name();
-    let verified_default_branch = parsed.default_branch.trim();
+    // P1 #2: Check live `<state_dir>/projects.toml` across ALL projects BEFORE trusting the
+    // request (even when `project_entry` is omitted): NEVER allow configuration PRs targeting any
+    // non-`Primary` (especially `public_release`) repository!
+    ensure_repo_not_non_primary_in_projects_toml(state_dir, &full_slug)?;
 
-    if !is_safe_git_branch_name(verified_default_branch) {
+    // Round-8 P2 #10: Do NOT silently trim leading/trailing whitespace on `default_branch`
+    // (must match `console_routes.rs`'s strict `is_safe_git_branch_name` check verbatim!).
+    if parsed.default_branch != parsed.default_branch.trim()
+        || !is_safe_git_branch_name(&parsed.default_branch)
+    {
         return Err(ToolCallFailure::new(
             JSONRPC_ERR_INVALID_PARAMS,
             "invalid_default_branch",
             format!(
-                "unsafe default_branch '{}' in {operation} payload",
+                "unsafe or whitespace-padded default_branch '{}' in {operation} payload",
                 parsed.default_branch
             ),
         ));
     }
+    let verified_default_branch = parsed.default_branch.as_str();
 
     let base_sha = parsed.base_sha.trim().to_ascii_lowercase();
     if !is_valid_40_hex_sha_mcp(&base_sha) {
@@ -2922,17 +2912,26 @@ fn synthesize_config_pr_proposal_metadata(
         ));
     }
 
-    // Round-7 P2 #10: Verify payload `default_branch` against authoritative repository default
-    // branch (host bare mirror HEAD, onboarding pinned snapshot metadata, or workspace git
-    // origin/HEAD / HEAD) strictly CASE-SENSITIVELY before creating an unexecutable approval card!
-    if let Some(authoritative_branch) = resolve_authoritative_default_branch_for_mcp(
+    // Round-7 P2 #10 & Round-8 P2 #10: Verify payload `default_branch` against authoritative
+    // repository default branch (fresh pinned onboarding snapshot metadata > host bare mirror
+    // HEAD > workspace git origin/HEAD / HEAD) strictly CASE-SENSITIVELY, and FAIL CLOSED when
+    // no authoritative metadata exists (NEVER trust an unverified caller-supplied branch!).
+    let Some(authoritative_branch) = resolve_authoritative_default_branch_for_mcp(
         state_dir,
         workspace_root,
         &parsed_repo.owner,
         &parsed_repo.name,
         &base_sha,
-    ) && verified_default_branch != authoritative_branch
-    {
+    ) else {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "default_branch_unverified",
+            format!(
+                "cannot verify default_branch '{verified_default_branch}' for '{full_slug}'@{base_sha}: no authoritative repository default-branch metadata found"
+            ),
+        ));
+    };
+    if verified_default_branch != authoritative_branch {
         return Err(ToolCallFailure::new(
             JSONRPC_ERR_INVALID_PARAMS,
             "default_branch_mismatch",
@@ -2990,11 +2989,6 @@ fn synthesize_config_pr_proposal_metadata(
             format!("{operation} payload must include 'tsf_toml' and/or 'extra_files'"),
         ));
     }
-
-    // P1 #2: Check live `<state_dir>/projects.toml` across ALL projects BEFORE trusting the
-    // request (even when `project_entry` is omitted): NEVER allow configuration PRs targeting any
-    // non-`Primary` (especially `public_release`) repository!
-    ensure_repo_not_non_primary_in_projects_toml(state_dir, &full_slug)?;
 
     if let Some(ref entry) = parsed.project_entry {
         if entry.autonomy_mode == AutonomyMode::AutonomousSquash {

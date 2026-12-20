@@ -1156,3 +1156,151 @@ desktop_notifications = true
 
     assert!(!summary.infrastructure_ready);
 }
+
+#[test]
+fn round8_p2_7_temporal_endpoint_precedence_ignores_stray_state_dir_temporal_toml() {
+    use std::net::TcpListener;
+    use tsf_adapters::host_checks::{
+        collect_sync_host_readiness_checks_with_options, resolve_temporal_profile_endpoint,
+    };
+    use tsf_policy::config::HostConfig;
+
+    let dir = TempDir::new().unwrap();
+    let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+
+    // Write `host.toml` selecting `[profile.factory]`.
+    let host_toml = r#"
+version = 1
+[temporal]
+profile = "factory"
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 1
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+[signing]
+committer_name = "TSF Bot"
+committer_email = "bot@example.com"
+ssh_signing_keychain_account = "github-ssh-signing-ed25519"
+codesign_cert_sha1 = ""
+[github]
+[observability]
+ops_repo = "acme/tsf-ops"
+desktop_notifications = true
+"#;
+    fs::write(dir.path().join("host.toml"), host_toml).unwrap();
+    let host_cfg = HostConfig::from_toml_str(host_toml).unwrap();
+
+    // Plant a STRAY `<state_dir>/temporal.toml` pointing at a dead port (which B5 never writes!)
+    // AND an authoritative `temporal.toml` pointing at `live_addr`.
+    fs::write(
+        dir.path().join("temporal.toml"),
+        "[profile.factory]\naddress = \"127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    let authoritative_temporal = dir.path().join("authoritative-temporal.toml");
+    fs::write(
+        &authoritative_temporal,
+        format!("[profile.factory]\naddress = \"{live_addr}\"\n"),
+    )
+    .unwrap();
+
+    // Shared helper and `collect_sync_host_readiness_checks_with_options` MUST resolve the exact
+    // same endpoint (ignoring `<state_dir>/temporal.toml`).
+    let resolved = resolve_temporal_profile_endpoint(
+        None,
+        Some(&authoritative_temporal),
+        Some(&host_cfg),
+    );
+    assert_eq!(resolved, live_addr.to_string());
+
+    let missing_softnet = dir.path().join("missing-softnet");
+    let (_summary, checks) = collect_sync_host_readiness_checks_with_options(
+        Some(dir.path()),
+        true,
+        Some(&authoritative_temporal),
+        &missing_softnet,
+    );
+    let temp_check = checks
+        .iter()
+        .find(|c| c.name == "temporal_grpc_endpoint")
+        .unwrap();
+    assert_eq!(
+        temp_check.status,
+        CheckStatus::Pass,
+        "MCP readiness MUST match doctor/B5 Temporal precedence and ignore stray state_dir/temporal.toml: {temp_check:?}"
+    );
+    assert!(temp_check.detail.contains(&live_addr.to_string()));
+}
+
+#[test]
+fn round8_p1_3_isolated_signing_account_and_keychain_path_enforcement() {
+    use tsf_adapters::host_checks::{
+        current_operator_usernames, validate_isolated_signing_account_and_keychain,
+    };
+
+    // Valid dedicated signer + Keychain under `/Users/<signer>/Library/Keychains/<name>.keychain-db`
+    assert!(
+        validate_isolated_signing_account_and_keychain(
+            "tsf-signer",
+            "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db"
+        )
+        .is_ok()
+    );
+
+    // Reject privileged/system accounts (case-insensitive)
+    for forbidden_user in ["root", "ROOT", "Root", "wheel", "admin", "ADMIN", "nobody", "daemon"] {
+        let kc = format!("/Users/{forbidden_user}/Library/Keychains/tsf-release.keychain-db");
+        assert!(
+            validate_isolated_signing_account_and_keychain(forbidden_user, &kc).is_err(),
+            "signing_user '{forbidden_user}' MUST be rejected"
+        );
+    }
+
+    // Reject current operator username
+    let ops = current_operator_usernames();
+    assert!(!ops.is_empty(), "expected at least one current operator username");
+    for op in &ops {
+        let kc = format!("/Users/{op}/Library/Keychains/tsf-release.keychain-db");
+        assert!(
+            validate_isolated_signing_account_and_keychain(op, &kc).is_err(),
+            "current operator account '{op}' MUST be rejected as signing_user"
+        );
+    }
+
+    // Reject login/System/cross-user/nested/traversal/non-keychain-db paths
+    for bad_kc in [
+        "/Users/tsf-signer/Library/Keychains/login.keychain-db",
+        "/Users/tsf-signer/Library/Keychains/login.keychain",
+        "/Library/Keychains/System.keychain",
+        "/Users/tsf-signer/Library/Keychains/System.keychain-db",
+        "/Users/other-user/Library/Keychains/tsf-release.keychain-db",
+        "/tmp/tsf-release.keychain-db",
+        "/Users/tsf-signer/Library/Keychains/sub/tsf-release.keychain-db",
+        "/Users/tsf-signer/Library/Keychains/../tsf-release.keychain-db",
+        "/Users/tsf-signer/Library/Keychains/tsf-release.keychain",
+    ] {
+        assert!(
+            validate_isolated_signing_account_and_keychain("tsf-signer", bad_kc).is_err(),
+            "unsafe or non-isolated Keychain path '{bad_kc}' MUST be rejected"
+        );
+    }
+}

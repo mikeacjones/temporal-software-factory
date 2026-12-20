@@ -1064,10 +1064,12 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":TOOL_SESSION_RUN_VALIDATION,"arguments":{"target_kind":"repo_config","content":"not valid toml ===="}}}),
             // Proposal with host_operation denied in repo_onboarding!
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"host_operation","operation":"host.restart_worker","target":"host","summary":"bad","canonical_payload":{}}}}),
+            // Unstructured config PR payload (`{"file":".tsf.toml"}`) MUST fail closed (Round-8 P2 #9)!
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.open_config_pr","target":"owner/demo:.tsf.toml","summary":"Unstructured config PR must fail closed","canonical_payload":{"file":".tsf.toml"},"diff_text":"+version = 1\n","validation_evidence_sha256":"spoofed_agent_hash_must_be_ignored"}}}),
             // Proposal with allowlisted config_change creates durable proposal + approval without mutating host
-            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.open_config_pr","target":"owner/demo:.tsf.toml","summary":"Propose .tsf.toml with Bearer secret_abc_999","canonical_payload":{"file":".tsf.toml"},"diff_text":"+version = 1\n","validation_evidence_sha256":"spoofed_agent_hash_must_be_ignored"}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.enroll","target":"owner/demo:projects.toml","summary":"Enroll project with Bearer secret_abc_999","canonical_payload":{"project_id":"demo-proj","repo":"owner/demo"},"diff_text":"+version = 1\n","validation_evidence_sha256":"spoofed_agent_hash_must_be_ignored"}}}),
             // Question request appends question.requested event
-            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":TOOL_SESSION_REQUEST_QUESTION,"arguments":{"title":"Confirm runner pool","instructions_md":"Should we use linux-standard?","input_kind":"choice","options":["linux-standard","macos-xcode"]}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":TOOL_SESSION_REQUEST_QUESTION,"arguments":{"title":"Confirm runner pool","instructions_md":"Should we use linux-standard?","input_kind":"choice","options":["linux-standard","macos-xcode"]}}}),
         ],
     )
     .await;
@@ -1108,10 +1110,14 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         "proposal_kind_denied_for_profile"
     );
 
-    // 10: Durable proposal + approval created, executed=false, host untouched
-    assert_eq!(resps[9]["result"]["structuredContent"]["executed"], false);
+    // 10: Unstructured onboarding.open_config_pr (`{"file":".tsf.toml"}`) MUST fail closed!
+    assert_eq!(resps[9]["error"]["code"], JSONRPC_ERR_INVALID_PARAMS);
+    assert_eq!(resps[9]["error"]["data"]["code"], "invalid_config_pr_payload");
+
+    // 11: Durable proposal + approval created for allowlisted onboarding.enroll, executed=false, host untouched
+    assert_eq!(resps[10]["result"]["structuredContent"]["executed"], false);
     assert_eq!(
-        resps[9]["result"]["structuredContent"]["status"],
+        resps[10]["result"]["structuredContent"]["status"],
         "pending_approval"
     );
     assert!(!tmp.path().join("projects.toml").exists());
@@ -1134,9 +1140,9 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         assert_eq!(approvals[0].required_authority, RequiredAuthority::LocalUds);
         assert_eq!(approvals[0].validation_evidence_sha256, None);
 
-        // 11: question.requested persisted & session moved to waiting_input
+        // 12: question.requested persisted & session moved to waiting_input
         assert_eq!(
-            resps[10]["result"]["structuredContent"]["status"],
+            resps[11]["result"]["structuredContent"]["status"],
             "waiting_input"
         );
         let session_after = guard.get_interactive_session(&sid).unwrap().unwrap();
@@ -5315,6 +5321,7 @@ fn p3g_bootstrap_proposals_enforce_testflight_cas_and_safe_paths() {
                     "bundle_id": "org.acme.DemoApp",
                     "scheme": "DemoApp",
                     "signing_mode": "manual",
+                    "internal_group_ids": ["grp-internal-1"],
                     "profiles": { "org.acme.DemoApp": "Acme DemoApp AppStore" }
                 }
             }),
@@ -7919,4 +7926,520 @@ cmd = "echo ok"
         assert!(guard.create_proposal_with_approval(&make_params(&sid_b, &tid_b_running)).is_err());
         assert!(guard.list_session_proposals(&sid_b).unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn round8_p1_1_3_p2_5_6_8_mcp_ingress_diff_evidence_signing_isolation_typed_validation_and_redacted_context()
+{
+    use tsf_adapters::host_checks::{
+        ConfigureIngressNetworkPayload, current_operator_usernames, preview_ingress_host_config_diff,
+    };
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS, BOOTSTRAP_MCP_TOOL_GET_SESSION_CONTEXT,
+        BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION, BOOTSTRAP_MCP_TOOL_REQUEST_OPERATOR_QUESTION,
+        BOOTSTRAP_MCP_TOOL_VALIDATE_CONFIGURATION, BootstrapHostMcpBridgeCore,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let now_ms = 1_760_100_000_000i64;
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Round 8 MCP bootstrap hardening",
+        "r8-mcp",
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(
+            &sid,
+            &tid,
+            "codex",
+            None,
+            "app_server",
+            None,
+            false,
+            None,
+            now_ms,
+        )
+        .unwrap();
+
+    let bridge = BootstrapHostMcpBridgeCore::new(
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&ledger),
+        &sid,
+        &tid,
+        "device:dev_local_uds",
+        None,
+    );
+
+    // 1. P2 #5 & P1 #3: Reject invalid CIDR, mismatched `bootstrap_image` on B1, non-numeric
+    //    `asc_app_id`, non-reverse-DNS TestFlight profile keys, `signing_user: "root"`, current
+    //    operator username, and non-signer Keychain paths at MCP proposal creation time!
+    let current_op = current_operator_usernames()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "operator".into());
+    let valid_digest = "a".repeat(64);
+    let p8_file = tmp.path().join("AuthKey_TEST123456.p8");
+    fs::write(&p8_file, b"-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n").unwrap();
+
+    let rejected_cases = vec![
+        (
+            "invalid CIDR in allowed_cidrs",
+            "host.configure_ingress_network",
+            json!({
+                "bind_host": "127.0.0.1",
+                "lan_ip": "192.0.2.10",
+                "allowed_cidrs": ["not-a-valid-cidr"],
+            }),
+            None,
+        ),
+        (
+            "mismatched bootstrap_image field on B1",
+            "host.verify_bootstrap_substrate",
+            json!({
+                "bootstrap_image": format!("ghcr.io/example/boot@sha256:{valid_digest}"),
+            }),
+            None,
+        ),
+        (
+            "non-numeric asc_app_id",
+            "release.import_asc_key",
+            json!({
+                "project_id": "acme-ios",
+                "key_id": "KEY1234567",
+                "issuer_id": "11111111-2222-3333-4444-555555555555",
+                "p8_path": p8_file.display().to_string(),
+                "asc_app_id": "not-numeric-123",
+            }),
+            None,
+        ),
+        (
+            "non-reverse-DNS profile key in release.setup_signing_keychain",
+            "release.setup_signing_keychain",
+            json!({
+                "project_id": "acme-ios",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db",
+                "team_id": "TEAM123456",
+                "profiles": { "NotAReverseDnsBundleId": "Acme AppStore" },
+            }),
+            None,
+        ),
+        (
+            "non-reverse-DNS profile key in release.configure_project_testflight",
+            "release.configure_project_testflight",
+            json!({
+                "project_id": "acme-ios",
+                "testflight": {
+                    "enabled": true,
+                    "trigger": "explicit",
+                    "signing_user": "tsf-signer",
+                    "team_id": "TEAM123456",
+                    "signing_identity": "Apple Distribution",
+                    "asc_app_id": "6500000001",
+                    "bundle_id": "org.acme.DemoApp",
+                    "scheme": "DemoApp",
+                    "signing_mode": "manual",
+                    "internal_group_ids": ["grp-internal-1"],
+                    "profiles": { "DemoApp": "Acme DemoApp AppStore" },
+                }
+            }),
+            Some(format!("sha256:{valid_digest}")),
+        ),
+        (
+            "signing_user root rejected",
+            "release.setup_signing_keychain",
+            json!({
+                "project_id": "acme-ios",
+                "signing_user": "root",
+                "signing_keychain_path": "/Users/root/Library/Keychains/tsf-release.keychain-db",
+                "team_id": "TEAM123456",
+            }),
+            None,
+        ),
+        (
+            "signing_user current operator rejected",
+            "release.setup_signing_keychain",
+            json!({
+                "project_id": "acme-ios",
+                "signing_user": current_op.clone(),
+                "signing_keychain_path": format!("/Users/{current_op}/Library/Keychains/tsf-release.keychain-db"),
+                "team_id": "TEAM123456",
+            }),
+            None,
+        ),
+        (
+            "non-signer Keychain path rejected",
+            "release.setup_signing_keychain",
+            json!({
+                "project_id": "acme-ios",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": "/tmp/tsf-release.keychain-db",
+                "team_id": "TEAM123456",
+            }),
+            None,
+        ),
+        (
+            "cross-user Keychain path rejected",
+            "release.setup_signing_keychain",
+            json!({
+                "project_id": "acme-ios",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": "/Users/other-user/Library/Keychains/tsf-release.keychain-db",
+                "team_id": "TEAM123456",
+            }),
+            None,
+        ),
+        (
+            "System.keychain rejected",
+            "release.setup_signing_keychain",
+            json!({
+                "project_id": "acme-ios",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": "/Library/Keychains/System.keychain",
+                "team_id": "TEAM123456",
+            }),
+            None,
+        ),
+    ];
+
+    for (idx, (label, op, payload, rev)) in rejected_cases.into_iter().enumerate() {
+        let mut args = json!({
+            "proposal_kind": "host_operation",
+            "operation": op,
+            "target": "host",
+            "summary": format!("Reject {label}"),
+            "canonical_payload": payload,
+        });
+        if let Some(r) = rev {
+            args["registry_revision"] = json!(r);
+        }
+        let resp = bridge
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": { "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION, "arguments": args }
+            }))
+            .unwrap();
+        assert!(
+            resp.get("error").is_some(),
+            "case '{label}' MUST be rejected at MCP proposal creation: {resp}"
+        );
+    }
+
+    // 2. P1 #1 & P2 #6: Valid `host.configure_ingress_network` via MCP produces the EXACT
+    //    byte-for-byte unified `host.toml` diff AND non-empty `validation_evidence_sha256`!
+    let ingress_payload = json!({
+        "bind_host": "127.0.0.1",
+        "bind_port": 7334,
+        "webhook_port": 7335,
+        "lan_ip": "192.0.2.42",
+        "allowed_cidrs": ["127.0.0.0/8", "192.0.2.0/24"],
+        "ops_repo": "acme-org/tsf-ops",
+        "committer_name": "Acme Bot",
+        "committer_email": "bot@example.com",
+    });
+    let expected_diff = preview_ingress_host_config_diff(
+        Some(tmp.path()),
+        &serde_json::from_value::<ConfigureIngressNetworkPayload>(ingress_payload.clone()).unwrap(),
+    )
+    .unwrap();
+
+    let ok_resp = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.configure_ingress_network",
+                    "target": "host:host.toml",
+                    "summary": "Configure host.toml ingress",
+                    "canonical_payload": ingress_payload,
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(ok_resp["result"]["isError"], json!(false), "{ok_resp}");
+    let created_body: Value =
+        serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(created_body["diff_text"].as_str(), Some(expected_diff.as_str()));
+    assert!(
+        created_body["diff_text"]
+            .as_str()
+            .unwrap()
+            .contains("--- a/host.toml\n+++ b/host.toml\n"),
+        "expected canonical host.toml unified diff: {created_body}"
+    );
+    let ev_sha = created_body["validation_evidence_sha256"]
+        .as_str()
+        .expect("MCP bootstrap proposal MUST populate non-empty validation_evidence_sha256");
+    assert_eq!(ev_sha.len(), 64);
+    assert!(ev_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    {
+        let guard = ledger.lock().unwrap();
+        let approvals = guard.list_session_approvals(&sid, true).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(
+            approvals[0].validation_evidence_sha256.as_deref(),
+            Some(ev_sha)
+        );
+        assert_eq!(
+            approvals[0].diff_sha256,
+            tsf_adapters::crypto::sha256_hex(expected_diff.as_bytes()),
+            "approval diff_sha256 MUST match canonical host.toml diff byte-for-byte"
+        );
+    }
+
+    // 3. P2 #8: `get_session_context` returns `contract_version`, `trust_profile`,
+    //    `active_capabilities`, `active_turn_id`, sanitized approvals, ZERO `nonce`, and ZERO
+    //    `bootstrap_steps`!
+    let ctx_resp = bridge
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": { "name": BOOTSTRAP_MCP_TOOL_GET_SESSION_CONTEXT, "arguments": {} }
+        }))
+        .unwrap();
+    let ctx_text = ctx_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !ctx_text.contains("\"nonce\""),
+        "get_session_context MUST NEVER expose approval nonces: {ctx_text}"
+    );
+    assert!(
+        !ctx_text.contains("\"bootstrap_steps\""),
+        "get_session_context MUST NOT expose global bootstrap_steps: {ctx_text}"
+    );
+    let ctx_json: Value = serde_json::from_str(ctx_text).unwrap();
+    assert_eq!(ctx_json["contract_version"], json!("v1"));
+    assert_eq!(ctx_json["trust_profile"], json!("host_onboarding"));
+    assert_eq!(ctx_json["active_turn_id"], json!(tid));
+    assert_eq!(
+        ctx_json["active_capabilities"],
+        json!([
+            BOOTSTRAP_MCP_TOOL_GET_SESSION_CONTEXT,
+            BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS,
+            BOOTSTRAP_MCP_TOOL_VALIDATE_CONFIGURATION,
+            BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+            BOOTSTRAP_MCP_TOOL_REQUEST_OPERATOR_QUESTION,
+        ])
+    );
+    let approvals_arr = ctx_json["approvals"].as_array().unwrap();
+    assert_eq!(approvals_arr.len(), 1);
+    assert!(approvals_arr[0].get("approval_id").is_some());
+    assert!(approvals_arr[0].get("operation").is_some());
+    assert!(approvals_arr[0].get("target").is_some());
+    assert!(approvals_arr[0].get("status").is_some());
+    assert!(approvals_arr[0].get("expires_at_ms").is_some());
+    assert!(approvals_arr[0].get("nonce").is_none());
+}
+
+#[tokio::test]
+async fn round8_p2_9_10_mcp_config_pr_rejects_unstructured_and_fails_closed_default_branch() {
+    use tsf_adapters::mcp_session::onboarding_pinned_workspace_meta_path;
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let now_ms = 1_760_200_000_000i64;
+    let base_sha = "1111111111111111111111111111111111111111";
+
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::RepoOnboarding,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Round 8 config PR hardening",
+        "r8-cfg-pr",
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(&sid, &tid, "codex", None, "app_server", None, false, None, now_ms)
+        .unwrap();
+
+    let server = McpSessionServer::new(
+        McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&tid)
+            .with_repo("acme/demo-repo")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&ledger),
+    );
+
+    let valid_tsf_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 15
+[git]
+base_branch = "release"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "echo ok"
+"#;
+
+    // 1. P2 #9: Unstructured `{"file": ".tsf.toml"}` MUST be rejected fail-closed!
+    let resps = run_stdio_exchange(
+        &server,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.open_config_pr",
+                        "target": "acme/demo-repo:.tsf.toml",
+                        "summary": "Unstructured payload",
+                        "canonical_payload": { "file": ".tsf.toml" }
+                    }
+                }
+            }),
+            // 2. P2 #10a: Structured payload with NO authoritative metadata MUST fail closed
+            //    (`default_branch_unverified`) instead of trusting caller-supplied branch!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.open_config_pr",
+                        "target": "acme/demo-repo@main",
+                        "summary": "Unverified default branch",
+                        "canonical_payload": {
+                            "repo": "acme/demo-repo",
+                            "default_branch": "main",
+                            "base_sha": base_sha,
+                            "tsf_toml": valid_tsf_toml,
+                        }
+                    }
+                }
+            }),
+            // 3. P2 #10b: Whitespace-padded default_branch `" main "` MUST be rejected!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.open_config_pr",
+                        "target": "acme/demo-repo@main",
+                        "summary": "Whitespace-padded default branch",
+                        "canonical_payload": {
+                            "repo": "acme/demo-repo",
+                            "default_branch": " main ",
+                            "base_sha": base_sha,
+                            "tsf_toml": valid_tsf_toml,
+                        }
+                    }
+                }
+            }),
+        ],
+    )
+    .await;
+
+    assert_eq!(resps[0]["error"]["data"]["code"], "invalid_config_pr_payload");
+    assert_eq!(resps[1]["error"]["data"]["code"], "default_branch_unverified");
+    assert_eq!(resps[2]["error"]["data"]["code"], "invalid_default_branch");
+    assert!(ledger.lock().unwrap().list_session_proposals(&sid).unwrap().is_empty());
+
+    // 4. P2 #10c: Fresh pinned onboarding snapshot metadata (`default_branch = "release"`) MUST
+    //    take precedence over a stale bare mirror HEAD (`"main"`)!
+    let mirror = tsf_adapters::git_mirror::BareMirrorStore::in_state_dir(tmp.path())
+        .repo_mirror_path("acme", "demo-repo")
+        .unwrap();
+    fs::create_dir_all(&mirror).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "--bare", "--initial-branch=main"])
+        .arg(&mirror)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let meta_path =
+        onboarding_pinned_workspace_meta_path(tmp.path(), "acme", "demo-repo", base_sha).unwrap();
+    fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+    fs::write(&meta_path, json!({ "default_branch": "release" }).to_string()).unwrap();
+
+    let resps2 = run_stdio_exchange(
+        &server,
+        &[
+            // Stale mirror branch `"main"` MUST fail with `default_branch_mismatch` (expects `"release"`)!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.open_config_pr",
+                        "target": "acme/demo-repo@main",
+                        "summary": "Stale mirror branch rejected",
+                        "canonical_payload": {
+                            "repo": "acme/demo-repo",
+                            "default_branch": "main",
+                            "base_sha": base_sha,
+                            "tsf_toml": valid_tsf_toml,
+                        }
+                    }
+                }
+            }),
+            // Fresh inspection branch `"release"` passes default_branch verification (and proceeds
+            // directly to `dry_run_receipt_required`, proving `"release"` was accepted over stale mirror `"main"`)!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.open_config_pr",
+                        "target": "acme/demo-repo@release",
+                        "summary": "Fresh meta branch accepted",
+                        "canonical_payload": {
+                            "repo": "acme/demo-repo",
+                            "default_branch": "release",
+                            "base_sha": base_sha,
+                            "tsf_toml": valid_tsf_toml,
+                        }
+                    }
+                }
+            }),
+        ],
+    )
+    .await;
+
+    assert_eq!(resps2[0]["error"]["data"]["code"], "default_branch_mismatch");
+    assert!(
+        resps2[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("'release'"),
+        "error message MUST cite fresh authoritative branch 'release': {}",
+        resps2[0]
+    );
+    assert_eq!(
+        resps2[1]["error"]["data"]["code"], "dry_run_receipt_required",
+        "fresh meta branch 'release' MUST pass default-branch check and reach dry-run gate: {}",
+        resps2[1]
+    );
 }

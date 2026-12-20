@@ -13,12 +13,13 @@ use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_GH_BIN, DEFAULT_SECURITY_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB,
-    DEFAULT_TART_BIN, DEFAULT_TEMPORAL_ADDR, HostCheckResult, HostReadinessSummary,
-    check_agy_credentials, check_codex_credentials, check_codex_quota_live, check_free_ssd_floor,
-    check_gh_auth_status, check_github_app_health, check_keychain_read, check_orbstack_runtime,
+    DEFAULT_TART_BIN, HostCheckResult, HostReadinessSummary, check_agy_credentials,
+    check_codex_credentials, check_codex_quota_live, check_free_ssd_floor, check_gh_auth_status,
+    check_github_app_health, check_keychain_read, check_orbstack_runtime,
     check_release_staging_asc_live, check_release_staging_readiness_with_state_dir,
     check_softnet_suid, check_swag_webhook_reachability, check_tart_base_image,
     check_temporal_endpoint, check_temporal_sqlite_wal, evaluate_host_readiness_summary,
+    resolve_temporal_profile_endpoint,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
@@ -202,14 +203,10 @@ pub async fn collect_host_checks_with_sudo_policy(
         Path::new("/")
     };
 
-    let temporal_profile = host_cfg
-        .as_ref()
-        .map(|c| c.temporal.profile.as_str())
-        .unwrap_or("factory");
-    let temporal_addr = resolve_temporal_address(
+    let temporal_addr = resolve_temporal_profile_endpoint(
         args.temporal_address.as_deref(),
         args.temporal_config_path.as_deref(),
-        temporal_profile,
+        host_cfg.as_ref(),
     );
 
     let now_secs = current_unix_secs();
@@ -480,47 +477,6 @@ fn load_projects_config_if_present(
     }
     let raw = fs::read_to_string(&path)?;
     Ok(Some(ProjectsConfig::from_toml_str(&raw)?))
-}
-
-fn resolve_temporal_address(
-    explicit: Option<&str>,
-    temporal_config_path: Option<&Path>,
-    profile: &str,
-) -> String {
-    if let Some(addr) = explicit {
-        let trimmed = addr.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-
-    let config_path = temporal_config_path.map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h)
-                .join(".config")
-                .join("temporalio")
-                .join("temporal.toml")
-        })
-    });
-
-    if let Some(path) = config_path
-        && let Ok(raw) = fs::read_to_string(path)
-        && let Ok(table) = toml::from_str::<toml::Table>(&raw)
-        && let Some(addr) = table
-            .get("profile")
-            .and_then(|v| v.as_table())
-            .and_then(|profiles| profiles.get(profile))
-            .and_then(|v| v.as_table())
-            .and_then(|prof| prof.get("address"))
-            .and_then(|v| v.as_str())
-    {
-        let trimmed = addr.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-
-    DEFAULT_TEMPORAL_ADDR.to_string()
 }
 
 fn parse_ui_bind_port(ui_bind: &str) -> Option<u16> {

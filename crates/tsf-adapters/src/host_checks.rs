@@ -2,10 +2,11 @@
 //! `statvfs` `80 GiB` free-SSD floor, GitHub App JWT/installation health, `gh auth status`,
 //! and factory `agy` credentials).
 
-use std::ffi::CString;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,11 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
-use tsf_policy::config::{HostConfig, ProjectTestFlightConfig, ProjectsConfig};
+use tsf_policy::config::{
+    CapacityHostConfig, GitHubHostConfig, HostConfig, IngressHostConfig, ObservabilityHostConfig,
+    ProjectTestFlightConfig, ProjectsConfig, SigningHostConfig, TemporalHostConfig,
+};
+use tsf_policy::webhook::CidrAllowlist;
 
 use crate::app_store_connect::{
     ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, asc_keychain_account,
@@ -25,6 +30,7 @@ use crate::app_store_connect::{
 use crate::crypto::sha256_hex;
 use crate::github::GitHubAppClient;
 use crate::keychain::{FactoryKeychain, SecretStore};
+use crate::tart_runner::DEFAULT_TART_BASE_IMAGE;
 
 pub const DEFAULT_SOFTNET_PATH: &str = "/opt/homebrew/opt/softnet/bin/softnet";
 pub const DEFAULT_TART_BIN: &str = "/opt/homebrew/bin/tart";
@@ -252,53 +258,97 @@ pub fn probe_local_ingress_health_port_sync(port: u16, timeout: Duration) -> boo
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
-/// Resolve the Temporal gRPC endpoint from `temporal.toml` (`[profile.<profile>].address`)
-/// using the profile configured in `host.toml`, falling back to `DEFAULT_TEMPORAL_ADDR`.
-pub fn resolve_temporal_address_sync(
-    state_dir: Option<&Path>,
+/// Canonical default SSH signing Keychain account matching `tsf-bin/src/auth.rs` & `bootstrap_ops.rs`.
+pub const DEFAULT_SSH_SIGNING_KEYCHAIN_ACCOUNT: &str = "github-ssh-signing-ed25519";
+
+/// Resolve the single authoritative `temporal.toml` file path with identical precedence across
+/// `tsf doctor` (`doctor_host.rs`), B5 (`bootstrap_ops.rs`), `temporal.rs`, and MCP
+/// `get_host_facts` (`collect_sync_host_readiness_checks`) (Round-8 P2 #7):
+/// 1. Explicit `temporal_config_override` (`--temporal-config-path` / test override)
+/// 2. `TEMPORAL_CONFIG_FILE` environment variable (when non-empty)
+/// 3. `$HOME/.config/temporalio/temporal.toml` (canonical path written by B5 / `tsf auth`)
+///
+/// Never checks `<state_dir>/temporal.toml` so stray files cannot make MCP readiness diverge from
+/// B5 / `tsf doctor`.
+pub fn resolve_temporal_config_file_path(
     temporal_config_override: Option<&Path>,
-    profile: &str,
-) -> String {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+) -> Option<PathBuf> {
     if let Some(p) = temporal_config_override {
-        candidates.push(p.to_path_buf());
+        return Some(p.to_path_buf());
     }
     if let Some(env_p) = std::env::var_os("TEMPORAL_CONFIG_FILE")
         && !env_p.is_empty()
     {
-        candidates.push(PathBuf::from(env_p));
+        return Some(PathBuf::from(env_p));
     }
-    if let Some(sd) = state_dir {
-        candidates.push(sd.join("temporal.toml"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(
-            PathBuf::from(home)
-                .join(".config")
-                .join("temporalio")
-                .join("temporal.toml"),
-        );
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("temporalio")
+            .join("temporal.toml")
+    })
+}
+
+/// Resolve the Temporal gRPC endpoint for a specific profile using the canonical single-source-of-truth
+/// precedence shared identically across `doctor_host.rs`, `bootstrap_ops.rs`, and `host_checks.rs`
+/// (Round-8 P2 #7).
+pub fn resolve_temporal_endpoint_for_profile(
+    explicit_address: Option<&str>,
+    temporal_config_override: Option<&Path>,
+    profile: &str,
+) -> String {
+    if let Some(addr) = explicit_address {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
     }
 
-    for path in candidates {
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(table) = toml::from_str::<toml::Table>(&raw)
-            && let Some(addr) = table
-                .get("profile")
-                .and_then(|v| v.as_table())
-                .and_then(|profiles| profiles.get(profile))
-                .and_then(|v| v.as_table())
-                .and_then(|prof| prof.get("address"))
-                .and_then(|v| v.as_str())
-        {
-            let trimmed = addr.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+    if let Some(path) = resolve_temporal_config_file_path(temporal_config_override)
+        && let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(table) = toml::from_str::<toml::Table>(&raw)
+        && let Some(addr) = table
+            .get("profile")
+            .and_then(|v| v.as_table())
+            .and_then(|profiles| profiles.get(profile))
+            .and_then(|v| v.as_table())
+            .and_then(|prof| prof.get("address"))
+            .and_then(|v| v.as_str())
+    {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
 
     DEFAULT_TEMPORAL_ADDR.to_string()
+}
+
+/// Resolve the Temporal gRPC endpoint from `host_cfg`'s configured profile (defaulting to
+/// `"factory"`), using the exact same precedence as `doctor_host.rs` and B5 (`bootstrap_ops.rs`)
+/// (Round-8 P2 #7).
+pub fn resolve_temporal_profile_endpoint(
+    explicit_address: Option<&str>,
+    temporal_config_override: Option<&Path>,
+    host_cfg: Option<&HostConfig>,
+) -> String {
+    let profile = host_cfg
+        .map(|c| c.temporal.profile.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("factory");
+    resolve_temporal_endpoint_for_profile(explicit_address, temporal_config_override, profile)
+}
+
+/// Resolve the Temporal gRPC endpoint from `temporal.toml` (`[profile.<profile>].address`)
+/// using the canonical precedence shared with `doctor_host.rs` and B5 (`bootstrap_ops.rs`),
+/// falling back to `DEFAULT_TEMPORAL_ADDR`.
+pub fn resolve_temporal_address_sync(
+    _state_dir: Option<&Path>,
+    temporal_config_override: Option<&Path>,
+    profile: &str,
+) -> String {
+    resolve_temporal_endpoint_for_profile(None, temporal_config_override, profile)
 }
 
 /// Collect synchronous, unprivileged host readiness checks aligned with B5 & `tsf doctor`
@@ -410,7 +460,7 @@ pub fn collect_sync_host_readiness_checks_with_options(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("factory");
     let temporal_addr =
-        resolve_temporal_address_sync(state_dir, temporal_config_override, temporal_profile);
+        resolve_temporal_profile_endpoint(None, temporal_config_override, host_cfg.as_ref());
     let temporal_ok = tcp_reachable_sync(&temporal_addr, probe_timeout);
     checks.push(HostCheckResult {
         name: "temporal_grpc_endpoint".into(),
@@ -2435,4 +2485,533 @@ pub fn check_orbstack_runtime() -> HostCheckResult {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("docker"));
     check_orbstack_runtime_with_bins(&orb_bin, &docker_bin)
+}
+
+// ---------------------------------------------------------------------------
+// Shared ADR-0015 Isolated Signing Account & Keychain Validators (Round-8 P1 #3)
+// ---------------------------------------------------------------------------
+
+/// Return all known lowercase usernames identifying the current operator process (`getpwuid(geteuid())`,
+/// `USER`, and `LOGNAME`) so ADR-0015 signing-account validation can reject reusing the operator account.
+pub fn current_operator_usernames() -> Vec<String> {
+    let mut names = Vec::new();
+    // SAFETY: `geteuid()` and `getpwuid()` are standard POSIX calls; we immediately copy `pw_name`
+    // into an owned `String` when non-null without retaining any pointer to static libc storage.
+    unsafe {
+        let pw = libc::getpwuid(libc::geteuid());
+        if !pw.is_null()
+            && !(*pw).pw_name.is_null()
+            && let Ok(s) = CStr::from_ptr((*pw).pw_name).to_str()
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                names.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    for var in ["USER", "LOGNAME"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let lower = trimmed.to_ascii_lowercase();
+                if !names.iter().any(|n| n == &lower) {
+                    names.push(lower);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Validate an ADR-0015 isolated macOS release signing account username (Round-8 P1 #3):
+/// - Must be non-empty `[A-Za-z0-9_-]+` (and not start with `-`).
+/// - Rejects privileged/system accounts (`root`, `wheel`, `admin`, `nobody`, `daemon`, case-insensitive).
+/// - Rejects the current operator username (`getpwuid(geteuid())` / `USER` / `LOGNAME`) so signing
+///   ALWAYS uses a distinct dedicated isolated macOS account (e.g., `tsf-signer`).
+pub fn validate_isolated_signing_user(signing_user: &str) -> Result<(), String> {
+    let user = signing_user.trim();
+    if user.is_empty()
+        || user.starts_with('-')
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid signing_user '{signing_user}'"));
+    }
+    let lower = user.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "root" | "wheel" | "admin" | "nobody" | "daemon"
+    ) {
+        return Err(format!(
+            "refusing privileged/system signing_user '{user}'; ADR-0015 requires a dedicated isolated macOS signing account (e.g., 'tsf-signer')"
+        ));
+    }
+    let operator_names = current_operator_usernames();
+    if operator_names.iter().any(|op| op == &lower) {
+        return Err(format!(
+            "refusing current operator account '{user}' as signing_user; ADR-0015 requires a distinct dedicated isolated macOS signing account (e.g., 'tsf-signer')"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an ADR-0015 isolated signing Keychain path (Round-8 P1 #3):
+/// - Rejects unsafe characters, quotes, shell metacharacters, control chars, and `..` traversal.
+/// - Rejects `login.keychain`, `login.keychain-db`, `System.keychain`, `System.keychain-db`.
+/// - Strictly requires `/Users/<signing_user>/Library/Keychains/<basename>.keychain-db` (no nested
+///   subdirectories, no paths outside `<signing_user>`'s Keychains directory).
+pub fn validate_isolated_signing_keychain_path(
+    signing_user: &str,
+    signing_keychain_path: &str,
+) -> Result<(), String> {
+    validate_isolated_signing_keychain_path_with_test_dir(signing_user, signing_keychain_path, None)
+}
+
+/// Variant of [`validate_isolated_signing_keychain_path`] that additionally accepts a test-only
+/// `<allowed_test_dir>/<basename>.keychain-db` path ONLY when explicitly opted in by an isolated
+/// test backend that cannot create real macOS user accounts under `/Users/`. Production callers
+/// MUST pass `allowed_test_dir = None`.
+pub fn validate_isolated_signing_keychain_path_with_test_dir(
+    signing_user: &str,
+    signing_keychain_path: &str,
+    allowed_test_dir: Option<&Path>,
+) -> Result<(), String> {
+    validate_isolated_signing_user(signing_user)?;
+    let user = signing_user.trim();
+    let kc = signing_keychain_path.trim();
+    if kc.is_empty()
+        || !kc.starts_with('/')
+        || kc.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\'' | '"' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '\\' | '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']'
+                )
+        })
+        || kc.split('/').any(|seg| seg == ".." || seg == ".")
+    {
+        return Err(format!(
+            "signing_keychain_path '{signing_keychain_path}' must be a safe absolute path without '..', quotes, shell metacharacters, or control characters"
+        ));
+    }
+    let kc_lower = kc.to_ascii_lowercase();
+    let file_name = Path::new(kc)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            format!("signing_keychain_path '{signing_keychain_path}' must include a valid file name")
+        })?;
+    let file_lower = file_name.to_ascii_lowercase();
+    if file_lower == "login.keychain"
+        || file_lower == "login.keychain-db"
+        || file_lower == "system.keychain"
+        || file_lower == "system.keychain-db"
+        || kc_lower.contains("/library/keychains/system.keychain")
+    {
+        return Err(format!(
+            "refusing operator/system Keychain '{kc}'; signing_keychain_path must be an isolated signing Keychain under /Users/{user}/Library/Keychains/<name>.keychain-db (ADR-0015)"
+        ));
+    }
+    if !file_lower.ends_with(".keychain-db") || file_name.starts_with('.') {
+        return Err(format!(
+            "signing_keychain_path '{kc}' must end with '<name>.keychain-db' (ADR-0015)"
+        ));
+    }
+
+    let expected_prefix = format!("/Users/{user}/Library/Keychains/");
+    if let Some(rest) = kc.strip_prefix(&expected_prefix)
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
+        return Ok(());
+    }
+
+    if let Some(test_dir) = allowed_test_dir
+        && Path::new(kc).parent() == Some(test_dir)
+    {
+        return Ok(());
+    }
+
+    Err(format!(
+        "signing_keychain_path '{kc}' must be strictly under '/Users/{user}/Library/Keychains/<name>.keychain-db' (ADR-0015)"
+    ))
+}
+
+/// Convenience helper validating BOTH `signing_user` and `signing_keychain_path` together (ADR-0015).
+pub fn validate_isolated_signing_account_and_keychain(
+    signing_user: &str,
+    signing_keychain_path: &str,
+) -> Result<(), String> {
+    validate_isolated_signing_keychain_path(signing_user, signing_keychain_path)
+}
+
+// ---------------------------------------------------------------------------
+// Shared `host.configure_ingress_network` Payload, Builder & Unified TOML Diff
+// (Round-8 P1 #1 & P2 #5)
+// ---------------------------------------------------------------------------
+
+const fn default_ingress_ui_bind_port() -> u16 {
+    7334
+}
+
+const fn default_ingress_webhook_bind_port() -> u16 {
+    7335
+}
+
+/// Typed payload for `host.configure_ingress_network`, shared identically between MCP proposal
+/// validation/preview (`session_runtime.rs`) and host execution (`bootstrap_ops.rs`) (Round-8 P1 #1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigureIngressNetworkPayload {
+    pub bind_host: String,
+    #[serde(default = "default_ingress_ui_bind_port")]
+    pub bind_port: u16,
+    #[serde(default = "default_ingress_webhook_bind_port")]
+    pub webhook_port: u16,
+    pub lan_ip: String,
+    pub allowed_cidrs: Vec<String>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub mirror_nas_host: Option<String>,
+    #[serde(default)]
+    pub trusted_webhook_proxies: Option<Vec<String>>,
+    #[serde(default)]
+    pub ops_repo: Option<String>,
+    #[serde(default)]
+    pub committer_name: Option<String>,
+    #[serde(default)]
+    pub committer_email: Option<String>,
+}
+
+fn validate_owner_repo_slug(field: &str, raw: &str) -> Result<(), String> {
+    let mut parts = raw.trim().split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(o), Some(r), None) if !o.trim().is_empty() && !r.trim().is_empty() => Ok(()),
+        _ => Err(format!("{field} '{raw}' must be in '<owner>/<repo>' format")),
+    }
+}
+
+/// Render a deterministic, line-based canonical unified diff for a named TOML file (`host.toml`,
+/// `projects.toml`, etc.) shared across proposal preview and execution-time `diff_sha256` verification.
+pub fn render_toml_unified_diff(filename: &str, before_toml: &str, after_toml: &str) -> String {
+    if before_toml == after_toml {
+        return String::new();
+    }
+    let a: Vec<&str> = before_toml.lines().collect();
+    let b: Vec<&str> = after_toml.lines().collect();
+    let n = a.len();
+    let m = b.len();
+
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            if a[i] == b[j] {
+                dp[i][j] = dp[i + 1][j + 1] + 1;
+            } else {
+                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+            }
+        }
+    }
+
+    let mut out = format!("--- a/{filename}\n+++ b/{filename}\n");
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(' ');
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push('-');
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+        } else {
+            out.push('+');
+            out.push_str(b[j]);
+            out.push('\n');
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push('-');
+        out.push_str(a[i]);
+        out.push('\n');
+        i += 1;
+    }
+    while j < m {
+        out.push('+');
+        out.push_str(b[j]);
+        out.push('\n');
+        j += 1;
+    }
+    out
+}
+
+/// Render a deterministic canonical unified diff for `host.toml` (Round-8 P1 #1).
+pub fn render_host_toml_unified_diff(before_toml: &str, after_toml: &str) -> String {
+    render_toml_unified_diff("host.toml", before_toml, after_toml)
+}
+
+/// Build a completely neutral, parameterized [`HostConfig`] with ZERO hardcoded personal IPs,
+/// MAC addresses, NAS addresses, domains, or GitHub owners/repos (Spec §5.4).
+pub fn parameterized_neutral_host_config(
+    committer_name: Option<&str>,
+    committer_email: Option<&str>,
+    ops_repo: Option<&str>,
+) -> Result<HostConfig, String> {
+    let ops_repo_val = ops_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-operator/tsf-ops");
+    validate_owner_repo_slug("ops_repo", ops_repo_val)?;
+    let cfg = HostConfig {
+        version: 1,
+        temporal: TemporalHostConfig {
+            profile: "factory".into(),
+        },
+        ingress: IngressHostConfig {
+            webhook_bind: "127.0.0.1:7335".into(),
+            ui_bind: "127.0.0.1:7334".into(),
+            trusted_webhook_proxies: vec!["127.0.0.1".into()],
+            ui_allowed_cidrs: vec!["127.0.0.0/8".into()],
+            lan_ip: None,
+            webhook_url: None,
+        },
+        capacity: CapacityHostConfig {
+            total_ram_gib: 128,
+            host_reserve_gib: 32,
+            linux_pool_gib: 48,
+            macos_slot_gib: 24,
+            macos_slots: 1,
+            tart_base_image: DEFAULT_TART_BASE_IMAGE.into(),
+            runner_cache_ceiling_gib: 40,
+            run_archive_ceiling_gib: 10,
+            free_ssd_floor_gib: 80,
+            max_concurrent_agy: 2,
+            max_concurrent_claude: 2,
+            max_concurrent_codex: 2,
+            reserve_pct_agy_gemini: 15,
+            reserve_pct_claude_max: 0,
+            reserve_pct_agy_3p: 0,
+            reserve_pct_codex_chatgpt: 0,
+        },
+        signing: SigningHostConfig {
+            committer_name: committer_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("TSF Operator")
+                .into(),
+            committer_email: committer_email
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("operator@localhost.invalid")
+                .into(),
+            ssh_signing_keychain_account: DEFAULT_SSH_SIGNING_KEYCHAIN_ACCOUNT.into(),
+            codesign_cert_sha1: String::new(),
+        },
+        github: GitHubHostConfig {
+            apps: BTreeMap::new(),
+        },
+        observability: ObservabilityHostConfig {
+            ops_repo: ops_repo_val.into(),
+            desktop_notifications: true,
+            otlp_endpoint: None,
+        },
+        lsp_plugins: None,
+    };
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+/// Load `<state_dir>/host.toml` when present (overlaying optional committer/ops_repo overrides),
+/// or build a neutral parameterized [`HostConfig`] when absent.
+pub fn load_or_parameterized_host_config(
+    state_dir: &Path,
+    committer_name: Option<&str>,
+    committer_email: Option<&str>,
+    ops_repo: Option<&str>,
+) -> Result<HostConfig, String> {
+    let path = state_dir.join("host.toml");
+    if path.exists() {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("read '{}': {e}", path.display()))?;
+        let mut cfg = HostConfig::from_toml_str(&raw).map_err(|e| e.to_string())?;
+        if let Some(name) = committer_name.map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.signing.committer_name = name.to_string();
+        }
+        if let Some(email) = committer_email.map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.signing.committer_email = email.to_string();
+        }
+        if let Some(repo) = ops_repo.map(str::trim).filter(|s| !s.is_empty()) {
+            validate_owner_repo_slug("ops_repo", repo)?;
+            cfg.observability.ops_repo = repo.to_string();
+        }
+        Ok(cfg)
+    } else {
+        parameterized_neutral_host_config(committer_name, committer_email, ops_repo)
+    }
+}
+
+/// Validate a [`ConfigureIngressNetworkPayload`] (including strict CIDR allowlist parsing via
+/// [`CidrAllowlist::from_strings`]) and build the candidate [`HostConfig`] against `state_dir`.
+/// Shared identically by MCP proposal validation/preview (`session_runtime.rs`) and host execution
+/// (`bootstrap_ops.rs`) (Round-8 P1 #1 & P2 #5).
+pub fn build_candidate_ingress_host_config(
+    req: &ConfigureIngressNetworkPayload,
+    state_dir: Option<&Path>,
+) -> Result<HostConfig, String> {
+    let bind_ip: IpAddr = req
+        .bind_host
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid bind_host IP '{}'", req.bind_host))?;
+    let lan_ip: IpAddr = req
+        .lan_ip
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid lan_ip IP '{}'", req.lan_ip))?;
+    if req.bind_port == 0 || req.webhook_port == 0 {
+        return Err("bind_port and webhook_port must be > 0".into());
+    }
+    if req.bind_port == req.webhook_port {
+        return Err("bind_port and webhook_port must be distinct".into());
+    }
+    if req.allowed_cidrs.is_empty() {
+        return Err("allowed_cidrs must contain at least one valid CIDR".into());
+    }
+    CidrAllowlist::from_strings(&req.allowed_cidrs)
+        .map_err(|e| format!("invalid allowed_cidrs: {e}"))?;
+
+    if let Some(ref url) = req.webhook_url {
+        let trimmed = url.trim();
+        if !trimmed.is_empty()
+            && !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        {
+            return Err(format!(
+                "webhook_url '{url}' must start with 'https://' or 'http://'"
+            ));
+        }
+    }
+
+    let mut proxies: Vec<String> = if let Some(ref explicit) = req.trusted_webhook_proxies {
+        if explicit.is_empty() {
+            return Err("trusted_webhook_proxies must not be empty when specified".into());
+        }
+        for p in explicit {
+            p.trim()
+                .parse::<IpAddr>()
+                .map_err(|_| format!("invalid trusted_webhook_proxies IP '{p}'"))?;
+        }
+        explicit.iter().map(|s| s.trim().to_string()).collect()
+    } else {
+        vec!["127.0.0.1".to_string()]
+    };
+
+    if let Some(ref nas) = req.mirror_nas_host {
+        let trimmed = nas.trim();
+        if !trimmed.is_empty() {
+            trimmed
+                .parse::<IpAddr>()
+                .map_err(|_| format!("invalid mirror_nas_host IP '{nas}'"))?;
+            if !proxies.iter().any(|p| p == trimmed) {
+                proxies.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Some(ref email) = req.committer_email {
+        let trimmed = email.trim();
+        if !trimmed.is_empty() && !trimmed.contains('@') {
+            return Err(format!("invalid committer_email '{email}'"));
+        }
+    }
+
+    let mut cfg = match state_dir {
+        Some(sd) => load_or_parameterized_host_config(
+            sd,
+            req.committer_name.as_deref(),
+            req.committer_email.as_deref(),
+            req.ops_repo.as_deref(),
+        )?,
+        None => parameterized_neutral_host_config(
+            req.committer_name.as_deref(),
+            req.committer_email.as_deref(),
+            req.ops_repo.as_deref(),
+        )?,
+    };
+
+    let format_addr = |ip: IpAddr, port: u16| match ip {
+        IpAddr::V4(_) => format!("{ip}:{port}"),
+        IpAddr::V6(_) => format!("[{ip}]:{port}"),
+    };
+    cfg.ingress.ui_bind = format_addr(bind_ip, req.bind_port);
+    cfg.ingress.webhook_bind = format_addr(bind_ip, req.webhook_port);
+    cfg.ingress.ui_allowed_cidrs = req
+        .allowed_cidrs
+        .iter()
+        .map(|c| c.trim().to_string())
+        .collect();
+    cfg.ingress.trusted_webhook_proxies = proxies;
+    cfg.ingress.lan_ip = Some(lan_ip.to_string());
+    if let Some(ref url) = req.webhook_url {
+        let trimmed = url.trim();
+        cfg.ingress.webhook_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+/// Render the canonical unified diff between live `<state_dir>/host.toml` and `candidate_cfg`,
+/// shared byte-for-byte across MCP proposal preview (`session_runtime.rs`), wizard proposal
+/// preview (`bootstrap_ops.rs`), and execution-time `diff_sha256` verification (Round-8 P1 #1).
+pub fn render_ingress_host_config_diff(
+    state_dir: Option<&Path>,
+    candidate_cfg: &HostConfig,
+) -> Result<String, String> {
+    let after_toml = toml::to_string_pretty(candidate_cfg)
+        .map_err(|e| format!("render host.toml: {e}"))?;
+    let before_toml = match state_dir {
+        Some(sd) => {
+            let host_toml_path = sd.join("host.toml");
+            match fs::read_to_string(&host_toml_path) {
+                Ok(raw) => raw,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => {
+                    return Err(format!(
+                        "failed to read live '{}': {err}",
+                        host_toml_path.display()
+                    ));
+                }
+            }
+        }
+        None => String::new(),
+    };
+    let diff_text = render_host_toml_unified_diff(&before_toml, &after_toml);
+    Ok(if diff_text.is_empty() {
+        format!(
+            "# host.toml ingress already matches target\n+ ui_bind = \"{}\"\n",
+            candidate_cfg.ingress.ui_bind
+        )
+    } else {
+        diff_text
+    })
+}
+
+/// Compute the exact canonical `host.toml` unified diff for a [`ConfigureIngressNetworkPayload`]
+/// against live `<state_dir>/host.toml` (Round-8 P1 #1).
+pub fn preview_ingress_host_config_diff(
+    state_dir: Option<&Path>,
+    req: &ConfigureIngressNetworkPayload,
+) -> Result<String, String> {
+    let cfg = build_candidate_ingress_host_config(req, state_dir)?;
+    render_ingress_host_config_diff(state_dir, &cfg)
 }

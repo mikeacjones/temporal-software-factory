@@ -41,13 +41,18 @@ use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
-    SigningReceiptExpectation, check_agy_credentials, check_codex_credentials,
-    check_free_ssd_floor, check_orbstack_runtime, check_release_staging_signing_with_expectation,
-    check_softnet_suid, check_temporal_endpoint, evaluate_host_readiness_summary,
-    load_and_verify_signing_keychain_receipt_with_expectation, signing_keychain_receipt_path,
-    validate_allowlisted_softnet_path,
+    SigningReceiptExpectation, build_candidate_ingress_host_config, check_agy_credentials,
+    check_codex_credentials, check_free_ssd_floor, check_orbstack_runtime,
+    check_release_staging_signing_with_expectation, check_softnet_suid, check_temporal_endpoint,
+    evaluate_host_readiness_summary, load_and_verify_signing_keychain_receipt_with_expectation,
+    load_or_parameterized_host_config, render_ingress_host_config_diff,
+    resolve_temporal_config_file_path, signing_keychain_receipt_path,
+    validate_allowlisted_softnet_path, validate_isolated_signing_account_and_keychain,
+    validate_isolated_signing_keychain_path_with_test_dir, validate_isolated_signing_user,
 };
-pub use tsf_adapters::host_checks::shell_single_quote;
+pub use tsf_adapters::host_checks::{
+    ConfigureIngressNetworkPayload, preview_ingress_host_config_diff, shell_single_quote,
+};
 use tsf_adapters::keychain::{FactoryKeychain, random_hex};
 use tsf_adapters::launchd::{
     DEFAULT_TEMPORAL_BIN, LaunchAgentConfig, all_factory_launch_agents, default_launch_agents_dir,
@@ -68,18 +73,12 @@ use tsf_adapters::session_runtime::{
     write_bootstrap_checkpoint_file_atomic_0600,
 };
 use tsf_adapters::signing::{SshCommitSigner, generate_ed25519_signing_key};
-use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
-use tsf_policy::config::{
-    CapacityHostConfig, GitHubAppConfig, GitHubHostConfig, HostConfig, IngressHostConfig,
-    ObservabilityHostConfig, ProjectTestFlightConfig, ProjectsConfig, SigningHostConfig,
-    TemporalHostConfig,
-};
+use tsf_policy::config::{GitHubAppConfig, HostConfig, ProjectTestFlightConfig, ProjectsConfig};
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, APPROVAL_MANIFEST_TTL_MS, ApprovalDecisionRequest,
     ApprovalManifest, AttachmentMode, CallerAuthority, ConsoleOperation, ProposalKind,
     ProposalOrigin, RequiredAuthority, SessionExecutionMode, SessionProfile, SessionProposalDto,
 };
-use tsf_policy::webhook::CidrAllowlist;
 use zeroize::Zeroizing;
 
 use crate::auth::{DEFAULT_AGY_BIN, DEFAULT_CODEX_BIN, DEFAULT_SSH_SIGNING_ACCOUNT};
@@ -443,30 +442,6 @@ pub struct VerifySoftnetAndTemporalPinPayload {
     pub pin_temporal: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfigureIngressNetworkPayload {
-    pub bind_host: String,
-    #[serde(default = "default_ui_bind_port")]
-    pub bind_port: u16,
-    #[serde(default = "default_webhook_bind_port")]
-    pub webhook_port: u16,
-    pub lan_ip: String,
-    pub allowed_cidrs: Vec<String>,
-    #[serde(default)]
-    pub webhook_url: Option<String>,
-    #[serde(default)]
-    pub mirror_nas_host: Option<String>,
-    #[serde(default)]
-    pub trusted_webhook_proxies: Option<Vec<String>>,
-    #[serde(default)]
-    pub ops_repo: Option<String>,
-    #[serde(default)]
-    pub committer_name: Option<String>,
-    #[serde(default)]
-    pub committer_email: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitKeychainAndSigningPayload {
@@ -580,14 +555,6 @@ const fn default_true() -> bool {
     true
 }
 
-const fn default_ui_bind_port() -> u16 {
-    7334
-}
-
-const fn default_webhook_bind_port() -> u16 {
-    7335
-}
-
 fn default_signing_user_str() -> String {
     "tsf-signer".to_string()
 }
@@ -677,6 +644,13 @@ pub struct AscKeyImportResult {
 /// production Mac Studio runs against live host tools while hermetic integration tests execute
 /// deterministically in a temporary directory without touching live host state.
 pub trait BootstrapHostOpBackend: Send + Sync {
+    /// Test-only hook allowing isolated integration tests that cannot create real macOS users
+    /// under `/Users/<signing_user>/Library/Keychains/` to place a readable mock Keychain file
+    /// directly inside `state_dir`. Production (`LiveHostOpBackend`) ALWAYS returns `false`.
+    fn allow_test_keychain_path_in_state_dir(&self) -> bool {
+        false
+    }
+
     fn probe_status<'a>(
         &'a self,
         state_dir: Option<&'a Path>,
@@ -785,6 +759,24 @@ pub fn verify_release_signing_keychain_with_security_bin(
     binding: Option<SigningKeychainVerifyBinding<'_>>,
     security_bin: &Path,
 ) -> Result<HostOpVerifyResult, String> {
+    verify_release_signing_keychain_with_security_bin_and_policy(
+        state_dir,
+        req,
+        binding,
+        security_bin,
+        false,
+    )
+}
+
+/// Test-only variant of [`verify_release_signing_keychain_with_security_bin`] allowing an isolated
+/// test Keychain file placed directly in `state_dir` when `allow_test_keychain_in_state_dir = true`.
+pub fn verify_release_signing_keychain_with_security_bin_and_policy(
+    state_dir: &Path,
+    req: &SetupSigningKeychainPayload,
+    binding: Option<SigningKeychainVerifyBinding<'_>>,
+    security_bin: &Path,
+    allow_test_keychain_in_state_dir: bool,
+) -> Result<HostOpVerifyResult, String> {
             let tf = ProjectTestFlightConfig {
                 enabled: true,
                 signing_user: req.signing_user.clone(),
@@ -878,12 +870,14 @@ pub fn verify_release_signing_keychain_with_security_bin(
             };
 
             if let Some(detail) = failed_detail {
-                let manual = format_signer_sudo_instructions(
+                let allowed_test_dir = allow_test_keychain_in_state_dir.then_some(state_dir);
+                let manual = format_signer_sudo_instructions_with_test_dir(
                     req,
                     Some(state_dir),
                     op_id,
                     payload_sha256,
                     p12_sha256,
+                    allowed_test_dir,
                 )?;
                 return Ok(HostOpVerifyResult {
                     verified: false,
@@ -1779,17 +1773,13 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .unwrap_or("factory")
                 .trim();
 
-            // 1. Write Temporal factory profile
+            // 1. Write Temporal factory profile using the single shared precedence helper
+            //    (`temporal_config_path` > `TEMPORAL_CONFIG_FILE` > `~/.config/temporalio/temporal.toml`)
+            //    matching `doctor_host.rs` and MCP `host_checks.rs` (Round-8 P2 #7).
             let temporal_cfg_path = match &req.temporal_config_path {
                 Some(p) => PathBuf::from(p),
-                None => {
-                    let home = std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .ok_or_else(|| "HOME unavailable".to_string())?;
-                    home.join(".config")
-                        .join("temporalio")
-                        .join("temporal.toml")
-                }
+                None => resolve_temporal_config_file_path(None)
+                    .ok_or_else(|| "HOME unavailable".to_string())?,
             };
             write_temporal_profile(&temporal_cfg_path, profile, temporal_addr, temporal_ns)?;
 
@@ -2262,10 +2252,16 @@ pub async fn handle_create_bootstrap_proposal(
         );
     };
 
-    let prepared = match validate_and_prepare_bootstrap_proposal(
+    let allowed_test_kc_dir = state
+        .bootstrap_backend
+        .allow_test_keychain_path_in_state_dir()
+        .then(|| state.state_dir.as_deref())
+        .flatten();
+    let prepared = match validate_and_prepare_bootstrap_proposal_with_policy(
         op_kind,
         &req.canonical_payload,
         state.state_dir.as_deref(),
+        allowed_test_kc_dir,
     ) {
         Ok(p) => p,
         Err((status, msg)) => {
@@ -2410,10 +2406,11 @@ struct PreparedBootstrapProposal {
     manual_instructions: Option<String>,
 }
 
-fn validate_and_prepare_bootstrap_proposal(
+fn validate_and_prepare_bootstrap_proposal_with_policy(
     op: BootstrapHostOpKind,
     raw_payload: &Value,
     state_dir: Option<&Path>,
+    allowed_test_kc_dir: Option<&Path>,
 ) -> Result<PreparedBootstrapProposal, (StatusCode, String)> {
     let payload_or_obj = if raw_payload.is_null() {
         json!({})
@@ -2696,7 +2693,7 @@ fn validate_and_prepare_bootstrap_proposal(
         BootstrapHostOpKind::SetupSigningKeychain => {
             let parsed: SetupSigningKeychainPayload = serde_json::from_value(payload_or_obj)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid release.setup_signing_keychain payload: {e}")))?;
-            validate_setup_signing_keychain_payload(&parsed)
+            validate_setup_signing_keychain_payload_with_test_dir(&parsed, allowed_test_kc_dir)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let canonical_payload = canonical_json_string(&parsed)?;
             let payload_sha256 = sha256_hex(canonical_payload.as_bytes());
@@ -2712,12 +2709,13 @@ fn validate_and_prepare_bootstrap_proposal(
                 ),
                 None => None,
             };
-            let manual = format_signer_sudo_instructions(
+            let manual = format_signer_sudo_instructions_with_test_dir(
                 &parsed,
                 state_dir,
                 None,
                 Some(&payload_sha256),
                 pinned_p12.as_ref().map(|p| p.sha256.as_str()),
+                allowed_test_kc_dir,
             )
             .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated isolated signing keychain setup");
@@ -3911,7 +3909,14 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
-            if let Err(msg) = validate_setup_signing_keychain_payload(&req) {
+            let allowed_test_kc_dir = ctx
+                .state
+                .bootstrap_backend
+                .allow_test_keychain_path_in_state_dir()
+                .then_some(state_dir);
+            if let Err(msg) =
+                validate_setup_signing_keychain_payload_with_test_dir(&req, allowed_test_kc_dir)
+            {
                 return fail_and_checkpoint(
                     &ctx,
                     op_kind.default_step_id(),
@@ -5296,16 +5301,27 @@ pub fn format_signer_sudo_instructions(
     payload_sha256: Option<&str>,
     p12_sha256: Option<&str>,
 ) -> Result<String, String> {
+    format_signer_sudo_instructions_with_test_dir(
+        req,
+        state_dir,
+        operation_id,
+        payload_sha256,
+        p12_sha256,
+        None,
+    )
+}
+
+fn format_signer_sudo_instructions_with_test_dir(
+    req: &SetupSigningKeychainPayload,
+    state_dir: Option<&Path>,
+    operation_id: Option<&str>,
+    payload_sha256: Option<&str>,
+    p12_sha256: Option<&str>,
+    allowed_test_dir: Option<&Path>,
+) -> Result<String, String> {
     let user = req.signing_user.trim();
-    if user.is_empty()
-        || !user
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(format!("invalid signing_user '{}'", req.signing_user));
-    }
     let kc = req.signing_keychain_path.trim();
-    validate_safe_abs_path("signing_keychain_path", kc)?;
+    validate_isolated_signing_keychain_path_with_test_dir(user, kc, allowed_test_dir)?;
     let project_id = req.project_id.trim();
     let team_id = req.team_id.trim();
     let signing_identity = req.signing_identity.trim();
@@ -5383,35 +5399,39 @@ pub fn format_signer_sudo_instructions(
             .to_ascii_lowercase();
         let q_expected_p12_sha = shell_single_quote(&expected_p12_sha)?;
         let q_p12 = shell_single_quote(p12)?;
-        // Spec #6 & #8 (Round-5), Round-6 P2 #6, Round-7 P1 #4 & P2 #5:
+        // Spec #6 & #8 (Round-5), Round-6 P2 #6, Round-7 P1 #4 & P2 #5, Round-8 P1 #2 & P2 #4:
         // 1. Wrap entire signing command in a subshell `( set -eu; ... )` so
-        //    `trap cleanup_staged_p12 EXIT INT TERM` fires IMMEDIATELY on ANY intermediate
-        //    failure (never lingering until the operator's interactive shell exits!).
-        // 2. Use macOS-safe `/usr/bin/mktemp /tmp/tsf-p12-import.XXXXXX` (trailing `XXXXXX` —
-        //    NO `.p12` suffix after `XXXXXX`!).
-        // 3. Copy the operator's `.p12` into `$STAGED_P12` FIRST, set `0600` & `{q_user}`
-        //    ownership, THEN hash `$STAGED_P12` ITSELF (`P12_SHA`), verify exact match against
-        //    `expected_p12_sha`, import `$STAGED_P12`, and extract `CERT_SHA1` from `$STAGED_P12`
-        //    ITSELF (zero TOCTOU — never reopening the unchecked original source path!).
-        // 4. Prompt silently using POSIX/zsh-compatible `stty -echo; IFS= read -r P12_PASS; stty echo`
-        //    (never Bash-only `read -s -p`).
-        // 5. Verify leaf `$CERT_SHA1` appears directly in `security find-identity -v -p codesigning`
-        //    matching `{q_ident}` + `{q_team}` and write the verified receipt JSON.
+        //    `trap shred_staged_p12 EXIT INT TERM` fires IMMEDIATELY on ANY intermediate failure.
+        // 2. Create a `root:wheel` `0711` staging directory via macOS-safe
+        //    `sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX` and copy the `.p12` to
+        //    `STAGED_P12="$STAGED_DIR/cert.p12"`, then lock it `root:"$SIGNER_GRP"` `0440` so ONLY
+        //    `root` can write, replace, rename, or unlink `$STAGED_P12` or `$STAGED_DIR` while
+        //    `<signer>` has strictly read-only `0440` access!
+        // 3. AFTER locking `root:"$SIGNER_GRP"` `0440`: hash `$STAGED_P12` as root, verify exact
+        //    match against `expected_p12_sha`, run `sudo -u <signer> /usr/bin/security import`,
+        //    extract `CERT_SHA1` from `$STAGED_P12` via `sudo /usr/bin/openssl pkcs12 -in`, and
+        //    verify `$CERT_SHA1` appears directly in `security find-identity -v -p codesigning`.
+        // 4. Call `shred_staged_p12` EXPLICITLY BEFORE writing the verification receipt JSON —
+        //    failing loudly if `dd` zero-overwrite, `rm -rf "$STAGED_DIR"`, or `sudo /bin/test`
+        //    fails (NEVER ignoring cleanup failure or emitting a receipt with an unshredded .p12!),
+        //    while keeping `trap shred_staged_p12 EXIT INT TERM` as defense-in-depth!
         steps.push(format!(
-            "STAGED_P12=$(/usr/bin/mktemp /tmp/tsf-p12-import.XXXXXX) && cleanup_staged_p12() {{ if [ -n \"${{STAGED_P12:-}}\" ] && sudo test -e \"$STAGED_P12\"; then P12_SIZE=$(sudo stat -f%z \"$STAGED_P12\") || return 1; if [ \"$P12_SIZE\" -gt 0 ]; then sudo dd if=/dev/zero of=\"$STAGED_P12\" bs=1 count=\"$P12_SIZE\" conv=notrunc status=none || return 1; fi; sudo rm -f \"$STAGED_P12\" || return 1; fi; STAGED_P12=\"\"; }} && trap cleanup_staged_p12 EXIT INT TERM && chmod 0600 \"$STAGED_P12\" && cp {q_p12} \"$STAGED_P12\" && sudo chown {q_user} \"$STAGED_P12\" && sudo chmod 0600 \"$STAGED_P12\""
+            "STAGED_DIR=$(sudo /usr/bin/mktemp -d /tmp/tsf-p12-stage.XXXXXX) && STAGED_P12=\"$STAGED_DIR/cert.p12\" && shred_staged_p12() {{ if [ -n \"${{STAGED_DIR:-}}\" ]; then if [ -n \"${{STAGED_P12:-}}\" ] && sudo /bin/test -f \"$STAGED_P12\"; then P12_SIZE=$(sudo /usr/bin/stat -f%z \"$STAGED_P12\") || return 1; if [ \"$P12_SIZE\" -gt 0 ]; then sudo /bin/chmod 0600 \"$STAGED_P12\" || return 1; sudo /bin/dd if=/dev/zero of=\"$STAGED_P12\" bs=1 count=\"$P12_SIZE\" conv=notrunc status=none || return 1; fi; elif [ -n \"${{STAGED_P12:-}}\" ]; then sudo /bin/test ! -e \"$STAGED_P12\" || return 1; fi; sudo /bin/rm -rf \"$STAGED_DIR\" || return 1; sudo /bin/test ! -e \"$STAGED_DIR\" || return 1; STAGED_DIR=\"\"; STAGED_P12=\"\"; fi; }} && trap shred_staged_p12 EXIT INT TERM && sudo chown root:wheel \"$STAGED_DIR\" && sudo chmod 0711 \"$STAGED_DIR\" && sudo cp {q_p12} \"$STAGED_P12\" && SIGNER_GRP=$(/usr/bin/id -gn {q_user}) && sudo chown root:\"$SIGNER_GRP\" \"$STAGED_P12\" && sudo chmod 0440 \"$STAGED_P12\""
         ));
         steps.push(format!(
-            "P12_SHA=$(sudo -u {q_user} /usr/bin/shasum -a 256 \"$STAGED_P12\" | awk '{{print $1}}' | tr '[:upper:]' '[:lower:]') && {{ [ \"$P12_SHA\" = {q_expected_p12_sha} ] || {{ echo \"ERROR: .p12 SHA-256 mismatch\"; exit 1; }}; }}"
+            "P12_SHA=$(sudo /usr/bin/shasum -a 256 \"$STAGED_P12\" | awk '{{print $1}}' | tr '[:upper:]' '[:lower:]') && {{ [ \"$P12_SHA\" = {q_expected_p12_sha} ] || {{ echo \"ERROR: .p12 SHA-256 mismatch\"; exit 1; }}; }}"
         ));
         steps.push(format!(
             "sudo -u {q_user} /usr/bin/security import \"$STAGED_P12\" -k {q_kc} -T /usr/bin/codesign -T /usr/bin/security"
         ));
-        steps.push(format!(
-            "{{ printf 'P12 password: '; stty -echo; IFS= read -r P12_PASS; stty echo; printf '\\n'; }} && CERT_SHA1=$(sudo -u {q_user} /bin/cat \"$STAGED_P12\" | P12_PASS=\"$P12_PASS\" /usr/bin/openssl pkcs12 -clcerts -nokeys -passin env:P12_PASS | /usr/bin/openssl x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test \"${{#CERT_SHA1}}\" -eq 40"
-        ));
+        steps.push(
+            "{ printf 'P12 password: '; stty -echo; IFS= read -r P12_PASS; stty echo; printf '\\n'; } && CERT_SHA1=$(printf '%s\\n' \"$P12_PASS\" | sudo /usr/bin/openssl pkcs12 -in \"$STAGED_P12\" -clcerts -nokeys -passin stdin | /usr/bin/openssl x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr '[:lower:]' '[:upper:]') && unset P12_PASS && test \"${#CERT_SHA1}\" -eq 40"
+                .to_string(),
+        );
         steps.push(format!(
             "sudo -u {q_user} /usr/bin/security find-identity -v -p codesigning {q_kc} | awk -v fp=\"$CERT_SHA1\" -v id={q_ident} -v team={q_team} 'index(toupper($0), fp) && index($0, id) && index($0, team) {{found=1; exit}} END {{exit !found}}'"
         ));
+        steps.push("shred_staged_p12".to_string());
         steps.push(format!(
             "mkdir -p {q_receipt_dir} && printf '{{\"project_id\":%s,\"keychain_path\":%s,\"signer_user\":%s,\"signing_identity\":%s,\"team_id\":%s,\"identity_fingerprint\":%s,\"operation_id\":%s,\"payload_sha256\":%s,\"p12_sha256\":%s,\"verified_at_ms\":%s}}\\n' \"$(printf '%s' {q_project} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_kc} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_user} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_ident} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_team} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$CERT_SHA1\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_op_id} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' {q_payload_sha} | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(printf '%s' \"$P12_SHA\" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')\" \"$(python3 -c 'import time;print(int(time.time()*1000))')\" > {q_receipt_path} && chmod 0644 {q_receipt_path}"
         ));
@@ -5808,26 +5828,18 @@ fn validate_configure_cli_auth_payload(
     Ok((stage, step_id))
 }
 
-fn validate_setup_signing_keychain_payload(req: &SetupSigningKeychainPayload) -> Result<(), String> {
+fn validate_setup_signing_keychain_payload_with_test_dir(
+    req: &SetupSigningKeychainPayload,
+    allowed_test_dir: Option<&Path>,
+) -> Result<(), String> {
     if req.project_id.trim().is_empty() {
         return Err("project_id must not be empty".into());
     }
-    let user = req.signing_user.trim();
-    if user.is_empty()
-        || !user
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(format!("invalid signing_user '{}'", req.signing_user));
-    }
-    let kc = req.signing_keychain_path.trim();
-    validate_safe_abs_path("signing_keychain_path", kc)?;
-    if kc.ends_with("login.keychain") || kc.ends_with("login.keychain-db") {
-        return Err(
-            "refusing operator login Keychain; signing_keychain_path must be an isolated signing Keychain (ADR-0015)"
-                .into(),
-        );
-    }
+    validate_isolated_signing_keychain_path_with_test_dir(
+        req.signing_user.trim(),
+        req.signing_keychain_path.trim(),
+        allowed_test_dir,
+    )?;
     if let Some(ref p12) = req.temp_p12_path {
         validate_shreddable_secret_path("temp_p12_path", p12, ".p12")?;
     }
@@ -5882,13 +5894,9 @@ fn validate_configure_testflight_payload(
             req.testflight.bundle_id
         ));
     }
-    if let Some(ref kc_path) = req.testflight.signing_keychain_path
-        && (kc_path.ends_with("login.keychain") || kc_path.ends_with("login.keychain-db"))
-    {
-        return Err(
-            "refusing operator login Keychain in testflight.signing_keychain_path (ADR-0015)"
-                .into(),
-        );
+    validate_isolated_signing_user(&req.testflight.signing_user)?;
+    if let Some(ref kc_path) = req.testflight.signing_keychain_path {
+        validate_isolated_signing_account_and_keychain(&req.testflight.signing_user, kc_path)?;
     }
     // Validate full ProjectTestFlightConfig invariants using ProjectsConfig validator wrapper.
     let probe_entry = tsf_policy::config::ProjectEntry {
@@ -5989,253 +5997,6 @@ fn preview_testflight_projects_toml_diff(
         diff
     };
     Ok((diff, Some(current_rev)))
-}
-
-fn build_candidate_ingress_host_config(
-    req: &ConfigureIngressNetworkPayload,
-    state_dir: Option<&Path>,
-) -> Result<HostConfig, String> {
-    let bind_ip: IpAddr = req
-        .bind_host
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid bind_host IP '{}'", req.bind_host))?;
-    let lan_ip: IpAddr = req
-        .lan_ip
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid lan_ip IP '{}'", req.lan_ip))?;
-    if req.bind_port == 0 || req.webhook_port == 0 {
-        return Err("bind_port and webhook_port must be > 0".into());
-    }
-    if req.bind_port == req.webhook_port {
-        return Err("bind_port and webhook_port must be distinct".into());
-    }
-    if req.allowed_cidrs.is_empty() {
-        return Err("allowed_cidrs must contain at least one valid CIDR".into());
-    }
-    CidrAllowlist::from_strings(&req.allowed_cidrs)
-        .map_err(|e| format!("invalid allowed_cidrs: {e}"))?;
-
-    if let Some(ref url) = req.webhook_url {
-        let trimmed = url.trim();
-        if !trimmed.is_empty()
-            && !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        {
-            return Err(format!(
-                "webhook_url '{url}' must start with 'https://' or 'http://'"
-            ));
-        }
-    }
-
-    let mut proxies: Vec<String> = if let Some(ref explicit) = req.trusted_webhook_proxies {
-        if explicit.is_empty() {
-            return Err("trusted_webhook_proxies must not be empty when specified".into());
-        }
-        for p in explicit {
-            p.trim()
-                .parse::<IpAddr>()
-                .map_err(|_| format!("invalid trusted_webhook_proxies IP '{p}'"))?;
-        }
-        explicit.iter().map(|s| s.trim().to_string()).collect()
-    } else {
-        vec!["127.0.0.1".to_string()]
-    };
-
-    if let Some(ref nas) = req.mirror_nas_host {
-        let trimmed = nas.trim();
-        if !trimmed.is_empty() {
-            trimmed
-                .parse::<IpAddr>()
-                .map_err(|_| format!("invalid mirror_nas_host IP '{nas}'"))?;
-            if !proxies.iter().any(|p| p == trimmed) {
-                proxies.push(trimmed.to_string());
-            }
-        }
-    }
-
-    let mut cfg = match state_dir {
-        Some(sd) => load_or_parameterized_host_config(
-            sd,
-            req.committer_name.as_deref(),
-            req.committer_email.as_deref(),
-            req.ops_repo.as_deref(),
-        )?,
-        None => parameterized_neutral_host_config(
-            req.committer_name.as_deref(),
-            req.committer_email.as_deref(),
-            req.ops_repo.as_deref(),
-        )?,
-    };
-
-    let format_addr = |ip: IpAddr, port: u16| match ip {
-        IpAddr::V4(_) => format!("{ip}:{port}"),
-        IpAddr::V6(_) => format!("[{ip}]:{port}"),
-    };
-    cfg.ingress.ui_bind = format_addr(bind_ip, req.bind_port);
-    cfg.ingress.webhook_bind = format_addr(bind_ip, req.webhook_port);
-    cfg.ingress.ui_allowed_cidrs = req
-        .allowed_cidrs
-        .iter()
-        .map(|c| c.trim().to_string())
-        .collect();
-    cfg.ingress.trusted_webhook_proxies = proxies;
-    cfg.ingress.lan_ip = Some(lan_ip.to_string());
-    if let Some(ref url) = req.webhook_url {
-        let trimmed = url.trim();
-        cfg.ingress.webhook_url = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-    }
-
-    cfg.validate().map_err(|e| e.to_string())?;
-    Ok(cfg)
-}
-
-/// Public helper computing the exact canonical `host.toml` unified diff for a
-/// `ConfigureIngressNetworkPayload` against live `<state_dir>/host.toml` (Round-7 P1 #3).
-pub fn preview_ingress_host_config_diff(
-    state_dir: Option<&Path>,
-    req: &ConfigureIngressNetworkPayload,
-) -> Result<String, String> {
-    let cfg = build_candidate_ingress_host_config(req, state_dir)?;
-    render_ingress_host_config_diff(state_dir, &cfg)
-}
-
-/// Render the canonical unified diff between the current live `host.toml` in `state_dir` and
-/// `candidate_cfg` (shared identically by proposal preview and execution-time `diff_sha256`
-/// verification so intervening `host.toml` edits fail closed, Round-7 P1 #3).
-fn render_ingress_host_config_diff(
-    state_dir: Option<&Path>,
-    candidate_cfg: &HostConfig,
-) -> Result<String, String> {
-    let after_toml = toml::to_string_pretty(candidate_cfg)
-        .map_err(|e| format!("render host.toml: {e}"))?;
-    let before_toml = match state_dir {
-        Some(sd) => {
-            let host_toml_path = sd.join("host.toml");
-            match fs::read_to_string(&host_toml_path) {
-                Ok(raw) => raw,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(err) => {
-                    return Err(format!(
-                        "failed to read live '{}': {err}",
-                        host_toml_path.display()
-                    ));
-                }
-            }
-        }
-        None => String::new(),
-    };
-    let diff_text = render_projects_toml_canonical_diff(&before_toml, &after_toml);
-    Ok(if diff_text.is_empty() {
-        format!(
-            "# host.toml ingress already matches target\n+ ui_bind = \"{}\"\n",
-            candidate_cfg.ingress.ui_bind
-        )
-    } else {
-        diff_text
-    })
-}
-
-/// Build a completely neutral, parameterized [`HostConfig`] with ZERO hardcoded personal IPs,
-/// MAC addresses, NAS addresses, domains, or GitHub owners/repos (Spec §5.4).
-fn parameterized_neutral_host_config(
-    committer_name: Option<&str>,
-    committer_email: Option<&str>,
-    ops_repo: Option<&str>,
-) -> Result<HostConfig, String> {
-    let ops_repo_val = ops_repo
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local-operator/tsf-ops");
-    validate_owner_repo("ops_repo", ops_repo_val)?;
-    let cfg = HostConfig {
-        version: 1,
-        temporal: TemporalHostConfig {
-            profile: "factory".into(),
-        },
-        ingress: IngressHostConfig {
-            webhook_bind: "127.0.0.1:7335".into(),
-            ui_bind: "127.0.0.1:7334".into(),
-            trusted_webhook_proxies: vec!["127.0.0.1".into()],
-            ui_allowed_cidrs: vec!["127.0.0.0/8".into()],
-            lan_ip: None,
-            webhook_url: None,
-        },
-        capacity: CapacityHostConfig {
-            total_ram_gib: 128,
-            host_reserve_gib: 32,
-            linux_pool_gib: 48,
-            macos_slot_gib: 24,
-            macos_slots: 1,
-            tart_base_image: DEFAULT_TART_BASE_IMAGE.into(),
-            runner_cache_ceiling_gib: 40,
-            run_archive_ceiling_gib: 10,
-            free_ssd_floor_gib: 80,
-            max_concurrent_agy: 2,
-            max_concurrent_claude: 2,
-            max_concurrent_codex: 2,
-            reserve_pct_agy_gemini: 15,
-            reserve_pct_claude_max: 0,
-            reserve_pct_agy_3p: 0,
-            reserve_pct_codex_chatgpt: 0,
-        },
-        signing: SigningHostConfig {
-            committer_name: committer_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("TSF Operator")
-                .into(),
-            committer_email: committer_email
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("operator@localhost.invalid")
-                .into(),
-            ssh_signing_keychain_account: DEFAULT_SSH_SIGNING_ACCOUNT.into(),
-            codesign_cert_sha1: String::new(),
-        },
-        github: GitHubHostConfig {
-            apps: BTreeMap::new(),
-        },
-        observability: ObservabilityHostConfig {
-            ops_repo: ops_repo_val.into(),
-            desktop_notifications: true,
-            otlp_endpoint: None,
-        },
-        lsp_plugins: None,
-    };
-    cfg.validate().map_err(|e| e.to_string())?;
-    Ok(cfg)
-}
-
-fn load_or_parameterized_host_config(
-    state_dir: &Path,
-    committer_name: Option<&str>,
-    committer_email: Option<&str>,
-    ops_repo: Option<&str>,
-) -> Result<HostConfig, String> {
-    let path = state_dir.join("host.toml");
-    if path.exists() {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("read '{}': {e}", path.display()))?;
-        let mut cfg = HostConfig::from_toml_str(&raw).map_err(|e| e.to_string())?;
-        if let Some(name) = committer_name.map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.signing.committer_name = name.to_string();
-        }
-        if let Some(email) = committer_email.map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.signing.committer_email = email.to_string();
-        }
-        if let Some(repo) = ops_repo.map(str::trim).filter(|s| !s.is_empty()) {
-            validate_owner_repo("ops_repo", repo)?;
-            cfg.observability.ops_repo = repo.to_string();
-        }
-        Ok(cfg)
-    } else {
-        parameterized_neutral_host_config(committer_name, committer_email, ops_repo)
-    }
 }
 
 /// Atomically write `<state_dir>/host.toml` with `0600` permissions (temp + fsync + rename).

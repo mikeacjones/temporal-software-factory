@@ -43,7 +43,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrit
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Notify, mpsc};
 use zeroize::Zeroizing;
-use tsf_policy::config::{HostConfig, ProjectTestFlightConfig, ProjectsConfig, RepoConfig};
+use tsf_policy::config::{
+    AutonomyMode, HostConfig, ProjectEntry, ProjectRepoEntry, ProjectTestFlightConfig,
+    ProjectsConfig, RepoConfig, RepoRole, ScheduledTicketPolicy,
+};
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ApprovalManifest, ProposalKind, ProposalOrigin,
     SessionEventKind, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionTurnDto,
@@ -57,9 +60,11 @@ use tsf_policy::skills::{
 use crate::crypto::sha256_hex;
 use crate::git_mirror::BareMirrorStore;
 use crate::host_checks::{
-    DEFAULT_SOFTNET_PATH, HostCheckResult, collect_sync_host_readiness_checks,
-    evaluate_host_readiness_summary, is_agent_provider_check_name, shell_single_quote,
-    validate_allowlisted_softnet_path,
+    ConfigureIngressNetworkPayload, DEFAULT_SOFTNET_PATH, HostCheckResult,
+    build_candidate_ingress_host_config, collect_sync_host_readiness_checks,
+    evaluate_host_readiness_summary, is_agent_provider_check_name,
+    preview_ingress_host_config_diff, shell_single_quote, validate_allowlisted_softnet_path,
+    validate_isolated_signing_account_and_keychain, validate_isolated_signing_user,
 };
 use crate::skills_pack::embedded_skills_pack;
 use crate::ledger::{ImmediateTx, RunsLedger};
@@ -909,6 +914,29 @@ pub fn persist_bootstrap_proposals_to_ledger_detailed(
     envelopes: &[BootstrapProposalEnvelope],
     now_ms: i64,
 ) -> Result<Vec<(SessionProposalDto, ApprovalManifest)>, SessionLedgerError> {
+    persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
+        ledger,
+        session_id,
+        turn_id,
+        authorized_principal,
+        envelopes,
+        None,
+        now_ms,
+    )
+}
+
+/// State-dir-aware variant of [`persist_bootstrap_proposals_to_ledger_detailed`] that renders
+/// live `<state_dir>/host.toml` unified diffs for `host.configure_ingress_network` (Round-8 P1 #1)
+/// and populates server-verified `validation_evidence_sha256` (Round-8 P2 #6).
+pub fn persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
+    ledger: &RunsLedger,
+    session_id: &str,
+    turn_id: &str,
+    authorized_principal: &str,
+    envelopes: &[BootstrapProposalEnvelope],
+    state_dir: Option<&Path>,
+    now_ms: i64,
+) -> Result<Vec<(SessionProposalDto, ApprovalManifest)>, SessionLedgerError> {
     let mut created = Vec::new();
     for env in envelopes {
         if !is_proposal_kind_allowed_for_profile(SessionProfile::HostOnboarding, env.proposal_kind)
@@ -997,23 +1025,37 @@ pub fn persist_bootstrap_proposals_to_ledger_detailed(
             );
             continue;
         }
-        let server_diff_text =
-            match render_canonical_bootstrap_proposal_preview(operation, &env.canonical_payload) {
-                Ok(diff) => diff,
-                Err(reason) => {
-                    tracing::warn!(
-                        session_id,
-                        turn_id,
-                        operation,
-                        reason,
-                        "rejecting bootstrap proposal during server-side preview generation"
-                    );
-                    continue;
-                }
-            };
+        let server_diff_text = match render_canonical_bootstrap_proposal_preview_with_state_dir(
+            operation,
+            &env.canonical_payload,
+            state_dir,
+        ) {
+            Ok(diff) => diff,
+            Err(reason) => {
+                tracing::warn!(
+                    session_id,
+                    turn_id,
+                    operation,
+                    reason,
+                    "rejecting bootstrap proposal during server-side preview generation"
+                );
+                continue;
+            }
+        };
         let canonical_payload =
             serde_json::to_string(&scrub_json_value(&env.canonical_payload))
                 .unwrap_or_else(|_| "{}".to_string());
+        let validation_evidence = json!({
+            "operation": operation,
+            "target": target,
+            "payload_sha256": sha256_hex(canonical_payload.as_bytes()),
+            "diff_sha256": sha256_hex(scrub_secrets(&server_diff_text).as_bytes()),
+            "registry_revision": env.registry_revision,
+            "state_dir_bound": state_dir.is_some(),
+            "validation": "server_validated_bootstrap_proposal",
+        });
+        let validation_evidence_sha256 =
+            sha256_hex(&serde_json::to_vec(&validation_evidence).unwrap_or_default());
         let required_authority = required_authority_for_proposal(
             SessionProfile::HostOnboarding,
             env.proposal_kind,
@@ -1029,7 +1071,7 @@ pub fn persist_bootstrap_proposals_to_ledger_detailed(
             base_sha: env.base_sha.clone(),
             diff_text: Some(server_diff_text),
             canonical_payload,
-            validation_evidence_sha256: None,
+            validation_evidence_sha256: Some(validation_evidence_sha256),
             registry_revision: env.registry_revision.clone(),
             policy_revision: env
                 .policy_revision
@@ -1396,25 +1438,71 @@ impl BootstrapHostMcpBridgeCore {
                 Some(json!({ "code": "ledger_lock_poisoned" })),
             );
         };
-        let session = guard
+        let session_summary = guard
             .get_interactive_session(&self.session_id)
             .ok()
-            .flatten();
-        let proposals = guard
+            .flatten()
+            .map(|s| {
+                json!({
+                    "session_id": s.session_id,
+                    "profile": s.profile.as_db_str(),
+                    "state": s.state,
+                    "execution_mode": s.execution_mode,
+                    "title": s.title,
+                    "created_at_ms": s.created_at_ms,
+                    "updated_at_ms": s.updated_at_ms,
+                })
+            });
+        let proposal_summaries: Vec<Value> = guard
             .list_session_proposals(&self.session_id)
-            .unwrap_or_default();
-        let approvals = guard
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "proposal_id": p.proposal_id,
+                    "proposal_kind": p.proposal_kind,
+                    "operation": p.operation,
+                    "target": p.target,
+                    "summary": p.summary,
+                    "created_at_ms": p.created_at_ms,
+                })
+            })
+            .collect();
+        // Round-8 P2 #8: NEVER expose raw `ApprovalManifest` (especially `nonce`!) or global
+        // `bootstrap_steps` to the model in `get_session_context`; return sanitized summaries +
+        // explicit contract_version, trust_profile, active_capabilities, and active_turn_id.
+        let approval_summaries: Vec<Value> = guard
             .list_session_approvals(&self.session_id, false)
-            .unwrap_or_default();
-        let bootstrap_steps = guard.list_bootstrap_steps().unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "approval_id": a.approval_id,
+                    "operation": a.operation,
+                    "target": a.target,
+                    "status": a.status,
+                    "expires_at_ms": a.expires_at_ms,
+                })
+            })
+            .collect();
+        let active_capabilities = [
+            BOOTSTRAP_MCP_TOOL_GET_SESSION_CONTEXT,
+            BOOTSTRAP_MCP_TOOL_GET_HOST_FACTS,
+            BOOTSTRAP_MCP_TOOL_VALIDATE_CONFIGURATION,
+            BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+            BOOTSTRAP_MCP_TOOL_REQUEST_OPERATOR_QUESTION,
+        ];
         let payload = scrub_json_value(&json!({
+            "contract_version": "v1",
             "session_id": self.session_id,
             "turn_id": self.turn_id,
+            "active_turn_id": self.turn_id,
             "profile": SessionProfile::HostOnboarding.as_db_str(),
-            "session": session,
-            "proposals": proposals,
-            "approvals": approvals,
-            "bootstrap_steps": bootstrap_steps,
+            "trust_profile": SessionProfile::HostOnboarding.as_db_str(),
+            "active_capabilities": active_capabilities,
+            "session": session_summary,
+            "proposals": proposal_summaries,
+            "approvals": approval_summaries,
         }));
         let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
         Self::jsonrpc_result(
@@ -1714,9 +1802,11 @@ impl BootstrapHostMcpBridgeCore {
                 Some(json!({ "code": "unsafe_host_path" })),
             );
         }
-        if let Err(reason) =
-            render_canonical_bootstrap_proposal_preview(operation, canonical_payload)
-        {
+        if let Err(reason) = render_canonical_bootstrap_proposal_preview_with_state_dir(
+            operation,
+            canonical_payload,
+            self.state_dir.as_deref(),
+        ) {
             return Self::jsonrpc_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
@@ -1771,12 +1861,13 @@ impl BootstrapHostMcpBridgeCore {
                 // Round-6 P2 #12: Return the EXACT newly created proposal ID & diff directly
                 // from `persist_bootstrap_proposals_to_ledger_detailed` (never `.last()` on a
                 // `created_at_ms DESC` list!).
-                match persist_bootstrap_proposals_to_ledger_detailed(
+                match persist_bootstrap_proposals_to_ledger_detailed_with_state_dir(
                     &guard,
                     &self.session_id,
                     &self.turn_id,
                     LOCAL_UDS_OPERATOR_PRINCIPAL,
                     &[envelope],
+                    self.state_dir.as_deref(),
                     now_ms,
                 ) {
                     Ok(mut created) => match created.pop() {
@@ -1803,6 +1894,7 @@ impl BootstrapHostMcpBridgeCore {
                     "required_authority": "local_uds",
                     "proposal_id": created_proposal.proposal_id,
                     "diff_text": created_proposal.diff_text,
+                    "validation_evidence_sha256": created_proposal.validation_evidence_sha256,
                 }));
                 let text =
                     serde_json::to_string(&result_payload).unwrap_or_else(|_| "{}".to_string());
@@ -2778,17 +2870,6 @@ pub fn validate_bootstrap_proposal_payload(
             .filter(|&v| v > 0)
             .ok_or_else(|| format!("{operation} requires positive integer '{field}'"))
     };
-    let opt_port = |field: &str| -> Result<Option<u16>, String> {
-        match obj.get(field) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .filter(|&p| p > 0)
-                .map(Some)
-                .ok_or_else(|| format!("{operation} field '{field}' must be a valid TCP port (1..=65535)")),
-        }
-    };
 
     match operation.trim() {
         "host.probe_prerequisites" | "bootstrap.probe_prerequisites" => {
@@ -2809,38 +2890,15 @@ pub fn validate_bootstrap_proposal_payload(
             }
         }
         "host.verify_bootstrap_substrate" | "bootstrap.verify_bootstrap_substrate" => {
+            // Round-8 P2 #5: Match `bootstrap_ops::VerifyBootstrapSubstratePayload` identically
+            // (`image_ref` ONLY — never accept `bootstrap_image` which execution rejects!).
             reject_unknown_fields(&[
                 "image_ref",
-                "bootstrap_image",
                 "expected_digest_sha256",
                 "pull_if_missing",
                 "egress_network",
             ])?;
-            let img_ref = match (
-                opt_non_empty_str("image_ref")?,
-                opt_non_empty_str("bootstrap_image")?,
-            ) {
-                (Some(ir), None) => ir,
-                (None, Some(bi)) => bi,
-                (Some(ir), Some(bi)) => {
-                    if !is_digest_pinned_image(bi) {
-                        return Err(format!(
-                            "{operation} field 'bootstrap_image' must be digest-pinned (@sha256:<64-hex>), got '{bi}'"
-                        ));
-                    }
-                    if ir != bi {
-                        return Err(format!(
-                            "{operation} 'image_ref' and 'bootstrap_image' must match when both are supplied"
-                        ));
-                    }
-                    ir
-                }
-                (None, None) => {
-                    return Err(format!(
-                        "{operation} requires non-empty digest-pinned string 'image_ref'"
-                    ));
-                }
-            };
+            let img_ref = req_non_empty_str("image_ref")?;
             if !is_digest_pinned_image(img_ref) {
                 return Err(format!(
                     "{operation} requires digest-pinned image reference (@sha256:<64-hex>), got '{img_ref}'"
@@ -2880,88 +2938,13 @@ pub fn validate_bootstrap_proposal_payload(
             opt_bool("pin_temporal")?;
         }
         "host.configure_ingress_network" | "bootstrap.configure_ingress_network" => {
-            reject_unknown_fields(&[
-                "bind_host",
-                "bind_port",
-                "webhook_port",
-                "lan_ip",
-                "allowed_cidrs",
-                "webhook_url",
-                "mirror_nas_host",
-                "trusted_webhook_proxies",
-                "ops_repo",
-                "committer_name",
-                "committer_email",
-            ])?;
-            let bind_host = req_non_empty_str("bind_host")?;
-            bind_host.parse::<IpAddr>().map_err(|_| {
-                format!("{operation} field 'bind_host' must be a valid IP address, got '{bind_host}'")
-            })?;
-            let lan_ip = req_non_empty_str("lan_ip")?;
-            lan_ip.parse::<IpAddr>().map_err(|_| {
-                format!("{operation} field 'lan_ip' must be a valid IP address, got '{lan_ip}'")
-            })?;
-            opt_port("bind_port")?;
-            opt_port("webhook_port")?;
-            let cidrs = obj
-                .get("allowed_cidrs")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    format!("{operation} requires non-empty array 'allowed_cidrs'")
-                })?;
-            if cidrs.is_empty()
-                || cidrs
-                    .iter()
-                    .any(|c| c.as_str().map(str::trim).is_none_or(str::is_empty))
-            {
-                return Err(format!(
-                    "{operation} requires 'allowed_cidrs' to contain at least one non-empty CIDR string"
-                ));
-            }
-            if let Some(val) = obj.get("webhook_url")
-                && !val.is_null()
-                && !val.is_string()
-            {
-                return Err(format!("{operation} field 'webhook_url' must be a string"));
-            }
-            if let Some(nas) = obj.get("mirror_nas_host")
-                && !nas.is_null()
-            {
-                let s = nas
-                    .as_str()
-                    .ok_or_else(|| format!("{operation} field 'mirror_nas_host' must be a string"))?;
-                if !s.trim().is_empty() && s.trim().parse::<IpAddr>().is_err() {
-                    return Err(format!(
-                        "{operation} field 'mirror_nas_host' must be a valid IP address, got '{s}'"
-                    ));
-                }
-            }
-            if let Some(proxies) = obj.get("trusted_webhook_proxies")
-                && !proxies.is_null()
-            {
-                let arr = proxies.as_array().ok_or_else(|| {
-                    format!("{operation} field 'trusted_webhook_proxies' must be an array of IP strings")
-                })?;
-                for p in arr {
-                    let s = p.as_str().map(str::trim).ok_or_else(|| {
-                        format!("{operation} 'trusted_webhook_proxies' entries must be strings")
-                    })?;
-                    if s.parse::<IpAddr>().is_err() {
-                        return Err(format!(
-                            "{operation} invalid IP '{s}' in 'trusted_webhook_proxies'"
-                        ));
-                    }
-                }
-            }
-            opt_non_empty_str("ops_repo")?;
-            opt_non_empty_str("committer_name")?;
-            if let Some(email) = opt_non_empty_str("committer_email")?
-                && !email.contains('@')
-            {
-                return Err(format!(
-                    "{operation} field 'committer_email' must be a valid email address"
-                ));
-            }
+            // Round-8 P1 #1 & P2 #5: Deserialize the exact shared `ConfigureIngressNetworkPayload`
+            // and validate via `build_candidate_ingress_host_config` (including `CidrAllowlist`
+            // parsing!) so MCP validation matches `bootstrap_ops.rs` execution 100%.
+            let parsed: ConfigureIngressNetworkPayload = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("{operation} invalid payload: {e}"))?;
+            build_candidate_ingress_host_config(&parsed, None)
+                .map_err(|e| format!("{operation} {e}"))?;
         }
         "host.init_keychain_and_signing" | "bootstrap.init_keychain_and_signing" => {
             reject_unknown_fields(&[
@@ -3130,19 +3113,13 @@ pub fn validate_bootstrap_proposal_payload(
             ])?;
             req_non_empty_str("project_id")?;
             let kc = req_non_empty_str("signing_keychain_path")?;
-            if kc.ends_with("login.keychain") || kc.ends_with("login.keychain-db") {
-                return Err(format!(
-                    "{operation} refuses operator login Keychain '{kc}'"
-                ));
-            }
+            let effective_user = opt_non_empty_str("signing_user")?.unwrap_or("tsf-signer");
+            // Round-8 P1 #3: Enforce ADR-0015 signing account & Keychain isolation identically to
+            // `bootstrap_ops.rs` (reject root/wheel/admin/nobody/daemon/current operator and any
+            // path outside `/Users/<signing_user>/Library/Keychains/<name>.keychain-db`).
+            validate_isolated_signing_account_and_keychain(effective_user, kc)
+                .map_err(|e| format!("{operation} {e}"))?;
             req_non_empty_str("team_id")?;
-            if let Some(user) = opt_non_empty_str("signing_user")?
-                && !user
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
-                return Err(format!("{operation} invalid signing_user '{user}'"));
-            }
             opt_non_empty_str("signing_identity")?;
             if let Some(p12) = opt_non_empty_str("temp_p12_path")?
                 && !p12.to_ascii_lowercase().ends_with(".p12")
@@ -3158,11 +3135,14 @@ pub fn validate_bootstrap_proposal_payload(
                     format!("{operation} field 'profiles' must be an object map")
                 })?;
                 for (k, v) in map {
-                    if k.trim().is_empty()
-                        || v.as_str().map(str::trim).is_none_or(str::is_empty)
-                    {
+                    if !ProjectTestFlightConfig::is_valid_reverse_dns_bundle_id(k) {
                         return Err(format!(
-                            "{operation} 'profiles' entries must have non-empty string keys and values"
+                            "{operation} profile key '{k}' must be a valid reverse-DNS CFBundleIdentifier"
+                        ));
+                    }
+                    if v.as_str().map(str::trim).is_none_or(str::is_empty) {
+                        return Err(format!(
+                            "{operation} 'profiles' entries must have non-empty string values"
                         ));
                     }
                 }
@@ -3177,10 +3157,20 @@ pub fn validate_bootstrap_proposal_payload(
                 "asc_app_id",
                 "shred_source",
             ])?;
-            req_non_empty_str("project_id")?;
+            let project_id = req_non_empty_str("project_id")?;
+            if project_id.contains('/') || project_id.chars().any(char::is_whitespace) {
+                return Err(format!("{operation} invalid project_id '{project_id}'"));
+            }
             req_non_empty_str("key_id")?;
             req_non_empty_str("issuer_id")?;
-            req_non_empty_str("asc_app_id")?;
+            // Round-8 P2 #5: Match `bootstrap_ops::validate_import_asc_key_payload` — require
+            // strictly numeric ASCII digits for `asc_app_id`.
+            let asc_app_id = req_non_empty_str("asc_app_id")?;
+            if !asc_app_id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "{operation} field 'asc_app_id' '{asc_app_id}' must be a strictly numeric App Store Connect app ID"
+                ));
+            }
             let p8 = req_non_empty_str("p8_path")?;
             if !p8.to_ascii_lowercase().ends_with(".p8") {
                 return Err(format!(
@@ -3195,13 +3185,54 @@ pub fn validate_bootstrap_proposal_payload(
                 "testflight",
                 "expected_registry_revision",
             ])?;
-            req_non_empty_str("project_id")?;
+            let project_id = req_non_empty_str("project_id")?;
             let tf_val = obj.get("testflight").ok_or_else(|| {
                 format!("{operation} requires object 'testflight' configuration")
             })?;
-            serde_json::from_value::<ProjectTestFlightConfig>(tf_val.clone()).map_err(|e| {
+            let tf: ProjectTestFlightConfig = serde_json::from_value(tf_val.clone()).map_err(|e| {
                 format!("{operation} 'testflight' object is invalid: {e}")
             })?;
+            // Round-8 P2 #5 & P1 #3: Match `bootstrap_ops::validate_configure_testflight_payload`
+            // identically (reverse-DNS profile keys & bundle_id, ADR-0015 signing isolation, and
+            // full ProjectsConfig validation!).
+            tf.validate_profile_bundle_ids(project_id)
+                .map_err(|e| format!("{operation} {e}"))?;
+            if tf.enabled && !ProjectTestFlightConfig::is_valid_reverse_dns_bundle_id(tf.bundle_id.trim()) {
+                return Err(format!(
+                    "{operation} project '{project_id}' testflight.bundle_id '{}' must be a valid reverse-DNS CFBundleIdentifier",
+                    tf.bundle_id
+                ));
+            }
+            validate_isolated_signing_user(&tf.signing_user)
+                .map_err(|e| format!("{operation} {e}"))?;
+            if let Some(ref kc_path) = tf.signing_keychain_path {
+                validate_isolated_signing_account_and_keychain(&tf.signing_user, kc_path)
+                    .map_err(|e| format!("{operation} {e}"))?;
+            }
+            let probe_entry = ProjectEntry {
+                project_id: project_id.to_string(),
+                enabled: true,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_timeout_minutes: 30,
+                max_concurrent_workitems: 2,
+                explore_auto_ready: false,
+                schedules_enabled: false,
+                max_scheduled_runs_per_day: 4,
+                scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+                repos: vec![ProjectRepoEntry {
+                    owner: "placeholder-owner".into(),
+                    name: "placeholder-repo".into(),
+                    role: RepoRole::Primary,
+                }],
+                public_sanitization: None,
+                testflight: Some(tf),
+                feature_planning: None,
+            };
+            let wrapper = ProjectsConfig {
+                version: 1,
+                projects: vec![probe_entry],
+            };
+            wrapper.validate().map_err(|e| format!("{operation} {e}"))?;
             opt_non_empty_str("expected_registry_revision")?;
         }
         other => {
@@ -3217,9 +3248,25 @@ pub fn render_canonical_bootstrap_proposal_preview(
     operation: &str,
     payload: &Value,
 ) -> Result<String, String> {
+    render_canonical_bootstrap_proposal_preview_with_state_dir(operation, payload, None)
+}
+
+/// State-dir-aware variant of [`render_canonical_bootstrap_proposal_preview`] so
+/// `host.configure_ingress_network` renders the exact byte-for-byte `host.toml` unified diff
+/// against live `<state_dir>/host.toml` verified at execution time (Round-8 P1 #1).
+pub fn render_canonical_bootstrap_proposal_preview_with_state_dir(
+    operation: &str,
+    payload: &Value,
+    state_dir: Option<&Path>,
+) -> Result<String, String> {
     validate_bootstrap_proposal_payload(operation, payload)?;
     let scrubbed = scrub_json_value(payload);
     match operation {
+        "host.configure_ingress_network" | "bootstrap.configure_ingress_network" => {
+            let parsed: ConfigureIngressNetworkPayload = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid host.configure_ingress_network payload: {e}"))?;
+            preview_ingress_host_config_diff(state_dir, &parsed)
+        }
         "host.import_github_app" | "bootstrap.import_github_app" => {
             let owner = scrubbed
                 .get("owner")
