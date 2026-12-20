@@ -13,6 +13,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use temporalio_client::WorkflowStartOptions;
 use thiserror::Error;
+use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, GhRulesetsError, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
@@ -20,6 +21,7 @@ use tsf_adapters::git_mirror::{
     BareMirrorStore, GitAuth, GitMirrorError, MirrorSyncRequest, read_blob_from_git_dir,
 };
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
+use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::config::{
@@ -93,6 +95,11 @@ pub enum ProjectCliError {
         project_id: String,
         failed_criteria: String,
     },
+
+    #[error(
+        "concurrent edit conflict on projects.toml: expected revision '{expected}', found '{actual}'; re-run onboarding after reviewing the concurrent change"
+    )]
+    RegistryConflict { expected: String, actual: String },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -624,7 +631,15 @@ pub fn onboard_project(
         || !args.public_pages_urls.is_empty()
         || args.ingest_public_issues;
 
-    let mut projects_cfg = load_projects_config_or_empty(state_dir)?;
+    // P1 #3 (Spec §6.2): Snapshot live `projects.toml` and its SHA-256 CAS revision under
+    // `RegistryFlockGuard` BEFORE network operations so any concurrent edit (e.g. emergency
+    // demotion or console enrollment) during mirror sync / GitHub reconciliation is detected
+    // cleanly at commit time instead of being silently overwritten.
+    let (mut projects_cfg, initial_registry_revision) = {
+        let _lock = RegistryFlockGuard::acquire(state_dir)
+            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+        read_projects_config_with_revision(state_dir)?
+    };
     let existing_project = projects_cfg
         .projects
         .iter()
@@ -671,7 +686,7 @@ pub fn onboard_project(
     };
 
     // Validate candidate registry state before touching mirrors, GitHub, or disk.
-    let upsert_outcome = projects_cfg.upsert_project(entry.clone())?;
+    let mut upsert_outcome = projects_cfg.upsert_project(entry.clone())?;
 
     let host_app_ids = load_optional_host_app_ids(state_dir);
     let mirror_store = BareMirrorStore::in_state_dir(state_dir);
@@ -807,10 +822,23 @@ pub fn onboard_project(
         });
     }
 
-    // Phase 3: Atomically persist `projects.toml` unless `--dry-run`.
+    // Phase 3: Acquire `RegistryFlockGuard`, enforce CAS against `initial_registry_revision`,
+    // re-apply upsert, and atomically persist `projects.toml` unless `--dry-run` (P1 #3, Spec §6.2).
     let registry_path = state_dir.join("projects.toml");
     if !args.dry_run {
-        write_projects_config_atomic(state_dir, &projects_cfg)?;
+        let lock = RegistryFlockGuard::acquire(state_dir)
+            .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
+        let (mut live_cfg, live_rev) = read_projects_config_with_revision(state_dir)?;
+        if live_rev != initial_registry_revision {
+            return Err(ProjectCliError::RegistryConflict {
+                expected: initial_registry_revision,
+                actual: live_rev,
+            });
+        }
+        upsert_outcome = live_cfg.upsert_project(entry.clone())?;
+        live_cfg.validate()?;
+        write_projects_toml_unlocked(state_dir, &live_cfg, &lock)
+            .map_err(ProjectCliError::Serialize)?;
     }
 
     let registry_action = match upsert_outcome {
@@ -836,9 +864,12 @@ pub fn toggle_project(
     project_id: &str,
     enabled: bool,
 ) -> Result<ToggleProjectReport, ProjectCliError> {
+    let lock = RegistryFlockGuard::acquire(state_dir)
+        .map_err(|e| ProjectCliError::Io(std::io::Error::other(e)))?;
     let mut cfg = load_projects_config_or_empty(state_dir)?;
     let previously_enabled = cfg.set_project_enabled(project_id, enabled)?;
-    write_projects_config_atomic(state_dir, &cfg)?;
+    cfg.validate()?;
+    write_projects_toml_unlocked(state_dir, &cfg, &lock).map_err(ProjectCliError::Serialize)?;
     Ok(ToggleProjectReport {
         project_id: project_id.to_string(),
         enabled,
@@ -934,18 +965,33 @@ fn resolve_remote_url(repo: &ProjectRepoEntry, overrides: &BTreeMap<String, Stri
     }
 }
 
+pub(crate) fn read_projects_config_with_revision(
+    state_dir: &Path,
+) -> Result<(ProjectsConfig, String), ProjectCliError> {
+    let path = state_dir.join("projects.toml");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((
+            ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            },
+            format!("sha256:{}", sha256_hex(b"")),
+        )),
+        Err(e) => Err(ProjectCliError::Io(e)),
+        Ok(_) => {
+            let raw = fs::read_to_string(&path)?;
+            let cfg = ProjectsConfig::from_toml_str(&raw)?;
+            let rev = format!("sha256:{}", sha256_hex(raw.as_bytes()));
+            Ok((cfg, rev))
+        }
+    }
+}
+
 pub(crate) fn load_projects_config_or_empty(
     state_dir: &Path,
 ) -> Result<ProjectsConfig, ProjectCliError> {
-    let path = state_dir.join("projects.toml");
-    if !path.exists() {
-        return Ok(ProjectsConfig {
-            version: 1,
-            projects: Vec::new(),
-        });
-    }
-    let raw = fs::read_to_string(&path)?;
-    Ok(ProjectsConfig::from_toml_str(&raw)?)
+    let (cfg, _) = read_projects_config_with_revision(state_dir)?;
+    Ok(cfg)
 }
 
 pub(crate) fn write_projects_config_atomic(

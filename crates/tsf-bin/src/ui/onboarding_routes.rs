@@ -63,11 +63,11 @@ use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::console_routes::{
     OnboardingDryRunCheckReceipt, OnboardingEnrollProposalRequest,
-    build_onboarding_enroll_approval_params, compute_enrollment_policy_revision,
-    dry_run_onboarding_registry_merge, handle_resolve_approval,
-    invalidate_onboarding_dry_run_check_receipt, list_config_pr_evidences,
-    preview_onboarding_rulesets, read_config_pr_evidence, validate_onboarding_configs,
-    write_onboarding_dry_run_check_receipt,
+    begin_onboarding_dry_run_attempt, build_onboarding_enroll_approval_params,
+    compute_enrollment_policy_revision, dry_run_onboarding_registry_merge, handle_resolve_approval,
+    invalidate_onboarding_dry_run_check_receipt_if_current, list_config_pr_evidences,
+    preview_onboarding_rulesets, publish_onboarding_dry_run_check_receipt_if_current,
+    read_config_pr_evidence, validate_onboarding_configs,
 };
 
 /// Maximum captured output retained per preflight/check step (16 KiB after secret scrubbing).
@@ -3439,18 +3439,18 @@ pub async fn handle_onboarding_dry_run(
         .timeout_minutes
         .clamp(1, effective_max_timeout);
 
-    // P2 #7: Invalidate any previously persisted passing receipt for this exact
-    // `(repo, base_sha, tsf_toml_sha256)` tuple BEFORE executing a dry-run rerun so a crash or
-    // mid-run disconnect can NEVER leave stale passing evidence behind. Propagate any
-    // non-NotFound I/O or task failure fail-closed (`500`).
-    {
+    // P2 #7: Atomically mint a monotonic `attempt_id` generation token AND invalidate any prior
+    // passing receipt for `(repo, base_sha, tsf_toml_sha256)` under `flock` BEFORE executing the
+    // dry-run so neither a crash nor an older concurrent dry-run can ever leave or resurrect a
+    // stale receipt! Propagate any non-NotFound I/O or task failure fail-closed (`500`).
+    let dry_run_attempt_id = {
         let state_dir_for_inv = state_dir.clone();
         let owner_inv = parsed_repo.owner.clone();
         let repo_inv = parsed_repo.name.clone();
         let sha_inv = base_sha.clone();
         let toml_sha_inv = tsf_toml_sha256.clone();
         match tokio::task::spawn_blocking(move || {
-            invalidate_onboarding_dry_run_check_receipt(
+            begin_onboarding_dry_run_attempt(
                 &state_dir_for_inv,
                 &owner_inv,
                 &repo_inv,
@@ -3460,7 +3460,7 @@ pub async fn handle_onboarding_dry_run(
         })
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(attempt_id)) => attempt_id,
             Ok(Err(inv_err)) => {
                 return json_no_store(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3480,7 +3480,7 @@ pub async fn handle_onboarding_dry_run(
                 );
             }
         }
-    }
+    };
 
     let exec_out = match state
         .onboarding_dry_run_executor
@@ -3498,20 +3498,22 @@ pub async fn handle_onboarding_dry_run(
     {
         Ok(out) => out,
         Err(err) => {
-            // P2 #7: Also invalidate any receipt on runner failure and fail closed (`500`) if
-            // invalidation fails instead of silently discarding the error.
+            // P2 #7: Also invalidate any receipt on runner failure ONLY if this attempt is still
+            // current (so a stale failing run never clobbers a newer passing run's receipt), and
+            // fail closed (`500`) if invalidation fails.
             let state_dir_for_inv = state_dir.clone();
             let owner_inv = parsed_repo.owner.clone();
             let repo_inv = parsed_repo.name.clone();
             let sha_inv = base_sha.clone();
             let toml_sha_inv = tsf_toml_sha256.clone();
             match tokio::task::spawn_blocking(move || {
-                invalidate_onboarding_dry_run_check_receipt(
+                invalidate_onboarding_dry_run_check_receipt_if_current(
                     &state_dir_for_inv,
                     &owner_inv,
                     &repo_inv,
                     &sha_inv,
                     &toml_sha_inv,
+                    dry_run_attempt_id,
                 )
             })
             .await
@@ -3588,11 +3590,16 @@ pub async fn handle_onboarding_dry_run(
         };
         let state_dir_for_write = state_dir.clone();
         match tokio::task::spawn_blocking(move || {
-            write_onboarding_dry_run_check_receipt(&state_dir_for_write, &receipt)
+            publish_onboarding_dry_run_check_receipt_if_current(
+                &state_dir_for_write,
+                &receipt,
+                dry_run_attempt_id,
+            )
         })
         .await
         {
-            Ok(Ok(digest)) => (true, Some(digest)),
+            Ok(Ok(Some(digest))) => (true, Some(digest)),
+            Ok(Ok(None)) => (false, None),
             Ok(Err(err)) => {
                 return json_no_store(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3613,21 +3620,22 @@ pub async fn handle_onboarding_dry_run(
             }
         }
     } else {
-        // P2 #8: When a dry-run rerun FAILS, delete any previously written passing receipt for
-        // this exact `(repo, base_sha, tsf_toml_sha256)` so stale passing evidence can NEVER be
-        // reused by subsequent approvals!
+        // P2 #7 + P2 #8: When a dry-run rerun FAILS, delete any matching receipt ONLY if this
+        // attempt is still current so stale passing evidence cannot survive while a newer passing
+        // rerun is never clobbered by an older failing run!
         let state_dir_for_inv = state_dir.clone();
         let owner_inv = parsed_repo.owner.clone();
         let repo_inv = parsed_repo.name.clone();
         let sha_inv = base_sha.clone();
         let toml_sha_inv = tsf_toml_sha256.clone();
         match tokio::task::spawn_blocking(move || {
-            invalidate_onboarding_dry_run_check_receipt(
+            invalidate_onboarding_dry_run_check_receipt_if_current(
                 &state_dir_for_inv,
                 &owner_inv,
                 &repo_inv,
                 &sha_inv,
                 &toml_sha_inv,
+                dry_run_attempt_id,
             )
         })
         .await
@@ -4471,58 +4479,222 @@ pub fn probe_config_pr_for_reconciliation(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if ref_matches || head_sha.is_some() {
-            // P2 #8: Inspect the remote commit message (`Operation-Id: <operation_id>`) and
-            // single parent (`expected_base_sha`) before suggesting deletion. If ownership cannot
-            // be verified, explicitly instruct the operator to verify the remote commit first!
-            let verified_remote_commit = head_sha.is_some_and(|sha| {
-                let commit_endpoint = format!("repos/{full_repo}/commits/{sha}");
-                let Ok(commit_out) = Command::new(&bin)
-                    .args(["api", &commit_endpoint])
-                    .env("GH_PROMPT_DISABLED", "1")
-                    .output()
-                else {
-                    return false;
-                };
-                if !commit_out.status.success() {
-                    return false;
-                }
-                let Ok(commit_val) = serde_json::from_slice::<serde_json::Value>(&commit_out.stdout)
-                else {
-                    return false;
-                };
-                let msg_ok = commit_val
-                    .get("commit")
-                    .and_then(|c| c.get("message"))
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|m| m.contains(&marker));
-                let parent_ok = commit_val
-                    .get("parents")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|parents| {
-                        parents.len() == 1
-                            && parents[0]
-                                .get("sha")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|p| p.eq_ignore_ascii_case(probe.expected_base_sha))
-                    });
-                msg_ok && parent_ok
+            // P2 #8: NEVER describe a branch-only remote commit as matching the approved operation
+            // or safe to delete without verifying:
+            //   1. Exact `Operation-Id: <op_id>` trailer line in commit message
+            //   2. Single parent matching `probe.expected_base_sha`
+            //   3. Exact changed file set (all in approved targets, status added/modified)
+            //   4. Non-truncated Git tree where every approved target is a `100644` blob
+            //   5. Exact file contents & recomputed canonical diff matching `manifest.diff_sha256`
+            let verified_diff_sha = head_sha.and_then(|sha| {
+                verify_branch_only_remote_commit_and_diff(&bin, probe, sha, &marker).ok()
             });
             let sha_note = head_sha
                 .map(|s| format!(" (head {s})"))
                 .unwrap_or_default();
-            if verified_remote_commit {
+            if let Some(verified_diff) = verified_diff_sha {
                 return Err(format!(
-                    "branch '{}' exists on remote without an open PR{sha_note} (verified Operation-Id={} parent={}) — safe to open PR or delete branch",
+                    "branch '{}' exists on remote without an open PR{sha_note} (verified Operation-Id={}, parent={}, diff_sha256={verified_diff}) — matches approved operation; safe to open PR or delete branch",
                     probe.expected_branch, probe.operation_id, probe.expected_base_sha
                 ));
             }
             return Err(format!(
-                "branch '{}' exists on remote without an open PR{sha_note} — unverified remote commit; verify remote commit before deleting or opening PR",
+                "unverified remote commit on branch '{}' — inspect manually before opening PR or deleting{sha_note}",
                 probe.expected_branch
             ));
         }
     }
     Ok(None)
+}
+
+/// Cryptographically verify a branch-only remote commit (no open PR yet) against the approved
+/// manifest's `Operation-Id` trailer, single parent `expected_base_sha`, changed files, Git tree
+/// regular blob modes (`100644`), exact file contents, and `manifest.diff_sha256` (P2 #8).
+fn verify_branch_only_remote_commit_and_diff(
+    bin: &Path,
+    probe: &ConfigPrReconciliationProbe<'_>,
+    head_sha: &str,
+    marker: &str,
+) -> Result<String, String> {
+    if !is_valid_40_hex_sha(head_sha) {
+        return Err("invalid head commit SHA".into());
+    }
+    if let Some(exp_head) = probe.expected_head_sha
+        && !head_sha.eq_ignore_ascii_case(exp_head)
+    {
+        return Err("head commit SHA mismatch".into());
+    }
+    let Some(exp_diff_sha) = probe
+        .expected_diff_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("manifest diff_sha256 is required to verify branch-only commit".into());
+    };
+    validate_config_pr_extra_files(probe.expected_extra_files)?;
+    let mut expected_targets: BTreeMap<String, &str> = BTreeMap::new();
+    if let Some(tsf) = probe.expected_tsf_toml {
+        expected_targets.insert(".tsf.toml".to_string(), tsf);
+    }
+    for (rel_path, content) in probe.expected_extra_files {
+        expected_targets.insert(rel_path.clone(), content.as_str());
+    }
+    if expected_targets.is_empty() {
+        return Err("no approved target files to verify".into());
+    }
+
+    let commit_endpoint = format!("repos/{}/{}/commits/{head_sha}", probe.owner, probe.repo);
+    let commit_val = run_gh_api_json(bin, &commit_endpoint)?;
+    let commit_sha = commit_val
+        .get("sha")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !commit_sha.eq_ignore_ascii_case(head_sha) {
+        return Err("commit API sha mismatch".into());
+    }
+    let commit_msg = commit_val
+        .get("commit")
+        .and_then(|c| c.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let trailer_ok = commit_msg.lines().any(|line| line.trim() == marker);
+    if !trailer_ok {
+        return Err("missing exact Operation-Id commit trailer".into());
+    }
+    let parents = commit_val
+        .get("parents")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "commit missing parents array".to_string())?;
+    if parents.len() != 1 {
+        return Err("commit does not have a single parent".into());
+    }
+    let parent_sha = parents[0]
+        .get("sha")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !parent_sha.eq_ignore_ascii_case(probe.expected_base_sha) {
+        return Err("commit parent does not match approved base_sha".into());
+    }
+
+    let files = commit_val
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "commit missing files list".to_string())?;
+    if files.is_empty() {
+        return Err("commit has zero changed files".into());
+    }
+    let mut file_statuses: BTreeMap<String, String> = BTreeMap::new();
+    for entry in files {
+        let filename = entry
+            .get("filename")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let status = entry
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if filename.is_empty() || !expected_targets.contains_key(filename) {
+            return Err(format!("unapproved changed file '{filename}'"));
+        }
+        if !matches!(status.as_str(), "added" | "modified") {
+            return Err(format!("disallowed file status '{status}' for '{filename}'"));
+        }
+        if file_statuses.insert(filename.to_string(), status).is_some() {
+            return Err(format!("duplicate changed file '{filename}'"));
+        }
+    }
+
+    // Verify Git tree at `head_sha` is complete (`truncated == false`) and every target path is a
+    // regular `100644` blob (not a symlink or submodule).
+    let tree_endpoint = format!(
+        "repos/{}/{}/git/trees/{head_sha}?recursive=1",
+        probe.owner, probe.repo
+    );
+    let tree_val = run_gh_api_json(bin, &tree_endpoint)?;
+    if tree_val.get("truncated").and_then(serde_json::Value::as_bool) != Some(false) {
+        return Err("git tree truncated or missing truncated=false".into());
+    }
+    let tree_items = tree_val
+        .get("tree")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "git tree missing tree array".to_string())?;
+    let mut tree_entries: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for item in tree_items {
+        let path = item
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let entry_type = item
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mode = item
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        if tree_entries
+            .insert(path.to_string(), (entry_type.to_string(), mode.to_string()))
+            .is_some()
+        {
+            return Err(format!("duplicate git tree path '{path}'"));
+        }
+    }
+    for rel_path in expected_targets.keys() {
+        let Some((entry_type, mode)) = tree_entries.get(rel_path) else {
+            return Err(format!("git tree missing approved path '{rel_path}'"));
+        };
+        if entry_type != "blob" || mode != "100644" {
+            return Err(format!(
+                "git tree path '{rel_path}' has disallowed type='{entry_type}' mode='{mode}'"
+            ));
+        }
+    }
+
+    // Verify exact file contents at `head_sha` and recompute canonical diff against `base_sha`.
+    let mut existing_files: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (rel_path, approved_content) in &expected_targets {
+        let encoded_path = percent_encode_github_path(rel_path);
+        let head_endpoint = format!(
+            "repos/{}/{}/contents/{encoded_path}?ref={head_sha}",
+            probe.owner, probe.repo
+        );
+        let actual_head_content = run_gh_api_raw(bin, &head_endpoint)?;
+        if actual_head_content != *approved_content {
+            return Err(format!("head content mismatch for '{rel_path}'"));
+        }
+        let status = file_statuses.get(rel_path).map(String::as_str);
+        if status == Some("added") {
+            existing_files.insert(rel_path.clone(), None);
+        } else {
+            let base_endpoint = format!(
+                "repos/{}/{}/contents/{encoded_path}?ref={}",
+                probe.owner, probe.repo, probe.expected_base_sha
+            );
+            let actual_base_content = run_gh_api_raw(bin, &base_endpoint)?;
+            existing_files.insert(rel_path.clone(), Some(actual_base_content));
+        }
+    }
+
+    let recomputed_diff = render_config_pr_canonical_diff(
+        &existing_files,
+        probe.expected_tsf_toml,
+        probe.expected_extra_files,
+    );
+    if recomputed_diff.is_empty() {
+        return Err("recomputed canonical diff is empty".into());
+    }
+    let actual_diff_sha = sha256_hex(recomputed_diff.as_bytes());
+    if !actual_diff_sha.eq_ignore_ascii_case(exp_diff_sha) {
+        return Err("recomputed diff_sha256 does not match manifest.diff_sha256".into());
+    }
+    Ok(actual_diff_sha)
 }
 
 impl OnboardingPrOpener for LiveGhOnboardingPrOpener {

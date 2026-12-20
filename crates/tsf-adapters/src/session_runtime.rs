@@ -1753,43 +1753,127 @@ impl BootstrapHostMcpBridgeCore {
         )
     }
 
+    /// P1 #2: Log detailed internal proposal rejection diagnostics locally via `tracing::warn!`
+    /// and return ONLY an allowlisted static `(error_code, safe_message)` pair to the model so
+    /// ZERO host filesystem paths, TOML parser excerpts, or `io::Error` strings can ever leak.
+    fn sanitized_proposal_error(
+        &self,
+        id: Value,
+        jsonrpc_code: i64,
+        raw_code: &'static str,
+        detail: &str,
+    ) -> Value {
+        let scrubbed_detail = scrub_secrets(detail);
+        tracing::warn!(
+            session_id = %self.session_id,
+            turn_id = %self.turn_id,
+            error_code = raw_code,
+            jsonrpc_code,
+            detail = %scrubbed_detail,
+            "propose_host_operation rejected"
+        );
+        let (code, safe_msg): (&'static str, &'static str) = match raw_code {
+            "bridge_shutting_down" => (
+                "bridge_shutting_down",
+                "bridge_shutting_down: bootstrap host MCP bridge has been shut down for this turn",
+            ),
+            "invalid_params" => (
+                "invalid_params",
+                "invalid_params: proposal arguments failed schema validation",
+            ),
+            "proposal_kind_denied" => (
+                "proposal_kind_denied",
+                "proposal_kind_denied: proposal kind is not permitted for host_onboarding",
+            ),
+            "operation_denied_for_profile" => (
+                "operation_denied_for_profile",
+                "operation_denied_for_profile: operation is not permitted for host_onboarding",
+            ),
+            "invalid_target" => (
+                "invalid_target",
+                "invalid_target: target is outside host_onboarding scope",
+            ),
+            "registry_revision_required" => (
+                "registry_revision_required",
+                "registry_revision_required: TestFlight configuration proposals require a registry_revision token",
+            ),
+            "invalid_proposal_payload" => (
+                "invalid_proposal_payload",
+                "proposal_validation_failed: payload failed schema validation",
+            ),
+            "unsafe_host_path" => (
+                "unsafe_host_path",
+                "unsafe_host_path: proposal payload contains a disallowed host path",
+            ),
+            "host_config_invalid" => (
+                "host_config_invalid",
+                "host_config_invalid: candidate host configuration failed validation",
+            ),
+            "policy_revision_unavailable" => (
+                "policy_revision_unavailable",
+                "policy_revision_unavailable: host configuration could not be validated",
+            ),
+            "ledger_lock_poisoned" => (
+                "ledger_lock_poisoned",
+                "ledger_lock_poisoned: session ledger is temporarily unavailable",
+            ),
+            "turn_not_active" => (
+                "turn_not_active",
+                "turn_not_active: session turn is not active",
+            ),
+            "proposal_rejected" => (
+                "proposal_rejected",
+                "proposal_rejected: proposal rejected by host_onboarding policy",
+            ),
+            "proposal_persist_failed" => (
+                "proposal_persist_failed",
+                "proposal_persist_failed: proposal could not be persisted",
+            ),
+            _ => (
+                "proposal_validation_failed",
+                "proposal_validation_failed: payload failed schema validation",
+            ),
+        };
+        Self::jsonrpc_error(id, jsonrpc_code, safe_msg, Some(json!({ "code": code })))
+    }
+
     fn tool_propose_host_operation(&self, id: Value, args: &Value) -> Value {
         if self.is_shut_down() {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_PROFILE_DENIED,
+                "bridge_shutting_down",
                 "bootstrap host MCP bridge has been shut down for this turn",
-                Some(json!({ "code": "bridge_shutting_down" })),
             );
         }
         let Some(obj) = args.as_object() else {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
                 "propose_host_operation arguments must be a JSON object",
-                Some(json!({ "code": "invalid_params" })),
             );
         };
         let proposal_kind = match obj.get("proposal_kind") {
             Some(v) => match serde_json::from_value::<ProposalKind>(v.clone()) {
                 Ok(k) => k,
                 Err(e) => {
-                    return Self::jsonrpc_error(
+                    return self.sanitized_proposal_error(
                         id,
                         JSONRPC_ERR_INVALID_PARAMS,
-                        format!("invalid proposal_kind: {e}"),
-                        Some(json!({ "code": "invalid_params" })),
+                        "invalid_params",
+                        &format!("invalid proposal_kind: {e}"),
                     );
                 }
             },
             None => ProposalKind::HostOperation,
         };
         if !is_proposal_kind_allowed_for_profile(SessionProfile::HostOnboarding, proposal_kind) {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_PROFILE_DENIED,
-                format!("proposal_kind '{proposal_kind:?}' is denied for host_onboarding"),
-                Some(json!({ "code": "proposal_kind_denied" })),
+                "proposal_kind_denied",
+                &format!("proposal_kind '{proposal_kind:?}' is denied for host_onboarding"),
             );
         }
         let Some(operation) = obj
@@ -1798,19 +1882,19 @@ impl BootstrapHostMcpBridgeCore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
                 "propose_host_operation requires non-empty string 'operation'",
-                Some(json!({ "code": "invalid_params" })),
             );
         };
         if !is_operation_allowed_for_profile(SessionProfile::HostOnboarding, operation) {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_PROFILE_DENIED,
-                format!("operation '{operation}' is not allowed in host_onboarding profile"),
-                Some(json!({ "code": "operation_denied_for_profile", "operation": operation })),
+                "operation_denied_for_profile",
+                &format!("operation '{operation}' is not allowed in host_onboarding profile"),
             );
         }
         let target = obj
@@ -1820,11 +1904,13 @@ impl BootstrapHostMcpBridgeCore {
             .filter(|s| !s.is_empty())
             .unwrap_or("host");
         if !is_valid_host_onboarding_target(target) {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_PROFILE_DENIED,
-                format!("target '{target}' is outside host_onboarding scope (must be 'host' or 'host:<component>')"),
-                Some(json!({ "code": "invalid_target", "target": target })),
+                "invalid_target",
+                &format!(
+                    "target '{target}' is outside host_onboarding scope (must be 'host' or 'host:<component>')"
+                ),
             );
         }
         let Some(summary) = obj
@@ -1833,19 +1919,19 @@ impl BootstrapHostMcpBridgeCore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
                 "propose_host_operation requires non-empty string 'summary'",
-                Some(json!({ "code": "invalid_params" })),
             );
         };
         let Some(canonical_payload) = obj.get("canonical_payload").filter(|v| v.is_object()) else {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
                 "propose_host_operation requires object 'canonical_payload'",
-                Some(json!({ "code": "invalid_params" })),
             );
         };
         let registry_revision = obj
@@ -1859,27 +1945,27 @@ impl BootstrapHostMcpBridgeCore {
             "release.configure_project_testflight" | "bootstrap.configure_project_testflight"
         ) && registry_revision.is_none()
         {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
+                "registry_revision_required",
                 "TestFlight configuration proposals require an explicit 'registry_revision' CAS token",
-                Some(json!({ "code": "registry_revision_required" })),
             );
         }
         if let Err(reason) = validate_bootstrap_proposal_payload(operation, canonical_payload) {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
-                format!("invalid proposal payload for '{operation}': {reason}"),
-                Some(json!({ "code": "invalid_proposal_payload", "operation": operation })),
+                "invalid_proposal_payload",
+                &format!("invalid proposal payload for '{operation}': {reason}"),
             );
         }
         if let Err(reason) = validate_bootstrap_proposal_paths(operation, canonical_payload) {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
-                format!("unsafe host path in proposal payload: {reason}"),
-                Some(json!({ "code": "unsafe_host_path" })),
+                "unsafe_host_path",
+                &format!("unsafe host path in proposal payload: {reason}"),
             );
         }
         if let Err(reason) = render_canonical_bootstrap_proposal_preview_with_state_dir(
@@ -1887,20 +1973,20 @@ impl BootstrapHostMcpBridgeCore {
             canonical_payload,
             self.state_dir.as_deref(),
         ) {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_INVALID_PARAMS,
-                format!("failed to generate canonical server preview: {reason}"),
-                Some(json!({ "code": "invalid_proposal_payload" })),
+                "host_config_invalid",
+                &format!("failed to generate canonical server preview: {reason}"),
             );
         }
 
         if let Err(reason) = compute_bootstrap_policy_revision(self.state_dir.as_deref()) {
-            return Self::jsonrpc_error(
+            return self.sanitized_proposal_error(
                 id,
                 -32603,
-                format!("failed to compute server policy_revision: {reason}"),
-                Some(json!({ "code": "policy_revision_unavailable" })),
+                "policy_revision_unavailable",
+                &format!("failed to compute server policy_revision: {reason}"),
             );
         }
 
@@ -1929,11 +2015,11 @@ impl BootstrapHostMcpBridgeCore {
         }
         let persisted_res = {
             let Ok(guard) = self.ledger.lock() else {
-                return Self::jsonrpc_error(
+                return self.sanitized_proposal_error(
                     id,
                     -32603,
+                    "ledger_lock_poisoned",
                     "runs-ledger mutex poisoned",
-                    Some(json!({ "code": "ledger_lock_poisoned" })),
                 );
             };
             // Round-6 P2 #13: Fence against shutdown, closed sessions, and inactive turns
@@ -1996,23 +2082,23 @@ impl BootstrapHostMcpBridgeCore {
                     }),
                 )
             }
-            PersistAttempt::Fenced(code, msg) => Self::jsonrpc_error(
+            PersistAttempt::Fenced(code, msg) => self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_PROFILE_DENIED,
-                msg,
-                Some(json!({ "code": code })),
+                code,
+                &msg,
             ),
-            PersistAttempt::Rejected => Self::jsonrpc_error(
+            PersistAttempt::Rejected => self.sanitized_proposal_error(
                 id,
                 JSONRPC_ERR_PROFILE_DENIED,
+                "proposal_rejected",
                 "proposal rejected by host_onboarding policy",
-                Some(json!({ "code": "proposal_rejected" })),
             ),
-            PersistAttempt::LedgerErr(err) => Self::jsonrpc_error(
+            PersistAttempt::LedgerErr(err) => self.sanitized_proposal_error(
                 id,
                 -32603,
-                format!("failed to persist proposal: {err}"),
-                Some(json!({ "code": "proposal_persist_failed" })),
+                "proposal_persist_failed",
+                &format!("failed to persist proposal: {err}"),
             ),
         }
     }

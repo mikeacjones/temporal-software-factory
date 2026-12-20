@@ -2305,24 +2305,102 @@ impl RunsLedger {
     }
 
     /// Persist a startup reconciliation diagnostic onto an approval currently in
-    /// `uncertain_reconciling` status without changing its status, so operators see
-    /// closed-PR / branch-only / mismatch diagnostics in `TSFConsole`.
+    /// `uncertain_reconciling` status without changing its status, preserving any existing
+    /// `execution_result` context (`prior: <existing> | startup_reconcile: <diagnostic>`) AND
+    /// appending a structured canonical `approval.resolved` diagnostic event to `session_events`
+    /// so operators retrieve the updated reason through normal session refresh / event catch-up
+    /// (P2 #9 & P2 #10).
     pub fn record_uncertain_reconciliation_diagnostic(
         &self,
         approval_id: &str,
         operation_id: &str,
         diagnostic: &str,
     ) -> Result<bool, SessionLedgerError> {
-        let scrubbed = scrub_secrets(diagnostic);
+        self.record_uncertain_reconciliation_diagnostic_at(
+            approval_id,
+            operation_id,
+            diagnostic,
+            crate::time::current_unix_ms(),
+        )
+    }
+
+    /// Timestamp-parameterized variant of [`Self::record_uncertain_reconciliation_diagnostic`].
+    pub fn record_uncertain_reconciliation_diagnostic_at(
+        &self,
+        approval_id: &str,
+        operation_id: &str,
+        diagnostic: &str,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        let scrubbed = scrub_secrets(diagnostic).trim().to_string();
+        if scrubbed.is_empty() {
+            return Ok(false);
+        }
         let tx = ImmediateTx::begin(&self.conn)?;
+        let existing_row: Option<(String, Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT session_id, decided_by_device, execution_result
+                 FROM interactive_approvals
+                 WHERE approval_id = ?1
+                   AND operation_id = ?2
+                   AND status = 'uncertain_reconciling'",
+                params![approval_id, operation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((session_id, decided_by_device, existing_result)) = existing_row else {
+            tx.commit()?;
+            return Ok(false);
+        };
+
+        let (combined_result, diagnostic_added) = match existing_result
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) if existing.contains(&scrubbed) => (existing.to_string(), false),
+            Some(existing) if existing.starts_with("prior: ") => (
+                format!("{existing} | startup_reconcile: {scrubbed}"),
+                true,
+            ),
+            Some(existing) => (
+                format!("prior: {existing} | startup_reconcile: {scrubbed}"),
+                true,
+            ),
+            None => (scrubbed.clone(), true),
+        };
+
         let changed = self.conn.execute(
             "UPDATE interactive_approvals
              SET execution_result = ?1
              WHERE approval_id = ?2
                AND operation_id = ?3
                AND status = 'uncertain_reconciling'",
-            params![scrubbed, approval_id, operation_id],
+            params![combined_result, approval_id, operation_id],
         )?;
+        if changed > 0
+            && diagnostic_added
+            && load_session_summary_conn(&self.conn, &session_id)?.is_some()
+        {
+            let evt_payload = json!({
+                "approval_id": approval_id,
+                "operation_id": operation_id,
+                "decision": "approved",
+                "decided_by_device_id": decided_by_device,
+                "status": "uncertain_reconciling",
+                "reconciliation_diagnostic": scrubbed,
+                "execution_result": combined_result,
+            });
+            let _ = append_event_in_tx(
+                &self.conn,
+                &session_id,
+                None,
+                SessionEventKind::ApprovalResolved,
+                &evt_payload,
+                now_ms,
+            );
+        }
         tx.commit()?;
         if changed > 0 {
             self.notify_session_change();

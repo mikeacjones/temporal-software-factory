@@ -771,3 +771,94 @@ StdinApp = "StdinApp AppStore"
     assert_eq!(status_of("release_staging_asc_key:stdin-ios-proj"), "pass");
     assert_eq!(status_of("release_staging_signing:stdin-ios-proj"), "pass");
 }
+
+#[test]
+fn codex_p2_6_write_temporal_profile_honors_custom_temporal_profile() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let agents_dir = dir.path().join("LaunchAgents");
+    let logs_dir = dir.path().join("Logs");
+    let custom_toml = dir.path().join("custom-temporal.toml");
+
+    // 1. Custom `--temporal-profile` combined with `--write-temporal-profile --install-launch-agents`
+    let out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--write-temporal-profile",
+            "--install-launch-agents",
+            "--temporal-config-path",
+            custom_toml.to_str().unwrap(),
+            "--temporal-profile",
+            "custom-staging",
+            "--temporal-address",
+            "127.0.0.1:7444",
+            "--temporal-namespace",
+            "staging-ns",
+            "--launch-agents-dir",
+            agents_dir.to_str().unwrap(),
+            "--logs-dir",
+            logs_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("tsf auth bootstrap failed to spawn");
+    assert!(
+        out.status.success(),
+        "custom temporal profile bootstrap failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let rendered = fs::read_to_string(&custom_toml).unwrap();
+    let parsed: toml::Table = toml::from_str(&rendered).unwrap();
+    let profiles = parsed["profile"].as_table().expect("profile table");
+    assert!(
+        profiles.contains_key("custom-staging"),
+        "P2 #6: temporal.toml MUST write [profile.custom-staging], got:\n{rendered}"
+    );
+    assert!(
+        !profiles.contains_key("factory"),
+        "P2 #6: temporal.toml MUST NOT hardcode [profile.factory] when custom profile requested:\n{rendered}"
+    );
+    let custom_tbl = profiles["custom-staging"].as_table().unwrap();
+    assert_eq!(custom_tbl["address"].as_str(), Some("127.0.0.1:7444"));
+    assert_eq!(custom_tbl["namespace"].as_str(), Some("staging-ns"));
+
+    // Verify installed worker and ingress LaunchAgents reference the same custom profile!
+    let worker_plist =
+        fs::read_to_string(agents_dir.join("com.mikeacjones.tsf.worker.plist")).unwrap();
+    let ingress_plist =
+        fs::read_to_string(agents_dir.join("com.mikeacjones.tsf.ingress.plist")).unwrap();
+    assert!(
+        worker_plist.contains("<string>custom-staging</string>"),
+        "worker plist must match custom-staging profile: {worker_plist}"
+    );
+    assert!(
+        ingress_plist.contains("<string>custom-staging</string>"),
+        "ingress plist must match custom-staging profile: {ingress_plist}"
+    );
+
+    // 2. Omitting `--temporal-profile` still defaults cleanly to `[profile.factory]`.
+    let default_toml = dir.path().join("default-temporal.toml");
+    let out_default = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--write-temporal-profile",
+            "--temporal-config-path",
+            default_toml.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("tsf auth bootstrap default failed to spawn");
+    assert!(out_default.status.success());
+    let default_rendered = fs::read_to_string(&default_toml).unwrap();
+    let default_parsed: toml::Table = toml::from_str(&default_rendered).unwrap();
+    let default_profiles = default_parsed["profile"].as_table().unwrap();
+    assert!(default_profiles.contains_key("factory"));
+}

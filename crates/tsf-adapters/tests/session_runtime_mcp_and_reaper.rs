@@ -8577,12 +8577,10 @@ cmd = "echo ok"
     .await;
 
     assert_eq!(resps2[0]["error"]["data"]["code"], "default_branch_mismatch");
-    assert!(
-        resps2[0]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("'release'"),
-        "error message MUST cite fresh authoritative branch 'release': {}",
+    assert_eq!(
+        resps2[0]["error"]["message"].as_str(),
+        Some("default_branch_mismatch: default branch does not match verified repository HEAD"),
+        "P1 #2: default_branch_mismatch error MUST return sanitized static message: {}",
         resps2[0]
     );
     assert_eq!(
@@ -9373,4 +9371,394 @@ fn final_p2_9_host_facts_sanitizes_doctor_checks_strictly_via_allowlist() {
     assert_eq!(checks2[2]["summary_code"], json!("not_installed"));
     assert_eq!(checks2[3]["summary_code"], json!("unreachable"));
     bridge2.shutdown();
+}
+
+#[tokio::test]
+async fn codex_p1_2_mcp_proposal_errors_are_sanitized_with_zero_paths_or_toml_leaks() {
+    use tsf_adapters::mcp_session::{
+        McpSessionContext, McpSessionServer, TOOL_SESSION_PROPOSE_ACTION,
+    };
+    use tsf_adapters::session_runtime::{
+        BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION, BootstrapHostMcpBridgeCore,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir_str = tmp.path().display().to_string();
+    let projects_sentinel = "UNRELATED_PROJECT_SENTINEL_XYZ_999";
+    let host_sentinel = "CORRUPT_HOST_TOML_SENTINEL_ABC_777";
+    let base_sha = "1111111111111111111111111111111111111111";
+
+    // Write corrupt projects.toml and corrupt host.toml containing sensitive unrelated sentinels.
+    fs::write(
+        tmp.path().join("projects.toml"),
+        format!("version = 1\n[[projects]]\nproject_id = \"{projects_sentinel}\"\nbroken = [[\n"),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("host.toml"),
+        format!("version = 1\ncommitter = \"{host_sentinel}\"\nbroken = [[\n"),
+    )
+    .unwrap();
+
+    let assert_no_leaks = |label: &str, resp: &Value| {
+        let serialized = serde_json::to_string(resp).unwrap();
+        assert!(
+            resp.get("error").is_some(),
+            "{label}: expected JSON-RPC error response, got: {serialized}"
+        );
+        assert!(
+            !serialized.contains(&state_dir_str)
+                && !serialized.contains("/var/")
+                && !serialized.contains("/private/")
+                && !serialized.contains("/Users/")
+                && !serialized.contains("/tmp/")
+                && !serialized.contains(projects_sentinel)
+                && !serialized.contains(host_sentinel)
+                && !serialized.contains("TOML parse error")
+                && !serialized.contains("broken = [["),
+            "{label}: P1 #2 violation — error leaked filesystem path or TOML diagnostic: {serialized}"
+        );
+    };
+
+    // ── Part A: McpSessionServer::tool_propose_action ──
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let (session_rec, _) = ledger
+        .lock()
+        .unwrap()
+        .create_interactive_session(&tsf_adapters::ledger_sessions::CreateSessionParams {
+            profile: SessionProfile::RepoOnboarding,
+            project_id: Some("demo-app".into()),
+            repo: Some("acme/demo-app".into()),
+            workitem_id: None,
+            pinned_sha: Some(base_sha.into()),
+            harness: Some("codex".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Sanitize MCP errors".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: Some("codex-p1-2-mcp".into()),
+            now_ms: 1_750_000_000_000,
+        })
+        .unwrap();
+    let sid = session_rec.session_id.clone();
+    let turn_rec = ledger
+        .lock()
+        .unwrap()
+        .submit_interactive_turn(&tsf_adapters::ledger_sessions::SubmitTurnParams {
+            session_id: sid.clone(),
+            caller_device_id: "dev_local_uds".into(),
+            writer_revision: 1,
+            prompt: "Sanitize MCP errors".into(),
+            harness: "codex".into(),
+            model: None,
+            idempotency_key: "codex-p1-2-mcp-turn".into(),
+            now_ms: 1_750_000_000_100,
+        })
+        .unwrap();
+    let tid = turn_rec.turn_id.clone();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let valid_tsf_toml = r#"version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "test"
+tier = "hermetic"
+cmd = "cargo test"
+"#;
+    let project_entry = json!({
+        "project_id": "demo-app",
+        "enabled": true,
+        "autonomy_mode": "human_merge",
+        "max_timeout_minutes": 30,
+        "max_concurrent_workitems": 2,
+        "explore_auto_ready": false,
+        "schedules_enabled": false,
+        "max_scheduled_runs_per_day": 2,
+        "scheduled_ticket_policy": "intake",
+        "repos": [{ "owner": "acme", "name": "demo-app", "role": "primary" }]
+    });
+
+    let mcp = McpSessionServer::new(
+        McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&tid)
+            .with_repo("acme/demo-app")
+            .with_workspace_root(&ws)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&ledger),
+    );
+    let resps = run_stdio_exchange(
+        &mcp,
+        &[
+            // 1. Corrupt projects.toml during onboarding.open_config_pr
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.open_config_pr",
+                        "target": "acme/demo-app@main",
+                        "summary": "Corrupt projects.toml test",
+                        "canonical_payload": {
+                            "repo": "acme/demo-app",
+                            "default_branch": "main",
+                            "base_sha": base_sha,
+                            "tsf_toml": valid_tsf_toml,
+                        }
+                    }
+                }
+            }),
+            // 2. Corrupt projects.toml during onboarding.enroll
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.enroll",
+                        "target": "acme/demo-app",
+                        "summary": "Corrupt projects.toml enroll test",
+                        "base_sha": base_sha,
+                        "canonical_payload": project_entry,
+                    }
+                }
+            }),
+            // 3. Invalid traversal path in extra_files
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "onboarding.open_config_pr",
+                        "target": "acme/demo-app@main",
+                        "summary": "Unsafe path test",
+                        "canonical_payload": {
+                            "repo": "acme/demo-app",
+                            "default_branch": "main",
+                            "base_sha": base_sha,
+                            "extra_files": { "/Users/secretuser/.ssh/id_ed25519": "x" }
+                        }
+                    }
+                }
+            }),
+        ],
+    )
+    .await;
+    assert_no_leaks("mcp open_config_pr corrupt projects.toml", &resps[0]);
+    assert_eq!(resps[0]["error"]["data"]["code"], "projects_registry_invalid");
+    assert_no_leaks("mcp enroll corrupt projects.toml", &resps[1]);
+    assert_eq!(resps[1]["error"]["data"]["code"], "projects_registry_invalid");
+    assert_no_leaks("mcp unsafe extra_files path", &resps[2]);
+
+    // 4. Valid projects.toml + corrupt host.toml -> triggers load_live_app_ids_by_owner_mcp error!
+    let tmp_host_bad = TempDir::new().unwrap();
+    fs::write(tmp_host_bad.path().join("projects.toml"), "version = 1\nprojects = []\n").unwrap();
+    fs::write(
+        tmp_host_bad.path().join("host.toml"),
+        format!("version = 1\ncommitter = \"{host_sentinel}\"\nbroken = [[\n"),
+    )
+    .unwrap();
+    let ws2 = tmp_host_bad.path().join("ws");
+    fs::create_dir_all(&ws2).unwrap();
+    fs::write(ws2.join(".tsf.toml"), valid_tsf_toml).unwrap();
+    // Write a passing dry-run receipt so enroll reaches `load_live_app_ids_by_owner_mcp`!
+    let receipt_dir = tmp_host_bad.path().join("onboarding-dry-run");
+    fs::create_dir_all(&receipt_dir).unwrap();
+    fs::write(
+        receipt_dir.join(format!("acme__demo-app__{base_sha}.json")),
+        serde_json::to_vec(&json!({
+            "repo": "acme/demo-app",
+            "base_sha": base_sha,
+            "repo_toml_sha256": tsf_adapters::crypto::sha256_hex(valid_tsf_toml.as_bytes()),
+            "pool": "linux-standard",
+            "runner_isolation": "disposable_runner",
+            "preflight_passed": true,
+            "checks_passed": true,
+            "passed_checks": ["test"],
+            "completed_at_ms": 1_750_000_000_000i64,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mcp_bad_host = McpSessionServer::new(
+        McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
+            .with_turn_id(&tid)
+            .with_repo("acme/demo-app")
+            .with_workspace_root(&ws2)
+            .with_state_dir(tmp_host_bad.path()),
+        Arc::clone(&ledger),
+    );
+    let host_bad_resps = run_stdio_exchange(
+        &mcp_bad_host,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SESSION_PROPOSE_ACTION,
+                "arguments": {
+                    "proposal_kind": "config_change",
+                    "operation": "onboarding.enroll",
+                    "target": "acme/demo-app",
+                    "summary": "Corrupt host.toml enroll test",
+                    "base_sha": base_sha,
+                    "canonical_payload": project_entry,
+                }
+            }
+        })],
+    )
+    .await;
+    assert_no_leaks("mcp enroll corrupt host.toml", &host_bad_resps[0]);
+    assert_eq!(host_bad_resps[0]["error"]["data"]["code"], "policy_revision_error");
+    assert!(
+        !serde_json::to_string(&host_bad_resps[0])
+            .unwrap()
+            .contains(&tmp_host_bad.path().display().to_string()),
+        "tmp_host_bad path must not leak: {}",
+        host_bad_resps[0]
+    );
+
+    // ── Part B: BootstrapHostMcpBridgeCore::tool_propose_host_operation ──
+    let (bsid, btid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Sanitize bootstrap MCP errors",
+        "codex-p1-2-bootstrap",
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .mark_turn_running(
+            &bsid,
+            &btid,
+            "codex",
+            None,
+            "bootstrap_container",
+            None,
+            false,
+            None,
+            1_750_000_000_000,
+        )
+        .unwrap();
+    let core = BootstrapHostMcpBridgeCore::new(
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&ledger),
+        &bsid,
+        &btid,
+        "device:dev_local_uds",
+        None,
+    );
+
+    // 1. Corrupt host.toml during host.configure_ingress_network (preview generation)
+    let b_resp_preview = core
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.configure_ingress_network",
+                    "target": "host:ingress",
+                    "summary": "Configure ingress on corrupt host.toml",
+                    "canonical_payload": {
+                        "bind_host": "127.0.0.1",
+                        "bind_port": 7334,
+                        "webhook_port": 7335,
+                        "lan_ip": "192.0.2.55",
+                        "allowed_cidrs": ["127.0.0.0/8", "192.0.2.0/24"]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+    assert_no_leaks("bootstrap preview corrupt host.toml", &b_resp_preview);
+    assert_eq!(b_resp_preview["error"]["data"]["code"], "host_config_invalid");
+
+    // 2. Unreadable `host.toml` (directory) during host.probe_prerequisites -> triggers
+    //    `compute_bootstrap_policy_revision` io::Error containing host filesystem path!
+    let tmp_dir_host = TempDir::new().unwrap();
+    fs::create_dir_all(tmp_dir_host.path().join("host.toml")).unwrap();
+    let core_bad_policy = BootstrapHostMcpBridgeCore::new(
+        Some(tmp_dir_host.path().to_path_buf()),
+        Arc::clone(&ledger),
+        &bsid,
+        &btid,
+        "device:dev_local_uds",
+        None,
+    );
+    let b_resp_policy = core_bad_policy
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.probe_prerequisites",
+                    "target": "host",
+                    "summary": "Probe on unreadable host.toml",
+                    "canonical_payload": { "ssd_floor_gib": 80 }
+                }
+            }
+        }))
+        .unwrap();
+    assert_no_leaks("bootstrap policy_revision unreadable host.toml", &b_resp_policy);
+    assert!(
+        !serde_json::to_string(&b_resp_policy)
+            .unwrap()
+            .contains(&tmp_dir_host.path().display().to_string()),
+        "tmp_dir_host path must not leak: {b_resp_policy}"
+    );
+    assert_eq!(
+        b_resp_policy["error"]["data"]["code"],
+        "policy_revision_unavailable"
+    );
+
+    // 3. Unsafe host path in host.import_github_app
+    let b_resp_path = core
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": BOOTSTRAP_MCP_TOOL_PROPOSE_HOST_OPERATION,
+                "arguments": {
+                    "proposal_kind": "host_operation",
+                    "operation": "host.import_github_app",
+                    "target": "host:github_app",
+                    "summary": "Unsafe path test",
+                    "canonical_payload": {
+                        "owner": "acme",
+                        "app_slug": "tsf-acme",
+                        "app_id": 12345,
+                        "installation_id": 67890,
+                        "pem_path": "/Users/secretuser/../../etc/private.pem"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+    assert_no_leaks("bootstrap unsafe host path", &b_resp_path);
+    assert_eq!(b_resp_path["error"]["data"]["code"], "unsafe_host_path");
 }

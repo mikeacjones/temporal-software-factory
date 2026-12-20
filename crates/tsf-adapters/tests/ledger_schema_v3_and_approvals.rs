@@ -1446,3 +1446,161 @@ fn delta_compaction_splits_per_message_segments_and_preserves_trailing_uncovered
         "opaque delta must survive repeated compaction passes: {s2_events:?}"
     );
 }
+
+#[test]
+fn codex_p2_9_10_reconciliation_diagnostic_preserves_prior_result_and_emits_session_event() {
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let t0 = 1_750_000_000_000i64;
+    let (session, att) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::RepoOnboarding,
+            project_id: None,
+            repo: Some("acme/demo".into()),
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("codex".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Uncertain reconciliation diagnostic test".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: Some("codex-p2-9-10".into()),
+            now_ms: t0,
+        })
+        .unwrap();
+
+    let (_, manifest) = ledger
+        .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+            session_id: session.session_id.clone(),
+            turn_id: None,
+            origin: ProposalOrigin::DeterministicWizard,
+            proposal_kind: ProposalKind::ConfigChange,
+            operation: "onboarding.enroll".into(),
+            target: "demo:acme/demo".into(),
+            base_sha: Some("1111111111111111111111111111111111111111".into()),
+            diff_text: Some("+project_id = \"demo\"\n".into()),
+            canonical_payload: r#"{"project_id":"demo"}"#.into(),
+            validation_evidence_sha256: Some("ev_sha".into()),
+            registry_revision: Some("rev_1".into()),
+            policy_revision: Some("pol_1".into()),
+            summary: "Enroll demo".into(),
+            authorized_principal: "device:dev_local_uds".into(),
+            required_authority: RequiredAuthority::LocalUds,
+            now_ms: t0 + 10,
+        })
+        .unwrap();
+
+    let claimed = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            approval_id: manifest.approval_id.clone(),
+            session_id: session.session_id.clone(),
+            decision_idemp_key: "codex-p2-9-10-claim".into(),
+            caller_device_id: "dev_local_uds".into(),
+            caller_principal: "device:dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            request: ApprovalDecisionRequest {
+                decision: ApprovalDecision::Approve,
+                expected_nonce: manifest.nonce.clone(),
+                expected_diff_sha256: manifest.diff_sha256.clone(),
+                expected_base_sha: manifest.base_sha.clone(),
+                expected_validation_evidence_sha256: manifest.validation_evidence_sha256.clone(),
+                expected_registry_revision: manifest.registry_revision.clone(),
+                expected_policy_revision: manifest.policy_revision.clone(),
+                writer_revision: att.writer_revision,
+            },
+            now_ms: t0 + 20,
+        })
+        .unwrap();
+    let op_id = match claimed {
+        ClaimedApproval::Executing { operation_id, .. } => operation_id,
+        other => panic!("expected Executing claim, got {other:?}"),
+    };
+
+    // Enter uncertain_reconciling with rich partial-mutation diagnostic.
+    let prior_reason = "failed while reconciling live GitHub rulesets/protections for 'acme/b' (previously reconciled: [\"acme/a\"])";
+    ledger
+        .mark_approval_uncertain(&manifest.approval_id, &op_id, prior_reason, t0 + 30)
+        .unwrap();
+
+    let events_before = ledger
+        .list_session_events_after(&session.session_id, 0, 100)
+        .unwrap()
+        .events;
+    let seq_before = events_before.last().map(|e| e.seq).unwrap_or(0);
+
+    // Startup reconciliation records a StillUncertain diagnostic.
+    let startup_diag = format!(
+        "no durable operation evidence found for op={op_id}; keeping approval in uncertain_reconciling"
+    );
+    assert!(
+        ledger
+            .record_uncertain_reconciliation_diagnostic_at(
+                &manifest.approval_id,
+                &op_id,
+                &startup_diag,
+                t0 + 40,
+            )
+            .unwrap()
+    );
+
+    // P2 #9: Prior execution_result MUST be preserved alongside the new startup diagnostic!
+    let updated = ledger
+        .get_approval(&manifest.approval_id)
+        .unwrap()
+        .expect("approval exists");
+    assert_eq!(updated.manifest.status, ApprovalStatus::UncertainReconciling);
+    let exec_res = updated
+        .execution_result
+        .as_deref()
+        .expect("execution_result present");
+    assert!(
+        exec_res.contains(prior_reason) && exec_res.contains(&startup_diag),
+        "P2 #9: prior execution_result MUST be preserved alongside startup diagnostic, got: {exec_res}"
+    );
+
+    // P2 #10: Structured canonical diagnostic event MUST be appended to session_events!
+    let new_events = ledger
+        .list_session_events_after(&session.session_id, seq_before, 100)
+        .unwrap()
+        .events;
+    assert_eq!(
+        new_events.len(),
+        1,
+        "P2 #10: expected 1 new structured diagnostic event in session_events, got: {new_events:?}"
+    );
+    assert_eq!(new_events[0].kind, SessionEventKind::ApprovalResolved);
+    assert_eq!(new_events[0].payload["approval_id"], manifest.approval_id);
+    assert_eq!(new_events[0].payload["operation_id"], op_id);
+    assert_eq!(new_events[0].payload["status"], "uncertain_reconciling");
+    assert_eq!(
+        new_events[0].payload["reconciliation_diagnostic"],
+        startup_diag
+    );
+    assert!(
+        new_events[0].payload["execution_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains(prior_reason),
+        "P2 #10: event execution_result must include preserved prior context: {:?}",
+        new_events[0].payload
+    );
+
+    // Idempotent on identical repeat startup reconciliation (no duplicate event or text).
+    let seq_after = new_events[0].seq;
+    ledger
+        .record_uncertain_reconciliation_diagnostic_at(
+            &manifest.approval_id,
+            &op_id,
+            &startup_diag,
+            t0 + 50,
+        )
+        .unwrap();
+    let repeat_events = ledger
+        .list_session_events_after(&session.session_id, seq_after, 100)
+        .unwrap()
+        .events;
+    assert!(
+        repeat_events.is_empty(),
+        "identical repeat diagnostic should not spam duplicate events: {repeat_events:?}"
+    );
+}

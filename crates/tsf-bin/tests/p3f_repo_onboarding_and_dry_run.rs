@@ -6752,12 +6752,10 @@ async fn p3f_round5_finding1_passing_dry_run_receipt_cannot_bypass_registered_pr
         mcp_resp["error"]["data"]["code"], "invalid_tsf_toml",
         "MCP pipeline.open_pr MUST reject registered-project ceiling violation even with passing dry-run receipt: {mcp_resp}"
     );
-    assert!(
-        mcp_resp["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("max_timeout_minutes"),
-        "expected ceiling error mentioning max_timeout_minutes, got: {mcp_resp}"
+    assert_eq!(
+        mcp_resp["error"]["message"].as_str(),
+        Some("invalid_tsf_toml: candidate .tsf.toml failed schema validation"),
+        "P1 #2: MCP invalid_tsf_toml error MUST return sanitized static message, got: {mcp_resp}"
     );
 
     // 3. HTTP `POST /local/v1/onboarding/open-config-pr` MUST ALSO enforce the registered project's
@@ -8857,17 +8855,71 @@ exit 1
         ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
             assert!(
                 diagnostic.contains(&format!(
-                    "branch '{expected_branch}' exists on remote without an open PR"
-                )) && diagnostic.contains("verify remote commit before deleting or opening PR")
-                    && !diagnostic.contains("safe to open PR or delete branch"),
+                    "unverified remote commit on branch '{expected_branch}' — inspect manually before opening PR or deleting"
+                )) && !diagnostic.contains("safe to open PR or delete branch"),
                 "P2 #8: unverified remote branch commit MUST NOT blindly suggest deletion, got: {diagnostic}"
             );
         }
         other => panic!("expected StillUncertain for unverified branch-only push, got: {other:?}"),
     }
 
-    // Case A2: Remote branch commit ownership IS verified (`Operation-Id` + single parent `base_sha`)
-    //          -> surfaces verified ownership diagnostic!
+    // Case A1b (P2 #8): Remote branch commit has matching `Operation-Id` trailer AND single parent
+    //           `base_sha`, BUT tampered file content (does NOT match `manifest.diff_sha256`) ->
+    //           MUST STILL return unverified manual-inspection diagnostic and NEVER recommend deletion!
+    let gh_branch_tampered = tmp.path().join("fake-gh-branch-tampered.sh");
+    write_executable_script(
+        &gh_branch_tampered,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    echo '[]'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/ref/heads/{expected_branch}" ]; then
+    echo '{{"ref":"refs/heads/{expected_branch}","object":{{"sha":"{MOCK_PR_HEAD_SHA}"}}}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/commits/{MOCK_PR_HEAD_SHA}" ]; then
+    printf '%s\n' '{{"sha":"{MOCK_PR_HEAD_SHA}","commit":{{"message":"chore(tsf): onboard\n\nOperation-Id: {op_id}"}},"parents":[{{"sha":"{INITIAL_PINNED_SHA}"}}],"files":[{{"filename":".tsf.toml","status":"added"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{MOCK_PR_HEAD_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "-H" ]; then
+    echo 'version = 1 # TAMPERED CONTENT'
+    exit 0
+fi
+exit 1
+"#
+        ),
+    );
+    let outcome_branch_tampered =
+        DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+            op_id,
+            &manifest,
+            &canonical_payload,
+            Some(tmp.path()),
+            Some(&gh_branch_tampered),
+        );
+    match outcome_branch_tampered {
+        ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
+            assert!(
+                diagnostic.contains(&format!(
+                    "unverified remote commit on branch '{expected_branch}' — inspect manually before opening PR or deleting"
+                )) && !diagnostic.contains("safe to open PR or delete branch"),
+                "P2 #8: branch commit with matching trailer/parent but mismatched diff MUST NOT suggest deletion, got: {diagnostic}"
+            );
+        }
+        other => panic!("expected StillUncertain for tampered branch-only push, got: {other:?}"),
+    }
+
+    // Case A2 (P2 #8): Remote branch commit matches `Operation-Id` trailer, single parent `base_sha`,
+    //          exact changed files, non-truncated `100644` blob tree, AND exact `manifest.diff_sha256`
+    //          -> surfaces verified ownership & diff_sha256 diagnostic!
+    let tsf_toml_file = tmp.path().join("approved-tsf.toml");
+    fs::write(&tsf_toml_file, &tsf_toml).unwrap();
     let gh_branch_verified = tmp.path().join("fake-gh-branch-verified.sh");
     write_executable_script(
         &gh_branch_verified,
@@ -8882,11 +8934,20 @@ if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/ref/heads/{ex
     exit 0
 fi
 if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/commits/{MOCK_PR_HEAD_SHA}" ]; then
-    printf '%s\n' '{{"sha":"{MOCK_PR_HEAD_SHA}","commit":{{"message":"chore(tsf): onboard\n\nOperation-Id: {op_id}"}},"parents":[{{"sha":"{INITIAL_PINNED_SHA}"}}]}}'
+    printf '%s\n' '{{"sha":"{MOCK_PR_HEAD_SHA}","commit":{{"message":"chore(tsf): onboard\n\nOperation-Id: {op_id}"}},"parents":[{{"sha":"{INITIAL_PINNED_SHA}"}}],"files":[{{"filename":".tsf.toml","status":"added"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/mikeacjones/sample-rust/git/trees/{MOCK_PR_HEAD_SHA}?recursive=1" ]; then
+    echo '{{"truncated":false,"tree":[{{"path":".tsf.toml","type":"blob","mode":"100644"}}]}}'
+    exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "-H" ] && [ "$4" = "repos/mikeacjones/sample-rust/contents/.tsf.toml?ref={MOCK_PR_HEAD_SHA}" ]; then
+    cat '{}'
     exit 0
 fi
 exit 1
-"#
+"#,
+            tsf_toml_file.display()
         ),
     );
     let outcome_branch_verified =
@@ -8901,8 +8962,9 @@ exit 1
         ApprovalReconciliationOutcome::StillUncertain { diagnostic } => {
             assert!(
                 diagnostic.contains(&format!("verified Operation-Id={op_id}"))
+                    && diagnostic.contains(&format!("diff_sha256={}", manifest.diff_sha256))
                     && diagnostic.contains("safe to open PR or delete branch"),
-                "P2 #8: verified remote branch commit should confirm ownership, got: {diagnostic}"
+                "P2 #8: fully diff-verified remote branch commit should confirm ownership & diff_sha256, got: {diagnostic}"
             );
         }
         other => panic!("expected StillUncertain for verified branch-only push, got: {other:?}"),
@@ -9504,4 +9566,448 @@ async fn final_p2_8_startup_reconciliation_persists_still_uncertain_diagnostic_t
         diag.contains("closed PR found") && diag.contains(&op_id) && diag.contains("PR #77"),
         "P2 #8: startup reconciliation MUST persist StillUncertain diagnostic to execution_result, got: {diag:?}"
     );
+    // P2 #9 & P2 #10: Prior startup recovery context is preserved AND a structured canonical
+    // `approval.resolved` event carrying `reconciliation_diagnostic` is visible via session events!
+    assert!(
+        diag.contains("prior:") && diag.contains("startup_reconcile:"),
+        "P2 #9: expected prior execution_result preserved alongside startup_reconcile diagnostic, got: {diag:?}"
+    );
+    let events = ledger
+        .lock()
+        .unwrap()
+        .list_session_events_after(&persisted.manifest.session_id, 0, 100)
+        .unwrap()
+        .events;
+    assert!(
+        events.iter().any(|e| {
+            e.kind == tsf_policy::console_contracts::SessionEventKind::ApprovalResolved
+                && e.payload["status"] == "uncertain_reconciling"
+                && e.payload["reconciliation_diagnostic"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("closed PR found") && d.contains("PR #77"))
+        }),
+        "P2 #10: startup reconciliation MUST emit structured diagnostic event visible in session events: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_p1_4_console_enrollment_validates_all_companion_working_repos() {
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+        DefaultApprovalOperationExecutor, OnboardingDryRunCheckReceipt,
+        write_onboarding_dry_run_check_receipt,
+    };
+    use tsf_policy::config::{ProjectRepoEntry, RepoRole};
+
+    struct PerRepoHeadVerifier {
+        primary_toml: String,
+        companion_result: Mutex<Result<String, String>>,
+    }
+
+    impl OnboardingRepoHeadVerifier for PerRepoHeadVerifier {
+        fn verify_live_head_and_tsf_toml<'a>(
+            &'a self,
+            owner: &'a str,
+            repo: &'a str,
+            _expected_base_sha: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+            let slug = format!("{owner}/{repo}");
+            let res = if slug == "mikeacjones/sample-rust" {
+                Ok(self.primary_toml.clone())
+            } else {
+                self.companion_result.lock().unwrap().clone()
+            };
+            Box::pin(async move {
+                let raw = res?;
+                let sha = sha256_hex(raw.as_bytes());
+                Ok(VerifiedRepoHead {
+                    default_branch: "main".into(),
+                    head_sha: INITIAL_PINNED_SHA.into(),
+                    tsf_toml_raw: raw,
+                    tsf_toml_sha256: sha,
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let valid_primary_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    let valid_companion_toml = valid_primary_toml.clone();
+    let invalid_companion_toml =
+        valid_primary_toml.replace("timeout_minutes = 25", "timeout_minutes = 38");
+
+    let verifier = Arc::new(PerRepoHeadVerifier {
+        primary_toml: valid_primary_toml.clone(),
+        companion_result: Mutex::new(Ok(valid_companion_toml.clone())),
+    });
+    let reconciler = Arc::new(RecordingRulesetReconciler::new());
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_repo_head_verifier(Arc::clone(&verifier) as Arc<dyn OnboardingRepoHeadVerifier>)
+        .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>),
+    );
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    // Seed passing dry-run receipt for the primary repo with all declared check names.
+    let primary_parsed_cfg = RepoConfig::from_toml_str(&valid_primary_toml).unwrap();
+    let receipt = OnboardingDryRunCheckReceipt {
+        repo: "mikeacjones/sample-rust".into(),
+        base_sha: INITIAL_PINNED_SHA.into(),
+        repo_toml_sha256: sha256_hex(valid_primary_toml.as_bytes()),
+        pool: primary_parsed_cfg.runner.pool.as_str().into(),
+        runner_isolation: "disposable_runner".into(),
+        preflight_passed: true,
+        checks_passed: true,
+        passed_checks: primary_parsed_cfg
+            .checks
+            .iter()
+            .map(|c| c.name.clone())
+            .collect(),
+        completed_at_ms: 1_750_000_000_000,
+    };
+    write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
+
+    // Build ProjectEntry with Primary + CompanionWorking repo.
+    let mut entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 35);
+    entry.repos.push(ProjectRepoEntry {
+        owner: "mikeacjones".into(),
+        name: "sample-companion".into(),
+        role: RepoRole::CompanionWorking,
+    });
+
+    // 1. Companion repo missing `.tsf.toml` -> proposal creation rejects fail-closed!
+    *verifier.companion_result.lock().unwrap() =
+        Err("404 Not Found: .tsf.toml missing in companion repo".into());
+    let (st_missing, body_missing) = post_local_json(
+        &router,
+        "/local/v1/onboarding/enroll",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "enrolled_base_sha": INITIAL_PINNED_SHA,
+            "project_entry": entry,
+        }),
+        None,
+    )
+    .await;
+    assert_ne!(
+        st_missing,
+        StatusCode::OK,
+        "P1 #4: missing CompanionWorking .tsf.toml MUST reject enrollment proposal: {body_missing}"
+    );
+    assert!(reconciler.live_calls().is_empty());
+    assert!(!tmp.path().join("projects.toml").exists());
+
+    // 2. Create a valid enrollment proposal while companion `.tsf.toml` is valid, THEN break the
+    //    companion `.tsf.toml` (exceeding project timeout ceiling) BEFORE approval execution!
+    //    `DefaultApprovalOperationExecutor` MUST fail closed BEFORE reconciling any GitHub rulesets
+    //    or writing `projects.toml`!
+    *verifier.companion_result.lock().unwrap() = Ok(valid_companion_toml.clone());
+    let (st_ok, body_ok) = post_local_json(
+        &router,
+        "/local/v1/onboarding/enroll",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "enrolled_base_sha": INITIAL_PINNED_SHA,
+            "project_entry": entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_ok,
+        StatusCode::OK,
+        "valid Primary + CompanionWorking proposal must succeed: {body_ok}"
+    );
+    let approval_id = body_ok["approval"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_string();
+    let rec = ledger
+        .lock()
+        .unwrap()
+        .get_approval(&approval_id)
+        .unwrap()
+        .unwrap();
+    let canonical_payload = ledger
+        .lock()
+        .unwrap()
+        .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+        .unwrap()
+        .unwrap();
+
+    // Now break companion repo's `.tsf.toml` (timeout 99 > max_timeout_minutes 35)!
+    *verifier.companion_result.lock().unwrap() = Ok(invalid_companion_toml);
+    let executor = DefaultApprovalOperationExecutor;
+    let caller = tsf_bin::ui::auth::AuthenticatedCaller::local_uds();
+    let outcome_invalid = executor
+        .execute(ApprovalExecutionContext {
+            state: &state,
+            caller: &caller,
+            operation_id: "op_codex_p1_4_invalid_companion",
+            manifest: &rec.manifest,
+            canonical_payload: &canonical_payload,
+        })
+        .await;
+    match outcome_invalid {
+        ApprovalExecutionOutcome::Failed { reason } => {
+            assert!(
+                reason.contains("sample-companion") && reason.contains("max_timeout_minutes"),
+                "P1 #4: expected companion cross-config failure reason, got: {reason}"
+            );
+        }
+        other => panic!("P1 #4: invalid CompanionWorking .tsf.toml MUST fail execution, got: {other:?}"),
+    }
+    assert!(
+        reconciler.live_calls().is_empty(),
+        "P1 #4: ZERO live GitHub rulesets reconciliations may run when CompanionWorking .tsf.toml is invalid!"
+    );
+    assert!(
+        !tmp.path().join("projects.toml").exists(),
+        "P1 #4: projects.toml MUST NOT be written when CompanionWorking .tsf.toml is invalid!"
+    );
+
+    // 3. Restore valid companion `.tsf.toml` -> enrollment execution succeeds cleanly!
+    *verifier.companion_result.lock().unwrap() = Ok(valid_companion_toml);
+    let outcome_ok = executor
+        .execute(ApprovalExecutionContext {
+            state: &state,
+            caller: &caller,
+            operation_id: "op_codex_p1_4_valid_companion",
+            manifest: &rec.manifest,
+            canonical_payload: &canonical_payload,
+        })
+        .await;
+    assert!(
+        matches!(outcome_ok, ApprovalExecutionOutcome::Executed { .. }),
+        "valid Primary + CompanionWorking enrollment must execute cleanly, got: {outcome_ok:?}"
+    );
+    let enrolled = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(enrolled.projects.len(), 1);
+}
+
+#[tokio::test]
+async fn codex_p2_7_concurrent_dry_run_cannot_resurrect_invalidated_receipt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    use tsf_bin::ui::console_routes::{
+        HostOnboardingDryRunCheckVerifier, OnboardingDryRunCheckVerifier,
+    };
+
+    struct GatedConcurrentDryRunExecutor {
+        call_index: AtomicUsize,
+        first_entered: Arc<Notify>,
+        release_first: Arc<Notify>,
+        third_entered: Arc<Notify>,
+        release_third: Arc<Notify>,
+    }
+
+    impl OnboardingDryRunExecutor for GatedConcurrentDryRunExecutor {
+        fn execute_dry_run<'a>(
+            &'a self,
+            input: OnboardingDryRunExecutionInput,
+        ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>>
+        {
+            let idx = self.call_index.fetch_add(1, Ordering::SeqCst);
+            let first_entered = Arc::clone(&self.first_entered);
+            let release_first = Arc::clone(&self.release_first);
+            let third_entered = Arc::clone(&self.third_entered);
+            let release_third = Arc::clone(&self.release_third);
+            let check_names: Vec<String> = input
+                .repo_cfg
+                .checks
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            let make_results =
+                move |passed: bool, output: &str| -> Vec<OnboardingDryRunCheckResult> {
+                check_names
+                    .iter()
+                    .map(|name| OnboardingDryRunCheckResult {
+                        name: name.clone(),
+                        kind: "check".into(),
+                        passed,
+                        exit_code: if passed { 0 } else { 1 },
+                        duration_ms: 10,
+                        output: output.into(),
+                    })
+                    .collect()
+            };
+            Box::pin(async move {
+                match idx {
+                    // Run 1: slow PASSING run (waits until Run 2 finishes failing!)
+                    0 => {
+                        first_entered.notify_one();
+                        release_first.notified().await;
+                        Ok(OnboardingDryRunExecutionOutput {
+                            runner_isolation: "disposable_runner".into(),
+                            preflight_passed: true,
+                            checks_passed: true,
+                            check_results: make_results(true, "ok"),
+                        })
+                    }
+                    // Run 2: fast FAILING rerun that invalidates Run 1's attempt!
+                    1 => Ok(OnboardingDryRunExecutionOutput {
+                        runner_isolation: "disposable_runner".into(),
+                        preflight_passed: true,
+                        checks_passed: false,
+                        check_results: make_results(false, "failed"),
+                    }),
+                    // Run 3: slow FAILING run (waits until Run 4 finishes passing!)
+                    2 => {
+                        third_entered.notify_one();
+                        release_third.notified().await;
+                        Ok(OnboardingDryRunExecutionOutput {
+                            runner_isolation: "disposable_runner".into(),
+                            preflight_passed: true,
+                            checks_passed: false,
+                            check_results: make_results(false, "stale failure"),
+                        })
+                    }
+                    // Run 4: fast PASSING rerun!
+                    _ => Ok(OnboardingDryRunExecutionOutput {
+                        runner_isolation: "disposable_runner".into(),
+                        preflight_passed: true,
+                        checks_passed: true,
+                        check_results: make_results(true, "fresh pass"),
+                    }),
+                }
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let first_entered = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let third_entered = Arc::new(Notify::new());
+    let release_third = Arc::new(Notify::new());
+
+    let exec = Arc::new(GatedConcurrentDryRunExecutor {
+        call_index: AtomicUsize::new(0),
+        first_entered: Arc::clone(&first_entered),
+        release_first: Arc::clone(&release_first),
+        third_entered: Arc::clone(&third_entered),
+        release_third: Arc::clone(&release_third),
+    });
+
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".to_string()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_onboarding_dry_run_executor(exec),
+    );
+    let router = build_local_helper_router(
+        Arc::clone(&state),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
+    let tsf_toml_sha256 = sha256_hex(draft_toml.as_bytes());
+    let repo_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
+    let req_body = json!({
+        "repo": "mikeacjones/sample-rust",
+        "base_sha": INITIAL_PINNED_SHA,
+        "tsf_toml": draft_toml,
+    });
+
+    // Race A: Slow passing Run 1 starts first; newer failing Run 2 starts & completes while Run 1
+    //         is still running; then Run 1 completes passing -> MUST NOT resurrect receipt!
+    let router1 = router.clone();
+    let body1 = req_body.clone();
+    let task1 = tokio::spawn(async move {
+        post_local_json(&router1, "/local/v1/onboarding/dry-run", &body1, None).await
+    });
+    first_entered.notified().await;
+
+    let (st2, resp2) = post_local_json(&router, "/local/v1/onboarding/dry-run", &req_body, None).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(resp2["passed"], false);
+    assert_eq!(resp2["receipt_written"], false);
+
+    // Release slow passing Run 1!
+    release_first.notify_one();
+    let (st1, resp1) = task1.await.unwrap();
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(resp1["passed"], true);
+    assert_eq!(
+        resp1["receipt_written"], false,
+        "P2 #7: superseded older passing run MUST NOT publish/resurrect a receipt: {resp1}"
+    );
+    assert!(resp1["dry_run_checks_sha256"].is_null());
+
+    // Confirm NO receipt exists on disk!
+    let verifier = HostOnboardingDryRunCheckVerifier;
+    assert!(
+        verifier
+            .verify_dry_run_checks(
+                tmp.path(),
+                "mikeacjones",
+                "sample-rust",
+                INITIAL_PINNED_SHA,
+                &tsf_toml_sha256,
+                &repo_cfg,
+            )
+            .is_err(),
+        "P2 #7: stale passing run MUST NOT leave a valid receipt on disk after newer failing rerun!"
+    );
+
+    // Race B: Slow failing Run 3 starts; newer passing Run 4 starts & publishes valid receipt;
+    //         then Run 3 finishes failing -> MUST NOT delete Run 4's valid receipt!
+    let router3 = router.clone();
+    let body3 = req_body.clone();
+    let task3 = tokio::spawn(async move {
+        post_local_json(&router3, "/local/v1/onboarding/dry-run", &body3, None).await
+    });
+    third_entered.notified().await;
+
+    let (st4, resp4) = post_local_json(&router, "/local/v1/onboarding/dry-run", &req_body, None).await;
+    assert_eq!(st4, StatusCode::OK);
+    assert_eq!(resp4["passed"], true);
+    assert_eq!(resp4["receipt_written"], true);
+
+    release_third.notify_one();
+    let (st3, resp3) = task3.await.unwrap();
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(resp3["passed"], false);
+
+    // Run 4's fresh passing receipt MUST still be valid on disk!
+    verifier
+        .verify_dry_run_checks(
+            tmp.path(),
+            "mikeacjones",
+            "sample-rust",
+            INITIAL_PINNED_SHA,
+            &tsf_toml_sha256,
+            &repo_cfg,
+        )
+        .expect("P2 #7: older failing run MUST NOT clobber newer passing run's receipt");
 }

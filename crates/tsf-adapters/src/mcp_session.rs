@@ -1505,6 +1505,11 @@ impl McpSessionServer {
     }
 
     fn tool_propose_action(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        self.tool_propose_action_inner(args)
+            .map_err(|err| sanitize_propose_action_error(&self.ctx.session_id, err))
+    }
+
+    fn tool_propose_action_inner(&self, args: &Value) -> Result<Value, ToolCallFailure> {
         #[derive(Deserialize)]
         struct ProposeActionArgs {
             proposal_kind: ProposalKind,
@@ -1935,6 +1940,203 @@ impl McpSessionServer {
             "status": "waiting_input",
         }))
     }
+}
+
+/// P1 #2: Map EVERY `ToolCallFailure` produced by `McpSessionServer::tool_propose_action` onto
+/// an allowlisted static `(error_code, safe_message)` pair while logging the detailed scrubbed
+/// diagnostic locally via `tracing::warn!`.
+///
+/// Guarantees ZERO host filesystem paths, ZERO raw TOML parser excerpts, ZERO `io::Error` path
+/// strings, and ZERO unrelated config values can ever leak to the model in JSON-RPC error
+/// responses or `tool.completed` summaries.
+fn sanitize_propose_action_error(session_id: &str, err: ToolCallFailure) -> ToolCallFailure {
+    let scrubbed_detail = scrub_secrets(&err.message);
+    tracing::warn!(
+        session_id = %session_id,
+        error_code = err.error_code,
+        jsonrpc_code = err.jsonrpc_code,
+        detail = %scrubbed_detail,
+        "session_propose_action rejected"
+    );
+    let (code, safe_msg): (&'static str, &'static str) = match err.error_code {
+        "invalid_params" => (
+            "invalid_params",
+            "invalid_params: proposal arguments failed schema validation",
+        ),
+        "payload_must_be_object" => (
+            "payload_must_be_object",
+            "payload_must_be_object: canonical_payload must be a JSON object",
+        ),
+        "proposal_kind_denied_for_profile" => (
+            "proposal_kind_denied_for_profile",
+            "proposal_kind_denied_for_profile: proposal kind is not permitted for this session profile",
+        ),
+        "missing_turn_id" => (
+            "missing_turn_id",
+            "missing_turn_id: active turn_id is required",
+        ),
+        "operation_denied_for_profile" => (
+            "operation_denied_for_profile",
+            "operation_denied_for_profile: operation is not permitted for this session profile",
+        ),
+        "target_scope_denied" => (
+            "target_scope_denied",
+            "target_scope_denied: proposal target or payload is outside session scope",
+        ),
+        "project_binding_required" => (
+            "project_binding_required",
+            "project_binding_required: session requires a bound project or repository",
+        ),
+        "autonomy_graduation_cli_only" => (
+            "autonomy_graduation_cli_only",
+            "autonomy_graduation_cli_only: autonomous_squash graduation is strictly CLI-only",
+        ),
+        "public_release_repo_forbidden" => (
+            "public_release_repo_forbidden",
+            "public_release_repo_forbidden: configuration and onboarding proposals are forbidden on non-primary repositories",
+        ),
+        "projects_registry_read_failed" => (
+            "projects_registry_read_failed",
+            "projects_registry_read_failed: host registry could not be read",
+        ),
+        "projects_registry_invalid" => (
+            "projects_registry_invalid",
+            "projects_registry_invalid: host registry could not be validated",
+        ),
+        "projects_registry_unavailable" => (
+            "projects_registry_unavailable",
+            "projects_registry_unavailable: host registry could not be validated",
+        ),
+        "policy_revision_error" => (
+            "policy_revision_error",
+            "policy_revision_error: host configuration could not be validated",
+        ),
+        "invalid_config_pr_payload" => (
+            "invalid_config_pr_payload",
+            "invalid_config_pr_payload: configuration PR payload failed schema validation",
+        ),
+        "empty_config_pr_payload" => (
+            "empty_config_pr_payload",
+            "empty_config_pr_payload: configuration PR payload must include at least one allowed file",
+        ),
+        "invalid_extra_files_path" => (
+            "invalid_extra_files_path",
+            "invalid_extra_files_path: payload contains a disallowed configuration file path",
+        ),
+        "invalid_default_branch" => (
+            "invalid_default_branch",
+            "invalid_default_branch: default branch name is invalid",
+        ),
+        "default_branch_mismatch" => (
+            "default_branch_mismatch",
+            "default_branch_mismatch: default branch does not match verified repository HEAD",
+        ),
+        "default_branch_unverified" => (
+            "default_branch_unverified",
+            "default_branch_unverified: default branch could not be verified",
+        ),
+        "target_mismatch" => (
+            "target_mismatch",
+            "target_mismatch: proposal target does not match payload target",
+        ),
+        "base_sha_mismatch" => (
+            "base_sha_mismatch",
+            "base_sha_mismatch: base_sha does not match payload base_sha",
+        ),
+        "base_sha_pin_drift" => (
+            "base_sha_pin_drift",
+            "base_sha_pin_drift: base_sha drifted from session pinned_sha",
+        ),
+        "invalid_base_sha" => (
+            "invalid_base_sha",
+            "invalid_base_sha: base_sha must be a valid 40-character hex commit SHA",
+        ),
+        "missing_tsf_toml" => (
+            "missing_tsf_toml",
+            "missing_tsf_toml: required .tsf.toml was not found at pinned workspace",
+        ),
+        "invalid_tsf_toml" => (
+            "invalid_tsf_toml",
+            "invalid_tsf_toml: candidate .tsf.toml failed schema validation",
+        ),
+        "tsf_toml_sha256_mismatch" => (
+            "tsf_toml_sha256_mismatch",
+            "tsf_toml_sha256_mismatch: declared .tsf.toml digest does not match content",
+        ),
+        "invalid_project_entry" => (
+            "invalid_project_entry",
+            "invalid_project_entry: candidate project entry failed validation",
+        ),
+        "invalid_enroll_payload" => (
+            "invalid_enroll_payload",
+            "invalid_enroll_payload: enrollment payload failed schema validation",
+        ),
+        "invalid_testflight_config" => (
+            "invalid_testflight_config",
+            "invalid_testflight_config: TestFlight configuration failed validation",
+        ),
+        "dry_run_receipt_required" => (
+            "dry_run_receipt_required",
+            "dry_run_receipt_required: passing disposable runner dry-run receipt is required",
+        ),
+        "project_not_enrolled" => (
+            "project_not_enrolled",
+            "project_not_enrolled: repository is not enrolled as a primary project",
+        ),
+        "project_already_enrolled" => (
+            "project_already_enrolled",
+            "project_already_enrolled: project is already enrolled in host registry",
+        ),
+        "registry_revision_mismatch" => (
+            "registry_revision_mismatch",
+            "registry_revision_mismatch: registry_revision does not match live host registry",
+        ),
+        "rulesets_preview_failed" => (
+            "rulesets_preview_failed",
+            "rulesets_preview_failed: dry-run GitHub rulesets preview could not be completed",
+        ),
+        "empty_config_diff" => (
+            "empty_config_diff",
+            "empty_config_diff: candidate files produce an empty diff",
+        ),
+        "empty_enroll_diff" => (
+            "empty_enroll_diff",
+            "empty_enroll_diff: candidate enrollment produces an empty registry diff",
+        ),
+        "path_outside_workspace" => (
+            "path_outside_workspace",
+            "path_outside_workspace: requested path is outside the confined workspace",
+        ),
+        "state_dir_required" => (
+            "state_dir_required",
+            "state_dir_required: host state directory is not configured",
+        ),
+        "turn_not_active" => (
+            "turn_not_active",
+            "turn_not_active: session turn is not active",
+        ),
+        "ledger_lock_poisoned" => (
+            "ledger_lock_poisoned",
+            "ledger_lock_poisoned: session ledger is temporarily unavailable",
+        ),
+        "session_lookup_failed" => (
+            "session_lookup_failed",
+            "session_lookup_failed: session lookup failed",
+        ),
+        "proposal_persist_failed" => (
+            "proposal_persist_failed",
+            "proposal_persist_failed: proposal could not be persisted",
+        ),
+        "enroll_payload_serialize_failed" => (
+            "enroll_payload_serialize_failed",
+            "enroll_payload_serialize_failed: validated enrollment payload could not be serialized",
+        ),
+        _ => (
+            "proposal_validation_failed",
+            "proposal_validation_failed: payload failed schema validation",
+        ),
+    };
+    ToolCallFailure::new(err.jsonrpc_code, code, safe_msg)
 }
 
 /// Derive required authority for a proposal created by an interactive agent turn (Spec §1.2, §3.1).

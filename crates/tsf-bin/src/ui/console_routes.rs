@@ -2382,27 +2382,109 @@ fn onboarding_dry_run_receipt_path(
         .join(format!("{o}__{r}__{sha}.json")))
 }
 
-/// Atomically persist a disposable Runner dry-run check receipt (`0600`) in `<state_dir>/onboarding-dry-run/`
-/// and return its canonical SHA-256 digest (Spec §6.2).
-pub fn write_onboarding_dry_run_check_receipt(
+fn onboarding_dry_run_lock_path(
     state_dir: &Path,
-    receipt: &OnboardingDryRunCheckReceipt,
-) -> Result<String, String> {
-    let (owner, repo) = receipt
-        .repo
-        .split_once('/')
-        .ok_or_else(|| format!("invalid repo '{}' in dry-run check receipt", receipt.repo))?;
-    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, &receipt.base_sha)?;
-    let dir = path
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> Result<PathBuf, String> {
+    let receipt_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
+    let dir = receipt_path
         .parent()
         .ok_or_else(|| "invalid onboarding dry-run receipt path".to_string())?;
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    let digest = receipt.canonical_sha256()?;
-    let body = serde_json::to_vec_pretty(receipt)
-        .map_err(|e| format!("failed to serialize onboarding dry-run receipt: {e}"))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let stem = receipt_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid onboarding dry-run receipt stem".to_string())?;
+    Ok(dir.join(format!(".{stem}.lock")))
+}
+
+fn onboarding_dry_run_generation_path(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    tsf_toml_sha256: &str,
+) -> Result<PathBuf, String> {
+    let receipt_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
+    let dir = receipt_path
+        .parent()
+        .ok_or_else(|| "invalid onboarding dry-run receipt path".to_string())?;
+    let stem = receipt_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid onboarding dry-run receipt stem".to_string())?;
+    let toml_sha = tsf_toml_sha256.trim().to_ascii_lowercase();
+    if toml_sha.len() != 64 || !toml_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "unsafe onboarding dry-run tsf_toml_sha256 '{tsf_toml_sha256}'"
+        ));
+    }
+    Ok(dir.join(format!(".{stem}__{toml_sha}.gen")))
+}
+
+/// Exclusive OS `flock` guard serializing dry-run attempt generation, invalidation, and receipt
+/// publication for a `(owner/repo, base_sha)` tuple (P2 #7).
+struct DryRunReceiptFlockGuard {
+    file: fs::File,
+}
+
+impl DryRunReceiptFlockGuard {
+    fn acquire(state_dir: &Path, owner: &str, repo: &str, base_sha: &str) -> Result<Self, String> {
+        let lock_path = onboarding_dry_run_lock_path(state_dir, owner, repo, base_sha)?;
+        let dir = lock_path
+            .parent()
+            .ok_or_else(|| "invalid onboarding dry-run lock path".to_string())?;
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "failed to acquire dry-run receipt flock '{}': {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for DryRunReceiptFlockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+static DRY_RUN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn read_dry_run_generation_locked(gen_path: &Path) -> Result<u64, String> {
+    match fs::read_to_string(gen_path) {
+        Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
+            format!(
+                "corrupt dry-run generation token '{}': {e}",
+                gen_path.display()
+            )
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(format!(
+            "failed to read dry-run generation token '{}': {err}",
+            gen_path.display()
+        )),
+    }
+}
+
+fn write_dry_run_generation_locked(gen_path: &Path, attempt_id: u64) -> Result<(), String> {
+    let seq = DRY_RUN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = gen_path.with_extension(format!("gen.tmp.{}.{seq}", std::process::id()));
     {
         let mut f = fs::OpenOptions::new()
             .create(true)
@@ -2411,28 +2493,22 @@ pub fn write_onboarding_dry_run_check_receipt(
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-        f.write_all(&body)
+        f.write_all(format!("{attempt_id}\n").as_bytes())
             .and_then(|_| f.sync_all())
             .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
     }
-    fs::rename(&tmp, &path)
-        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))?;
-    Ok(digest)
+    fs::rename(&tmp, gen_path)
+        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), gen_path.display()))
 }
 
-/// Remove any previously persisted passing disposable Runner dry-run receipt for the exact
-/// `(owner/repo, base_sha, expected_tsf_toml_sha256)` tuple (or corrupt receipt file at that
-/// path) when a subsequent dry-run rerun fails, preventing stale passing evidence from surviving
-/// a failed rerun (P2 #8).
-pub fn invalidate_onboarding_dry_run_check_receipt(
-    state_dir: &Path,
+fn invalidate_receipt_unlocked(
+    path: &Path,
     owner: &str,
     repo: &str,
     base_sha: &str,
     expected_tsf_toml_sha256: &str,
 ) -> Result<bool, String> {
-    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
-    let raw = match fs::read_to_string(&path) {
+    let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
@@ -2457,7 +2533,7 @@ pub fn invalidate_onboarding_dry_run_check_receipt(
     if !should_remove {
         return Ok(false);
     }
-    match fs::remove_file(&path) {
+    match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(format!(
@@ -2465,6 +2541,149 @@ pub fn invalidate_onboarding_dry_run_check_receipt(
             path.display()
         )),
     }
+}
+
+fn write_receipt_unlocked(
+    path: &Path,
+    receipt: &OnboardingDryRunCheckReceipt,
+) -> Result<String, String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "invalid onboarding dry-run receipt path".to_string())?;
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let digest = receipt.canonical_sha256()?;
+    let body = serde_json::to_vec_pretty(receipt)
+        .map_err(|e| format!("failed to serialize onboarding dry-run receipt: {e}"))?;
+    let seq = DRY_RUN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+        f.write_all(&body)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    Ok(digest)
+}
+
+/// Atomically mint a new monotonic `attempt_id` generation token for `(owner/repo, base_sha, tsf_toml_sha256)`
+/// AND invalidate any prior passing receipt under the shared per-tuple `flock` (P2 #7).
+///
+/// Any earlier concurrent dry-run holding an older `attempt_id` will see a generation mismatch
+/// when attempting to publish and will refuse to overwrite or resurrect a stale receipt.
+pub fn begin_onboarding_dry_run_attempt(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    tsf_toml_sha256: &str,
+) -> Result<u64, String> {
+    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, base_sha)?;
+    let gen_path =
+        onboarding_dry_run_generation_path(state_dir, owner, repo, base_sha, tsf_toml_sha256)?;
+    let receipt_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
+    let current = read_dry_run_generation_locked(&gen_path)?;
+    let next = current.saturating_add(1);
+    write_dry_run_generation_locked(&gen_path, next)?;
+    invalidate_receipt_unlocked(&receipt_path, owner, repo, base_sha, tsf_toml_sha256)?;
+    Ok(next)
+}
+
+/// Publish a passing disposable Runner dry-run receipt ONLY if `attempt_id` still matches the
+/// latest generation token for `(repo, base_sha, repo_toml_sha256)` under `flock` (P2 #7).
+///
+/// Returns `Ok(Some(digest))` if published, or `Ok(None)` if superseded by a newer concurrent rerun.
+pub fn publish_onboarding_dry_run_check_receipt_if_current(
+    state_dir: &Path,
+    receipt: &OnboardingDryRunCheckReceipt,
+    attempt_id: u64,
+) -> Result<Option<String>, String> {
+    let (owner, repo) = receipt
+        .repo
+        .split_once('/')
+        .ok_or_else(|| format!("invalid repo '{}' in dry-run check receipt", receipt.repo))?;
+    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, &receipt.base_sha)?;
+    let gen_path = onboarding_dry_run_generation_path(
+        state_dir,
+        owner,
+        repo,
+        &receipt.base_sha,
+        &receipt.repo_toml_sha256,
+    )?;
+    let current = read_dry_run_generation_locked(&gen_path)?;
+    if current != attempt_id {
+        return Ok(None);
+    }
+    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, &receipt.base_sha)?;
+    let digest = write_receipt_unlocked(&path, receipt)?;
+    Ok(Some(digest))
+}
+
+/// Invalidate a dry-run receipt on failure ONLY if `attempt_id` is still the latest generation
+/// for `(owner/repo, base_sha, expected_tsf_toml_sha256)` under `flock` (P2 #7), so an older
+/// failing run cannot clobber a newer passing run's receipt.
+pub fn invalidate_onboarding_dry_run_check_receipt_if_current(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    expected_tsf_toml_sha256: &str,
+    attempt_id: u64,
+) -> Result<bool, String> {
+    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, base_sha)?;
+    let gen_path = onboarding_dry_run_generation_path(
+        state_dir,
+        owner,
+        repo,
+        base_sha,
+        expected_tsf_toml_sha256,
+    )?;
+    let current = read_dry_run_generation_locked(&gen_path)?;
+    if current != attempt_id {
+        return Ok(false);
+    }
+    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
+    invalidate_receipt_unlocked(&path, owner, repo, base_sha, expected_tsf_toml_sha256)
+}
+
+/// Atomically persist a disposable Runner dry-run check receipt (`0600`) in `<state_dir>/onboarding-dry-run/`
+/// and return its canonical SHA-256 digest (Spec §6.2).
+pub fn write_onboarding_dry_run_check_receipt(
+    state_dir: &Path,
+    receipt: &OnboardingDryRunCheckReceipt,
+) -> Result<String, String> {
+    let (owner, repo) = receipt
+        .repo
+        .split_once('/')
+        .ok_or_else(|| format!("invalid repo '{}' in dry-run check receipt", receipt.repo))?;
+    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, &receipt.base_sha)?;
+    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, &receipt.base_sha)?;
+    write_receipt_unlocked(&path, receipt)
+}
+
+/// Remove any previously persisted passing disposable Runner dry-run receipt for the exact
+/// `(owner/repo, base_sha, expected_tsf_toml_sha256)` tuple (or corrupt receipt file at that
+/// path) when a subsequent dry-run rerun fails, preventing stale passing evidence from surviving
+/// a failed rerun (P2 #8).
+pub fn invalidate_onboarding_dry_run_check_receipt(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    expected_tsf_toml_sha256: &str,
+) -> Result<bool, String> {
+    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, base_sha)?;
+    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
+    invalidate_receipt_unlocked(&path, owner, repo, base_sha, expected_tsf_toml_sha256)
 }
 
 /// Injectable verifier confirming isolated disposable Runner `[preflight]` + `[[checks]]` passed
@@ -2719,6 +2938,42 @@ pub async fn build_onboarding_enroll_approval_params(
         parsed_repo_cfg
             .validate_against_project(entry)
             .map_err(|e| format!("cross-config validation failed: {e}"))?;
+
+        // P1 #4: Also validate EVERY `CompanionWorking` repository's `.tsf.toml` against `entry`
+        // (matching `project.rs:742-761`) before creating the enrollment proposal!
+        for companion_repo in entry
+            .repos
+            .iter()
+            .filter(|r| r.role == RepoRole::CompanionWorking)
+        {
+            let companion_slug = companion_repo.full_name();
+            let companion_head = state
+                .repo_head_verifier
+                .verify_companion_repo_tsf_toml(&companion_repo.owner, &companion_repo.name)
+                .await
+                .map_err(|reason| {
+                    format!(
+                        "companion_working repository '{companion_slug}' .tsf.toml verification failed: {reason}"
+                    )
+                })?;
+            let companion_sha = sha256_hex(companion_head.tsf_toml_raw.as_bytes());
+            if companion_sha != companion_head.tsf_toml_sha256 {
+                return Err(format!(
+                    "companion_working repository '{companion_slug}' .tsf.toml digest mismatch"
+                ));
+            }
+            let companion_cfg = RepoConfig::from_toml_str(&companion_head.tsf_toml_raw)
+                .map_err(|e| {
+                    format!(
+                        "companion_working repository '{companion_slug}' .tsf.toml parse/validation failed: {e}"
+                    )
+                })?;
+            companion_cfg.validate_against_project(entry).map_err(|e| {
+                format!(
+                    "companion_working repository '{companion_slug}' cross-config validation failed: {e}"
+                )
+            })?;
+        }
 
         let dry_run_check_verifier = Arc::clone(&state.dry_run_check_verifier);
         let app_ids_by_owner =
@@ -3451,6 +3706,17 @@ pub trait OnboardingRepoHeadVerifier: Send + Sync {
         repo: &'a str,
         expected_base_sha: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>>;
+
+    /// Fetch and validate a `CompanionWorking` repository's `.tsf.toml` at its live default-branch
+    /// HEAD (P1 #4). Defaults to calling [`Self::verify_live_head_and_tsf_toml`] with an empty
+    /// `expected_base_sha` for test mocks that serve per-repo fixtures.
+    fn verify_companion_repo_tsf_toml<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+        self.verify_live_head_and_tsf_toml(owner, repo, "")
+    }
 }
 
 /// Production [`OnboardingRepoHeadVerifier`] backed by the authenticated host `gh` CLI.
@@ -3494,6 +3760,68 @@ impl LiveGhOnboardingRepoHeadVerifier {
         String::from_utf8(out.stdout)
             .map_err(|e| format!("non-UTF-8 output from gh {:?}: {e}", args))
     }
+    fn verify_repo_head_blocking(
+        &self,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: Option<&str>,
+    ) -> Result<VerifiedRepoHead, String> {
+        let repo_endpoint = format!("repos/{owner}/{repo}");
+        let repo_json_raw = self.run_gh_api(&["api", &repo_endpoint])?;
+        let repo_json: serde_json::Value = serde_json::from_str(&repo_json_raw)
+            .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
+        let default_branch = repo_json
+            .get("default_branch")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("GitHub repo '{owner}/{repo}' response missing default_branch"))?
+            .to_string();
+
+        let head_endpoint = format!("repos/{owner}/{repo}/commits/{default_branch}");
+        let head_json_raw = self.run_gh_api(&["api", &head_endpoint])?;
+        let head_json: serde_json::Value = serde_json::from_str(&head_json_raw).map_err(|e| {
+            format!("invalid GitHub commit JSON for '{owner}/{repo}@{default_branch}': {e}")
+        })?;
+        let live_head_sha = head_json
+            .get("sha")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| is_valid_40_hex_sha(s))
+            .ok_or_else(|| {
+                format!(
+                    "GitHub default branch '{owner}/{repo}@{default_branch}' missing valid 40-hex HEAD sha"
+                )
+            })?
+            .to_string();
+
+        if let Some(expected_sha) = expected_base_sha
+            && !live_head_sha.eq_ignore_ascii_case(expected_sha)
+        {
+            return Err(format!(
+                "default branch '{default_branch}' HEAD for '{owner}/{repo}' moved: expected base_sha '{expected_sha}', live HEAD '{live_head_sha}'"
+            ));
+        }
+
+        let target_ref = expected_base_sha.unwrap_or(live_head_sha.as_str());
+        let tsf_toml_endpoint = format!("repos/{owner}/{repo}/contents/.tsf.toml?ref={target_ref}");
+        let raw_tsf_toml = self.run_gh_api(&[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            &tsf_toml_endpoint,
+        ])?;
+        RepoConfig::from_toml_str(&raw_tsf_toml).map_err(|e| {
+            format!("pinned .tsf.toml at '{owner}/{repo}@{target_ref}' failed validation: {e}")
+        })?;
+        let tsf_toml_sha256 = sha256_hex(raw_tsf_toml.as_bytes());
+        Ok(VerifiedRepoHead {
+            default_branch,
+            head_sha: live_head_sha,
+            tsf_toml_raw: raw_tsf_toml,
+            tsf_toml_sha256,
+        })
+    }
 }
 
 impl OnboardingRepoHeadVerifier for LiveGhOnboardingRepoHeadVerifier {
@@ -3508,70 +3836,28 @@ impl OnboardingRepoHeadVerifier for LiveGhOnboardingRepoHeadVerifier {
         let repo = repo.to_string();
         let expected_sha = expected_base_sha.to_string();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || -> Result<VerifiedRepoHead, String> {
-                let repo_endpoint = format!("repos/{owner}/{repo}");
-                let repo_json_raw = verifier.run_gh_api(&["api", &repo_endpoint])?;
-                let repo_json: serde_json::Value = serde_json::from_str(&repo_json_raw)
-                    .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
-                let default_branch = repo_json
-                    .get("default_branch")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        format!("GitHub repo '{owner}/{repo}' response missing default_branch")
-                    })?
-                    .to_string();
-
-                let head_endpoint = format!("repos/{owner}/{repo}/commits/{default_branch}");
-                let head_json_raw = verifier.run_gh_api(&["api", &head_endpoint])?;
-                let head_json: serde_json::Value = serde_json::from_str(&head_json_raw)
-                    .map_err(|e| {
-                        format!(
-                            "invalid GitHub commit JSON for '{owner}/{repo}@{default_branch}': {e}"
-                        )
-                    })?;
-                let live_head_sha = head_json
-                    .get("sha")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| is_valid_40_hex_sha(s))
-                    .ok_or_else(|| {
-                        format!(
-                            "GitHub default branch '{owner}/{repo}@{default_branch}' missing valid 40-hex HEAD sha"
-                        )
-                    })?
-                    .to_string();
-
-                if !live_head_sha.eq_ignore_ascii_case(&expected_sha) {
-                    return Err(format!(
-                        "default branch '{default_branch}' HEAD for '{owner}/{repo}' moved: expected base_sha '{expected_sha}', live HEAD '{live_head_sha}'"
-                    ));
-                }
-
-                let tsf_toml_endpoint =
-                    format!("repos/{owner}/{repo}/contents/.tsf.toml?ref={expected_sha}");
-                let raw_tsf_toml = verifier.run_gh_api(&[
-                    "api",
-                    "-H",
-                    "Accept: application/vnd.github.raw+json",
-                    &tsf_toml_endpoint,
-                ])?;
-                RepoConfig::from_toml_str(&raw_tsf_toml).map_err(|e| {
-                    format!(
-                        "pinned .tsf.toml at '{owner}/{repo}@{expected_sha}' failed validation: {e}"
-                    )
-                })?;
-                let tsf_toml_sha256 = sha256_hex(raw_tsf_toml.as_bytes());
-                Ok(VerifiedRepoHead {
-                    default_branch,
-                    head_sha: live_head_sha,
-                    tsf_toml_raw: raw_tsf_toml,
-                    tsf_toml_sha256,
-                })
+            tokio::task::spawn_blocking(move || {
+                verifier.verify_repo_head_blocking(&owner, &repo, Some(&expected_sha))
             })
             .await
             .map_err(|e| format!("live repo verification task failed: {e}"))?
+        })
+    }
+
+    fn verify_companion_repo_tsf_toml<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+        let verifier = self.clone();
+        let owner = owner.to_string();
+        let repo = repo.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                verifier.verify_repo_head_blocking(&owner, &repo, None)
+            })
+            .await
+            .map_err(|e| format!("live companion repo verification task failed: {e}"))?
         })
     }
 }
@@ -5064,6 +5350,58 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                         entry.project_id
                                     ),
                                 })?;
+
+                            // P1 #4: Fail-closed validation of EVERY `CompanionWorking` repo's
+                            // `.tsf.toml` (matching `project.rs:742-761`) BEFORE reconciling any
+                            // GitHub rulesets or registering into `projects.toml`!
+                            for companion_repo in entry
+                                .repos
+                                .iter()
+                                .filter(|r| r.role == RepoRole::CompanionWorking)
+                            {
+                                let companion_slug = companion_repo.full_name();
+                                let companion_head = runtime_handle
+                                    .block_on(repo_head_verifier.verify_companion_repo_tsf_toml(
+                                        &companion_repo.owner,
+                                        &companion_repo.name,
+                                    ))
+                                    .map_err(|reason| ProjectsMutationError::PreCommit {
+                                        status: StatusCode::CONFLICT,
+                                        message: format!(
+                                            "companion_working repository '{companion_slug}' .tsf.toml verification failed for '{}': {reason}",
+                                            entry.project_id
+                                        ),
+                                    })?;
+                                let companion_sha =
+                                    sha256_hex(companion_head.tsf_toml_raw.as_bytes());
+                                if companion_sha != companion_head.tsf_toml_sha256 {
+                                    return Err(ProjectsMutationError::PreCommit {
+                                        status: StatusCode::CONFLICT,
+                                        message: format!(
+                                            "companion_working repository '{companion_slug}' .tsf.toml content digest '{companion_sha}' does not match verifier sha256 '{}'",
+                                            companion_head.tsf_toml_sha256
+                                        ),
+                                    });
+                                }
+                                let companion_cfg =
+                                    RepoConfig::from_toml_str(&companion_head.tsf_toml_raw)
+                                        .map_err(|err| ProjectsMutationError::PreCommit {
+                                            status: StatusCode::CONFLICT,
+                                            message: format!(
+                                                "companion_working repository '{companion_slug}' .tsf.toml parse/validation failed for '{}': {err}",
+                                                entry.project_id
+                                            ),
+                                        })?;
+                                companion_cfg.validate_against_project(&entry).map_err(|err| {
+                                    ProjectsMutationError::PreCommit {
+                                        status: StatusCode::CONFLICT,
+                                        message: format!(
+                                            "companion_working repository '{companion_slug}' .tsf.toml cross-config validation failed for '{}': {err}",
+                                            entry.project_id
+                                        ),
+                                    }
+                                })?;
+                            }
                             let dry_run_checks_sha = dry_run_check_verifier
                                 .verify_dry_run_checks(
                                     &state_dir,

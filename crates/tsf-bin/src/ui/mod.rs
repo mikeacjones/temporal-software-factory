@@ -529,10 +529,11 @@ impl UiConsoleState {
                 if !diagnostic.trim().is_empty()
                     && let Ok(guard) = self.ledger.lock()
                 {
-                    let _ = guard.record_uncertain_reconciliation_diagnostic(
+                    let _ = guard.record_uncertain_reconciliation_diagnostic_at(
                         approval_id,
                         op_id,
                         &diagnostic,
+                        now_ms,
                     );
                 }
                 report.still_uncertain += 1;

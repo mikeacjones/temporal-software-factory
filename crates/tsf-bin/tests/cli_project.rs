@@ -690,3 +690,116 @@ fn dry_run_validates_remote_tsf_toml_via_gh_and_enforces_project_timeout_ceiling
     assert!(!state_dir.join("projects.toml").exists());
     assert!(!state_dir.join("mirrors").exists());
 }
+
+#[test]
+fn codex_p1_3_onboard_project_detects_concurrent_projects_toml_edit_via_cas() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed an existing enrolled project in `autonomous_squash` mode.
+    let existing_projects_toml = r#"version = 1
+
+[[projects]]
+project_id = "existing-app"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "existing-app"
+role = "primary"
+"#;
+    let projects_path = state_dir.join("projects.toml");
+    fs::write(&projects_path, existing_projects_toml).unwrap();
+
+    // Create a valid local bare git repo for the new project being onboarded.
+    let remotes_dir = tmp.path().join("remotes");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&remotes_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    let new_repo_dir = create_bare_repo_with_files(
+        &remotes_dir,
+        &work_dir,
+        "new-cas-app",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+
+    // Create a fake `gh` wrapper that performs a concurrent emergency demotion of `existing-app`
+    // (`autonomous_squash` -> `human_merge`) in `projects.toml` WHILE Phase 2 network operations
+    // are running, then delegates to `create_fake_gh`.
+    let (inner_gh, _gh_state, _gh_log) = create_fake_gh(tmp.path());
+    let marker_file = tmp.path().join("concurrent-demotion.done");
+    let racing_gh = tmp.path().join("racing-gh.sh");
+    let demoted_projects_toml =
+        existing_projects_toml.replace("autonomous_squash", "human_merge");
+    fs::write(
+        &racing_gh,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f '{marker}' ]; then
+    cat <<'EOF' > '{projects}'
+{demoted}
+EOF
+    touch '{marker}'
+fi
+exec '{inner}' "$@"
+"#,
+            marker = marker_file.display(),
+            projects = projects_path.display(),
+            demoted = demoted_projects_toml,
+            inner = inner_gh.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&racing_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Run live `tsf ctl project onboard` for `new-cas-app`.
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            racing_gh.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/new-cas-app",
+            "--repo-url",
+            &format!("mikeacjones/new-cas-app={}", new_repo_dir.display()),
+            "--json",
+        ])
+        .output()
+        .expect("tsf ctl project onboard failed to spawn");
+
+    assert!(
+        !out.status.success(),
+        "P1 #3: onboard_project MUST fail cleanly when projects.toml changes concurrently! stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("concurrent edit conflict on projects.toml"),
+        "expected concurrent edit conflict diagnostic, got: {stderr}"
+    );
+
+    // Concurrent emergency demotion MUST remain intact and `new-cas-app` MUST NOT have overwritten it!
+    let live_cfg =
+        ProjectsConfig::from_toml_str(&fs::read_to_string(&projects_path).unwrap()).unwrap();
+    assert_eq!(live_cfg.projects.len(), 1);
+    assert_eq!(live_cfg.projects[0].project_id, "existing-app");
+    assert_eq!(
+        live_cfg.projects[0].autonomy_mode,
+        tsf_policy::config::AutonomyMode::HumanMerge,
+        "P1 #3: concurrent emergency demotion MUST NOT be overwritten by stale CLI onboard!"
+    );
+}

@@ -14,6 +14,7 @@ use tsf_adapters::app_store_connect::{
     ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, StoredAscKey, asc_keychain_account,
     mint_asc_jwt,
 };
+use tsf_adapters::host_checks::HostConfigFlockGuard;
 use tsf_adapters::keychain::{
     FactoryKeychain, KeychainError, default_state_dir, random_hex,
 };
@@ -361,9 +362,9 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
 
         ensure_ui_operator_secret(&kc, &bin_path)?;
 
-        let mut host_cfg = load_or_default_host_config(&state_dir)?;
-        host_cfg.signing.codesign_cert_sha1 = cert_sha1.clone();
-        write_host_config(&state_dir, &host_cfg)?;
+        update_host_config_locked(&state_dir, |host_cfg| {
+            host_cfg.signing.codesign_cert_sha1 = cert_sha1.clone();
+        })?;
         ensure_projects_config(&state_dir)?;
 
         report.codesign_cert_sha1 = Some(cert_sha1);
@@ -411,22 +412,22 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             &[bin_path.as_path()],
         )?;
 
-        let mut host_cfg = load_or_default_host_config(&state_dir)?;
-        host_cfg
-            .github
-            .apps
-            .retain(|existing, _| !existing.trim().eq_ignore_ascii_case(&owner_key));
-        host_cfg.github.apps.insert(
-            owner_key.clone(),
-            GitHubAppConfig {
-                app_slug: args.app_slug.clone(),
-                app_id,
-                installation_id,
-                private_key_keychain_account: pem_account,
-                webhook_secret_keychain_account: webhook_account,
-            },
-        );
-        write_host_config(&state_dir, &host_cfg)?;
+        update_host_config_locked(&state_dir, |host_cfg| {
+            host_cfg
+                .github
+                .apps
+                .retain(|existing, _| !existing.trim().eq_ignore_ascii_case(&owner_key));
+            host_cfg.github.apps.insert(
+                owner_key.clone(),
+                GitHubAppConfig {
+                    app_slug: args.app_slug.clone(),
+                    app_id,
+                    installation_id,
+                    private_key_keychain_account: pem_account,
+                    webhook_secret_keychain_account: webhook_account,
+                },
+            );
+        })?;
 
         if args.delete_pem {
             shred_and_remove_file(pem_file)?;
@@ -521,12 +522,33 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         report.runs_ledger_initialized = true;
     }
 
+    let temporal_profile = {
+        let trimmed = args.temporal_profile.trim();
+        if trimmed.is_empty() {
+            "factory"
+        } else {
+            trimmed
+        }
+    };
+
     if args.write_temporal_profile {
         let cfg_path = match &args.temporal_config_path {
             Some(p) => p.clone(),
             None => default_temporal_config_path()?,
         };
-        write_temporal_factory_profile(&cfg_path)?;
+        let address = args
+            .temporal_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1:7333");
+        let namespace = args
+            .temporal_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("factory");
+        write_temporal_profile(&cfg_path, temporal_profile, address, namespace)?;
         report.temporal_profile_written = true;
     }
 
@@ -546,7 +568,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             logs_dir,
             include_state_dir_arg: true,
             temporal_config_file: args.temporal_config_path.clone(),
-            temporal_profile: Some(args.temporal_profile.clone()),
+            temporal_profile: Some(temporal_profile.to_string()),
         };
         let specs = all_factory_launch_agents(&cfg);
         let installed = install_launch_agents(&agents_dir, &specs)?;
@@ -930,7 +952,12 @@ fn default_temporal_config_path() -> Result<PathBuf, AuthError> {
         .join("temporal.toml"))
 }
 
-fn write_temporal_factory_profile(path: &Path) -> Result<(), AuthError> {
+fn write_temporal_profile(
+    path: &Path,
+    profile_name: &str,
+    address: &str,
+    namespace: &str,
+) -> Result<(), AuthError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -949,10 +976,21 @@ fn write_temporal_factory_profile(path: &Path) -> Result<(), AuthError> {
         .as_table_mut()
         .ok_or_else(|| AuthError::Toml("'profile' in temporal.toml is not a table".into()))?;
 
-    let mut factory = toml::Table::new();
-    factory.insert("address".into(), toml::Value::String("127.0.0.1:7333".into()));
-    factory.insert("namespace".into(), toml::Value::String("factory".into()));
-    profiles_table.insert("factory".into(), toml::Value::Table(factory));
+    let profile_key = {
+        let trimmed = profile_name.trim();
+        if trimmed.is_empty() {
+            "factory"
+        } else {
+            trimmed
+        }
+    };
+    let mut profile_tbl = toml::Table::new();
+    profile_tbl.insert("address".into(), toml::Value::String(address.to_string()));
+    profile_tbl.insert(
+        "namespace".into(),
+        toml::Value::String(namespace.to_string()),
+    );
+    profiles_table.insert(profile_key.to_string(), toml::Value::Table(profile_tbl));
 
     let rendered = toml::to_string_pretty(&root).map_err(|e| AuthError::Toml(e.to_string()))?;
     fs::write(path, rendered)?;
@@ -1013,6 +1051,20 @@ pub fn default_host_config() -> HostConfig {
     }
 }
 
+/// Serialize CLI `host.toml` read-modify-write under `<state_dir>/.host.toml.lock`
+/// (`HostConfigFlockGuard`) so concurrent CLI commands and approved console host operations
+/// can never clobber each other (P1 #1).
+pub fn update_host_config_locked<F>(state_dir: &Path, mutate: F) -> Result<(), AuthError>
+where
+    F: FnOnce(&mut HostConfig),
+{
+    let _host_lock = HostConfigFlockGuard::acquire(state_dir)
+        .map_err(|e| AuthError::Io(std::io::Error::other(e)))?;
+    let mut host_cfg = load_or_default_host_config(state_dir)?;
+    mutate(&mut host_cfg);
+    write_host_config(state_dir, &host_cfg)
+}
+
 fn load_or_default_host_config(state_dir: &Path) -> Result<HostConfig, AuthError> {
     let path = state_dir.join("host.toml");
     if path.exists() {
@@ -1027,7 +1079,10 @@ fn write_host_config(state_dir: &Path, cfg: &HostConfig) -> Result<(), AuthError
     cfg.validate()?;
     let path = state_dir.join("host.toml");
     let rendered = toml::to_string_pretty(cfg).map_err(|e| AuthError::Toml(e.to_string()))?;
-    let tmp = state_dir.join(format!(".host.toml.tmp.{}", std::process::id()));
+    let nonce = random_hex(6)
+        .map(|z| z.to_string())
+        .unwrap_or_else(|_| "0".into());
+    let tmp = state_dir.join(format!(".host.toml.tmp.{}.{nonce}", std::process::id()));
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
@@ -1037,6 +1092,7 @@ fn write_host_config(state_dir: &Path, cfg: &HostConfig) -> Result<(), AuthError
     f.write_all(rendered.as_bytes())?;
     f.sync_all()?;
     drop(f);
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp, &path)?;
     Ok(())
 }

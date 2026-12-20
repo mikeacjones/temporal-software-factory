@@ -3363,40 +3363,39 @@ pub async fn execute_bootstrap_host_operation(
                     now_ms,
                 );
             }
-            if let Some(expected_post_sha) = req
-                .resulting_host_toml_sha256
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let rendered_post = match toml::to_string_pretty(&cfg) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return fail_and_checkpoint(
-                            &ctx,
-                            op_kind.default_step_id(),
-                            "B4",
-                            op_kind,
-                            mode,
-                            format!("serialize candidate host.toml: {e}"),
-                            now_ms,
-                        );
-                    }
-                };
-                let actual_post_sha = sha256_hex(rendered_post.as_bytes());
-                if !actual_post_sha.eq_ignore_ascii_case(expected_post_sha) {
+            let rendered_post = match toml::to_string_pretty(&cfg) {
+                Ok(r) => r,
+                Err(e) => {
                     return fail_and_checkpoint(
                         &ctx,
                         op_kind.default_step_id(),
                         "B4",
                         op_kind,
                         mode,
-                        format!(
-                            "host.toml post-write digest drift detected inside lock: expected '{expected_post_sha}', candidate '{actual_post_sha}'; re-draft and re-approve host.configure_ingress_network"
-                        ),
+                        format!("serialize candidate host.toml: {e}"),
                         now_ms,
                     );
                 }
+            };
+            let actual_post_sha = sha256_hex(rendered_post.as_bytes());
+            if let Some(expected_post_sha) = req
+                .resulting_host_toml_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !actual_post_sha.eq_ignore_ascii_case(expected_post_sha)
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    format!(
+                        "host.toml post-write digest drift detected inside lock: expected '{expected_post_sha}', candidate '{actual_post_sha}'; re-draft and re-approve host.configure_ingress_network"
+                    ),
+                    now_ms,
+                );
             }
             if let Err(e) = write_host_config_atomic_0600(state_dir, &cfg) {
                 return fail_and_checkpoint(
@@ -3409,22 +3408,12 @@ pub async fn execute_bootstrap_host_operation(
                     now_ms,
                 );
             }
-            // Post-condition: re-read & validate written host.toml
-            let raw = match fs::read_to_string(state_dir.join("host.toml")) {
-                Ok(r) => r,
-                Err(e) => {
-                    return ApprovalExecutionOutcome::Uncertain {
-                        reason: format!(
-                            "op={}: wrote host.toml but post-condition read failed: {e}",
-                            ctx.operation_id
-                        ),
-                    };
-                }
-            };
-            if let Err(e) = HostConfig::from_toml_str(&raw) {
+            // Post-condition (P1 #1): re-read written `host.toml` inside `_host_lock` and verify
+            // BOTH exact SHA-256 digest match against the approved candidate AND schema validity!
+            if let Err(e) = verify_host_toml_readback_digest(state_dir, &actual_post_sha) {
                 return ApprovalExecutionOutcome::Uncertain {
                     reason: format!(
-                        "op={}: wrote host.toml but post-condition validation failed: {e}",
+                        "op={}: wrote host.toml but post-condition verification failed: {e}",
                         ctx.operation_id
                     ),
                 };
@@ -6230,11 +6219,13 @@ fn preview_testflight_projects_toml_diff(
     Ok((diff, Some(current_rev)))
 }
 
-/// Run `launchctl bootstrap` + `launchctl kickstart -k` fail-closed (P2 #6).
+/// Run best-effort `launchctl bootout` followed by fail-closed `launchctl bootstrap` +
+/// `launchctl kickstart -k` (P2 #5).
 ///
-/// Propagates `launchctl bootstrap` spawn and non-zero exit errors unless `launchctl print`
-/// confirms the service is already bootstrapped in `domain`, and always fails closed if
-/// `launchctl kickstart -k` fails.
+/// Running `launchctl bootout <domain>/<label>` before `launchctl bootstrap` ensures an
+/// already-loaded LaunchAgent whose plist changed (e.g., updated `TEMPORAL_CONFIG_FILE` or
+/// `--profile`) is cleanly unloaded and reloaded from the new plist instead of retaining stale
+/// environment or arguments. Both `bootstrap` and `kickstart -k` MUST then succeed.
 pub fn bootstrap_and_kickstart_launch_agent(
     launchctl_bin: &Path,
     domain: &str,
@@ -6243,22 +6234,24 @@ pub fn bootstrap_and_kickstart_launch_agent(
 ) -> Result<(), String> {
     let target = format!("{domain}/{label}");
     let plist_str = plist_path.display().to_string();
+    // Best-effort bootout so any previously loaded plist with stale env/argv is unloaded first;
+    // non-zero exit is expected when the agent was not previously loaded, whereas a spawn failure
+    // fails closed immediately.
+    let _bootout = Command::new(launchctl_bin)
+        .args(["bootout", &target])
+        .output()
+        .map_err(|e| format!("launchctl bootout '{target}': {e}"))?;
+
     let bootstrap = Command::new(launchctl_bin)
         .args(["bootstrap", domain, &plist_str])
         .output()
         .map_err(|e| format!("launchctl bootstrap '{domain}' '{plist_str}': {e}"))?;
     if !bootstrap.status.success() {
-        let already_loaded = Command::new(launchctl_bin)
-            .args(["print", &target])
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if !already_loaded {
-            let stderr = String::from_utf8_lossy(&bootstrap.stderr).trim().to_string();
-            return Err(format!(
-                "launchctl bootstrap '{domain}' '{plist_str}' failed (exit {:?}): {stderr}",
-                bootstrap.status.code()
-            ));
-        }
+        let stderr = String::from_utf8_lossy(&bootstrap.stderr).trim().to_string();
+        return Err(format!(
+            "launchctl bootstrap '{domain}' '{plist_str}' failed (exit {:?}): {stderr}",
+            bootstrap.status.code()
+        ));
     }
     let kickstart = Command::new(launchctl_bin)
         .args(["kickstart", "-k", &target])
@@ -6271,6 +6264,23 @@ pub fn bootstrap_and_kickstart_launch_agent(
         ));
     }
     Ok(())
+}
+
+/// Re-read `<state_dir>/host.toml` and verify BOTH that its exact SHA-256 digest matches
+/// `expected_sha256` AND that it parses/validates as a [`HostConfig`] (P1 #1).
+pub fn verify_host_toml_readback_digest(
+    state_dir: &Path,
+    expected_sha256: &str,
+) -> Result<HostConfig, String> {
+    let raw = fs::read_to_string(state_dir.join("host.toml"))
+        .map_err(|e| format!("post-condition read failed: {e}"))?;
+    let actual_sha = sha256_hex(raw.as_bytes());
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(format!(
+            "post-condition host.toml SHA-256 digest mismatch: expected '{expected_sha256}', read back '{actual_sha}'"
+        ));
+    }
+    HostConfig::from_toml_str(&raw).map_err(|e| format!("post-condition validation failed: {e}"))
 }
 
 async fn acquire_host_config_flock_async(state_dir: &Path) -> Result<HostConfigFlockGuard, String> {

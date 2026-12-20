@@ -7198,11 +7198,11 @@ fn final_p2_6_launchctl_bootstrap_errors_fail_closed_unless_service_already_load
     let plist = tmp.path().join("com.mikeacjones.tsf.worker.plist");
     fs::write(&plist, "<plist/>").unwrap();
 
-    // 1. Real `launchctl bootstrap` failure (`print` also fails) -> MUST fail closed!
+    // 1. Real `launchctl bootstrap` failure after `bootout` -> MUST fail closed!
     let fake_fail = tmp.path().join("launchctl-bootstrap-fail.sh");
     fs::write(
         &fake_fail,
-        "#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then echo 'Bootstrap failed: 125: Domain does not support specified action' >&2; exit 125; fi\nif [ \"$1\" = \"print\" ]; then exit 113; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"bootout\" ]; then exit 113; fi\nif [ \"$1\" = \"bootstrap\" ]; then echo 'Bootstrap failed: 125: Domain does not support specified action' >&2; exit 125; fi\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(&fake_fail, fs::Permissions::from_mode(0o755)).unwrap();
@@ -7212,33 +7212,72 @@ fn final_p2_6_launchctl_bootstrap_errors_fail_closed_unless_service_already_load
         "com.mikeacjones.tsf.worker",
         &plist,
     )
-    .expect_err("P2 #6: real launchctl bootstrap failure MUST NOT be silently ignored");
+    .expect_err("P2 #5/P2 #6: real launchctl bootstrap failure MUST NOT be silently ignored");
     assert!(
         err.contains("launchctl bootstrap") && err.contains("125"),
         "unexpected bootstrap error: {err}"
     );
 
-    // 2. Already-loaded service (`bootstrap` non-zero, `print` succeeds, `kickstart -k` succeeds) -> Ok!
-    let fake_loaded = tmp.path().join("launchctl-already-loaded.sh");
+    // 2. P2 #5: Clean reload of already-loaded service MUST run `bootout` BEFORE `bootstrap`,
+    //    followed by `kickstart -k`, so an updated plist never retains stale env/argv!
+    let call_log = tmp.path().join("launchctl-calls.log");
+    let fake_reload = tmp.path().join("launchctl-reload.sh");
     fs::write(
-        &fake_loaded,
-        "#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then echo 'already loaded' >&2; exit 5; fi\nif [ \"$1\" = \"print\" ]; then exit 0; fi\nif [ \"$1\" = \"kickstart\" ]; then exit 0; fi\nexit 1\n",
+        &fake_reload,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = \"bootout\" ]; then exit 0; fi\nif [ \"$1\" = \"bootstrap\" ]; then exit 0; fi\nif [ \"$1\" = \"kickstart\" ]; then exit 0; fi\nexit 1\n",
+            call_log.display()
+        ),
     )
     .unwrap();
-    fs::set_permissions(&fake_loaded, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&fake_reload, fs::Permissions::from_mode(0o755)).unwrap();
     bootstrap_and_kickstart_launch_agent(
-        &fake_loaded,
+        &fake_reload,
         "gui/501",
         "com.mikeacjones.tsf.worker",
         &plist,
     )
-    .expect("already-loaded LaunchAgent with working kickstart should succeed");
+    .expect("clean bootout -> bootstrap -> kickstart should succeed");
+    let logged = fs::read_to_string(&call_log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected exact 3 launchctl invocations (bootout, bootstrap, kickstart), got: {lines:?}"
+    );
+    assert_eq!(lines[0], "bootout gui/501/com.mikeacjones.tsf.worker");
+    assert_eq!(
+        lines[1],
+        format!("bootstrap gui/501 {}", plist.display())
+    );
+    assert_eq!(lines[2], "kickstart -k gui/501/com.mikeacjones.tsf.worker");
+
+    // 2b. P2 #5: If `bootstrap` STILL fails after `bootout` (even if `print` reports stale service
+    //     loaded), MUST fail closed rather than silently running stale env/argv!
+    let fake_stale = tmp.path().join("launchctl-stale.sh");
+    fs::write(
+        &fake_stale,
+        "#!/bin/sh\nif [ \"$1\" = \"bootout\" ]; then exit 1; fi\nif [ \"$1\" = \"bootstrap\" ]; then echo 'already loaded' >&2; exit 5; fi\nif [ \"$1\" = \"print\" ]; then exit 0; fi\nif [ \"$1\" = \"kickstart\" ]; then exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_stale, fs::Permissions::from_mode(0o755)).unwrap();
+    let stale_err = bootstrap_and_kickstart_launch_agent(
+        &fake_stale,
+        "gui/501",
+        "com.mikeacjones.tsf.worker",
+        &plist,
+    )
+    .expect_err("P2 #5: failed bootstrap after bootout MUST fail closed instead of leaving stale plist loaded");
+    assert!(
+        stale_err.contains("launchctl bootstrap"),
+        "unexpected stale bootstrap error: {stale_err}"
+    );
 
     // 3. `bootstrap` succeeds, `kickstart -k` fails -> MUST fail closed!
     let fake_ks_fail = tmp.path().join("launchctl-kickstart-fail.sh");
     fs::write(
         &fake_ks_fail,
-        "#!/bin/sh\nif [ \"$1\" = \"bootstrap\" ]; then exit 0; fi\nif [ \"$1\" = \"kickstart\" ]; then echo 'Could not find service' >&2; exit 113; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"bootout\" ]; then exit 113; fi\nif [ \"$1\" = \"bootstrap\" ]; then exit 0; fi\nif [ \"$1\" = \"kickstart\" ]; then echo 'Could not find service' >&2; exit 113; fi\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(&fake_ks_fail, fs::Permissions::from_mode(0o755)).unwrap();
@@ -7249,5 +7288,84 @@ fn final_p2_6_launchctl_bootstrap_errors_fail_closed_unless_service_already_load
         &plist,
     )
     .expect_err("P2 #6: launchctl kickstart failure MUST fail closed");
-    assert!(ks_err.contains("launchctl kickstart"), "unexpected kickstart error: {ks_err}");
+    assert!(
+        ks_err.contains("launchctl kickstart"),
+        "unexpected kickstart error: {ks_err}"
+    );
+}
+
+#[test]
+fn codex_p1_1_cli_host_toml_respects_flock_and_approved_readback_verifies_exact_digest() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_bin::auth::{default_host_config, update_host_config_locked};
+    use tsf_bin::ui::bootstrap_ops::{
+        HostConfigFlockGuard, verify_host_toml_readback_digest, write_host_config_atomic_0600,
+    };
+    use tsf_policy::config::HostConfig;
+
+    let tmp = TempDir::new().unwrap();
+    let initial = default_host_config();
+    write_host_config_atomic_0600(tmp.path(), &initial).unwrap();
+
+    // Part A: Hold `HostConfigFlockGuard` (simulating an approved host operation) and spawn a CLI
+    // `host.toml` mutation (`update_host_config_locked`). Prove CLI waits for the flock and does
+    // NOT clobber the concurrent ingress update made while the flock was held!
+    let held_lock = HostConfigFlockGuard::acquire(tmp.path()).unwrap();
+    let cli_finished = Arc::new(AtomicBool::new(false));
+    let cli_finished_bg = Arc::clone(&cli_finished);
+    let state_dir_bg = tmp.path().to_path_buf();
+    let handle = std::thread::spawn(move || {
+        update_host_config_locked(&state_dir_bg, |cfg| {
+            cfg.signing.codesign_cert_sha1 =
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        })
+        .unwrap();
+        cli_finished_bg.store(true, Ordering::SeqCst);
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !cli_finished.load(Ordering::SeqCst),
+        "P1 #1: CLI host.toml update MUST block while HostConfigFlockGuard is held!"
+    );
+
+    // While still holding the lock, write an approved ingress change to `host.toml`.
+    let mut approved_cfg = initial.clone();
+    approved_cfg.ingress.lan_ip = Some("192.168.1.55".into());
+    write_host_config_atomic_0600(tmp.path(), &approved_cfg).unwrap();
+    drop(held_lock);
+
+    handle.join().unwrap();
+    assert!(cli_finished.load(Ordering::SeqCst));
+
+    // Both mutations MUST be present in the final `host.toml` (zero lost update)!
+    let final_raw = fs::read_to_string(tmp.path().join("host.toml")).unwrap();
+    let final_cfg = HostConfig::from_toml_str(&final_raw).unwrap();
+    assert_eq!(
+        final_cfg.ingress.lan_ip.as_deref(),
+        Some("192.168.1.55"),
+        "P1 #1: CLI host.toml update MUST preserve concurrent approved ingress update!"
+    );
+    assert_eq!(
+        final_cfg.signing.codesign_cert_sha1,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+
+    // Part B: Approved readback verification MUST enforce exact SHA-256 digest (not merely valid TOML)!
+    let expected_sha = sha256_hex(final_raw.as_bytes());
+    verify_host_toml_readback_digest(tmp.path(), &expected_sha)
+        .expect("exact digest readback must succeed");
+
+    // Mutate `host.toml` to a DIFFERENT valid HostConfig -> readback MUST fail closed!
+    let mut drifted_cfg = final_cfg.clone();
+    drifted_cfg.ingress.lan_ip = Some("10.0.0.99".into());
+    write_host_config_atomic_0600(tmp.path(), &drifted_cfg).unwrap();
+    let mismatch_err = verify_host_toml_readback_digest(tmp.path(), &expected_sha)
+        .expect_err("P1 #1: readback of different valid host.toml MUST fail SHA-256 digest check!");
+    assert!(
+        mismatch_err.contains("SHA-256 digest mismatch"),
+        "unexpected readback digest error: {mismatch_err}"
+    );
 }
