@@ -177,6 +177,7 @@ pub(crate) async fn run_decompose_task(
     let agent_task = RunAgentTaskInput {
         owner: input.owner.clone(),
         repo: input.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Decompose,
         tier,
         base_sha: context.base_sha.clone(),

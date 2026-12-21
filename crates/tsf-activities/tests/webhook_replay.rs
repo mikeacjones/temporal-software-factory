@@ -1918,4 +1918,74 @@ role = "companion_working"
             other => panic!("expected PostMergeBaseCheck, got {other:?}"),
         }
     }
+
+    // 3. Round-20 P2-1: Concurrent mirrored pushes with the EXACT SAME SHA on `github:org/app`
+    //    and `forgejo_local:org/app` MUST produce distinct scheduled workflow IDs!
+    let gh_push_out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "gh-r20-mirror-push-1".into(),
+            owner_app: "org".into(),
+            event_type: "push".into(),
+            payload: json!({
+                "ref": "refs/heads/main",
+                "before": "1111111111111111111111111111111111111111",
+                "after": "3333333333333333333333333333333333333333",
+                "repository": {
+                    "name": "app",
+                    "full_name": "org/app",
+                    "default_branch": "main",
+                    "owner": { "login": "org" }
+                },
+                "commits": [{ "id": "3333333333333333333333333333333333333333", "message": "feat: mirror", "modified": ["src/main.rs"] }],
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_920_010_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        gh_push_out,
+        WebhookProcessOutcome::BaseBranchSwept { .. }
+    ));
+
+    let fj_push_out = processor
+        .process_forgejo_delivery(tsf_activities::webhook::IncomingForgejoWebhookDelivery {
+            delivery_id: "fj-r20-mirror-push-1".into(),
+            git_host: tsf_policy::identity::GitHostId::new("forgejo_local").unwrap(),
+            web_base_url: "http://127.0.0.1:3000".into(),
+            event_type: "push".into(),
+            payload: json!({
+                "ref": "refs/heads/main",
+                "before": "1111111111111111111111111111111111111111",
+                "after": "3333333333333333333333333333333333333333",
+                "repository": {
+                    "name": "app",
+                    "full_name": "org/app",
+                    "default_branch": "main",
+                    "owner": { "login": "org", "username": "org" }
+                },
+                "commits": [{ "id": "3333333333333333333333333333333333333333", "message": "feat: mirror", "modified": ["src/main.rs"] }],
+                "sender": { "login": "mikeacjones", "username": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_920_011_000,
+            tracker_bindings: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        fj_push_out,
+        WebhookProcessOutcome::BaseBranchSwept { .. }
+    ));
+    {
+        let base_checks = trigger.base_checks.lock().unwrap();
+        assert_eq!(base_checks.len(), 3);
+        let gh_wf_id = &base_checks[1].0;
+        let fj_wf_id = &base_checks[2].0;
+        assert_ne!(
+            gh_wf_id, fj_wf_id,
+            "identical-SHA pushes on github vs forgejo_local MUST get distinct scheduled workflow IDs"
+        );
+        assert!(gh_wf_id.contains("github-org-app-333333333333"));
+        assert!(fj_wf_id.contains("forgejo_local-org-app-333333333333"));
+    }
 }

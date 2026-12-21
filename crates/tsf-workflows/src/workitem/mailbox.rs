@@ -52,6 +52,18 @@ fn cancel_if_superseded(
             repo,
             git_host,
             head_sha,
+        }
+        | ActiveChildRun::Adversarial {
+            owner,
+            repo,
+            git_host,
+            head_sha,
+        }
+        | ActiveChildRun::Review {
+            owner,
+            repo,
+            git_host,
+            head_sha,
         } => {
             let host_matches = match (
                 git_host.map(str::trim).filter(|s| !s.is_empty()),
@@ -63,20 +75,6 @@ fn cancel_if_superseded(
             };
             host_matches
                 && owner.eq_ignore_ascii_case(repo_owner)
-                && repo.eq_ignore_ascii_case(repo_name)
-                && head_sha != new_sha
-        }
-        ActiveChildRun::Adversarial {
-            owner,
-            repo,
-            head_sha,
-        }
-        | ActiveChildRun::Review {
-            owner,
-            repo,
-            head_sha,
-        } => {
-            owner.eq_ignore_ascii_case(repo_owner)
                 && repo.eq_ignore_ascii_case(repo_name)
                 && head_sha != new_sha
         }
@@ -1148,6 +1146,9 @@ impl WorkItemWorkflow {
                                             comp.active_head_sha.clone(),
                                         ) {
                                             let base_sha = comp.base_sha.clone();
+                                            let resolved_host = comp_host
+                                                .clone()
+                                                .or_else(|| comp.git_host.clone());
                                             if skip_allowed {
                                                 self.pending_review = None;
                                                 if self.quota_resume_review.take().is_some() {
@@ -1155,9 +1156,13 @@ impl WorkItemWorkflow {
                                                 }
                                                 if matches!(
                                                     active_run,
-                                                    ActiveChildRun::Review { owner, repo, .. }
+                                                    ActiveChildRun::Review { owner, repo, git_host, .. }
                                                         if owner.eq_ignore_ascii_case(comp_owner)
                                                             && repo.eq_ignore_ascii_case(comp_repo)
+                                                            && match (git_host, resolved_host.as_deref()) {
+                                                                (Some(a), Some(b)) => a == b,
+                                                                (None, _) | (_, None) => true,
+                                                            }
                                                 ) {
                                                     cancel_active = true;
                                                 }
@@ -1171,6 +1176,7 @@ impl WorkItemWorkflow {
                                                 reason,
                                                 target_owner: Some(comp_owner.clone()),
                                                 target_repo: Some(comp_repo.clone()),
+                                                target_git_host: resolved_host,
                                             });
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
@@ -1184,7 +1190,7 @@ impl WorkItemWorkflow {
                                             }
                                             if matches!(
                                                 active_run,
-                                                ActiveChildRun::Review { owner, repo, .. }
+                                                ActiveChildRun::Review { owner, repo, git_host: None, .. }
                                                     if self.primary_repo.is_empty()
                                                         || (owner.eq_ignore_ascii_case(
                                                             &self.primary_owner,
@@ -1204,6 +1210,7 @@ impl WorkItemWorkflow {
                                             reason,
                                             target_owner: None,
                                             target_repo: None,
+                                            target_git_host: None,
                                         });
                                     }
                                 }
@@ -1217,6 +1224,9 @@ impl WorkItemWorkflow {
                                             sig.pr_number.or(comp.pr_number),
                                             comp.active_head_sha.clone(),
                                         ) {
+                                            let resolved_host = comp_host
+                                                .clone()
+                                                .or_else(|| comp.git_host.clone());
                                             self.pending_adversarial = Some(PendingAdversarial {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
@@ -1226,6 +1236,7 @@ impl WorkItemWorkflow {
                                                 force: true,
                                                 target_owner: Some(comp_owner.clone()),
                                                 target_repo: Some(comp_repo.clone()),
+                                                target_git_host: resolved_host,
                                             });
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
@@ -1241,6 +1252,7 @@ impl WorkItemWorkflow {
                                             force: true,
                                             target_owner: None,
                                             target_repo: None,
+                                            target_git_host: None,
                                         });
                                     }
                                 }
@@ -1254,6 +1266,9 @@ impl WorkItemWorkflow {
                                             sig.pr_number.or(comp.pr_number),
                                             comp.active_head_sha.clone(),
                                         ) {
+                                            let resolved_host = comp_host
+                                                .clone()
+                                                .or_else(|| comp.git_host.clone());
                                             self.pending_skip_verify = Some(PendingSkipVerify {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
@@ -1264,6 +1279,7 @@ impl WorkItemWorkflow {
                                                 actor: sender.to_string(),
                                                 target_owner: Some(comp_owner.clone()),
                                                 target_repo: Some(comp_repo.clone()),
+                                                target_git_host: resolved_host,
                                             });
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
@@ -1280,6 +1296,7 @@ impl WorkItemWorkflow {
                                             actor: sender.to_string(),
                                             target_owner: None,
                                             target_repo: None,
+                                            target_git_host: None,
                                         });
                                     }
                                 }
@@ -1658,6 +1675,7 @@ impl WorkItemWorkflow {
                                     reason,
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                 });
                             }
                         }
@@ -1674,6 +1692,7 @@ impl WorkItemWorkflow {
                                     force: true,
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                 });
                             }
                         }
@@ -1693,6 +1712,7 @@ impl WorkItemWorkflow {
                                     actor: sender.to_string(),
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                 });
                             }
                         }
@@ -1833,6 +1853,7 @@ impl WorkItemWorkflow {
                                     force: true,
                                     target_owner: Some(comp_owner),
                                     target_repo: Some(comp_repo),
+                                    target_git_host: resolved_host,
                                 });
                             } else {
                                 self.enqueue_companion_check(PendingCheck {
@@ -2073,6 +2094,7 @@ impl WorkItemWorkflow {
                                 force: true,
                                 target_owner: None,
                                 target_repo: None,
+                                target_git_host: None,
                             });
                         } else {
                             self.pending_check = Some(PendingCheck {

@@ -177,6 +177,7 @@ async fn execute_explore_core(
         let agent_task = RunAgentTaskInput {
             owner: input.owner.clone(),
             repo: input.repo.clone(),
+            git_host: None,
             role: AgentTaskRole::Explore,
             tier,
             base_sha: explore_ctx.base_sha.clone(),
@@ -705,6 +706,7 @@ pub async fn execute_scheduled_explore(
     let agent_task = RunAgentTaskInput {
         owner: explore.owner.clone(),
         repo: explore.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Explore,
         tier,
         base_sha: explore_ctx.base_sha.clone(),

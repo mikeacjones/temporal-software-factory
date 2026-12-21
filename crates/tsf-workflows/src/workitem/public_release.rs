@@ -176,6 +176,7 @@ async fn run_public_docs_agent_child(
         task_kind: RunTaskKind::Agent(RunAgentTaskInput {
             owner: prep.public_owner.clone(),
             repo: prep.public_repo.clone(),
+            git_host: None,
             role: AgentTaskRole::PublicRelease,
             tier,
             base_sha: prep.pre_agent_sha.clone(),

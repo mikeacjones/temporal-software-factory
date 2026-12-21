@@ -413,6 +413,7 @@ fn make_agent_run_input(
         task_kind: RunTaskKind::Agent(RunAgentTaskInput {
             owner: "mikeacjones".into(),
             repo: "demo".into(),
+            git_host: None,
             role: AgentTaskRole::Implement,
             tier,
             base_sha: "base111".into(),
@@ -2522,6 +2523,7 @@ async fn run_workflow_selects_neon_astra_high_v2_and_rebinds_slot_to_codex() {
                         task_kind: RunTaskKind::Agent(RunAgentTaskInput {
                             owner: "acme".into(),
                             repo: "demo".into(),
+                            git_host: None,
                             role: AgentTaskRole::Implement,
                             tier: RoutingTier::Heavy,
                             base_sha: "abc123".into(),

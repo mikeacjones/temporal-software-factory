@@ -576,6 +576,7 @@ async fn check_and_adversarial_gate0_reconcile_missing_egress_guard_automaticall
                 project_id: "demo".into(),
                 owner: "mikeacjones".into(),
                 repo: "demo".into(),
+                git_host: None,
                 base_sha,
                 head_sha,
                 pool: RunnerPool::LinuxStandard,
@@ -822,6 +823,7 @@ async fn agent_run_reconciles_egress_guard_and_maps_trapped_sigterm_timeout_to_t
         project_id: "agent-repo".into(),
         owner: "mikeacjones".into(),
         repo: "agent-repo".into(),
+        git_host: None,
         role: AgentTaskRole::AutomatedReview,
         tier: RoutingTier::CrossFamilyBrake {
             coded_by: ModelFamily::Gemini,

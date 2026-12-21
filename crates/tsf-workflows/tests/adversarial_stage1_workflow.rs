@@ -1289,6 +1289,7 @@ async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runne
                         task_kind: RunTaskKind::AdversarialStage1(RunAdversarialStage1TaskInput {
                             owner: "mikeacjones".into(),
                             repo: "demo".into(),
+                            git_host: None,
                             base_sha: "base111".into(),
                             head_sha: "head222".into(),
                             pool: RunnerPool::LinuxStandard,

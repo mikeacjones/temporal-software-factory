@@ -76,6 +76,7 @@ pub async fn execute_scheduled_scout(
     let agent_task = RunAgentTaskInput {
         owner: scout.owner.clone(),
         repo: scout.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Scout,
         tier,
         base_sha: context.base_sha.clone(),

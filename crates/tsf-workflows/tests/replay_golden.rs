@@ -217,6 +217,7 @@ mod main_v1_workitem_fixture {
                         task_kind: RunTaskKind::Agent(RunAgentTaskInput {
                             owner: input.owner.clone(),
                             repo: input.repo.clone(),
+                            git_host: None,
                             role: AgentTaskRole::Implement,
                             tier: RoutingTier::Standard,
                             base_sha: context.base_sha.clone(),
@@ -961,6 +962,7 @@ mod compat_20406fa_feature_fixture {
                     task_kind: RunTaskKind::Agent(RunAgentTaskInput {
                         owner: input.owner.clone(),
                         repo: input.repo.clone(),
+                        git_host: None,
                         role,
                         tier,
                         base_sha: base_sha.to_string(),
@@ -1870,6 +1872,7 @@ mod compat_d3fef61_feature_fixture {
                     task_kind: RunTaskKind::Agent(RunAgentTaskInput {
                         owner: input.owner.clone(),
                         repo: input.repo.clone(),
+                        git_host: None,
                         role,
                         tier,
                         base_sha: base_sha.to_string(),

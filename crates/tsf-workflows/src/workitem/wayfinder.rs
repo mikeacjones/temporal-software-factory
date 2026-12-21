@@ -124,6 +124,7 @@ pub(crate) async fn run_wayfinder_task(
     let agent_task = RunAgentTaskInput {
         owner: input.owner.clone(),
         repo: input.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Wayfinder,
         tier,
         base_sha: context.base_sha.clone(),

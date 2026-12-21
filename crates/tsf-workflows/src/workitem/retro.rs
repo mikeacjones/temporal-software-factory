@@ -76,6 +76,7 @@ pub async fn execute_scheduled_retro(
     let agent_task = RunAgentTaskInput {
         owner: retro.owner.clone(),
         repo: retro.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Retro,
         tier,
         base_sha: context.base_sha.clone(),

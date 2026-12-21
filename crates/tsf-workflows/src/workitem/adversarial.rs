@@ -36,7 +36,6 @@ use crate::activities::{
 };
 use crate::run::{
     RunAdversarialStage1TaskInput, RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput,
-    pr_head_checkout_target,
 };
 use crate::select::{RaceOutcome, race_biased};
 
@@ -46,7 +45,8 @@ use super::{
     MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingAdversarial, PendingAutonomousMerge,
     PendingLifecycleEffect, PendingReview, PendingSkipVerify, WorkItemWorkflow,
     WorkItemWorkflowInput, allocate_deterministic_run_id, deterministic_workflow_time_ms,
-    scoped_adversarial_idempotency_key, scoped_review_idempotency_key, short_sha,
+    scoped_adversarial_idempotency_key_with_host, scoped_review_idempotency_key_with_host,
+    short_sha,
 };
 
 enum ChildAdversarialResult {
@@ -54,11 +54,13 @@ enum ChildAdversarialResult {
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_child_adversarial_run(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
     owner: &str,
     repo: &str,
+    git_host: Option<&str>,
     base_sha: &str,
     head_sha: &str,
     pr_number: u64,
@@ -75,7 +77,8 @@ async fn execute_child_adversarial_run(
         )
     });
 
-    let checkout_target = Some(pr_head_checkout_target(
+    let checkout_target = Some(crate::run::pr_head_checkout_target_for_host(
+        git_host,
         owner,
         repo,
         pr_number,
@@ -88,6 +91,7 @@ async fn execute_child_adversarial_run(
         task_kind: RunTaskKind::AdversarialStage1(RunAdversarialStage1TaskInput {
             owner: owner.to_string(),
             repo: repo.to_string(),
+            git_host: git_host.map(str::to_string),
             base_sha: base_sha.to_string(),
             head_sha: head_sha.to_string(),
             pool: input.default_pool,
@@ -165,6 +169,7 @@ async fn execute_child_adversarial_run(
                         ActiveChildRun::Adversarial {
                             owner,
                             repo,
+                            git_host,
                             head_sha,
                         },
                     )
@@ -197,11 +202,13 @@ async fn publish_adversarial_effects(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn hydrate_context_if_missing_base(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
     owner: &str,
     repo: &str,
+    git_host: Option<&str>,
     pr_number: u64,
     issue_number: Option<u64>,
     head_sha: &str,
@@ -217,7 +224,7 @@ async fn hydrate_context_if_missing_base(
                 project_id: input.project_id.clone(),
                 owner: owner.to_string(),
                 repo: repo.to_string(),
-                git_host: None,
+                git_host: git_host.map(str::to_string),
                 kind: input.kind,
                 pr_number,
                 issue_number,
@@ -244,8 +251,13 @@ pub(crate) async fn run_adversarial_stage1_task(
         .clone()
         .unwrap_or_else(|| input.repo.clone());
     let is_companion = pending.is_companion(&input.owner, &input.repo);
+    let p4h_qualified_review_keys = ctx.patched(super::P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+    let key_host = p4h_qualified_review_keys
+        .then_some(pending.target_git_host.as_deref())
+        .flatten();
 
-    let idem_key = scoped_adversarial_idempotency_key(
+    let idem_key = scoped_adversarial_idempotency_key_with_host(
+        key_host,
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -268,6 +280,7 @@ pub(crate) async fn run_adversarial_stage1_task(
             input,
             &eff_owner,
             &eff_repo,
+            pending.target_git_host.as_deref(),
             pending.pr_number,
             pending.issue_number,
             &pending.head_sha,
@@ -296,6 +309,7 @@ pub(crate) async fn run_adversarial_stage1_task(
             input,
             &eff_owner,
             &eff_repo,
+            pending.target_git_host.as_deref(),
             &base_sha,
             &pending.head_sha,
             pending.pr_number,
@@ -333,6 +347,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                     project_id: input.project_id.clone(),
                     owner: eff_owner,
                     repo: eff_repo,
+                    git_host: pending.target_git_host.clone(),
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha,
@@ -376,6 +391,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                     project_id: input.project_id.clone(),
                     owner: eff_owner,
                     repo: eff_repo,
+                    git_host: pending.target_git_host.clone(),
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha,
@@ -423,6 +439,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                     project_id: input.project_id.clone(),
                     owner: eff_owner,
                     repo: eff_repo,
+                    git_host: pending.target_git_host.clone(),
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha,
@@ -500,6 +517,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                     project_id: input.project_id.clone(),
                     owner: eff_owner,
                     repo: eff_repo,
+                    git_host: pending.target_git_host.clone(),
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha,
@@ -547,6 +565,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                         project_id: input.project_id.clone(),
                         owner: eff_owner,
                         repo: eff_repo,
+                        git_host: pending.target_git_host.clone(),
                         pr_number: pending.pr_number,
                         issue_number: pending.issue_number,
                         head_sha: pending.head_sha.clone(),
@@ -592,6 +611,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                     project_id: input.project_id.clone(),
                     owner: eff_owner.clone(),
                     repo: eff_repo.clone(),
+                    git_host: pending.target_git_host.clone(),
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha.clone(),
@@ -619,7 +639,8 @@ pub(crate) async fn run_adversarial_stage1_task(
 
             let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
             let now_ms = deterministic_workflow_time_ms(ctx);
-            let rev_key = scoped_review_idempotency_key(
+            let rev_key = scoped_review_idempotency_key_with_host(
+                key_host,
                 pending.target_owner.as_deref(),
                 pending.target_repo.as_deref(),
                 &input.owner,
@@ -655,7 +676,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                                     force: false,
                                     target_owner: pending.target_owner,
                                     target_repo: pending.target_repo,
-                                    target_git_host: None,
+                                    target_git_host: pending.target_git_host,
                                 });
                             } else if matches!(
                                 s.last_review_conclusion,
@@ -715,7 +736,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                                 force: false,
                                 target_owner: pending.target_owner,
                                 target_repo: pending.target_repo,
-                                target_git_host: None,
+                                target_git_host: pending.target_git_host,
                             });
                         } else {
                             s.phase_label = "report_only_idle".into();
@@ -740,6 +761,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                 project_id: input.project_id.clone(),
                 owner: eff_owner,
                 repo: eff_repo,
+                git_host: pending.target_git_host.clone(),
                 pr_number: pending.pr_number,
                 issue_number: pending.issue_number,
                 head_sha: pending.head_sha.clone(),
@@ -844,6 +866,7 @@ pub(crate) async fn run_skip_verify_task(
             project_id: input.project_id.clone(),
             owner: eff_owner,
             repo: eff_repo,
+            git_host: skip.target_git_host.clone(),
             pr_number: skip.pr_number,
             issue_number: skip.issue_number,
             head_sha: skip.head_sha.clone(),
@@ -862,7 +885,12 @@ pub(crate) async fn run_skip_verify_task(
     .await?;
 
     let now_ms = deterministic_workflow_time_ms(ctx);
-    let adv_key = scoped_adversarial_idempotency_key(
+    let p4h_qualified_review_keys = ctx.patched(super::P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+    let key_host = p4h_qualified_review_keys
+        .then_some(skip.target_git_host.as_deref())
+        .flatten();
+    let adv_key = scoped_adversarial_idempotency_key_with_host(
+        key_host,
         skip.target_owner.as_deref(),
         skip.target_repo.as_deref(),
         &input.owner,
@@ -870,7 +898,8 @@ pub(crate) async fn run_skip_verify_task(
         skip.pr_number,
         &skip.head_sha,
     );
-    let rev_key = scoped_review_idempotency_key(
+    let rev_key = scoped_review_idempotency_key_with_host(
+        key_host,
         skip.target_owner.as_deref(),
         skip.target_repo.as_deref(),
         &input.owner,
@@ -901,7 +930,7 @@ pub(crate) async fn run_skip_verify_task(
                         force: false,
                         target_owner: skip.target_owner,
                         target_repo: skip.target_repo,
-                        target_git_host: None,
+                        target_git_host: skip.target_git_host,
                     });
                 }
             } else if input.kind.is_ticket_workitem()
@@ -954,8 +983,13 @@ pub(crate) async fn run_adversarial_stage2_task(
         .clone()
         .unwrap_or_else(|| input.repo.clone());
     let is_companion = pending.is_companion(&input.owner, &input.repo);
+    let p4h_qualified_review_keys = ctx.patched(super::P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+    let key_host = p4h_qualified_review_keys
+        .then_some(pending.target_git_host.as_deref())
+        .flatten();
 
-    let idem_key = scoped_adversarial_idempotency_key(
+    let idem_key = scoped_adversarial_idempotency_key_with_host(
+        key_host,
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -974,6 +1008,7 @@ pub(crate) async fn run_adversarial_stage2_task(
             project_id: input.project_id.clone(),
             owner: eff_owner.clone(),
             repo: eff_repo.clone(),
+            git_host: pending.target_git_host.clone(),
             kind: input.kind,
             pr_number: pending.pr_number,
             issue_number: pending.issue_number,
@@ -1011,7 +1046,8 @@ pub(crate) async fn run_adversarial_stage2_task(
         "Stage-2 Cold Adversarial Verification for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
         stage2_ctx.pr_number, stage2_ctx.pr_title, stage2_ctx.prompt_packet_md
     );
-    let checkout_target = Some(pr_head_checkout_target(
+    let checkout_target = Some(crate::run::pr_head_checkout_target_for_host(
+        pending.target_git_host.as_deref(),
         &eff_owner,
         &eff_repo,
         stage2_ctx.pr_number,
@@ -1027,6 +1063,7 @@ pub(crate) async fn run_adversarial_stage2_task(
     let agent_task = RunAgentTaskInput {
         owner: eff_owner.clone(),
         repo: eff_repo.clone(),
+        git_host: pending.target_git_host.clone(),
         role: AgentTaskRole::AdversarialVerify,
         tier,
         base_sha: stage2_ctx.base_sha.clone(),
@@ -1059,6 +1096,7 @@ pub(crate) async fn run_adversarial_stage2_task(
         ActiveChildRun::Adversarial {
             owner: &eff_owner,
             repo: &eff_repo,
+            git_host: pending.target_git_host.as_deref(),
             head_sha: &stage2_ctx.head_sha,
         },
         "AdversarialVerify Stage-2 superseded by newer head_sha, /tsf pause, or workitem closed",
@@ -1098,6 +1136,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                             project_id: input.project_id.clone(),
                             owner: eff_owner.clone(),
                             repo: eff_repo.clone(),
+                            git_host: pending.target_git_host.clone(),
                             pr_number: stage2_ctx.pr_number,
                             issue_number: pending.issue_number,
                             head_sha: stage2_ctx.head_sha.clone(),
@@ -1132,7 +1171,8 @@ pub(crate) async fn run_adversarial_stage2_task(
 
                     let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
                     let now_ms = deterministic_workflow_time_ms(ctx);
-                    let live_adv_key = scoped_adversarial_idempotency_key(
+                    let live_adv_key = scoped_adversarial_idempotency_key_with_host(
+                        key_host,
                         pending.target_owner.as_deref(),
                         pending.target_repo.as_deref(),
                         &input.owner,
@@ -1140,7 +1180,8 @@ pub(crate) async fn run_adversarial_stage2_task(
                         stage2_ctx.pr_number,
                         &stage2_ctx.head_sha,
                     );
-                    let rev_key = scoped_review_idempotency_key(
+                    let rev_key = scoped_review_idempotency_key_with_host(
+                        key_host,
                         pending.target_owner.as_deref(),
                         pending.target_repo.as_deref(),
                         &input.owner,
@@ -1174,7 +1215,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                                             force: false,
                                             target_owner: pending.target_owner,
                                             target_repo: pending.target_repo,
-                                            target_git_host: None,
+                                            target_git_host: pending.target_git_host,
                                         });
                                     } else if matches!(
                                         s.last_review_conclusion,
@@ -1279,6 +1320,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                         project_id: input.project_id.clone(),
                         owner: eff_owner,
                         repo: eff_repo,
+                        git_host: pending.target_git_host.clone(),
                         pr_number: stage2_ctx.pr_number,
                         issue_number: pending.issue_number,
                         head_sha: stage2_ctx.head_sha.clone(),
@@ -1376,6 +1418,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                         project_id: input.project_id.clone(),
                         owner: eff_owner,
                         repo: eff_repo,
+                        git_host: pending.target_git_host.clone(),
                         pr_number: stage2_ctx.pr_number,
                         issue_number: pending.issue_number,
                         head_sha: stage2_ctx.head_sha,
@@ -1410,6 +1453,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                         project_id: input.project_id.clone(),
                         owner: eff_owner,
                         repo: eff_repo,
+                        git_host: pending.target_git_host.clone(),
                         pr_number: stage2_ctx.pr_number,
                         issue_number: pending.issue_number,
                         head_sha: stage2_ctx.head_sha,
@@ -1478,6 +1522,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                 project_id: input.project_id.clone(),
                 owner: eff_owner,
                 repo: eff_repo,
+                git_host: pending.target_git_host.clone(),
                 pr_number: stage2_ctx.pr_number,
                 issue_number: pending.issue_number,
                 head_sha: stage2_ctx.head_sha,
@@ -1581,6 +1626,7 @@ pub(crate) async fn run_adversarial_stage2_task(
             project_id: input.project_id.clone(),
             owner: eff_owner,
             repo: eff_repo,
+            git_host: pending.target_git_host.clone(),
             pr_number: stage2_ctx.pr_number,
             issue_number: pending.issue_number,
             head_sha: stage2_ctx.head_sha,

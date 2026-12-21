@@ -1464,6 +1464,7 @@ async fn execute_agent_run_skips_stale_untouched_repo_bundle_on_rework_and_valid
                 project_id: "primary-app".into(),
                 owner: "mikeacjones".into(),
                 repo: "primary-app".into(),
+                git_host: None,
                 role: AgentTaskRole::Rework,
                 tier: RoutingTier::Standard,
                 base_sha: primary_base_sha.clone(),
@@ -1543,6 +1544,7 @@ async fn execute_agent_run_skips_stale_untouched_repo_bundle_on_rework_and_valid
                 project_id: "primary-app".into(),
                 owner: "mikeacjones".into(),
                 repo: "primary-app".into(),
+                git_host: None,
                 role: AgentTaskRole::AutomatedReview,
                 tier: RoutingTier::CrossFamilyBrake {
                     coded_by: ModelFamily::Gemini,

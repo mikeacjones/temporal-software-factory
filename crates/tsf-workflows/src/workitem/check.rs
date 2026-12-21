@@ -28,9 +28,7 @@ use crate::activities::{
     RecordBrakePublicationExhaustedInput, RecordClimbBaseScoreInput, ResolveExecutionPlanInput,
     ResolvedCheckGroupPlan,
 };
-use crate::run::{
-    RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput, pr_head_checkout_target,
-};
+use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
 use crate::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -232,7 +230,8 @@ async fn execute_child_check_run(
     let checkout_target = if let Some(pr) = req.pr_number
         && !req.is_base_check
     {
-        Some(pr_head_checkout_target(
+        Some(crate::run::pr_head_checkout_target_for_host(
+            req.git_host.as_deref(),
             req.owner,
             req.repo,
             pr,

@@ -757,6 +757,7 @@ async fn explore_executes_read_only_at_base_branch_records_discoveries_stamps_co
                         task_kind: RunTaskKind::Agent(RunAgentTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "demo".into(),
+                            git_host: None,
                             role: AgentTaskRole::Explore,
                             tier: RoutingTier::Standard,
                             base_sha: explore_ctx.base_sha.clone(),

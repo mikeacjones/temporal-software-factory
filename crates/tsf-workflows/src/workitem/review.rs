@@ -43,7 +43,7 @@ use crate::activities::{
     PublishImplementEffectsInput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
     ReviewEffectKind, ReworkTriggerSpec,
 };
-use crate::run::{RunAgentTaskInput, pr_head_checkout_target};
+use crate::run::{RunAgentTaskInput, pr_head_checkout_target_for_host};
 
 use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::implement::try_publish_implement_effects;
@@ -51,8 +51,7 @@ use super::{
     CompanionWorkItemState, MAX_ARBITER_REWORKS_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
     MAX_SIMPLIFY_PASSES_PER_EPOCH, PendingAutonomousMerge, PendingCheck, PendingLifecycleEffect,
     PendingReview, PendingSkipReview, WorkItemWorkflow, WorkItemWorkflowInput,
-    allocate_deterministic_run_id, deterministic_workflow_time_ms, scoped_review_idempotency_key,
-    short_sha,
+    allocate_deterministic_run_id, deterministic_workflow_time_ms, short_sha,
 };
 
 enum PostReviewPolishChoice {
@@ -431,9 +430,13 @@ pub(crate) async fn run_automated_review_task(
         .clone()
         .unwrap_or_else(|| input.repo.clone());
     let is_companion = pending.is_companion(&input.owner, &input.repo);
+    let p4h_qualified_review_keys = ctx.patched(super::P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+    let key_host = p4h_qualified_review_keys
+        .then_some(pending.target_git_host.as_deref())
+        .flatten();
 
     let idem_key = super::scoped_review_idempotency_key_with_host(
-        pending.target_git_host.as_deref(),
+        key_host,
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -466,7 +469,7 @@ pub(crate) async fn run_automated_review_task(
     .await?;
 
     let live_idem_key = super::scoped_review_idempotency_key_with_host(
-        pending.target_git_host.as_deref(),
+        key_host,
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -563,7 +566,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         "Cold Automated Review for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
         context.pr_number, context.pr_title, context.prompt_packet_md
     );
-    let checkout_target = Some(pr_head_checkout_target(
+    let checkout_target = Some(crate::run::pr_head_checkout_target_for_host(
+        pending.target_git_host.as_deref(),
         &eff_owner,
         &eff_repo,
         context.pr_number,
@@ -579,6 +583,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
     let agent_task = RunAgentTaskInput {
         owner: eff_owner.clone(),
         repo: eff_repo.clone(),
+        git_host: pending.target_git_host.clone(),
         role: AgentTaskRole::AutomatedReview,
         tier,
         base_sha: context.base_sha.clone(),
@@ -611,6 +616,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         ActiveChildRun::Review {
             owner: &eff_owner,
             repo: &eff_repo,
+            git_host: pending.target_git_host.as_deref(),
             head_sha: &context.head_sha,
         },
         "AutomatedReview superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
@@ -845,7 +851,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     .iter()
                                     .map(|t| t.thread_id.clone())
                                     .collect();
-                                let arbiter_checkout_target = Some(pr_head_checkout_target(
+                                let arbiter_checkout_target = Some(pr_head_checkout_target_for_host(
+                                    pending.target_git_host.as_deref(),
                                     &eff_owner,
                                     &eff_repo,
                                     context.pr_number,
@@ -854,6 +861,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 let arbiter_task = RunAgentTaskInput {
                                     owner: eff_owner.clone(),
                                     repo: eff_repo.clone(),
+                                    git_host: pending.target_git_host.clone(),
                                     role: AgentTaskRole::JudgementCallArbiter,
                                     tier: arbiter_tier,
                                     base_sha: context.base_sha.clone(),
@@ -889,6 +897,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     ActiveChildRun::Review {
                                         owner: &eff_owner,
                                         repo: &eff_repo,
+                                        git_host: pending.target_git_host.as_deref(),
                                         head_sha: &context.head_sha,
                                     },
                                     "JudgementCallArbiter superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
@@ -1135,7 +1144,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 "+refs/heads/{}:refs/heads/{}",
                                 context.head_branch, context.head_branch
                             )];
-                            let optimize_checkout_target = Some(pr_head_checkout_target(
+                            let optimize_checkout_target = Some(pr_head_checkout_target_for_host(
+                                pending.target_git_host.as_deref(),
                                 &eff_owner,
                                 &eff_repo,
                                 context.pr_number,
@@ -1144,6 +1154,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             let optimize_task = RunAgentTaskInput {
                                 owner: eff_owner.clone(),
                                 repo: eff_repo.clone(),
+                                git_host: pending.target_git_host.clone(),
                                 role: AgentTaskRole::Optimize,
                                 tier: optimize_tier,
                                 base_sha: context.base_sha.clone(),
@@ -1179,6 +1190,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 ActiveChildRun::Review {
                                     owner: &eff_owner,
                                     repo: &eff_repo,
+                                    git_host: pending.target_git_host.as_deref(),
                                     head_sha: &context.head_sha,
                                 },
                                 "Optimize superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
@@ -1485,7 +1497,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 "+refs/heads/{}:refs/heads/{}",
                                 context.head_branch, context.head_branch
                             )];
-                            let simplify_checkout_target = Some(pr_head_checkout_target(
+                            let simplify_checkout_target = Some(pr_head_checkout_target_for_host(
+                                pending.target_git_host.as_deref(),
                                 &eff_owner,
                                 &eff_repo,
                                 context.pr_number,
@@ -1494,6 +1507,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             let simplify_task = RunAgentTaskInput {
                                 owner: eff_owner.clone(),
                                 repo: eff_repo.clone(),
+                                git_host: pending.target_git_host.clone(),
                                 role: AgentTaskRole::Simplify,
                                 tier: simplify_tier,
                                 base_sha: context.base_sha.clone(),
@@ -1526,6 +1540,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 ActiveChildRun::Review {
                                     owner: &eff_owner,
                                     repo: &eff_repo,
+                                    git_host: pending.target_git_host.as_deref(),
                                     head_sha: &context.head_sha,
                                 },
                                 "Simplify superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
@@ -2233,6 +2248,7 @@ pub(crate) async fn run_skip_review_task(
         .target_repo
         .clone()
         .unwrap_or_else(|| input.repo.clone());
+    let is_companion = skip.is_companion(&input.owner, &input.repo);
     let run_id = allocate_deterministic_run_id(ctx);
     let (operator_login, epoch_id, check_passed, is_paused) = ctx.state(|s| {
         (
@@ -2250,9 +2266,9 @@ pub(crate) async fn run_skip_review_task(
             run_id,
             workitem_id: input.workitem_id.clone(),
             project_id: input.project_id.clone(),
-            owner: eff_owner,
-            repo: eff_repo,
-            git_host: None,
+            owner: eff_owner.clone(),
+            repo: eff_repo.clone(),
+            git_host: skip.target_git_host.clone(),
             kind: input.kind,
             pr_number: skip.pr_number,
             issue_number: skip.issue_number,
@@ -2276,7 +2292,12 @@ pub(crate) async fn run_skip_review_task(
     .await?;
 
     let now_ms = deterministic_workflow_time_ms(ctx);
-    let idem_key = scoped_review_idempotency_key(
+    let p4h_qualified_review_keys = ctx.patched(super::P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+    let key_host = p4h_qualified_review_keys
+        .then_some(skip.target_git_host.as_deref())
+        .flatten();
+    let idem_key = super::scoped_review_idempotency_key_with_host(
+        key_host,
         skip.target_owner.as_deref(),
         skip.target_repo.as_deref(),
         &input.owner,
@@ -2290,7 +2311,18 @@ pub(crate) async fn run_skip_review_task(
         s.last_review_blocking_count = 0;
         s.last_review_findings.clear();
         if handoff {
-            s.pr_is_draft = false;
+            if is_companion {
+                let comp_key = s.resolve_companion_state_key(
+                    skip.target_git_host.as_deref(),
+                    &eff_owner,
+                    &eff_repo,
+                );
+                if let Some(c) = s.companion_repos.get_mut(&comp_key) {
+                    c.pr_is_draft = false;
+                }
+            } else {
+                s.pr_is_draft = false;
+            }
             s.phase_label = "awaiting_human_review".into();
             s.stall_deadline_ms =
                 compute_review_stall_deadline_ms(now_ms, input.timing.stall_deadline_secs);

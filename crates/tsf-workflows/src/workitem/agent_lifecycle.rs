@@ -27,7 +27,7 @@ use super::implement::publish_implement_effects;
 use super::{
     CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingCheck, PendingRework,
     WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
-    companion_repo_state_key, companion_target_matches, deterministic_workflow_time_ms,
+    companion_target_matches_compat, deterministic_workflow_time_ms,
 };
 
 /// Describes the currently executing child `RunWorkflow` while draining incoming signals.
@@ -47,6 +47,7 @@ pub(crate) enum ActiveChildRun<'a> {
     Adversarial {
         owner: &'a str,
         repo: &'a str,
+        git_host: Option<&'a str>,
         head_sha: &'a str,
     },
     Coding,
@@ -54,6 +55,7 @@ pub(crate) enum ActiveChildRun<'a> {
     Review {
         owner: &'a str,
         repo: &'a str,
+        git_host: Option<&'a str>,
         head_sha: &'a str,
     },
 }
@@ -184,22 +186,17 @@ pub(crate) fn apply_published_companion_repos(
     s: &mut WorkItemWorkflow,
     pub_out: &PublishImplementEffectsOutput,
     issue_number: Option<u64>,
-    provider_qualified_queue: bool,
 ) {
     let companion_only_publish = pub_out.head_sha.is_none();
     for repo_eff in &pub_out.published_repos {
         if repo_eff.is_primary {
             continue;
         }
-        let key = if provider_qualified_queue {
-            companion_repo_state_key(
-                repo_eff.git_host.as_deref(),
-                &repo_eff.owner,
-                &repo_eff.repo,
-            )
-        } else {
-            format!("{}/{}", repo_eff.owner, repo_eff.repo)
-        };
+        let key = s.resolve_companion_state_key(
+            repo_eff.git_host.as_deref(),
+            &repo_eff.owner,
+            &repo_eff.repo,
+        );
         if companion_only_publish {
             if !s.paused {
                 s.enqueue_companion_check(PendingCheck {
@@ -216,37 +213,26 @@ pub(crate) fn apply_published_companion_repos(
         } else {
             // Coordinated multi-repo primary Check covers this companion SHA; clear any stale
             // pre-publish companion check queued for this repo while Coding was in flight.
-            // ADR-0008: Gate provider-qualified reconciliation behind
-            // `p4h-provider-qualified-companion-queue-v1` so pre-upgrade histories with
-            // `target_git_host: None` continue clearing identically during replay!
-            if provider_qualified_queue {
-                s.pending_companion_checks.retain(|c| {
-                    !companion_target_matches(
-                        c.target_git_host.as_deref(),
-                        c.target_owner.as_deref(),
-                        c.target_repo.as_deref(),
-                        repo_eff.git_host.as_deref(),
-                        Some(repo_eff.owner.as_str()),
-                        Some(repo_eff.repo.as_str()),
-                    )
-                });
-            } else {
-                s.pending_companion_checks.retain(|c| {
-                    !(c.target_owner.as_deref() == Some(repo_eff.owner.as_str())
-                        && c.target_repo.as_deref() == Some(repo_eff.repo.as_str()))
-                });
-            }
+            // Uses `companion_target_matches_compat` so BOTH legacy `ff248e0` (`None` queued +
+            // `Some("github")` published) AND `3456406` (`Some("forgejo_local")` queued +
+            // `Some("github")` published) preserve identical historical reconciliation!
+            s.pending_companion_checks.retain(|c| {
+                !companion_target_matches_compat(
+                    c.target_git_host.as_deref(),
+                    c.target_owner.as_deref(),
+                    c.target_repo.as_deref(),
+                    repo_eff.git_host.as_deref(),
+                    Some(repo_eff.owner.as_str()),
+                    Some(repo_eff.repo.as_str()),
+                )
+            });
         }
         s.companion_repos.insert(
             key,
             CompanionWorkItemState {
                 owner: repo_eff.owner.clone(),
                 repo: repo_eff.repo.clone(),
-                git_host: if provider_qualified_queue {
-                    repo_eff.git_host.clone()
-                } else {
-                    None
-                },
+                git_host: repo_eff.git_host.clone(),
                 pr_number: Some(repo_eff.pr_number),
                 active_head_sha: Some(repo_eff.head_sha.clone()),
                 base_sha: Some(repo_eff.base_sha.clone()),
@@ -666,16 +652,48 @@ mod round19_replay_tests {
             }],
         };
 
-        // Pre-patch replay (`provider_qualified_queue = false`): clears legacy `target_git_host: None`
-        // entry identically to `ff248e0` so replay never schedules an extra child workflow!
-        apply_published_companion_repos(&mut pre_patch_wf, &pub_out, Some(1), false);
+        // Legacy `ff248e0` coordinated publication: clears legacy `target_git_host: None`
+        // entry identically so replay never schedules an extra child workflow!
+        apply_published_companion_repos(&mut pre_patch_wf, &pub_out, Some(1));
         assert!(
             pre_patch_wf.pending_companion_checks.is_empty(),
-            "pre-patch replay MUST clear legacy target_git_host=None queued check"
+            "legacy target_git_host=None queued check MUST clear on coordinated publish"
         );
-        assert!(pre_patch_wf.companion_repos.contains_key("org/lib"));
+        assert!(pre_patch_wf.companion_repos.contains_key("github:org/lib"));
 
-        // Post-patch (`provider_qualified_queue = true`): clears `github:org/lib` while preserving
+        // Legacy `ff248e0` companion-only publication: `None` queued + `Some("github")` published
+        // collapses to 1 entry instead of creating duplicates!
+        let mut comp_only_wf = WorkItemWorkflow {
+            primary_owner: "org".into(),
+            primary_repo: "app".into(),
+            ..Default::default()
+        };
+        comp_only_wf.pending_companion_checks.push(PendingCheck {
+            head_sha: "old-sha".into(),
+            base_sha: Some("base".into()),
+            pr_number: Some(11),
+            issue_number: Some(1),
+            target_owner: Some("org".into()),
+            target_repo: Some("lib".into()),
+            target_git_host: None,
+            refresh_verification_contract: false,
+        });
+        let mut comp_only_pub = pub_out.clone();
+        comp_only_pub.head_sha = None;
+        apply_published_companion_repos(&mut comp_only_wf, &comp_only_pub, Some(1));
+        assert_eq!(
+            comp_only_wf.pending_companion_checks.len(),
+            1,
+            "legacy target_git_host=None queued check + companion-only publish MUST collapse to 1 entry"
+        );
+        assert_eq!(
+            comp_only_wf.pending_companion_checks[0]
+                .target_git_host
+                .as_deref(),
+            Some("github")
+        );
+
+        // `3456406` & post-P4H coordinated publication: clears `github:org/lib` while preserving
         // distinct host `forgejo_local:org/lib`!
         let mut post_patch_wf = WorkItemWorkflow {
             primary_owner: "org".into(),
@@ -703,7 +721,7 @@ mod round19_replay_tests {
             refresh_verification_contract: false,
         });
 
-        apply_published_companion_repos(&mut post_patch_wf, &pub_out, Some(1), true);
+        apply_published_companion_repos(&mut post_patch_wf, &pub_out, Some(1));
         assert_eq!(post_patch_wf.pending_companion_checks.len(), 1);
         assert_eq!(
             post_patch_wf.pending_companion_checks[0]

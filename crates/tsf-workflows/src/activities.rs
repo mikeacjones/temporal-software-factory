@@ -321,6 +321,8 @@ pub struct ExecuteAgentRunInput {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub role: AgentTaskRole,
     pub tier: RoutingTier,
     pub base_sha: String,
@@ -1894,6 +1896,8 @@ pub struct ExecuteAdversarialStage1Input {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub base_sha: String,
     pub head_sha: String,
     #[serde(default = "default_linux_standard")]
@@ -2064,6 +2068,8 @@ pub struct PublishAdversarialEffectsInput {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub pr_number: u64,
     #[serde(default)]
     pub issue_number: Option<u64>,
@@ -3309,6 +3315,8 @@ pub struct FetchAdversarialStage2ContextInput {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub kind: WorkItemKind,
     pub pr_number: u64,
     #[serde(default)]

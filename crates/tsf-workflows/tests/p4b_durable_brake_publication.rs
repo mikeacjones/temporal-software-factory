@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use temporalio_client::{
-    ClientOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    ClientOptions, WorkflowFetchHistoryOptions, WorkflowHistory, WorkflowQueryOptions,
+    WorkflowSignalOptions, WorkflowStartOptions,
 };
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -13,6 +14,7 @@ use temporalio_sdk::error::ApplicationFailure;
 use temporalio_sdk::testing::{
     EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
 };
+use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_policy::capacity::CapacityBudget;
@@ -49,6 +51,9 @@ use tsf_workflows::{
 struct BrakePubTestState {
     resolve_plan_inputs: Vec<tsf_workflows::activities::ResolveExecutionPlanInput>,
     runner_inputs: Vec<ExecuteCheckRunInput>,
+    agent_inputs: Vec<tsf_workflows::activities::ExecuteAgentRunInput>,
+    fetch_review_inputs: Vec<tsf_workflows::activities::FetchReviewContextInput>,
+    publish_review_inputs: Vec<tsf_workflows::activities::PublishReviewEffectsInput>,
     persisted_inputs: Vec<PersistBrakeOutcomeInput>,
     publish_brake_inputs: Vec<PublishBrakeInput>,
     exhausted_inputs: Vec<RecordBrakePublicationExhaustedInput>,
@@ -272,6 +277,104 @@ impl ScriptedBrakePubActivities {
             input.fallback_pool,
             input.requested_timeout_minutes,
         ))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchReviewContext)]
+    async fn fetch_review_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::FetchReviewContextInput,
+    ) -> Result<tsf_workflows::activities::FetchReviewContextOutput, ActivityError> {
+        self.state
+            .lock()
+            .unwrap()
+            .fetch_review_inputs
+            .push(input.clone());
+        Ok(tsf_workflows::activities::FetchReviewContextOutput {
+            pr_number: input.pr_number,
+            pr_node_id: format!("pr-{}", input.pr_number),
+            pr_title: format!("PR #{}", input.pr_number),
+            pr_state: "open".into(),
+            pr_is_draft: true,
+            head_branch: "tsf/issue-920".into(),
+            head_sha: input
+                .head_sha_hint
+                .unwrap_or_else(|| "sha-rev-default".into()),
+            base_branch: "main".into(),
+            base_sha: input
+                .base_sha_hint
+                .unwrap_or_else(|| "sha-base-default".into()),
+            has_tsf_review_label: false,
+            has_tsf_toml_diff: false,
+            changed_paths: vec!["src/lib.rs".into()],
+            prompt_packet_md: "Review diff".into(),
+            broker_context: tsf_workflows::activities::BrokerContextSnapshot::default(),
+            verification_contract: None,
+            contract_sha256: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
+    async fn execute_agent_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ExecuteAgentRunInput,
+    ) -> Result<tsf_workflows::activities::ExecuteAgentRunOutput, ActivityError> {
+        self.state.lock().unwrap().agent_inputs.push(input.clone());
+        Ok(tsf_workflows::activities::ExecuteAgentRunOutput {
+            run_id: input.run_id,
+            succeeded: true,
+            harness: Some(tsf_policy::harness::HarnessKind::Codex),
+            model: Some("gpt-6.3-astra".into()),
+            observed_model_family: Some(tsf_policy::harness::ModelFamily::OpenAi),
+            proposal: Some(tsf_policy::mcp::RunProposal::ReviewVerdict(
+                tsf_policy::mcp::ReviewVerdictProposal {
+                    blocking: Vec::new(),
+                    judgement_calls: Vec::new(),
+                },
+            )),
+            failure_bucket: None,
+            fault_code: None,
+            error_detail: None,
+            quota_exhausted_reset_ms: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            bundle_path: None,
+            proposal_path: None,
+            transcript_path: None,
+            hooks_path: None,
+            manifest_path: None,
+            staged_artifact_ids: Vec::new(),
+            discoveries_recorded: 0,
+            duration_ms: 25,
+            started_at_ms: 1_766_300_000_000,
+            finished_at_ms: 1_766_300_000_025,
+            usage: tsf_policy::harness::UsageStats::default(),
+            num_turns: 1,
+            rebind_cli_slot: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishReviewEffects)]
+    async fn publish_review_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishReviewEffectsInput,
+    ) -> Result<tsf_workflows::activities::PublishReviewEffectsOutput, ActivityError> {
+        self.state
+            .lock()
+            .unwrap()
+            .publish_review_inputs
+            .push(input.clone());
+        Ok(tsf_workflows::activities::PublishReviewEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(777),
+            review_id: Some(888),
+            conclusion: Some(CheckRunConclusion::Success),
+            undrafted: true,
+            review_requested: true,
+            pinned_comment_id: None,
+        })
     }
 }
 
@@ -1727,4 +1830,339 @@ async fn p4h_r18_scheduled_post_merge_base_check_propagates_git_host() {
         st.publish_brake_inputs[0].git_host.as_deref(),
         Some("forgejo_local")
     );
+}
+
+#[tokio::test]
+async fn p4h_r20_companion_review_skip_review_and_replayer_preserve_git_host() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BrakePubTestState::default()));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    let (live_history_json, pre_patch_history_json) = local
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        budget: CapacityBudget::default(),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Live companion Check -> AutomatedReview child RunWorkflow -> `/tsf skip-review`
+            //    on `forgejo_local:org/lib` PR #22 (P1-3 + P1-4)!
+            let wf_id = "workitem/org/app/issue/920".to_string();
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "multi-host-review".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        kind: WorkItemKind::Delivery,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: true,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r20-comp-fj-open".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "forgejo companion PR".into(),
+                        pr_number: Some(22),
+                        issue_number: Some(920),
+                        head_sha: Some("sha-fj-rev-222".into()),
+                        base_sha: Some("sha-fj-base-000".into()),
+                        head_branch: Some("tsf/issue-920".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("forgejo_local".into()),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            // Wait for Check + AutomatedReview child RunWorkflow to complete.
+            loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 1 && s.completed_review_runs >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // Now send `/tsf skip-review` on the same Forgejo companion PR #22!
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r20-comp-fj-skip".into(),
+                        event_type: "issue_comment".into(),
+                        action: Some("created".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "/tsf skip-review".into(),
+                        pr_number: Some(22),
+                        issue_number: Some(920),
+                        comment_body: Some("/tsf skip-review already audited".into()),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("forgejo_local".into()),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            loop {
+                let count = state.lock().unwrap().publish_review_inputs.len();
+                if count >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            let live_hist = handle
+                .fetch_history(WorkflowFetchHistoryOptions::default())
+                .to_json()
+                .await
+                .unwrap();
+
+            // 2. Capture a workflow whose carried_state already holds a legacy unqualified
+            //    companion review key `"org/lib:11:sha-legacy-reviewed"` (P1-2 replay check).
+            let legacy_wf_id = "workitem/org/app/issue/921".to_string();
+            let mut carried = tsf_workflows::workitem::WorkItemCarryOverState::default();
+            carried
+                .reviewed_keys
+                .insert("org/lib:11:sha-legacy-reviewed".into());
+            let legacy_handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: legacy_wf_id.clone(),
+                        project_id: "multi-host-review".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        kind: WorkItemKind::Delivery,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: true,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: Some(carried),
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r20-legacy-comp-check".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "legacy companion PR".into(),
+                        pr_number: Some(11),
+                        issue_number: Some(921),
+                        head_sha: Some("sha-legacy-reviewed".into()),
+                        base_sha: Some("sha-base".into()),
+                        head_branch: Some("tsf/issue-921".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: None,
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, legacy_wf_id.clone())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            loop {
+                let s = legacy_handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            legacy_handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = legacy_handle.get_result(Default::default()).await.unwrap();
+            let legacy_hist = legacy_handle
+                .fetch_history(WorkflowFetchHistoryOptions::default())
+                .to_json()
+                .await
+                .unwrap();
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+            (live_hist, legacy_hist)
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    // Verify P1-3: Automated Review child RunWorkflow propagated `forgejo_local` end-to-end!
+    {
+        let st = state.lock().unwrap();
+        // Legacy PR #11 skipped Review because `"org/lib:11:sha-legacy-reviewed"` was already in `reviewed_keys`!
+        assert_eq!(
+            st.fetch_review_inputs.len(),
+            1,
+            "only forgejo_local PR #22 should fetch review context (legacy already-reviewed PR #11 skipped)"
+        );
+        assert_eq!(
+            st.fetch_review_inputs[0].git_host.as_deref(),
+            Some("forgejo_local")
+        );
+        assert_eq!(st.agent_inputs.len(), 1);
+        assert_eq!(st.agent_inputs[0].git_host.as_deref(), Some("forgejo_local"));
+        match st.agent_inputs[0].checkout_target.as_ref() {
+            Some(CheckoutTarget::PullRequestHead { pull_request, .. }) => {
+                assert_eq!(
+                    pull_request.repository.git_host.as_str(),
+                    "forgejo_local",
+                    "AutomatedReview checkout_target MUST carry forgejo_local git_host"
+                );
+            }
+            other => panic!("expected PullRequestHead checkout_target, got {other:?}"),
+        }
+        assert!(
+            st.resolve_plan_inputs.iter().any(|p| {
+                p.task_kind == tsf_workflows::activities::ExecutionPlanTaskKind::Agent
+                    && p.git_host.as_deref() == Some("forgejo_local")
+            }),
+            "Agent ResolveExecutionPlanInput MUST carry git_host = Some(\"forgejo_local\")"
+        );
+        // Verify P1-4: BOTH Verdict and SkipReviewNeutral publications carried `forgejo_local`!
+        assert_eq!(st.publish_review_inputs.len(), 2);
+        assert_eq!(
+            st.publish_review_inputs[0].git_host.as_deref(),
+            Some("forgejo_local")
+        );
+        assert_eq!(
+            st.publish_review_inputs[1].git_host.as_deref(),
+            Some("forgejo_local")
+        );
+    }
+
+    // Verify deterministic Temporal replay via WorkflowReplayer on BOTH captured histories!
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<WorkItemWorkflow>()
+        .expect("register WorkItemWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+    replayer
+        .replay_workflow(WorkflowHistory::from_json(&live_history_json).expect("parse live history"))
+        .await
+        .expect("companion Review + SkipReview history MUST replay cleanly without [TMPRL1100]");
+    replayer
+        .replay_workflow(
+            WorkflowHistory::from_json(&pre_patch_history_json).expect("parse legacy history"),
+        )
+        .await
+        .expect("legacy already-reviewed companion history MUST replay cleanly without [TMPRL1100]");
 }

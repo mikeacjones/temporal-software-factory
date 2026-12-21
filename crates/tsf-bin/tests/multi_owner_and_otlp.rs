@@ -1461,6 +1461,7 @@ async fn worker_tsf_otlp_endpoint_exports_correlated_tracer_data_workflow_activi
                     task_kind: RunTaskKind::Agent(RunAgentTaskInput {
                         owner: "temporal-sa".into(),
                         repo: "temporal-fieldkit-platform".into(),
+                        git_host: None,
                         role: AgentTaskRole::Implement,
                         tier: RoutingTier::Standard,
                         base_sha: "abc1234".into(),

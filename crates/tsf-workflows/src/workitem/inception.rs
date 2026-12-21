@@ -121,6 +121,7 @@ async fn run_stage1_child(
         task_kind: RunTaskKind::Agent(RunAgentTaskInput {
             owner: spec.owner.as_str().to_string(),
             repo: "_inception".into(),
+            git_host: None,
             role: AgentTaskRole::Inception,
             tier,
             base_sha: String::new(),

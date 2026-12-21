@@ -150,6 +150,7 @@ async fn execute_agent_run_exports_tracer_data_parented_gen_ai_span_strictly_fro
                 project_id: "temporal-fieldkit-platform".into(),
                 owner: "temporal-sa".into(),
                 repo: "temporal-fieldkit-platform".into(),
+                git_host: None,
                 role: AgentTaskRole::Implement,
                 tier: RoutingTier::Standard,
                 base_sha: "deadbeef".into(),

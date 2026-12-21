@@ -797,6 +797,7 @@ async fn run_decision_arbiter_rounds_internal(
                 let proposer_task = RunAgentTaskInput {
                     owner: input.owner.clone(),
                     repo: input.repo.clone(),
+                    git_host: None,
                     role: AgentTaskRole::Wayfinder,
                     tier: proposer_tier,
                     base_sha: base_sha.to_string(),
@@ -918,6 +919,7 @@ async fn run_decision_arbiter_rounds_internal(
         let challenger_task = RunAgentTaskInput {
             owner: input.owner.clone(),
             repo: input.repo.clone(),
+            git_host: None,
             role: AgentTaskRole::DecisionArbiter,
             tier: challenger_tier,
             base_sha: base_sha.to_string(),
@@ -2470,6 +2472,7 @@ async fn execute_feature_wayfinder_stage(
     let agent_task = RunAgentTaskInput {
         owner: input.owner.clone(),
         repo: input.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Wayfinder,
         tier,
         base_sha,
@@ -2789,6 +2792,7 @@ async fn execute_feature_spec_stage(
     let agent_task = RunAgentTaskInput {
         owner: input.owner.clone(),
         repo: input.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Wayfinder,
         tier,
         base_sha,
@@ -2971,6 +2975,7 @@ async fn execute_feature_decompose_stage(
     let agent_task = RunAgentTaskInput {
         owner: input.owner.clone(),
         repo: input.repo.clone(),
+        git_host: None,
         role: AgentTaskRole::Decompose,
         tier,
         base_sha,

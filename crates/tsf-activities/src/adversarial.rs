@@ -286,16 +286,29 @@ impl RunnerAdversarialStage1Executor {
         }
 
         // 3. Sync provider-qualified bare mirror so both `base_sha` and `head_sha` are present locally.
-        let repo_git_host = resolve_workitem_repo_git_host(
-            &self.cfg.state_dir,
-            &input.workitem_id,
-            &input.project_id,
-            &input.owner,
-            &input.repo,
-        )
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-        })?;
+        let repo_git_host = if let Some(raw_host) = input
+            .git_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            GitHostId::new(raw_host).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "invalid explicit git_host '{raw_host}' for ExecuteAdversarialStage1Run: {e}"
+                ))))
+            })?
+        } else {
+            resolve_workitem_repo_git_host(
+                &self.cfg.state_dir,
+                &input.workitem_id,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            )
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?
+        };
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
         let effective_refspecs = resolve_checkout_refspecs(
             input.checkout_target.as_ref(),
@@ -1432,16 +1445,31 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 has_non_github,
                 self.github.is_some(),
             )?;
-            let repo_git_host = resolve_workitem_repo_git_host(
-                &self.state_dir,
-                &input.workitem_id,
-                &input.project_id,
-                &input.owner,
-                &input.repo,
-            )
-            .map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-            })?;
+            let repo_git_host = if let Some(raw_host) = input
+                .git_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                GitHostId::new(raw_host).map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(
+                            "invalid explicit git_host '{raw_host}' for FetchAdversarialStage2Context: {e}"
+                        ),
+                    )))
+                })?
+            } else {
+                resolve_workitem_repo_git_host(
+                    &self.state_dir,
+                    &input.workitem_id,
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                })?
+            };
 
             let (
                 pr_number,
@@ -1881,16 +1909,31 @@ impl LiveAdversarialEffectsPublisher {
                 has_non_github,
                 self.cfg.github.is_some(),
             )?;
-            b.primary_git_host = resolve_workitem_repo_git_host(
-                sd,
-                &input.workitem_id,
-                &input.project_id,
-                &input.owner,
-                &input.repo,
-            )
-            .map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-            })?;
+            b.primary_git_host = if let Some(raw_host) = input
+                .git_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                GitHostId::new(raw_host).map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(
+                            "invalid explicit git_host '{raw_host}' for PublishAdversarialEffects: {e}"
+                        ),
+                    )))
+                })?
+            } else {
+                resolve_workitem_repo_git_host(
+                    sd,
+                    &input.workitem_id,
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                })?
+            };
             b
         } else {
             ResolvedProjectProviderBindings {

@@ -311,6 +311,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 project_id: "_inception".into(),
                 owner: "mikeacjones".into(),
                 repo: "_inception".into(),
+                git_host: None,
                 role: AgentTaskRole::Inception,
                 tier: RoutingTier::Standard,
                 base_sha: String::new(),

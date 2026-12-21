@@ -128,6 +128,7 @@ pub async fn execute_scheduled_upstream_watch(
             let agent_task = RunAgentTaskInput {
                 owner: watch.owner.clone(),
                 repo: watch.repo.clone(),
+                git_host: None,
                 role: AgentTaskRole::UpstreamAssess,
                 tier,
                 base_sha: assess_ctx.base_sha.clone(),

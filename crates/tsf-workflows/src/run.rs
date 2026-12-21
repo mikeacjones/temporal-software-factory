@@ -70,10 +70,27 @@ pub fn pr_head_checkout_target(
     pr_number: u64,
     expected_sha: Option<String>,
 ) -> CheckoutTarget {
+    pr_head_checkout_target_for_host(None, owner, repo, pr_number, expected_sha)
+}
+
+/// Construct a provider-qualified pull-request head [`CheckoutTarget`] for `git_host`
+/// (falling back to `github` when `git_host` is `None` or invalid for legacy compatibility).
+pub fn pr_head_checkout_target_for_host(
+    git_host: Option<&str>,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    expected_sha: Option<String>,
+) -> CheckoutTarget {
+    let resolved_host = git_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|h| GitHostId::new(h).ok())
+        .unwrap_or_else(GitHostId::github);
     CheckoutTarget::PullRequestHead {
         pull_request: PullRequestRef {
             repository: RepositoryRef {
-                git_host: GitHostId::github(),
+                git_host: resolved_host,
                 repository: format!("{owner}/{repo}"),
                 web_url: None,
             },
@@ -156,6 +173,8 @@ const fn default_p3() -> LeasePriority {
 pub struct RunAgentTaskInput {
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub role: AgentTaskRole,
     pub tier: RoutingTier,
     pub base_sha: String,
@@ -208,6 +227,8 @@ pub struct RunAgentTaskInput {
 pub struct RunAdversarialStage1TaskInput {
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub base_sha: String,
     pub head_sha: String,
     #[serde(default = "default_linux_standard")]
@@ -1153,6 +1174,7 @@ impl RunWorkflow {
                     project_id: input.project_id.clone(),
                     owner: req.owner.clone(),
                     repo: req.repo.clone(),
+                    git_host: req.git_host.clone(),
                     base_sha: req.base_sha.clone(),
                     head_sha: req.head_sha.clone(),
                     pool: req.pool,
@@ -1280,7 +1302,7 @@ impl RunWorkflow {
                                     project_id: input.project_id.clone(),
                                     owner: Some(req.owner.clone()),
                                     repo: Some(req.repo.clone()),
-                                    git_host: None,
+                                    git_host: req.git_host.clone(),
                                     commit_sha: req
                                         .head_sha
                                         .clone()
@@ -1390,6 +1412,7 @@ impl RunWorkflow {
                                 project_id: input.project_id.clone(),
                                 owner: req.owner.clone(),
                                 repo: req.repo.clone(),
+                                git_host: req.git_host.clone(),
                                 role: req.role,
                                 tier: req.tier,
                                 base_sha: req.base_sha.clone(),
@@ -1481,6 +1504,7 @@ impl RunWorkflow {
                                         project_id: input.project_id.clone(),
                                         owner: req.owner.clone(),
                                         repo: req.repo.clone(),
+                                        git_host: req.git_host.clone(),
                                         role: req.role,
                                         tier: req.tier,
                                         base_sha: req.base_sha.clone(),
@@ -1785,6 +1809,7 @@ impl RunWorkflow {
                         project_id: input.project_id.clone(),
                         owner: req.owner.clone(),
                         repo: req.repo.clone(),
+                        git_host: req.git_host.clone(),
                         role: req.role,
                         tier: req.tier,
                         base_sha: req.base_sha.clone(),
@@ -1874,6 +1899,7 @@ impl RunWorkflow {
                                 project_id: input.project_id.clone(),
                                 owner: req.owner.clone(),
                                 repo: req.repo.clone(),
+                                git_host: req.git_host.clone(),
                                 role: req.role,
                                 tier: req.tier,
                                 base_sha: req.base_sha.clone(),

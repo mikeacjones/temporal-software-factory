@@ -682,16 +682,34 @@ impl RunnerAgentRunExecutor {
                 .head_sha
                 .clone()
                 .unwrap_or_else(|| input.base_sha.clone());
-            let repo_git_host = resolve_workitem_repo_git_host_opt(
-                &self.cfg.state_dir,
-                input.workitem_id.as_deref(),
-                Some(&input.project_id),
-                &input.owner,
-                &input.repo,
-            )
-            .map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-            })?;
+            let repo_git_host_res = if let Some(raw_host) = input
+                .git_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tsf_policy::identity::GitHostId::new(raw_host)
+                    .map_err(|e| format!("invalid explicit git_host '{raw_host}': {e}"))
+            } else {
+                resolve_workitem_repo_git_host_opt(
+                    &self.cfg.state_dir,
+                    input.workitem_id.as_deref(),
+                    Some(&input.project_id),
+                    &input.owner,
+                    &input.repo,
+                )
+            };
+            let repo_git_host = match repo_git_host_res {
+                Ok(host) => host,
+                Err(detail) => {
+                    return Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        detail,
+                        started_at_ms,
+                    ));
+                }
+            };
             let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
             let skip_sync = input.role == AgentTaskRole::PublicRelease
                 && mirrors
