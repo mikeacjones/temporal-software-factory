@@ -211,17 +211,18 @@ pub struct CapacityCoordinatorWorkflow {
     /// `update_budget` carrying explicit `capacity_groups`), runs Phase 4 unified resource-group
     /// admission; when `false`, runs exact pre-Phase-4 legacy admission for historical replay.
     use_resource_group_admission: bool,
-    /// Guard preventing signals delivered in the very first workflow task (before `run()` applies
-    /// `input.budget` and evaluates `ctx.patched(...)`) from admitting against `Default::default()`.
+    /// Set `true` once `run()` has evaluated `ctx.patched(...)` and applied the initial budget.
+    /// Used strictly by new Phase-4 `enqueue_lease` signals so task-1 `enqueue_lease` calls wait
+    /// for `run()`'s budget initialization without changing pre-Phase-4 `request_lease` replay.
     initialized: bool,
+    /// Set `true` if an `update_budget` signal arrived before `run()` applied `input.budget`,
+    /// preventing `run()` from overwriting the newer signal-delivered budget.
+    budget_updated_by_signal: bool,
 }
 
 impl CapacityCoordinatorWorkflow {
     fn admit_pending(&mut self, now_ms: u64) {
         self.last_workflow_time_ms = self.last_workflow_time_ms.max(now_ms);
-        if !self.initialized {
-            return;
-        }
         let granted = if self.use_resource_group_admission {
             self.admission
                 .admit_ready_at(self.draining, self.last_workflow_time_ms)
@@ -268,8 +269,10 @@ impl CapacityCoordinatorWorkflow {
         let init_now_ms = system_time_to_ms(ctx.workflow_time());
         let use_rg = ctx.patched(P4C_RESOURCE_GROUP_ADMISSION_PATCH);
         ctx.state_mut(|s| {
-            s.use_resource_group_admission = use_rg;
-            s.admission.update_budget(input.budget);
+            s.use_resource_group_admission = s.use_resource_group_admission || use_rg;
+            if !s.budget_updated_by_signal {
+                s.admission.update_budget(input.budget);
+            }
             s.initialized = true;
             s.admit_pending(init_now_ms);
         });
@@ -392,7 +395,9 @@ impl CapacityCoordinatorWorkflow {
     pub fn request_lease(&mut self, ctx: &mut SyncWorkflowContext<Self>, req: LeaseRequest) {
         self.external_poll_leases.remove(&req.run_id);
         self.admission.enqueue(req);
-        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+        if self.initialized {
+            self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+        }
     }
 
     /// Enqueue a budgeted priority lease request (`P1 > P2 > P3 > P4`) for an external
@@ -412,7 +417,9 @@ impl CapacityCoordinatorWorkflow {
             self.grant_targets.insert(req.run_id, owner.clone());
         }
         self.admission.enqueue(req);
-        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+        if self.initialized {
+            self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+        }
     }
 
     /// Enqueue a budgeted priority lease request on behalf of a non-`RunWorkflow` workflow
@@ -452,6 +459,7 @@ impl CapacityCoordinatorWorkflow {
         if !budget.capacity_groups.is_empty() {
             self.use_resource_group_admission = true;
         }
+        self.budget_updated_by_signal = true;
         self.admission.update_budget(budget);
         self.admit_pending(system_time_to_ms(ctx.workflow_time()));
     }
