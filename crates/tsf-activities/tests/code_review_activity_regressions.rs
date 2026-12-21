@@ -1001,6 +1001,7 @@ async fn publish_implement_effects_preserves_standalone_pr_body_on_screenshot_re
             PersistedCompanionBundleMeta {
                 owner: "mikeacjones".into(),
                 repo: "companion-kit".into(),
+                git_host: None,
                 base_branch: "main".into(),
                 base_sha: comp_base_sha.clone(),
                 expected_remote_tip: None,

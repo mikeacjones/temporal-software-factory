@@ -202,6 +202,18 @@ impl GitHubGitHost {
                 retry_after_secs: retry_after.as_secs().max(1),
                 message,
             },
+            GitHubError::Api {
+                status: 401 | 403,
+                message,
+            } => GitHostError::InvalidTarget(format!(
+                "permanent GitHub authorization error (HTTP 401/403): {message}"
+            )),
+            GitHubError::UnknownOwner(owner) => {
+                GitHostError::InvalidTarget(format!("unknown GitHub App owner '{owner}'"))
+            }
+            GitHubError::InvalidRepoSlug(slug) => {
+                GitHostError::InvalidTarget(format!("invalid GitHub repository slug '{slug}'"))
+            }
             GitHubError::Api { status: 404, message } => GitHostError::NotFound(message),
             GitHubError::Api {
                 status: 409 | 405,

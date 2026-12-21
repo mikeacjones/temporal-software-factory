@@ -54,8 +54,8 @@ use tsf_workflows::activities::{
 };
 
 use crate::runner_common::{
-    PersistedCompanionBundleMeta, load_companion_working_repos, read_companion_bundles_meta,
-    resolve_non_github_repo_remote_and_auth,
+    PersistedCompanionBundleMeta, load_companion_working_repos_excluding_host,
+    read_companion_bundles_meta, resolve_non_github_repo_remote_and_auth,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -770,24 +770,6 @@ impl LiveImplementEffectsPublisher {
         )
     }
 
-    fn resolve_repo_git_host(
-        &self,
-        project_id: &str,
-        owner: &str,
-        repo: &str,
-        default_host: &GitHostId,
-    ) -> GitHostId {
-        let projects_path = self.state_dir.join("projects.toml");
-        if let Ok(raw) = std::fs::read_to_string(&projects_path)
-            && let Ok(cfg) = ProjectsConfig::from_toml_str(&raw)
-            && let Some(proj) = cfg.projects.iter().find(|p| p.project_id == project_id)
-            && let Ok(Some(entry)) = proj.resolve_repo_for_host(None, owner, repo)
-        {
-            return entry.effective_git_host_id();
-        }
-        default_host.clone()
-    }
-
     fn ticket_update_refs(
         bindings: &ResolvedProjectProviderBindings,
         issue_number: u64,
@@ -1447,25 +1429,42 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     let signer = self.load_signer()?;
                     let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
 
-                    let enrolled_companions = load_companion_working_repos(
+                    let enrolled_companions = load_companion_working_repos_excluding_host(
                         &self.state_dir,
                         &input.project_id,
+                        &bindings.primary_git_host,
                         &input.owner,
                         &input.repo,
                     );
-                    let active_companions: Vec<PersistedCompanionBundleMeta> =
+                    let active_companions: Vec<(PersistedCompanionBundleMeta, GitHostId)> =
                         read_companion_bundles_meta(&self.state_dir, input.run_id)
                             .into_iter()
-                            .filter(|meta| {
-                                enrolled_companions.iter().any(|c| {
-                                    c.owner.eq_ignore_ascii_case(&meta.owner)
+                            .filter_map(|meta| {
+                                if !run_dir.join(&meta.bundle_filename).exists() {
+                                    return None;
+                                }
+                                let matched_entry = enrolled_companions.iter().find(|c| {
+                                    let host_ok = meta
+                                        .git_host
+                                        .as_deref()
+                                        .map(|h| c.effective_git_host_id().as_str() == h)
+                                        .unwrap_or(true);
+                                    host_ok
+                                        && c.owner.eq_ignore_ascii_case(&meta.owner)
                                         && c.name.eq_ignore_ascii_case(&meta.repo)
-                                }) && run_dir.join(&meta.bundle_filename).exists()
+                                })?;
+                                let comp_host = meta
+                                    .git_host
+                                    .as_deref()
+                                    .and_then(|h| GitHostId::new(h).ok())
+                                    .unwrap_or_else(|| matched_entry.effective_git_host_id());
+                                Some((meta, comp_host))
                             })
                             .collect();
 
                     struct WorkingPublishTarget {
                         is_primary: bool,
+                        git_host: GitHostId,
                         owner: String,
                         repo: String,
                         base_branch: String,
@@ -1495,6 +1494,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .unwrap_or_default();
                         targets.push(WorkingPublishTarget {
                             is_primary: true,
+                            git_host: bindings.primary_git_host.clone(),
                             owner: input.owner.clone(),
                             repo: input.repo.clone(),
                             base_branch: base_branch.clone(),
@@ -1505,9 +1505,10 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             require_pr_screenshots_on_globs: primary_screen_globs,
                         });
                     }
-                    for comp in active_companions {
+                    for (comp, comp_host) in active_companions {
                         targets.push(WorkingPublishTarget {
                             is_primary: false,
+                            git_host: comp_host,
                             owner: comp.owner,
                             repo: comp.repo,
                             base_branch: comp.base_branch,
@@ -1567,6 +1568,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
 
                     struct PublishedWorkingRepo {
                         is_primary: bool,
+                        git_host: GitHostId,
                         owner: String,
                         repo: String,
                         mirror_path: PathBuf,
@@ -1588,14 +1590,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     let mut force_human_merge = false;
                     let mut all_cumulative_paths: Vec<String> = Vec::new();
                     for target in &targets {
-                        let target_git_host = self.resolve_repo_git_host(
-                            &input.project_id,
-                            &target.owner,
-                            &target.repo,
-                            &bindings.primary_git_host,
-                        );
+                        let target_git_host = &target.git_host;
                         let t_mirror_path = mirrors
-                            .repo_mirror_path_for_host(&target_git_host, &target.owner, &target.repo)
+                            .repo_mirror_path_for_host(target_git_host, &target.owner, &target.repo)
                             .map_err(|e| {
                             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                                 format!("invalid repo mirror path: {e}"),
@@ -1851,18 +1848,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .iter()
                             .any(|p| p == ".tsf.toml")
                         {
-                            let target_git_host =
-                                crate::runner_common::resolve_workitem_repo_git_host(
-                                    &self.state_dir,
-                                    &input.workitem_id,
-                                    &input.project_id,
-                                    &target.owner,
-                                    &target.repo,
-                                )
-                                .unwrap_or_else(|_| bindings.primary_git_host.clone());
                             let base_cfg = mirrors
                                 .read_blob_for_host(
-                                    &target_git_host,
+                                    &target.git_host,
                                     &target.owner,
                                     &target.repo,
                                     &base_inspection.effective_base_sha,
@@ -2089,12 +2077,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         Vec::with_capacity(targets.len());
 
                     for target in targets {
-                        let target_git_host = self.resolve_repo_git_host(
-                            &input.project_id,
-                            &target.owner,
-                            &target.repo,
-                            &bindings.primary_git_host,
-                        );
+                        let target_git_host = target.git_host.clone();
                         let (t_remote_url, t_git_auth) = self
                             .resolve_target_remote_and_auth(
                                 &target.owner,
@@ -2463,6 +2446,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
 
                         published_repos.push(PublishedWorkingRepo {
                             is_primary: target.is_primary,
+                            git_host: target_git_host,
                             owner: target.owner,
                             repo: target.repo,
                             mirror_path: t_mirror_path,
@@ -2480,19 +2464,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         let artifacts_dir = run_dir.join("artifacts");
                         if artifacts_dir.exists() {
                             for pub_repo in &mut published_repos {
-                                let pub_git_host = self.resolve_repo_git_host(
-                                    &input.project_id,
-                                    &pub_repo.owner,
-                                    &pub_repo.repo,
-                                    &bindings.primary_git_host,
-                                );
+                                let pub_git_host = &pub_repo.git_host;
                                 // P2-2: For non-GitHub Git hosts, generate raw artifact URLs from
                                 // the provider's web base (`{repo_web_url}/raw/branch`) instead of
                                 // defaulting to `https://raw.githubusercontent.com`.
                                 let effective_raw_url_base = self.raw_artifact_url_base.clone().or_else(|| {
-                                    if pub_git_host != GitHostId::github() {
+                                    if *pub_git_host != GitHostId::github() {
                                         let slug = format!("{}/{}", pub_repo.owner, pub_repo.repo);
-                                        self.git_hosts.get(&pub_git_host).map(|h| {
+                                        self.git_hosts.get(pub_git_host).map(|h| {
                                             format!(
                                                 "{}/raw/branch",
                                                 h.repository_web_url(&slug).trim_end_matches('/')
@@ -2550,12 +2529,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     for (idx, pub_repo) in published_repos.iter_mut().enumerate() {
                         if is_coordinated || !pub_repo.url_rewrites.is_empty() {
                             let target_slug = format!("{}/{}", pub_repo.owner, pub_repo.repo);
-                            let pub_git_host = self.resolve_repo_git_host(
-                                &input.project_id,
-                                &pub_repo.owner,
-                                &pub_repo.repo,
-                                &bindings.primary_git_host,
-                            );
+                            let pub_git_host = pub_repo.git_host.clone();
                             let same_provider_and_repo = bindings.tracker_id.as_str()
                                 == pub_git_host.as_str()
                                 && bindings
@@ -2602,12 +2576,6 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     &sibling_prs,
                                 )
                             };
-                            let pub_git_host = self.resolve_repo_git_host(
-                                &input.project_id,
-                                &pub_repo.owner,
-                                &pub_repo.repo,
-                                &bindings.primary_git_host,
-                            );
                             if pub_git_host != GitHostId::github() {
                                 let host = self.git_hosts.get(&pub_git_host).ok_or_else(|| {
                                     ActivityError::Application(Box::new(

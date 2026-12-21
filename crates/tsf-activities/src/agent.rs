@@ -89,12 +89,14 @@ use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteA
 use crate::execution_plan::stale_execution_plan_activity_error;
 use crate::runner_common::{
     CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
-    PersistedCompanionBundleMeta, ensure_egress_guard, find_delivery_branch_at_sha_for_host,
-    load_companion_working_repos, make_lease_pgid_updater, resolve_checkout_refspecs,
+    PersistedCompanionBundleMeta, companion_bundle_filename, companion_workspace_dir_name,
+    ensure_egress_guard, find_delivery_branch_at_sha_for_host,
+    load_companion_working_repos_excluding_host, make_lease_pgid_updater,
+    read_reviewed_companion_shas, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
     resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
-    read_reviewed_companion_shas, write_reviewed_companion_shas_atomic,
     write_companion_bundles_atomic, write_initial_active_run_lease,
+    write_reviewed_companion_shas_atomic,
 };
 
 // Re-export isolated-process-group deadline-yield helper confined in `tsf-adapters` (ADR-0010).
@@ -238,6 +240,8 @@ impl RunnerAgentRunConfig {
 struct StagedCompanionCheckout {
     owner: String,
     repo: String,
+    git_host: tsf_policy::identity::GitHostId,
+    workspace_dir_name: String,
     checkout_sha: String,
     base_sha: String,
     existing_tip: Option<String>,
@@ -904,9 +908,10 @@ impl RunnerAgentRunExecutor {
             let comp_entries = if input.role == AgentTaskRole::PublicRelease {
                 Vec::new()
             } else {
-                load_companion_working_repos(
+                load_companion_working_repos_excluding_host(
                     &self.cfg.state_dir,
                     &input.project_id,
+                    &repo_git_host,
                     &input.owner,
                     &input.repo,
                 )
@@ -1036,13 +1041,10 @@ impl RunnerAgentRunExecutor {
                     .map(|e| e.require_pr_screenshots_on_globs.clone())
                     .unwrap_or_default();
 
-                // P1-5 (Round 15): Disambiguate companion checkout directory name when a same-slug
-                // companion on another Git host shares `input.repo` so directories never collide.
-                let comp_workspace_dir = if comp.name.eq_ignore_ascii_case(&input.repo) {
-                    format!("{}-{}", comp_git_host.as_str(), comp.name)
-                } else {
-                    comp.name.clone()
-                };
+                // P1-1 & P1-5 (Round 16): Allocate collision-free workspace directory name via
+                // shared helper and carry it on `StagedCompanionCheckout` across all operations.
+                let comp_workspace_dir =
+                    companion_workspace_dir_name(&input.repo, &comp_git_host, &comp.name);
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),
@@ -1053,7 +1055,7 @@ impl RunnerAgentRunExecutor {
                         vec![]
                     },
                     extra_refs: Vec::new(),
-                    workspace_dir_name: Some(comp_workspace_dir),
+                    workspace_dir_name: Some(comp_workspace_dir.clone()),
                     remote_url: None,
                 };
                 let mirrors_c = mirrors.clone();
@@ -1087,6 +1089,8 @@ impl RunnerAgentRunExecutor {
                 staged_companions.push(StagedCompanionCheckout {
                     owner: comp.owner,
                     repo: comp.name,
+                    git_host: comp_git_host,
+                    workspace_dir_name: comp_workspace_dir,
                     checkout_sha: comp_checkout_sha,
                     base_sha: comp_base_sha,
                     existing_tip: comp_existing_tip,
@@ -1607,7 +1611,7 @@ impl RunnerAgentRunExecutor {
             if input.role.is_cold_brake() {
                 let companion_workdirs: Vec<String> = companion_checkouts
                     .iter()
-                    .map(|comp| format!("{workspace_root}/{}", comp.repo))
+                    .map(|comp| format!("{workspace_root}/{}", comp.workspace_dir_name))
                     .collect();
                 quarantine_cold_checkouts_fail_closed(
                     self.cfg.runner.as_ref(),
@@ -1970,7 +1974,7 @@ impl RunnerAgentRunExecutor {
                     .exec_shell(container_name, Some(workdir), exclude_cmd)
                     .await;
                 for comp in companion_checkouts {
-                    let comp_wd = format!("{workspace_root}/{}", comp.repo);
+                    let comp_wd = format!("{workspace_root}/{}", comp.workspace_dir_name);
                     let _ = self
                         .cfg
                         .runner
@@ -1990,7 +1994,7 @@ impl RunnerAgentRunExecutor {
             .map(|c| CompanionCheckoutSpec {
                 owner: c.owner.clone(),
                 repo: c.repo.clone(),
-                workdir: format!("{workspace_root}/{}", c.repo),
+                workdir: format!("{workspace_root}/{}", c.workspace_dir_name),
                 base_sha: c.base_sha.clone(),
                 head_sha: (c.checkout_sha != c.base_sha).then(|| c.checkout_sha.clone()),
             })
@@ -2205,7 +2209,7 @@ impl RunnerAgentRunExecutor {
             .exec_shell(container_name, Some(workdir), strip_ephemeral_agents_cmd)
             .await;
         for comp in companion_checkouts {
-            let comp_wd = format!("{workspace_root}/{}", comp.repo);
+            let comp_wd = format!("{workspace_root}/{}", comp.workspace_dir_name);
             let _ = self
                 .cfg
                 .runner
@@ -2257,8 +2261,9 @@ impl RunnerAgentRunExecutor {
 
             if !matches!(input.role, AgentTaskRole::Simplify | AgentTaskRole::Optimize) {
                 for comp in companion_checkouts {
-                    let comp_wd = format!("{workspace_root}/{}", comp.repo);
-                    let comp_bundle_filename = format!("workspace-{}.bundle", comp.repo);
+                    let comp_wd = format!("{workspace_root}/{}", comp.workspace_dir_name);
+                    let comp_bundle_filename =
+                        companion_bundle_filename(&input.repo, &comp.git_host, &comp.repo);
                     let comp_guest_path = format!("/tmp/{comp_bundle_filename}");
                     let comp_script = format!(
                         "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
@@ -2287,6 +2292,7 @@ impl RunnerAgentRunExecutor {
                             PersistedCompanionBundleMeta {
                                 owner: comp.owner.clone(),
                                 repo: comp.repo.clone(),
+                                git_host: Some(comp.git_host.as_str().to_string()),
                                 base_branch: comp.base_branch.clone(),
                                 base_sha: comp.base_sha.clone(),
                                 expected_remote_tip: comp.existing_tip.clone(),
@@ -2315,7 +2321,7 @@ impl RunnerAgentRunExecutor {
                     .exec_shell(container_name, Some(workdir), &discard_script)
                     .await;
                 for comp in companion_checkouts {
-                    let comp_wd = format!("{workspace_root}/{}", comp.repo);
+                    let comp_wd = format!("{workspace_root}/{}", comp.workspace_dir_name);
                     let comp_discard = format!(
                         "git reset --hard {} >/dev/null 2>&1 || true; git clean -fdx >/dev/null 2>&1 || true",
                         shell_single_quote(&comp.checkout_sha),

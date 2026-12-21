@@ -2722,34 +2722,103 @@ role = "companion_working"
                     "receipt-backed retry MUST NOT create duplicate GitHub Check Runs"
                 );
 
-                // Round-15 P1-5: Same-slug companion on distinct Git host (`github:operator/forgejo-app`
-                // primary + `forgejo_local:operator/forgejo-app` companion) MUST NOT be excluded by
-                // `load_companion_working_repos`!
-                let same_slug_companions = tsf_activities::runner_common::load_companion_working_repos(
-                    ambig_dir.path(),
-                    "same-slug-proj",
-                    "operator",
-                    "forgejo-app",
-                );
+                // Round-15/16 P1-1, P1-2, P1-3, P1-4, P1-5:
+                // (a) Coordinated primary (`github:operator/forgejo-app`) discovers the same-slug
+                //     Forgejo companion (`forgejo_local:operator/forgejo-app`).
+                // (b) Standalone companion PR (`forgejo_local:operator/forgejo-app`) excludes ITSELF!
+                // (c) Shared workspace dir & bundle filename helpers allocate collision-free names.
+                // (d) PersistedCompanionBundleMeta round-trips `git_host`.
+                let same_slug_companions =
+                    tsf_activities::runner_common::load_companion_working_repos_excluding_host(
+                        ambig_dir.path(),
+                        "same-slug-proj",
+                        &GitHostId::github(),
+                        "operator",
+                        "forgejo-app",
+                    );
                 assert_eq!(
                     same_slug_companions.len(),
                     1,
-                    "same-slug companion on distinct git_host must be discovered, got {same_slug_companions:?}"
+                    "same-slug companion on distinct git_host must be discovered from primary, got {same_slug_companions:?}"
                 );
                 assert_eq!(
                     same_slug_companions[0].effective_git_host_id().as_str(),
                     "forgejo_local"
                 );
-
-                // Round-15 P2-2: Legacy GitHub owner `"v2"` (`workitem/v2/demo/issue/7`) MUST NOT
-                // be misclassified as an explicitly provider-qualified v2 workflow ID!
+                let self_excluded_companions =
+                    tsf_activities::runner_common::load_companion_working_repos_excluding_host(
+                        ambig_dir.path(),
+                        "same-slug-proj",
+                        &forgejo_host_id,
+                        "operator",
+                        "forgejo-app",
+                    );
                 assert!(
-                    tsf_activities::runner_common::extract_git_host_and_repo_from_workitem_id(
-                        "workitem/v2/demo/issue/7"
-                    )
-                    .is_none(),
-                    "legacy GitHub owner 'v2' workflow ID must return None (unqualified legacy)"
+                    self_excluded_companions.is_empty(),
+                    "standalone Forgejo companion PR MUST NOT discover itself as its own companion, got {self_excluded_companions:?}"
                 );
+                assert_eq!(
+                    tsf_activities::runner_common::companion_workspace_dir_name(
+                        "forgejo-app",
+                        &forgejo_host_id,
+                        "forgejo-app"
+                    ),
+                    "forgejo_local-forgejo-app"
+                );
+                assert_eq!(
+                    tsf_activities::runner_common::companion_bundle_filename(
+                        "forgejo-app",
+                        &forgejo_host_id,
+                        "forgejo-app"
+                    ),
+                    "workspace-forgejo_local-forgejo-app.bundle"
+                );
+                let bundle_meta_run = RunId::from_parts(1_700_000_000_209, 99);
+                tsf_activities::runner_common::write_companion_bundles_atomic(
+                    ambig_dir.path(),
+                    bundle_meta_run,
+                    &[(
+                        tsf_activities::runner_common::PersistedCompanionBundleMeta {
+                            owner: "operator".into(),
+                            repo: "forgejo-app".into(),
+                            git_host: Some("forgejo_local".into()),
+                            base_branch: "main".into(),
+                            base_sha: "1111111111111111111111111111111111111111".into(),
+                            expected_remote_tip: None,
+                            bundle_filename: "workspace-forgejo_local-forgejo-app.bundle".into(),
+                            immutable_globs: Vec::new(),
+                            require_pr_screenshots_on_globs: Vec::new(),
+                        },
+                        b"fake-bundle".to_vec(),
+                    )],
+                )
+                .expect("write companion bundle meta with git_host");
+                let reloaded_meta = tsf_activities::runner_common::read_companion_bundles_meta(
+                    ambig_dir.path(),
+                    bundle_meta_run,
+                );
+                assert_eq!(reloaded_meta.len(), 1);
+                assert_eq!(
+                    reloaded_meta[0].git_host.as_deref(),
+                    Some("forgejo_local"),
+                    "PersistedCompanionBundleMeta must preserve git_host across persistence"
+                );
+
+                // Round-15/16 P2-2 & P2-3: Legacy GitHub owner `"v2"` IDs (including repos named
+                // `"pr"` or `"ticket"`, 5 segments) MUST NOT be misclassified as v2 provider-qualified!
+                for legacy_v2_owner in [
+                    "workitem/v2/demo/issue/7",
+                    "workitem/v2/pr/issue/7",
+                    "workitem/v2/ticket/pr/7",
+                ] {
+                    assert!(
+                        tsf_activities::runner_common::extract_git_host_and_repo_from_workitem_id(
+                            legacy_v2_owner
+                        )
+                        .is_none(),
+                        "legacy GitHub owner 'v2' workflow ID '{legacy_v2_owner}' must return None"
+                    );
+                }
             }
             let pr_statuses = client
                 .list_commit_statuses(

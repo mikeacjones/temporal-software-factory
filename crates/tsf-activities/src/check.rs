@@ -80,8 +80,9 @@ use crate::execution_plan::{
 };
 use crate::runner_common::{
     ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError,
-    MirrorRunSyncParams, ensure_egress_guard, exec_cancellable_params,
-    find_delivery_branch_at_sha_for_host, load_companion_working_repos, resolve_checkout_refspecs,
+    MirrorRunSyncParams, companion_workspace_dir_name, ensure_egress_guard,
+    exec_cancellable_params, find_delivery_branch_at_sha_for_host, load_companion_working_repos,
+    load_companion_working_repos_excluding_host, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
     resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
     write_initial_active_run_lease,
@@ -1353,9 +1354,10 @@ impl RunnerCheckRunExecutor {
         let companion_entries = if public_release_ctx.is_some() {
             Vec::new()
         } else {
-            load_companion_working_repos(
+            load_companion_working_repos_excluding_host(
                 &self.cfg.state_dir,
                 &input.project_id,
+                &repo_git_host,
                 &input.owner,
                 &input.repo,
             )
@@ -1406,6 +1408,8 @@ impl RunnerCheckRunExecutor {
             ) {
                 let modified_on_branch =
                     existing_tip.as_deref().is_some_and(|tip| tip != comp_base);
+                let comp_workspace_dir =
+                    companion_workspace_dir_name(&input.repo, &comp_git_host, &comp.name);
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),
@@ -1416,7 +1420,7 @@ impl RunnerCheckRunExecutor {
                         vec![]
                     },
                     extra_refs: Vec::new(),
-                    workspace_dir_name: Some(comp.name.clone()),
+                    workspace_dir_name: Some(comp_workspace_dir.clone()),
                     remote_url: None,
                 };
                 let mirrors_c = mirrors.clone();
@@ -1437,6 +1441,7 @@ impl RunnerCheckRunExecutor {
                     Ok(bytes) => companion_checkouts.push(CompanionCheckCheckout {
                         owner: comp.owner.clone(),
                         name: comp.name.clone(),
+                        workspace_dir_name: comp_workspace_dir,
                         head_sha: comp_sha,
                         git_host: comp.git_host.clone(),
                         tar_bytes: bytes,
@@ -2314,7 +2319,7 @@ impl RunnerCheckRunExecutor {
                 if let Some(stage_refs_cmd) =
                     build_stage_base_refs_script(&comp.base_branch, &comp.base_sha)
                 {
-                    let comp_workdir = format!("{workspace_root}/{}", comp.name);
+                    let comp_workdir = format!("{workspace_root}/{}", comp.workspace_dir_name);
                     let _ = self
                         .cfg
                         .runner
@@ -3007,7 +3012,7 @@ impl RunnerCheckRunExecutor {
                     continue;
                 };
                 let comp_name = &comp.name;
-                let comp_workdir = format!("{workspace_root}/{comp_name}");
+                let comp_workdir = format!("{workspace_root}/{}", comp.workspace_dir_name);
                 for step in &comp_cfg.checks {
                     let step_label = format!("{comp_name}:{}", step.name);
                     let step_start = current_unix_ms();
@@ -5205,6 +5210,7 @@ fn runner_failed_output(
 struct CompanionCheckCheckout {
     owner: String,
     name: String,
+    workspace_dir_name: String,
     head_sha: String,
     git_host: Option<String>,
     tar_bytes: Vec<u8>,

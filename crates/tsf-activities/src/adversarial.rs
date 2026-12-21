@@ -72,7 +72,7 @@ use crate::implement::{
 };
 use crate::runner_common::{
     CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
-    ensure_egress_guard, exec_cancellable_params, load_companion_working_repos,
+    ensure_egress_guard, exec_cancellable_params, load_companion_working_repos_excluding_host,
     read_reviewed_companion_shas, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_pr_head_refspecs,
     resolve_workitem_repo_git_host,
@@ -1597,9 +1597,10 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             }
 
             let mut reviewed_companion_shas: BTreeMap<String, String> = BTreeMap::new();
-            for comp in load_companion_working_repos(
+            for comp in load_companion_working_repos_excluding_host(
                 &self.state_dir,
                 &input.project_id,
+                &bindings.primary_git_host,
                 &input.owner,
                 &input.repo,
             ) {
@@ -1919,15 +1920,28 @@ impl LiveAdversarialEffectsPublisher {
     ) -> Result<Option<u64>, ActivityError> {
         let now_ms = current_unix_ms();
 
-        // STEP 1 (Round-14 P1-2 & P2-2): Preflight ALL companion discovery, authoritative PR head
-        // branch resolution (provider-first so multiple branches at one SHA never pick the wrong
-        // branch!), and persisted snapshot validation STRICTLY BEFORE issuing ANY external primary
-        // or companion Brake publication call!
+        // STEP 1 (Round-14/16 P1-2, P1-3, P2-2):
+        //  - Check whether durable `brake_publications` intents ALREADY exist for `run_id_str`
+        //    from a prior attempt (P2-2: retries reconcile the persisted publication set so a
+        //    closed companion PR can NEVER abandon a durable `Pending` companion intent!).
+        //  - Otherwise, preflight ALL companion discovery, provider-first PR head-branch
+        //    resolution, and snapshot validation STRICTLY BEFORE issuing any external mutation!
+        let prior_run_intents = {
+            let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+            guard
+                .list_brake_publications_for_run(run_id_str)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+                        "RunsLedger::list_brake_publications_for_run(adv) failed: {e}"
+                    ))))
+                })?
+        };
         let mut verified_companions: Vec<(GitHostId, String, String, String)> = Vec::new();
-        if publish_companions && let Some(state_dir) = &self.state_dir {
-            let companion_entries = load_companion_working_repos(
+        if prior_run_intents.is_empty() && publish_companions && let Some(state_dir) = &self.state_dir {
+            let companion_entries = load_companion_working_repos_excluding_host(
                 state_dir,
                 &input.project_id,
+                &bindings.primary_git_host,
                 &input.owner,
                 &input.repo,
             );
@@ -2086,6 +2100,21 @@ impl LiveAdversarialEffectsPublisher {
         //  - Propagate EVERY receipt persistence failure (never discarding with `let _ =`, P1-3).
         let primary_slug = format!("{}/{}", input.owner, input.repo);
         let primary_ext_id = format!("tsf-adv-{run_id_str}-{}", input.head_sha);
+        if !prior_run_intents.is_empty() {
+            for row in &prior_run_intents {
+                if row.external_id == primary_ext_id {
+                    continue;
+                }
+                if let Some((comp_owner, comp_name)) = row.repository.repository.split_once('/') {
+                    verified_companions.push((
+                        row.repository.git_host.clone(),
+                        comp_owner.to_string(),
+                        comp_name.to_string(),
+                        row.head_sha.clone(),
+                    ));
+                }
+            }
+        }
         let mut all_intents = Vec::with_capacity(1 + verified_companions.len());
         all_intents.push(tsf_policy::trigger::BrakePublicationIntent {
             external_id: primary_ext_id.clone(),

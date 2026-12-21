@@ -45,7 +45,7 @@ use crate::implement::{
     resolve_project_provider_bindings, ticket_tracker_error_to_activity_error,
 };
 use crate::runner_common::{
-    CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
+    CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos_excluding_host,
     read_reviewed_companion_shas, resolve_companion_mirror_state_for_host,
     resolve_pr_head_refspecs, resolve_repo_git_host_for_slug, resolve_workitem_repo_git_host,
     sync_bare_mirror_for_run_with_host, write_reviewed_companion_shas_atomic,
@@ -326,9 +326,10 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             // Include changed file paths across any modified `companion_working` sibling repositories (`#34` AC 3)
             // and persist the exact reviewed companion head SHAs (`P4H` Round-11 P1-1).
             let mut reviewed_companion_shas: BTreeMap<String, String> = BTreeMap::new();
-            for comp in load_companion_working_repos(
+            for comp in load_companion_working_repos_excluding_host(
                 &self.state_dir,
                 &input.project_id,
+                &bindings.primary_git_host,
                 &input.owner,
                 &input.repo,
             ) {
@@ -821,9 +822,10 @@ impl LiveReviewEffectsPublisher {
         bindings: &ResolvedProjectProviderBindings,
         input: &PublishReviewEffectsInput,
     ) -> Result<Vec<(GitHostId, String, String, u64, String)>, ActivityError> {
-        let companion_entries = load_companion_working_repos(
+        let companion_entries = load_companion_working_repos_excluding_host(
             &self.state_dir,
             &input.project_id,
+            &bindings.primary_git_host,
             &input.owner,
             &input.repo,
         );

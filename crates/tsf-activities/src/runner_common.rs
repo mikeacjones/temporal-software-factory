@@ -45,6 +45,7 @@ pub const COMPANION_BUNDLES_META_FILENAME: &str = "companion-bundles.json";
 pub struct PersistedCompanionBundleMeta {
     pub owner: String,
     pub repo: String,
+    pub git_host: Option<String>,
     pub base_branch: String,
     pub base_sha: String,
     pub expected_remote_tip: Option<String>,
@@ -58,6 +59,7 @@ impl PersistedCompanionBundleMeta {
         json!({
             "owner": self.owner,
             "repo": self.repo,
+            "git_host": self.git_host,
             "base_branch": self.base_branch,
             "base_sha": self.base_sha,
             "expected_remote_tip": self.expected_remote_tip,
@@ -82,6 +84,10 @@ impl PersistedCompanionBundleMeta {
         Some(Self {
             owner: v.get("owner")?.as_str()?.to_string(),
             repo: v.get("repo")?.as_str()?.to_string(),
+            git_host: v
+                .get("git_host")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             base_branch: v.get("base_branch")?.as_str()?.to_string(),
             base_sha: v.get("base_sha")?.as_str()?.to_string(),
             expected_remote_tip: v
@@ -92,6 +98,33 @@ impl PersistedCompanionBundleMeta {
             immutable_globs: str_vec("immutable_globs"),
             require_pr_screenshots_on_globs: str_vec("require_pr_screenshots_on_globs"),
         })
+    }
+}
+
+/// Allocate a collision-free guest workspace directory name for a `companion_working` repository
+/// shared across Agent and Check Runners (`P4H` Round-16 P1-1 & P1-2).
+pub fn companion_workspace_dir_name(
+    primary_repo: &str,
+    comp_git_host: &GitHostId,
+    comp_repo: &str,
+) -> String {
+    if comp_repo.eq_ignore_ascii_case(primary_repo) {
+        format!("{}-{comp_repo}", comp_git_host.as_str())
+    } else {
+        comp_repo.to_string()
+    }
+}
+
+/// Allocate a collision-free bundle filename for a `companion_working` repository (`P4H` Round-16 P1-1).
+pub fn companion_bundle_filename(
+    primary_repo: &str,
+    comp_git_host: &GitHostId,
+    comp_repo: &str,
+) -> String {
+    if comp_repo.eq_ignore_ascii_case(primary_repo) {
+        format!("workspace-{}-{comp_repo}.bundle", comp_git_host.as_str())
+    } else {
+        format!("workspace-{comp_repo}.bundle")
     }
 }
 
@@ -137,6 +170,29 @@ pub fn load_project_working_repos(
     }]
 }
 
+/// Resolve strictly `RepoRole::CompanionWorking` repositories for `(project_id, current_owner, current_repo)`
+/// excluding the exact provider-qualified `(current_git_host, current_owner, current_repo)` identity
+/// so standalone companion PRs NEVER discover themselves as their own companion, while same-slug
+/// companions on a distinct Git host ARE discovered for coordinated primary verification (`P4H` Round-16 P1-3).
+pub fn load_companion_working_repos_excluding_host(
+    state_dir: &Path,
+    project_id: &str,
+    current_git_host: &GitHostId,
+    current_owner: &str,
+    current_repo: &str,
+) -> Vec<ProjectRepoEntry> {
+    let working = load_project_working_repos(state_dir, project_id, current_owner, current_repo);
+    working
+        .into_iter()
+        .filter(|r| {
+            r.role == RepoRole::CompanionWorking
+                && !(r.effective_git_host_id() == *current_git_host
+                    && r.owner.eq_ignore_ascii_case(current_owner)
+                    && r.name.eq_ignore_ascii_case(current_repo))
+        })
+        .collect()
+}
+
 /// Resolve strictly `RepoRole::CompanionWorking` repositories for `(project_id, primary_owner, primary_repo)`.
 ///
 /// Compares complete provider-qualified repository identities (`effective_git_host_id()`, `owner`,
@@ -154,15 +210,13 @@ pub fn load_companion_working_repos(
         .find(|r| r.role == RepoRole::Primary)
         .map(|r| r.effective_git_host_id())
         .unwrap_or_else(GitHostId::github);
-    working
-        .into_iter()
-        .filter(|r| {
-            r.role == RepoRole::CompanionWorking
-                && !(r.effective_git_host_id() == primary_host
-                    && r.owner.eq_ignore_ascii_case(primary_owner)
-                    && r.name.eq_ignore_ascii_case(primary_repo))
-        })
-        .collect()
+    load_companion_working_repos_excluding_host(
+        state_dir,
+        project_id,
+        &primary_host,
+        primary_owner,
+        primary_repo,
+    )
 }
 
 /// Resolve the configured [`GitHostId`] for `(owner, repo)` from `<state_dir>/projects.toml`
@@ -255,11 +309,14 @@ pub fn resolve_repo_git_host_for_slug(
 /// Legacy `workitem/<owner>/<repo>/{issue,pr}/<n>` IDs return `None` so same-slug ambiguity
 /// continues to fail closed for unqualified legacy identities.
 pub fn extract_git_host_and_repo_from_workitem_id(workitem_id: &str) -> Option<(GitHostId, String)> {
-    // P2-2 (Round 15): Require the complete v2 qualified prefix (`workitem/v2/pr/` or
-    // `workitem/v2/ticket/`) so legacy GitHub owner `"v2"` (`workitem/v2/demo/issue/7`) is never
-    // misclassified as explicitly provider-qualified.
-    let is_v2_qualified = workitem_id.starts_with("workitem/v2/pr/")
-        || workitem_id.starts_with("workitem/v2/ticket/");
+    // P2-3 (Round 16): Validate the COMPLETE 6-segment v2 PR shape or 7-segment v2 ticket shape
+    // so 5-segment legacy GitHub IDs owned by `"v2"` (`workitem/v2/pr/issue/7` or
+    // `workitem/v2/ticket/pr/7`) are never misclassified as explicitly provider-qualified.
+    let segs: Vec<&str> = workitem_id.split('/').collect();
+    let is_v2_qualified = matches!(
+        segs.as_slice(),
+        ["workitem", "v2", "pr", _, _, _] | ["workitem", "v2", "ticket", _, _, _, _]
+    );
     if !is_v2_qualified {
         return None;
     }
