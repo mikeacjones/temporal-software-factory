@@ -26,12 +26,36 @@ pub enum GitAuth {
     #[default]
     None,
     HttpsBearerToken(Zeroizing<String>),
+    /// Origin-scoped HTTP Basic auth header (`http.<origin_prefix>.extraHeader`) for non-GitHub
+    /// Git hosts (e.g. Forgejo) so tokens are never sent to unrelated hosts (`P4H`).
+    HttpScopedToken {
+        origin_prefix: String,
+        username: String,
+        token: Zeroizing<String>,
+    },
 }
 
 impl GitAuth {
     /// Construct a zeroized HTTPS bearer token credential for git clone/fetch/push.
     pub fn https_bearer_token(token: impl Into<String>) -> Self {
         Self::HttpsBearerToken(Zeroizing::new(token.into()))
+    }
+
+    /// Construct an origin-scoped HTTP Basic auth credential for non-GitHub Git hosts.
+    pub fn http_scoped_token(
+        origin_prefix: impl Into<String>,
+        username: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        let mut prefix = origin_prefix.into().trim().to_string();
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        Self::HttpScopedToken {
+            origin_prefix: prefix,
+            username: username.into(),
+            token: Zeroizing::new(token.into()),
+        }
     }
 }
 
@@ -40,6 +64,9 @@ impl std::fmt::Debug for GitAuth {
         match self {
             Self::None => f.write_str("GitAuth::None"),
             Self::HttpsBearerToken(_) => f.write_str("GitAuth::HttpsBearerToken(<redacted>)"),
+            Self::HttpScopedToken { origin_prefix, .. } => {
+                write!(f, "GitAuth::HttpScopedToken(origin={origin_prefix}, <redacted>)")
+            }
         }
     }
 }
@@ -1238,11 +1265,33 @@ fn git_command(auth: &GitAuth, allow_file_protocol: bool) -> Command {
     } else {
         cmd.args(["-c", "protocol.file.allow=never"]);
     }
-    if let GitAuth::HttpsBearerToken(token) = auth {
-        let encoded = encode_base64(format!("x-access-token:{}", token.as_str()).as_bytes());
-        cmd.env("GIT_CONFIG_COUNT", "1");
-        cmd.env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader");
-        cmd.env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {encoded}"));
+    match auth {
+        GitAuth::None => {}
+        GitAuth::HttpsBearerToken(token) => {
+            let encoded = encode_base64(format!("x-access-token:{}", token.as_str()).as_bytes());
+            cmd.env("GIT_CONFIG_COUNT", "1");
+            cmd.env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader");
+            cmd.env(
+                "GIT_CONFIG_VALUE_0",
+                format!("AUTHORIZATION: basic {encoded}"),
+            );
+        }
+        GitAuth::HttpScopedToken {
+            origin_prefix,
+            username,
+            token,
+        } => {
+            if !origin_prefix.contains(['\r', '\n']) {
+                let encoded =
+                    encode_base64(format!("{username}:{}", token.as_str()).as_bytes());
+                cmd.env("GIT_CONFIG_COUNT", "1");
+                cmd.env("GIT_CONFIG_KEY_0", format!("http.{origin_prefix}.extraHeader"));
+                cmd.env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: Basic {encoded}"),
+                );
+            }
+        }
     }
     cmd
 }

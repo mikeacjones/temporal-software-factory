@@ -175,15 +175,20 @@ impl TicketTracker for GitHubTicketTracker {
             )
             .await
             .map_err(Self::map_github_error)?;
-            let open_blockers = HumanSurface::count_open_blockers(
+            let open_blockers = match HumanSurface::count_open_blockers(
                 self.app_client.as_ref(),
                 &owner,
                 &repo,
                 issue_number,
             )
             .await
-            .ok()
-            .or(detail.summary_blocked_by);
+            {
+                Ok(count) => Some(count),
+                Err(err) => match detail.summary_blocked_by {
+                    Some(fallback) => Some(fallback),
+                    None => return Err(Self::map_github_error(err)),
+                },
+            };
 
             let repo_slug = format!("{owner}/{repo}");
             let mut out_ticket = ticket.clone();

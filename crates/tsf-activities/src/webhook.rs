@@ -849,10 +849,20 @@ impl WebhookProcessor {
             .map_err(WebhookProcessError::Projects)?;
 
         // Derive hybrid Ticket tracker bindings dynamically from `projects.toml`
-        // (`ticket_tracker_repository`) and merge with any explicitly supplied bindings (P1-1).
-        let mut effective_bindings = delivery.tracker_bindings.clone();
+        // (`ticket_tracker_repository`) strictly scoped to the incoming provider (`delivery.git_host`)
+        // so Forgejo A webhooks can never bind to Forgejo B projects (P1-1).
+        let mut effective_bindings: Vec<ForgejoTrackerProjectBinding> = delivery
+            .tracker_bindings
+            .iter()
+            .filter(|b| b.tracker_id.as_str() == delivery.git_host.as_str())
+            .cloned()
+            .collect();
         for proj in &projects.projects {
             if !proj.enabled {
+                continue;
+            }
+            let tracker_id = proj.effective_ticket_tracker_id();
+            if tracker_id.as_str() != delivery.git_host.as_str() {
                 continue;
             }
             if let Some(tracker_repo) = proj
@@ -861,7 +871,6 @@ impl WebhookProcessor {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let tracker_id = proj.effective_ticket_tracker_id();
                 let already_present = effective_bindings.iter().any(|b| {
                     b.project_id == proj.project_id
                         && b.tracker_id == tracker_id
@@ -878,6 +887,7 @@ impl WebhookProcessor {
         }
 
         let provider_id = delivery.git_host.as_str().to_string();
+        let delivery_guid = format!("{provider_id}:{}", delivery.delivery_id);
         let issue_label_tracking = if delivery.event_type == "issues" {
             extract_repo_owner_and_name(&delivery.payload).and_then(|(o, n)| {
                 let num = delivery
@@ -909,30 +919,82 @@ impl WebhookProcessor {
             None
         };
 
-        let previous_labels = if let Some((ref repo_slug, issue_num, _)) = issue_label_tracking {
+        let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
+
+        // Atomically serialize duplicate check, previous-label read, synchronous routing,
+        // delivery GUID claim, and timestamp-guarded label history update under `self.ledger`
+        // so concurrent Forgejo deliveries for the same issue cannot race and synthesize duplicate
+        // `tsf:ready` triggers (P2-2).
+        let (claimed, decision) = {
             let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-            guard.get_forgejo_issue_labels(&provider_id, repo_slug, issue_num)?
-        } else {
-            None
+            let cutoff_ms = delivery
+                .received_at_ms
+                .saturating_sub(WEBHOOK_DELIVERY_TTL_MS);
+            let _ = guard.prune_webhook_deliveries(cutoff_ms);
+            if guard.has_webhook_delivery(&delivery_guid)? {
+                (false, None)
+            } else {
+                let previous_labels = if let Some((ref repo_slug, issue_num, _)) =
+                    issue_label_tracking
+                {
+                    guard.get_forgejo_issue_labels(&provider_id, repo_slug, issue_num)?
+                } else {
+                    None
+                };
+                let decision = decode_and_route_forgejo_webhook_with_label_history(
+                    &delivery.git_host,
+                    &delivery.web_base_url,
+                    &delivery.event_type,
+                    &delivery.delivery_id,
+                    delivery.received_at_ms,
+                    &delivery.payload,
+                    &projects,
+                    &effective_bindings,
+                    &self.operator_login,
+                    base_branch_override.as_deref(),
+                    previous_labels.as_ref(),
+                )?;
+                let (repo_label, dispatched_workflow_id) = match &decision {
+                    WebhookRouteDecision::AcknowledgePing { .. } => ("_app".to_string(), None),
+                    WebhookRouteDecision::Drop { .. } => {
+                        (extract_repo_slug(&delivery.payload), None)
+                    }
+                    WebhookRouteDecision::Dispatch(routed) => {
+                        (routed.source_repo.clone(), Some(routed.workflow_id.clone()))
+                    }
+                    WebhookRouteDecision::BaseBranchPush(push) => (push.source_repo.clone(), None),
+                };
+                let inserted = guard.record_webhook_delivery(&WebhookDeliveryRow {
+                    delivery_guid: delivery_guid.clone(),
+                    owner_app: provider_id.clone(),
+                    event_type: delivery.event_type.clone(),
+                    repo: repo_label,
+                    received_at_ms: delivery.received_at_ms,
+                    dispatched_workflow_id,
+                })?;
+                if inserted
+                    && let Some((ref repo_slug, issue_num, ref current_labels)) =
+                        issue_label_tracking
+                {
+                    let _ = guard.upsert_forgejo_issue_labels(
+                        &provider_id,
+                        repo_slug,
+                        issue_num,
+                        current_labels,
+                        delivery.received_at_ms,
+                    );
+                }
+                (inserted, Some(decision))
+            }
         };
 
-        let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
-        let decision = decode_and_route_forgejo_webhook_with_label_history(
-            &delivery.git_host,
-            &delivery.web_base_url,
-            &delivery.event_type,
-            &delivery.delivery_id,
-            delivery.received_at_ms,
-            &delivery.payload,
-            &projects,
-            &effective_bindings,
-            &self.operator_login,
-            base_branch_override.as_deref(),
-            previous_labels.as_ref(),
-        )?;
+        if !claimed {
+            return Ok(WebhookProcessOutcome::Duplicate);
+        }
+        let decision = decision.expect("claimed delivery must carry a routing decision");
 
         let shared_delivery = IncomingWebhookDelivery {
-            delivery_guid: format!("{provider_id}:{}", delivery.delivery_id),
+            delivery_guid,
             owner_app: provider_id.clone(),
             event_type: delivery.event_type,
             payload: delivery.payload,
@@ -941,26 +1003,14 @@ impl WebhookProcessor {
 
         // Do NOT run GitHub-only UI echo deduplication against Forgejo deliveries (prevents
         // cross-provider suppression when repositories/numbers overlap across providers).
-        let outcome = self
-            .process_routed_delivery(shared_delivery, projects, decision, false, Some(&provider_id))
-            .await?;
-
-        // Persist the newly observed Forgejo issue label set after a non-duplicate delivery so
-        // subsequent `label_updated` webhooks detect exact added/removed trigger labels (P1-5).
-        if outcome != WebhookProcessOutcome::Duplicate
-            && let Some((repo_slug, issue_num, current_labels)) = issue_label_tracking
-        {
-            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-            let _ = guard.upsert_forgejo_issue_labels(
-                &provider_id,
-                &repo_slug,
-                issue_num,
-                &current_labels,
-                delivery.received_at_ms,
-            );
-        }
-
-        Ok(outcome)
+        self.process_claimed_routed_delivery(
+            shared_delivery,
+            projects,
+            decision,
+            None,
+            Some(&provider_id),
+        )
+        .await
     }
 
     async fn process_routed_delivery(
@@ -1046,12 +1096,54 @@ impl WebhookProcessor {
             return Ok(WebhookProcessOutcome::Duplicate);
         }
 
+        self.process_claimed_routed_delivery(
+            delivery,
+            projects,
+            decision,
+            newly_claimed_immutable_echo,
+            provider_resolver_id,
+        )
+        .await
+    }
+
+    async fn process_claimed_routed_delivery(
+        &self,
+        delivery: IncomingWebhookDelivery,
+        projects: ProjectsConfig,
+        decision: WebhookRouteDecision,
+        newly_claimed_immutable_echo: Option<String>,
+        provider_resolver_id: Option<&str>,
+    ) -> Result<WebhookProcessOutcome, WebhookProcessError> {
+
         match decision {
             WebhookRouteDecision::AcknowledgePing { .. } => {
                 Ok(WebhookProcessOutcome::AcknowledgePing)
             }
             WebhookRouteDecision::Drop { reason } => Ok(WebhookProcessOutcome::Dropped { reason }),
             WebhookRouteDecision::BaseBranchPush(push) => {
+                if let Some(project) = projects
+                    .projects
+                    .iter()
+                    .find(|p| p.project_id == push.project_id)
+                {
+                    let has_non_github_working = project.working_repos().iter().any(|r| {
+                        r.effective_git_host_id() != GitHostId::github()
+                    });
+                    if has_non_github_working
+                        && (project.autonomy_mode == AutonomyMode::AutonomousSquash
+                            || !project.operator_acknowledged_protection_limitations)
+                    {
+                        tracing::warn!(
+                            project_id = %push.project_id,
+                            autonomy_mode = ?project.autonomy_mode,
+                            acknowledged = project.operator_acknowledged_protection_limitations,
+                            "refusing BaseBranchPush dispatch for non-GitHub Project without acknowledged human_merge protection floor (ADR-0020)"
+                        );
+                        return Ok(WebhookProcessOutcome::Dropped {
+                            reason: WebhookDropReason::UnenrolledOrPausedRepo,
+                        });
+                    }
+                }
                 let is_human_revert =
                     is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
                 let stale_discoveries = {
@@ -1180,6 +1272,26 @@ impl WebhookProcessor {
                     .projects
                     .iter()
                     .find(|p| p.project_id == routed.project_id);
+                if let Some(proj) = project_entry {
+                    let has_non_github_working = proj
+                        .working_repos()
+                        .iter()
+                        .any(|r| r.effective_git_host_id() != GitHostId::github());
+                    if has_non_github_working
+                        && (proj.autonomy_mode == AutonomyMode::AutonomousSquash
+                            || !proj.operator_acknowledged_protection_limitations)
+                    {
+                        tracing::warn!(
+                            project_id = %proj.project_id,
+                            autonomy_mode = ?proj.autonomy_mode,
+                            acknowledged = proj.operator_acknowledged_protection_limitations,
+                            "refusing WorkItem dispatch for non-GitHub Project without acknowledged human_merge protection floor (ADR-0020)"
+                        );
+                        return Ok(WebhookProcessOutcome::Dropped {
+                            reason: WebhookDropReason::UnenrolledOrPausedRepo,
+                        });
+                    }
+                }
                 let autonomy_mode = project_entry
                     .map(|p| p.autonomy_mode)
                     .unwrap_or(AutonomyMode::HumanMerge);

@@ -19,15 +19,19 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tsf_adapters::forgejo_git_host::ForgejoGitHost;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists};
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::github_git_host::GitHubGitHost;
 use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
+use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::process::{OnSpawnCallback, SpawnedProcessInfo};
 use tsf_adapters::reaper::{ActiveRunLease, current_boot_session_uuid, write_active_run_lease};
 use tsf_adapters::runner::{ContainerExecOutput, EgressGuardStatus, Runner};
 use tsf_adapters::time::current_unix_secs;
-use tsf_policy::config::{ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole};
+use tsf_policy::config::{
+    GitHostAdapterKind, HostConfig, ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole,
+};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
 use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef};
@@ -332,8 +336,8 @@ pub async fn resolve_git_read_auth(
 }
 
 /// Translate an optional provider-agnostic [`CheckoutTarget`] into provider-resolved fetch
-/// refspecs exclusively via [`GitHubGitHost::checkout_refspec_for_target`], merged with any
-/// additional non-vendor refspecs.
+/// refspecs via [`GitHubGitHost::checkout_refspec_for_target`] or
+/// [`ForgejoGitHost::checkout_refspec_for_target`], merged with any additional non-vendor refspecs.
 pub(crate) fn resolve_checkout_refspecs(
     checkout_target: Option<&CheckoutTarget>,
     extra_refspecs: &[String],
@@ -341,9 +345,27 @@ pub(crate) fn resolve_checkout_refspecs(
 ) -> Vec<String> {
     let mut refspecs = Vec::new();
     if let Some(target) = checkout_target {
-        let base_url = git_remote_base_url.unwrap_or(DEFAULT_GITHUB_WEB_BASE_URL);
-        if let Ok(source) = GitHubGitHost::checkout_refspec_for_target(base_url, target) {
-            refspecs.extend(source.fetch_refspecs);
+        let host_id = &target.repository().git_host;
+        if *host_id == GitHostId::github() {
+            let base_url = git_remote_base_url.unwrap_or(DEFAULT_GITHUB_WEB_BASE_URL);
+            if let Ok(source) = GitHubGitHost::checkout_refspec_for_target(base_url, target) {
+                refspecs.extend(source.fetch_refspecs);
+            }
+        } else {
+            let derived_base = git_remote_base_url
+                .map(str::to_string)
+                .or_else(|| {
+                    target.repository().web_url.as_deref().and_then(|u| {
+                        let suffix = format!("/{}", target.repository().repository);
+                        u.trim_end_matches('/')
+                            .strip_suffix(&suffix)
+                            .map(str::to_string)
+                    })
+                })
+                .unwrap_or_else(|| "https://forgejo.invalid".to_string());
+            if let Ok(source) = ForgejoGitHost::checkout_refspec_for_target(&derived_base, target) {
+                refspecs.extend(source.fetch_refspecs);
+            }
         }
     }
     for spec in extra_refspecs {
@@ -352,6 +374,110 @@ pub(crate) fn resolve_checkout_refspecs(
         }
     }
     refspecs
+}
+
+/// Resolve a repository's configured non-GitHub `GitHost` clone base URL and scoped HTTP token
+/// from `<state_dir>/projects.toml`, `<state_dir>/host.toml`, and `FactoryKeychain::in_dir(state_dir)`.
+///
+/// Returns `Ok(None)` when the repository is bound to GitHub (or not enrolled in `projects.toml`),
+/// `Ok(Some(...))` when bound to a configured Forgejo `GitHost`, and `Err(...)` fail-closed if
+/// bound to a non-GitHub `GitHost` whose `host.toml` entry is missing or malformed (so non-GitHub
+/// repositories NEVER silently fall back to `https://github.com/...`).
+pub(crate) fn resolve_non_github_repo_remote_and_auth(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<(GitHostId, String, GitAuth)>, String> {
+    let projects_path = state_dir.join("projects.toml");
+    let Ok(projects_raw) = fs::read_to_string(&projects_path) else {
+        return Ok(None);
+    };
+    let Ok(projects_cfg) = ProjectsConfig::from_toml_str(&projects_raw) else {
+        return Ok(None);
+    };
+    let mut matched_hosts: Vec<GitHostId> = Vec::new();
+    for proj in &projects_cfg.projects {
+        if !proj.enabled {
+            continue;
+        }
+        for entry in &proj.repos {
+            let slug_matches = entry
+                .effective_owner_and_name()
+                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+                .unwrap_or_else(|| {
+                    entry.owner.eq_ignore_ascii_case(owner) && entry.name.eq_ignore_ascii_case(repo)
+                });
+            if slug_matches {
+                let host_id = entry.effective_git_host_id();
+                if !matched_hosts.contains(&host_id) {
+                    matched_hosts.push(host_id);
+                }
+            }
+        }
+    }
+    if matched_hosts.is_empty() {
+        return Ok(None);
+    }
+    if matched_hosts.len() > 1 {
+        let hosts: Vec<&str> = matched_hosts.iter().map(|h| h.as_str()).collect();
+        return Err(format!(
+            "ambiguous git_host bindings for {owner}/{repo} in projects.toml: {}",
+            hosts.join(", ")
+        ));
+    }
+    let host_id = matched_hosts.into_iter().next().unwrap();
+    if host_id == GitHostId::github() {
+        return Ok(None);
+    }
+
+    let host_path = state_dir.join("host.toml");
+    let host_raw = fs::read_to_string(&host_path).map_err(|e| {
+        format!(
+            "failed to read '{}' for non-GitHub git_host '{host_id}': {e}",
+            host_path.display()
+        )
+    })?;
+    let host_cfg = HostConfig::from_toml_str(&host_raw).map_err(|e| {
+        format!(
+            "invalid host.toml '{}' for non-GitHub git_host '{host_id}': {e}",
+            host_path.display()
+        )
+    })?;
+    let gh_cfg = host_cfg.git_hosts.get(host_id.as_str()).ok_or_else(|| {
+        format!("non-GitHub git_host '{host_id}' is not configured in '{}'", host_path.display())
+    })?;
+    if gh_cfg.adapter != GitHostAdapterKind::Forgejo {
+        return Err(format!(
+            "unsupported non-GitHub git_host adapter {:?} for '{host_id}'",
+            gh_cfg.adapter
+        ));
+    }
+    let base_url = gh_cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("Forgejo git_host '{host_id}' is missing base_url in host.toml")
+        })?
+        .trim_end_matches('/')
+        .to_string();
+
+    let kc = FactoryKeychain::in_dir(state_dir);
+    let token_acct = gh_cfg
+        .credential_account
+        .clone()
+        .unwrap_or_else(|| format!("forgejo-factory-token-{}", host_id.as_str()));
+    let auth = kc
+        .read_secret(&token_acct)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|tok| GitAuth::http_scoped_token(&base_url, "tsf-factory", tok))
+        .unwrap_or(GitAuth::None);
+
+    Ok(Some((host_id, base_url, auth)))
 }
 
 /// Resolve GitHub PR-head fetch refspecs exclusively through [`GitHubGitHost::checkout_refspec_for_target`].
@@ -395,16 +521,53 @@ pub async fn sync_bare_mirror_for_run(
     params: MirrorRunSyncParams<'_>,
 ) -> Result<Result<(), String>, ActivityError> {
     let mirrors = BareMirrorStore::in_state_dir(params.state_dir);
-    let remote_url = match params.git_remote_base_url {
-        Some(base) => format!(
-            "{}/{}/{}.git",
-            base.trim_end_matches('/'),
-            params.owner,
-            params.repo
+    let non_github_remote =
+        match resolve_non_github_repo_remote_and_auth(params.state_dir, params.owner, params.repo) {
+            Ok(v) => v,
+            Err(msg) => {
+                if params.git_remote_base_url.is_none() {
+                    return Ok(Err(msg));
+                }
+                None
+            }
+        };
+    let (remote_url, auth) = match (params.git_remote_base_url, non_github_remote) {
+        (Some(base), Some((_, _, non_gh_auth))) => {
+            let trimmed = base.trim_end_matches('/');
+            let is_local = trimmed.starts_with('/')
+                || trimmed.starts_with("./")
+                || trimmed.starts_with("../")
+                || trimmed.starts_with("file://");
+            (
+                format!("{trimmed}/{}/{}.git", params.owner, params.repo),
+                if is_local { GitAuth::None } else { non_gh_auth },
+            )
+        }
+        (Some(base), None) => {
+            let trimmed = base.trim_end_matches('/');
+            let is_local = trimmed.starts_with('/')
+                || trimmed.starts_with("./")
+                || trimmed.starts_with("../")
+                || trimmed.starts_with("file://");
+            let auth = if is_local {
+                GitAuth::None
+            } else {
+                resolve_git_read_auth(params.github_client, params.owner, params.repo).await
+            };
+            (
+                format!("{trimmed}/{}/{}.git", params.owner, params.repo),
+                auth,
+            )
+        }
+        (None, Some((_, base_url, non_gh_auth))) => (
+            format!("{}/{}/{}.git", base_url.trim_end_matches('/'), params.owner, params.repo),
+            non_gh_auth,
         ),
-        None => format!("https://github.com/{}/{}.git", params.owner, params.repo),
+        (None, None) => (
+            format!("https://github.com/{}/{}.git", params.owner, params.repo),
+            resolve_git_read_auth(params.github_client, params.owner, params.repo).await,
+        ),
     };
-    let auth = resolve_git_read_auth(params.github_client, params.owner, params.repo).await;
     let mut refspecs = params.extra_refspecs.to_vec();
     if !params.target_sha.is_empty()
         && params.target_sha != "HEAD"

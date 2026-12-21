@@ -1356,7 +1356,7 @@ mod tests {
             GitAuth::HttpsBearerToken(tok) => {
                 assert_eq!(tok.as_str(), "ghp_mock_private_token_12345");
             }
-            GitAuth::None => panic!("expected HttpsBearerToken from mock gh auth token"),
+            other => panic!("expected HttpsBearerToken from mock gh auth token, got {other:?}"),
         }
 
         // 3. Failing `gh` falls back cleanly to GitAuth::None for unauthenticated public repos

@@ -1026,6 +1026,7 @@ version = 1
 project_id = "fj-ingress"
 enabled = true
 autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
 max_timeout_minutes = 30
 max_concurrent_workitems = 2
 explore_auto_ready = false

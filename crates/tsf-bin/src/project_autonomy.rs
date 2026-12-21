@@ -634,8 +634,9 @@ pub fn set_project_autonomy_with_options(
     let mut pinned_revs: BTreeMap<String, String> = BTreeMap::new();
     let mut pinned_configs: BTreeMap<String, RepoConfig> = BTreeMap::new();
 
-    // Fail closed immediately for non-GitHub (e.g. Forgejo) Projects targeting `autonomous_squash`
-    // BEFORE running readiness mirrors or mutating any protections (`P4H` P1-7, ADR-0020).
+    // Fail closed immediately for non-GitHub (e.g. Forgejo) Projects BEFORE running readiness
+    // mirrors or mutating any protections on ANY repository (GitHub or non-GitHub) in a mixed
+    // Project (`P4H` P1-7 & P2-4, ADR-0020).
     let host_cfg_early: Option<HostConfig> = {
         let host_path = state_dir.join("host.toml");
         if host_path.exists() {
@@ -645,63 +646,62 @@ pub fn set_project_autonomy_with_options(
             None
         }
     };
-    if target_mode == AutonomyMode::AutonomousSquash {
-        for repo_entry in &cfg.projects[proj_idx].repos {
-            let repo_git_host_id = repo_entry.effective_git_host_id();
-            if repo_git_host_id == GitHostId::github() {
-                continue;
+    for repo_entry in &cfg.projects[proj_idx].repos {
+        let repo_git_host_id = repo_entry.effective_git_host_id();
+        if repo_git_host_id == GitHostId::github() {
+            continue;
+        }
+        let slug = repo_entry.full_name();
+        let git_host = resolve_non_github_git_host(
+            state_dir,
+            &args.project_id,
+            &slug,
+            &repo_git_host_id,
+            host_cfg_early.as_ref(),
+            &options.git_hosts,
+        )?;
+        let intent = match repo_entry.role {
+            RepoRole::PublicRelease => ProtectionIntent::for_public_release(),
+            RepoRole::Primary | RepoRole::CompanionWorking => {
+                ProtectionIntent::for_working_repository(target_mode)
             }
-            let slug = repo_entry.full_name();
-            let git_host = resolve_non_github_git_host(
-                &args.project_id,
-                &slug,
-                &repo_git_host_id,
-                host_cfg_early.as_ref(),
-                &options.git_hosts,
-            )?;
-            let intent = match repo_entry.role {
-                RepoRole::PublicRelease => ProtectionIntent::for_public_release(),
-                RepoRole::Primary | RepoRole::CompanionWorking => {
-                    ProtectionIntent::for_working_repository(target_mode)
-                }
+        };
+        let non_mutating_intent = ProtectionIntent {
+            required_approving_review_count: 0,
+            ..intent.clone()
+        };
+        let repo_ref = RepositoryRef {
+            git_host: repo_git_host_id.clone(),
+            repository: slug.clone(),
+            web_url: Some(git_host.repository_web_url(&slug)),
+        };
+        let preflight = block_on_git_host_future(git_host.reconcile_protections(
+            &repo_ref,
+            &non_mutating_intent,
+            AuthorityContext::Operator,
+        ))
+        .map_err(|e| ProjectCliError::ProtectionFloorFailed {
+            project_id: args.project_id.clone(),
+            repo: slug.clone(),
+            reasons: format!("non-GitHub protection preflight failed: {e}"),
+        })?;
+        let eval = evaluate_protection_floor(
+            &intent,
+            &preflight,
+            target_mode,
+            args.acknowledge_protection_limitations,
+        );
+        if !eval.eligible {
+            let reasons = if eval.blocking_reasons.is_empty() {
+                preflight.diagnostics.join("; ")
+            } else {
+                eval.blocking_reasons.join("; ")
             };
-            let non_mutating_intent = ProtectionIntent {
-                required_approving_review_count: 0,
-                ..intent.clone()
-            };
-            let repo_ref = RepositoryRef {
-                git_host: repo_git_host_id.clone(),
-                repository: slug.clone(),
-                web_url: Some(git_host.repository_web_url(&slug)),
-            };
-            let preflight = block_on_git_host_future(git_host.reconcile_protections(
-                &repo_ref,
-                &non_mutating_intent,
-                AuthorityContext::Operator,
-            ))
-            .map_err(|e| ProjectCliError::ProtectionFloorFailed {
-                project_id: args.project_id.clone(),
-                repo: slug.clone(),
-                reasons: format!("non-GitHub protection preflight failed: {e}"),
-            })?;
-            let eval = evaluate_protection_floor(
-                &intent,
-                &preflight,
-                target_mode,
-                args.acknowledge_protection_limitations,
-            );
-            if !eval.eligible {
-                let reasons = if eval.blocking_reasons.is_empty() {
-                    preflight.diagnostics.join("; ")
-                } else {
-                    eval.blocking_reasons.join("; ")
-                };
-                return Err(ProjectCliError::ProtectionFloorFailed {
-                    project_id: args.project_id,
-                    repo: slug,
-                    reasons,
-                });
-            }
+            return Err(ProjectCliError::ProtectionFloorFailed {
+                project_id: args.project_id,
+                repo: slug,
+                reasons,
+            });
         }
     }
 
@@ -935,66 +935,16 @@ pub fn set_project_autonomy_with_options(
     for repo_entry in &repos_snapshot {
         let slug = repo_entry.full_name();
         let repo_git_host_id = repo_entry.effective_git_host_id();
-        let non_github_adapter: Option<Arc<dyn GitHost>> = if repo_git_host_id != GitHostId::github() {
-            if let Some(injected) = options.git_hosts.get(&repo_git_host_id) {
-                Some(Arc::clone(injected))
-            } else if let Some(hc) = host_cfg_opt.as_ref()
-                && let Some(gh_cfg) = hc.git_hosts.get(repo_git_host_id.as_str())
-                && gh_cfg.adapter == GitHostAdapterKind::Forgejo
-            {
-                let base_url = gh_cfg
-                    .base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| ProjectCliError::ProtectionFloorFailed {
-                        project_id: args.project_id.clone(),
-                        repo: slug.clone(),
-                        reasons: format!(
-                            "Forgejo git_host '{}' is missing base_url in host.toml",
-                            repo_git_host_id
-                        ),
-                    })?;
-                let mut fclient = ForgejoClient::new(base_url).map_err(|e| {
-                    ProjectCliError::ProtectionFloorFailed {
-                        project_id: args.project_id.clone(),
-                        repo: slug.clone(),
-                        reasons: format!("invalid Forgejo base_url '{base_url}': {e}"),
-                    }
-                })?;
-                if let Ok(kc) = FactoryKeychain::default_location() {
-                    let op_acct = format!("forgejo-operator-token-{}", repo_git_host_id.as_str());
-                    if let Ok(tok) = kc.read_secret(&op_acct)
-                        && let Ok(s) = std::str::from_utf8(&tok)
-                        && !s.trim().is_empty()
-                    {
-                        fclient = fclient.with_operator_token(s.trim());
-                    }
-                    let fac_acct = gh_cfg
-                        .credential_account
-                        .clone()
-                        .unwrap_or_else(|| format!("forgejo-factory-token-{}", repo_git_host_id.as_str()));
-                    if let Ok(tok) = kc.read_secret(&fac_acct)
-                        && let Ok(s) = std::str::from_utf8(&tok)
-                        && !s.trim().is_empty()
-                    {
-                        fclient = fclient.with_factory_token(s.trim());
-                    }
-                }
-                Some(Arc::new(ForgejoGitHost::new(
-                    repo_git_host_id.clone(),
-                    Arc::new(fclient),
-                )) as Arc<dyn GitHost>)
-            } else {
-                return Err(ProjectCliError::ProtectionFloorFailed {
-                    project_id: args.project_id.clone(),
-                    repo: slug.clone(),
-                    reasons: format!(
-                        "non-GitHub git_host '{}' is not configured in host.toml",
-                        repo_git_host_id
-                    ),
-                });
-            }
+        let non_github_adapter: Option<Arc<dyn GitHost>> = if repo_git_host_id != GitHostId::github()
+        {
+            Some(resolve_non_github_git_host(
+                state_dir,
+                &args.project_id,
+                &slug,
+                &repo_git_host_id,
+                host_cfg_opt.as_ref(),
+                &options.git_hosts,
+            )?)
         } else {
             None
         };
@@ -1318,6 +1268,7 @@ pub fn run_ctl_project_set_autonomy(
 }
 
 fn resolve_non_github_git_host(
+    state_dir: &Path,
     project_id: &str,
     slug: &str,
     repo_git_host_id: &GitHostId,
@@ -1351,24 +1302,23 @@ fn resolve_non_github_git_host(
                 reasons: format!("invalid Forgejo base_url '{base_url}': {e}"),
             }
         })?;
-        if let Ok(kc) = FactoryKeychain::default_location() {
-            let op_acct = format!("forgejo-operator-token-{}", repo_git_host_id.as_str());
-            if let Ok(tok) = kc.read_secret(&op_acct)
-                && let Ok(s) = std::str::from_utf8(&tok)
-                && !s.trim().is_empty()
-            {
-                fclient = fclient.with_operator_token(s.trim());
-            }
-            let fac_acct = gh_cfg
-                .credential_account
-                .clone()
-                .unwrap_or_else(|| format!("forgejo-factory-token-{}", repo_git_host_id.as_str()));
-            if let Ok(tok) = kc.read_secret(&fac_acct)
-                && let Ok(s) = std::str::from_utf8(&tok)
-                && !s.trim().is_empty()
-            {
-                fclient = fclient.with_factory_token(s.trim());
-            }
+        let kc = FactoryKeychain::in_dir(state_dir);
+        let op_acct = format!("forgejo-operator-token-{}", repo_git_host_id.as_str());
+        if let Ok(tok) = kc.read_secret(&op_acct)
+            && let Ok(s) = std::str::from_utf8(&tok)
+            && !s.trim().is_empty()
+        {
+            fclient = fclient.with_operator_token(s.trim());
+        }
+        let fac_acct = gh_cfg
+            .credential_account
+            .clone()
+            .unwrap_or_else(|| format!("forgejo-factory-token-{}", repo_git_host_id.as_str()));
+        if let Ok(tok) = kc.read_secret(&fac_acct)
+            && let Ok(s) = std::str::from_utf8(&tok)
+            && !s.trim().is_empty()
+        {
+            fclient = fclient.with_factory_token(s.trim());
         }
         return Ok(Arc::new(ForgejoGitHost::new(
             repo_git_host_id.clone(),

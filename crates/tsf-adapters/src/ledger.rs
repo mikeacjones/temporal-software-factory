@@ -1951,7 +1951,8 @@ impl RunsLedger {
         }
     }
 
-    /// Persist the latest observed label set for a Forgejo issue (`P4H`, ADR-0020).
+    /// Persist the latest observed label set for a Forgejo issue (`P4H`, ADR-0020), guarding
+    /// against out-of-order overwrites (`excluded.updated_at_ms >= forgejo_issue_labels.updated_at_ms`).
     pub fn upsert_forgejo_issue_labels(
         &self,
         provider_id: &str,
@@ -1965,7 +1966,8 @@ impl RunsLedger {
             "INSERT INTO forgejo_issue_labels (provider_id, repo, issue_number, labels_json, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(provider_id, repo, issue_number)
-             DO UPDATE SET labels_json = excluded.labels_json, updated_at_ms = excluded.updated_at_ms",
+             DO UPDATE SET labels_json = excluded.labels_json, updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= forgejo_issue_labels.updated_at_ms",
             params![
                 provider_id,
                 repo.to_ascii_lowercase(),

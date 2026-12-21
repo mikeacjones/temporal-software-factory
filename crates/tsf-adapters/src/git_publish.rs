@@ -870,11 +870,33 @@ fn git_cmd(auth: &GitAuth, allow_file_protocol: bool) -> Command {
     if allow_file_protocol {
         cmd.args(["-c", "protocol.file.allow=always"]);
     }
-    if let GitAuth::HttpsBearerToken(token) = auth {
-        let encoded = encode_base64(format!("x-access-token:{}", token.as_str()).as_bytes());
-        cmd.env("GIT_CONFIG_COUNT", "1");
-        cmd.env("GIT_CONFIG_KEY_0", "http.extraHeader");
-        cmd.env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {encoded}"));
+    match auth {
+        GitAuth::None => {}
+        GitAuth::HttpsBearerToken(token) => {
+            let encoded = encode_base64(format!("x-access-token:{}", token.as_str()).as_bytes());
+            cmd.env("GIT_CONFIG_COUNT", "1");
+            cmd.env("GIT_CONFIG_KEY_0", "http.extraHeader");
+            cmd.env(
+                "GIT_CONFIG_VALUE_0",
+                format!("AUTHORIZATION: basic {encoded}"),
+            );
+        }
+        GitAuth::HttpScopedToken {
+            origin_prefix,
+            username,
+            token,
+        } => {
+            if !origin_prefix.contains(['\r', '\n']) {
+                let encoded =
+                    encode_base64(format!("{username}:{}", token.as_str()).as_bytes());
+                cmd.env("GIT_CONFIG_COUNT", "1");
+                cmd.env("GIT_CONFIG_KEY_0", format!("http.{origin_prefix}.extraHeader"));
+                cmd.env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: Basic {encoded}"),
+                );
+            }
+        }
     }
     cmd
 }

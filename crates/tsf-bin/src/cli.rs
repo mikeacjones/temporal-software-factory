@@ -792,9 +792,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         if let Some(gh_tracker) = ticket_tracker_opt.as_ref() {
             ticket_trackers_registry.insert(gh_tracker.tracker_id().clone(), Arc::clone(gh_tracker));
         }
-        if let Some(hc) = host_cfg.as_ref()
-            && let Some(kc) = FactoryKeychain::default_location().ok().map(Arc::new)
-        {
+        if let Some(hc) = host_cfg.as_ref() {
+            let kc = Arc::new(FactoryKeychain::in_dir(&state_dir));
             for (id, cfg) in &hc.git_hosts {
                 if cfg.adapter == tsf_policy::config::GitHostAdapterKind::Forgejo
                     && let Some(base_url) = cfg
@@ -1021,6 +1020,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         raw_artifact_url_base: None,
                         ops_sink: ops_sink.clone(),
                     })
+                    .with_git_hosts(git_hosts_registry.clone())
+                    .with_ticket_trackers(ticket_trackers_registry.clone())
                     .with_circuit_breaker(Arc::clone(&circuit_breaker)),
                 ));
                 orch_impl = orch_impl.with_provision_repository(Arc::new(
@@ -1135,10 +1136,29 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     state_dir.clone(),
                     Arc::clone(&ledger),
                     None,
-                    git_hosts_registry,
-                    ticket_trackers_registry,
+                    git_hosts_registry.clone(),
+                    ticket_trackers_registry.clone(),
                 ),
             ));
+            if let Some(hc) = &host_cfg {
+                orch_impl = orch_impl.with_implement_publisher(Arc::new(
+                    LiveImplementEffectsPublisher::new_multi_provider(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        None,
+                        Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                        hc.signing.ssh_signing_keychain_account.clone(),
+                        hc.signing.committer_name.clone(),
+                        hc.signing.committer_email.clone(),
+                        None,
+                        None,
+                        ops_sink.clone(),
+                        git_hosts_registry,
+                        ticket_trackers_registry,
+                    )
+                    .with_circuit_breaker(Arc::clone(&circuit_breaker)),
+                ));
+            }
         }
 
         if cfg!(target_os = "macos") {

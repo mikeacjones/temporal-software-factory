@@ -28,8 +28,10 @@ use tokio::task::LocalSet;
 use tsf_activities::agent::AgentRunExecutor;
 use tsf_activities::check::{CheckEffectsPublisher, LiveCheckEffectsPublisher};
 use tsf_activities::implement::{
-    ImplementEffectsPublisher, LiveWorkItemContextFetcher, WorkItemContextFetcher,
+    ImplementEffectsPublisher, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
+    WorkItemContextFetcher,
 };
+use tsf_activities::runner_common::{MirrorRunSyncParams, sync_bare_mirror_for_run};
 use tsf_activities::webhook::{
     BlockerDependencyResolver, ForgejoBlockerDependencyResolver, StaticProjectsProvider,
     TemporalTriggerClient, WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
@@ -42,22 +44,25 @@ use tsf_adapters::forgejo_webhook::{
     decode_and_route_forgejo_webhook_with_bindings, extract_forgejo_event_type,
 };
 use tsf_adapters::git_host::GitHost;
+use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::ledger::{RunsLedger, WebhookDeliveryRow};
-use tsf_adapters::ticket_tracker::TicketTracker;
+use tsf_adapters::ticket_tracker::{
+    AuthorizedTicketPlan, BoxTicketTrackerFuture, DependencySnapshot, PlanReceipt, TicketSnapshot,
+    TicketTracker, TicketTrackerError, TicketUpdate,
+};
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::{ProjectsConfig, RunnerPool};
+use tsf_policy::config::{ProjectsConfig, RunnerPool, TicketTrackerAdapterKind};
 use tsf_policy::fault::CheckRunConclusion;
 use tsf_policy::harness::{HarnessKind, UsageStats};
 use tsf_policy::id::RunId;
-use tsf_policy::identity::{GitHostId, TicketTrackerId};
+use tsf_policy::identity::{GitHostId, TicketRef, TicketTrackerId};
 use tsf_policy::mcp::{NeedsClarificationProposal, RunProposal};
-use tsf_policy::trigger::AuthorityContext;
+use tsf_policy::trigger::{AuthorityContext, PublicationReceipt};
 use tsf_policy::webhook::{WebhookDropReason, WebhookRouteDecision};
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    CiHealthKind, ExecuteAgentRunInput, ExecuteAgentRunOutput, PersistBrakeOutcomeInput,
-    PublishBrakeInput, PublishCheckEffectsInput, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput,
+    CiHealthKind, ExecuteAgentRunInput, ExecuteAgentRunOutput, FetchWorkItemContextInput,
+    PersistBrakeOutcomeInput, PublishBrakeInput, PublishCheckEffectsInput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -490,32 +495,65 @@ async fn query_workitem_snapshot(
         .expect("query WorkItemWorkflow::snapshot")
 }
 
-struct StubImplementPublisher;
+struct UnknownBlockerCountTracker {
+    id: TicketTrackerId,
+    fail_rate_limited: bool,
+}
 
-impl ImplementEffectsPublisher for StubImplementPublisher {
-    fn publish_implement_effects<'a>(
-        &'a self,
-        input: PublishImplementEffectsInput,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
-    > {
+impl TicketTracker for UnknownBlockerCountTracker {
+    fn tracker_id(&self) -> &TicketTrackerId {
+        &self.id
+    }
+
+    fn adapter_kind(&self) -> TicketTrackerAdapterKind {
+        TicketTrackerAdapterKind::Forgejo
+    }
+
+    fn ticket_web_url(&self, _repository: &str, _ticket_id: &str) -> String {
+        "http://127.0.0.1:1/ticket".into()
+    }
+
+    fn read<'a>(&'a self, ticket: &'a TicketRef) -> BoxTicketTrackerFuture<'a, TicketSnapshot> {
+        let fail_rl = self.fail_rate_limited;
         Box::pin(async move {
-            Ok(PublishImplementEffectsOutput {
-                run_id: input.run_id,
-                published_pr: false,
-                pr_number: None,
-                pr_url: None,
-                head_sha: None,
-                base_sha: None,
-                branch_name: None,
-                pinned_comment_id: Some(1),
-                fault_code: None,
-                fault_detail: None,
-                observed_remote_head_sha: None,
-                published_repos: Vec::new(),
-                force_human_merge: false,
+            if fail_rl {
+                return Err(TicketTrackerError::RateLimited {
+                    retry_after_secs: 7,
+                    message: "slow down".into(),
+                });
+            }
+            Ok(TicketSnapshot {
+                ticket: ticket.clone(),
+                repository: None,
+                title: "Unknown blockers".into(),
+                body: "Body".into(),
+                state: "open".into(),
+                labels: vec!["tsf:ready".into()],
+                comments: Vec::new(),
+                open_blocker_count: None,
             })
         })
+    }
+
+    fn reconcile_plan<'a>(
+        &'a self,
+        _plan: &'a AuthorizedTicketPlan,
+    ) -> BoxTicketTrackerFuture<'a, PlanReceipt> {
+        Box::pin(async { Err(TicketTrackerError::Configuration("unused".into())) })
+    }
+
+    fn reconcile_dependencies<'a>(
+        &'a self,
+        _parent: &'a TicketRef,
+    ) -> BoxTicketTrackerFuture<'a, DependencySnapshot> {
+        Box::pin(async { Err(TicketTrackerError::Configuration("unused".into())) })
+    }
+
+    fn publish_update<'a>(
+        &'a self,
+        _update: &'a TicketUpdate,
+    ) -> BoxTicketTrackerFuture<'a, PublicationReceipt> {
+        Box::pin(async { Err(TicketTrackerError::Configuration("unused".into())) })
     }
 }
 
@@ -614,6 +652,7 @@ version = 1
 project_id = "forgejo-proj"
 enabled = true
 autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
 max_timeout_minutes = 30
 max_concurrent_workitems = 2
 explore_auto_ready = false
@@ -652,8 +691,87 @@ role = "primary"
 "#;
     std::fs::write(state_dir.join("projects.toml"), projects_toml).expect("write projects.toml");
 
-    // Wire REAL production multi-provider `LiveWorkItemContextFetcher` + `ForgejoGitHost` +
-    // `ForgejoTicketTracker` (NO stub context fetcher — reads real Forgejo 11 issues & branches!).
+    // Write `host.toml` + Keychain secret in `state_dir` so `sync_bare_mirror_for_run` proves
+    // cold bare-mirror syncing directly against the private Forgejo 11 repository (P1-4)!
+    let host_toml = format!(
+        r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "0.0.0.0:7335"
+ui_bind = "0.0.0.0:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-base"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+
+[signing]
+committer_name = "TSF Test"
+committer_email = "tsf@example.test"
+ssh_signing_keychain_account = "github-ssh-signing-ed25519"
+codesign_cert_sha1 = ""
+
+[github]
+
+[git_hosts.forgejo_local]
+adapter = "forgejo"
+base_url = "{}"
+credential_account = "forgejo-factory-token-forgejo_local"
+
+[ticket_trackers.forgejo_local]
+adapter = "forgejo"
+base_url = "{}"
+credential_account = "forgejo-factory-token-forgejo_local"
+
+[observability]
+ops_repo = "operator/tsf-ops"
+desktop_notifications = false
+"#,
+        forgejo.base_url, forgejo.base_url
+    );
+    tsf_policy::config::HostConfig::from_toml_str(&host_toml)
+        .expect("host_toml must parse cleanly as valid HostConfig");
+    std::fs::write(state_dir.join("host.toml"), host_toml).expect("write host.toml");
+    let kc = Arc::new(
+        FactoryKeychain::in_dir(&state_dir)
+            .with_trusted_bin(std::env::current_exe().expect("current test exe")),
+    );
+    kc.init().expect("init isolated FactoryKeychain");
+    kc.set_secret(
+        "forgejo-factory-token-forgejo_local",
+        forgejo.factory_token.as_bytes(),
+    )
+    .expect("write Forgejo factory token to keychain");
+    assert_eq!(
+        std::str::from_utf8(
+            &kc.read_secret("forgejo-factory-token-forgejo_local")
+                .expect("verify readable Forgejo token in isolated keychain")
+        )
+        .unwrap(),
+        forgejo.factory_token
+    );
+
+    // Wire REAL production multi-provider `LiveWorkItemContextFetcher` + REAL production
+    // `LiveImplementEffectsPublisher::new_multi_provider` (NO GitHub client, NO stub publisher —
+    // reads AND writes directly to live Forgejo 11!).
     let forgejo_host_id = GitHostId::new("forgejo_local").unwrap();
     let forgejo_tracker_id = TicketTrackerId::new("forgejo_local").unwrap();
     let forgejo_git_host: Arc<dyn GitHost> = Arc::new(ForgejoGitHost::new(
@@ -674,11 +792,25 @@ role = "primary"
         Arc::clone(&ledger),
         None,
         git_hosts_map.clone(),
-        trackers_map,
+        trackers_map.clone(),
+    ));
+    let live_implement_publisher = Arc::new(LiveImplementEffectsPublisher::new_multi_provider(
+        state_dir.clone(),
+        Arc::clone(&ledger),
+        None,
+        kc,
+        "unused-signing-key".into(),
+        "TSF Test".into(),
+        "tsf@example.test".into(),
+        None,
+        None,
+        None,
+        git_hosts_map.clone(),
+        trackers_map.clone(),
     ));
     let orch_activities = OrchestratorActivitiesImpl::default()
         .with_context_fetcher(live_context_fetcher as Arc<dyn WorkItemContextFetcher>)
-        .with_implement_publisher(Arc::new(StubImplementPublisher));
+        .with_implement_publisher(live_implement_publisher as Arc<dyn ImplementEffectsPublisher>);
     let runner_activities =
         RunnerActivitiesImpl::default().with_agent_executor(Arc::new(StubImplementAgentExecutor));
 
@@ -848,12 +980,12 @@ role = "primary"
                     workitem_kind: WorkItemKind::Delivery,
                 }
             );
-            // Poll snapshot until WorkItemWorkflow processes the `tsf:ready` label_updated signal
-            // and runs/transitions Implement (proving P1-1: Forgejo `label_updated` drives real
-            // execution transitions inside `WorkItemWorkflow`, not just signal queueing!).
+            // Poll snapshot until WorkItemWorkflow finishes `PublishImplementEffects` and parks
+            // on `awaiting_clarification` (proving Forgejo `label_updated` drives real end-to-end
+            // `FetchWorkItemContext` -> `RunWorkflow` -> `LiveImplementEffectsPublisher`!).
             let mut snap1 = query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
-            for _ in 0..40 {
-                if snap1.completed_implement_runs >= 1 || snap1.phase_label != "idle" {
+            for _ in 0..80 {
+                if snap1.awaiting_clarification {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -869,6 +1001,74 @@ role = "primary"
                 snap1.branch_name.as_deref().is_some_and(|b| b.contains("blocker-issue")),
                 "real LiveWorkItemContextFetcher MUST derive branch name from live Forgejo issue title, got {:?}",
                 snap1.branch_name
+            );
+            // P1-5: Verify REAL `LiveImplementEffectsPublisher::new_multi_provider` actually wrote
+            // the `needs-human` label, clarification comment, and pinned status comment onto live
+            // Forgejo 11 issue #1 (note: `WorkItemWorkflow` sets `awaiting_clarification = true`
+            // immediately before scheduling `publish_implement_effects`, so poll briefly until the
+            // live Forgejo activity commits all three writes).
+            let mut live_comments_after = Vec::new();
+            for _ in 0..40 {
+                live_comments_after = client
+                    .list_issue_comments(
+                        "operator",
+                        "forgejo-app",
+                        blocker_num,
+                        AuthorityContext::Factory,
+                    )
+                    .await
+                    .expect("list live Forgejo comments after NeedsClarification");
+                if live_comments_after
+                    .iter()
+                    .any(|c| c.body.contains("Confirm E2E Forgejo execution"))
+                    && live_comments_after
+                        .iter()
+                        .any(|c| c.body.contains("tsf-status:"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let live_issue_after = client
+                .get_issue("operator", "forgejo-app", blocker_num, AuthorityContext::Factory)
+                .await
+                .expect("read live Forgejo issue after NeedsClarification");
+            assert!(
+                live_issue_after.labels.iter().any(|l| l.name == "needs-human"),
+                "real LiveImplementEffectsPublisher MUST apply needs-human label on Forgejo, got {:?}",
+                live_issue_after.labels
+            );
+            assert!(
+                live_comments_after
+                    .iter()
+                    .any(|c| c.body.contains("Confirm E2E Forgejo execution")),
+                "real LiveImplementEffectsPublisher MUST publish clarification comment to Forgejo, got {:?}",
+                live_comments_after
+            );
+
+            // P1-4: Verify cold bare-mirror sync against PRIVATE Forgejo 11 repo resolves remote
+            // URL + scoped Forgejo token from `projects.toml` + `host.toml` + `FactoryKeychain::in_dir`
+            // with NO `git_remote_base_url` override and NO GitHub App client!
+            let live_head_for_mirror = client
+                .get_branch("operator", "forgejo-app", "main", AuthorityContext::Factory)
+                .await
+                .expect("live main branch")
+                .commit
+                .id;
+            let mirror_sync_out = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                state_dir: &state_dir,
+                github_client: None,
+                git_remote_base_url: None,
+                owner: "operator",
+                repo: "forgejo-app",
+                target_sha: &live_head_for_mirror,
+                extra_refspecs: &[],
+            })
+            .await
+            .expect("sync_bare_mirror_for_run activity ok");
+            assert!(
+                mirror_sync_out.is_ok(),
+                "cold private Forgejo bare mirror sync MUST succeed via host.toml + keychain, got {mirror_sync_out:?}"
             );
 
             // P1-5: Adding an unrelated label (`priority:low`) while `tsf:ready` is ALREADY present
@@ -1356,6 +1556,202 @@ role = "primary"
                     } if action.contains("non_authoritative_ticket_tracker:github")
                 ),
                 "Forgejo issues.closed must be dropped when project's authoritative tracker is GitHub, got {reciprocal_drop:?}"
+            );
+
+            // P1-1: Cross-Forgejo A/B binding isolation — a webhook arriving from `forgejo_b` MUST
+            // NOT match a project whose `ticket_tracker = "forgejo_local"`, even when
+            // `ticket_tracker_repository` has the exact same `<owner>/<repo>` slug!
+            let forgejo_b_ledger = Arc::new(Mutex::new(
+                RunsLedger::open(state_dir.join("runs-forgejo-b.db")).unwrap(),
+            ));
+            let forgejo_b_proc = WebhookProcessor::new(
+                forgejo_b_ledger,
+                Arc::new(StaticProjectsProvider::new(projects.clone())),
+                Arc::new(TemporalTriggerClient::new(temporal_client.clone())),
+            )
+            .with_operator_login("operator");
+            let cross_provider_outcome = forgejo_b_proc
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_hyb_open,
+                    &body_hyb_open,
+                    GitHostId::new("forgejo_b").unwrap(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_700,
+                    Vec::new(),
+                )
+                .await
+                .expect("cross-provider webhook drops cleanly");
+            assert_eq!(
+                cross_provider_outcome,
+                WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::UnenrolledOrPausedRepo
+                },
+                "webhook from forgejo_b MUST NOT match forgejo_local hybrid binding"
+            );
+
+            // P1-3: Unacknowledged Forgejo Project MUST be refused at webhook admission, and
+            // `ProjectsConfig::from_toml_str` MUST reject Forgejo working repo with `autonomous_squash`!
+            let bad_auto_toml = projects_toml.replace(
+                "autonomy_mode = \"human_merge\"\noperator_acknowledged_protection_limitations = true",
+                "autonomy_mode = \"autonomous_squash\"\noperator_acknowledged_protection_limitations = true",
+            );
+            assert!(
+                ProjectsConfig::from_toml_str(&bad_auto_toml).is_err(),
+                "ProjectsConfig::validate MUST reject enabled Forgejo working repo with autonomous_squash"
+            );
+            let unack_projects = ProjectsConfig::from_toml_str(
+                &projects_toml.replace(
+                    "operator_acknowledged_protection_limitations = true",
+                    "operator_acknowledged_protection_limitations = false",
+                ),
+            )
+            .expect("unacknowledged human_merge parses");
+            let unack_ledger = Arc::new(Mutex::new(
+                RunsLedger::open(state_dir.join("runs-unack.db")).unwrap(),
+            ));
+            let unack_proc = WebhookProcessor::new(
+                unack_ledger,
+                Arc::new(StaticProjectsProvider::new(unack_projects)),
+                Arc::new(TemporalTriggerClient::new(temporal_client.clone())),
+            )
+            .with_operator_login("operator");
+            let unack_outcome = unack_proc
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_blocker,
+                    &body_blocker,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_710,
+                    Vec::new(),
+                )
+                .await
+                .expect("unacknowledged Forgejo delivery drops fail-closed");
+            assert_eq!(
+                unack_outcome,
+                WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::UnenrolledOrPausedRepo
+                },
+                "unacknowledged Forgejo project MUST NOT dispatch WorkItemWorkflow"
+            );
+
+            // P1-2, P1-6, P1-7 & P2-1: Context fetcher fail-closed regressions:
+            // - Unknown `open_blocker_count: None` returns RETRYABLE ActivityError (never 0)
+            // - `TicketTrackerError::RateLimited` returns RETRYABLE ActivityError
+            // - Missing `projects.toml` on non-GitHub worker returns NON-RETRYABLE ActivityError
+            // - Non-default `base_branch` that doesn't exist in mirror does NOT silently use `main`
+            let mut unknown_map: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>> = BTreeMap::new();
+            unknown_map.insert(
+                TicketTrackerId::new("forgejo_local").unwrap(),
+                Arc::new(UnknownBlockerCountTracker {
+                    id: TicketTrackerId::new("forgejo_local").unwrap(),
+                    fail_rate_limited: false,
+                }),
+            );
+            let unknown_fetcher = LiveWorkItemContextFetcher::new_multi_provider(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                None,
+                git_hosts_map.clone(),
+                unknown_map,
+            );
+            let unknown_err = unknown_fetcher
+                .fetch_workitem_context(FetchWorkItemContextInput {
+                    workitem_id: expected_blocker_wf.clone(),
+                    project_id: "forgejo-proj".into(),
+                    owner: "operator".into(),
+                    repo: "forgejo-app".into(),
+                    issue_number: blocker_num,
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                })
+                .await
+                .expect_err("open_blocker_count=None must fail closed");
+            assert!(
+                format!("{unknown_err:?}").contains("open_blocker_count"),
+                "expected open_blocker_count error, got {unknown_err:?}"
+            );
+
+            let mut rl_map: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>> = BTreeMap::new();
+            rl_map.insert(
+                TicketTrackerId::new("forgejo_local").unwrap(),
+                Arc::new(UnknownBlockerCountTracker {
+                    id: TicketTrackerId::new("forgejo_local").unwrap(),
+                    fail_rate_limited: true,
+                }),
+            );
+            let rl_fetcher = LiveWorkItemContextFetcher::new_multi_provider(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                None,
+                git_hosts_map.clone(),
+                rl_map,
+            );
+            let rl_err = rl_fetcher
+                .fetch_workitem_context(FetchWorkItemContextInput {
+                    workitem_id: expected_blocker_wf.clone(),
+                    project_id: "forgejo-proj".into(),
+                    owner: "operator".into(),
+                    repo: "forgejo-app".into(),
+                    issue_number: blocker_num,
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                })
+                .await
+                .expect_err("RateLimited must propagate retryable ActivityError");
+            assert!(
+                format!("{rl_err:?}").contains("rate limited"),
+                "expected rate limited error, got {rl_err:?}"
+            );
+
+            let non_default_branch_fetcher = LiveWorkItemContextFetcher::new_multi_provider(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                None,
+                git_hosts_map.clone(),
+                trackers_map.clone(),
+            );
+            let non_default_err = non_default_branch_fetcher
+                .fetch_workitem_context(FetchWorkItemContextInput {
+                    workitem_id: expected_blocker_wf.clone(),
+                    project_id: "forgejo-proj".into(),
+                    owner: "operator".into(),
+                    repo: "forgejo-app".into(),
+                    issue_number: blocker_num,
+                    base_branch: "release/nonexistent".into(),
+                    branch_prefix: "tsf/".into(),
+                })
+                .await
+                .expect_err("non-default base_branch must NOT silently substitute main SHA");
+            assert!(
+                format!("{non_default_err:?}").contains("release/nonexistent"),
+                "expected release/nonexistent error, got {non_default_err:?}"
+            );
+
+            let empty_dir = TempDir::new().unwrap();
+            let missing_cfg_fetcher = LiveWorkItemContextFetcher::new_multi_provider(
+                empty_dir.path().to_path_buf(),
+                Arc::clone(&ledger),
+                None,
+                git_hosts_map,
+                trackers_map,
+            );
+            let missing_cfg_err = missing_cfg_fetcher
+                .fetch_workitem_context(FetchWorkItemContextInput {
+                    workitem_id: expected_blocker_wf,
+                    project_id: "forgejo-proj".into(),
+                    owner: "operator".into(),
+                    repo: "forgejo-app".into(),
+                    issue_number: blocker_num,
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                })
+                .await
+                .expect_err("missing projects.toml on multi-provider worker must fail closed");
+            assert!(
+                format!("{missing_cfg_err:?}").contains("projects.toml"),
+                "expected missing projects.toml error, got {missing_cfg_err:?}"
             );
 
             worker_shutdown();

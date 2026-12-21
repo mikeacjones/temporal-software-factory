@@ -827,21 +827,35 @@ pub fn decode_and_route_forgejo_webhook_with_label_history(
 
     // Reciprocal authoritative Ticket tracker guard (ADR-0020):
     // When a Forgejo Git repository matched directly (NOT via a tracker binding), reject Forgejo
-    // `issues` and non-PR `issue_comment` events if the Project's authoritative Ticket tracker is
-    // a different provider (e.g. `github`), while preserving legitimate PR / PR-comment routing.
-    if is_ticket_event
-        && !matched_via_tracker_binding
-        && project.effective_ticket_tracker_id().as_str() != git_host.as_str()
-    {
-        return Ok(WebhookRouteDecision::Drop {
-            reason: WebhookDropReason::IgnoredAction {
-                event_type: event_type.to_string(),
-                action: format!(
-                    "non_authoritative_ticket_tracker:{}",
-                    project.effective_ticket_tracker_id().as_str()
-                ),
-            },
-        });
+    // `issues` and non-PR `issue_comment` events if:
+    //  1. the Project's authoritative Ticket tracker is a different provider (e.g. `github`), OR
+    //  2. the Project declares an explicit `ticket_tracker_repository` different from this repo!
+    if is_ticket_event && !matched_via_tracker_binding {
+        if project.effective_ticket_tracker_id().as_str() != git_host.as_str() {
+            return Ok(WebhookRouteDecision::Drop {
+                reason: WebhookDropReason::IgnoredAction {
+                    event_type: event_type.to_string(),
+                    action: format!(
+                        "non_authoritative_ticket_tracker:{}",
+                        project.effective_ticket_tracker_id().as_str()
+                    ),
+                },
+            });
+        }
+        if let Some(configured_tracker_repo) = project
+            .ticket_tracker_repository
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !configured_tracker_repo.eq_ignore_ascii_case(&source_repo_slug)
+        {
+            return Ok(WebhookRouteDecision::Drop {
+                reason: WebhookDropReason::IgnoredAction {
+                    event_type: event_type.to_string(),
+                    action: format!("non_authoritative_ticket_repo:{configured_tracker_repo}"),
+                },
+            });
+        }
     }
 
     if enrolled_repo.role == RepoRole::PublicRelease {

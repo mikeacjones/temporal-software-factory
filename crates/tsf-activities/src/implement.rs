@@ -6,10 +6,11 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
-use tsf_adapters::git_host::GitHost;
+use tsf_adapters::git_host::{GitHost, GitHostError, PullRequestMutation};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
     ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
@@ -17,15 +18,20 @@ use tsf_adapters::git_publish::{
     publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
     resolve_effective_base_in_git_dir,
 };
-use tsf_adapters::github::{CreatePullRequestRequest, HumanSurface, OpsFaultReport};
+use tsf_adapters::github::{
+    CreatePullRequestRequest, HumanSurface, OpsFaultReport, PullRequestInfo,
+};
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::runner::RunArchiveManifest;
 use tsf_adapters::signing::SshCommitSigner;
-use tsf_adapters::ticket_tracker::TicketTracker;
+use tsf_adapters::ticket_tracker::{
+    TicketTracker, TicketTrackerError, TicketUpdate, TicketUpdateKind,
+};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig};
 use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef, TicketTrackerId};
+use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, validate_code_change_against_contract,
 };
@@ -47,8 +53,142 @@ use tsf_workflows::activities::{
 
 use crate::runner_common::{
     PersistedCompanionBundleMeta, load_companion_working_repos, read_companion_bundles_meta,
+    resolve_non_github_repo_remote_and_auth,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
+
+fn ticket_tracker_error_to_activity_error(op: &str, err: TicketTrackerError) -> ActivityError {
+    match err {
+        TicketTrackerError::RateLimited {
+            retry_after_secs,
+            message,
+        } => ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!(
+                "ticket tracker '{op}' rate limited (retry after {retry_after_secs}s): {message}"
+            ))
+            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+            .next_retry_delay(Duration::from_secs(retry_after_secs.max(1)))
+            .build(),
+        )),
+        TicketTrackerError::Provider(msg) => ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!("ticket tracker '{op}' transient failure: {msg}"))
+                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                .build(),
+        )),
+        other => ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+            "ticket tracker '{op}' failed: {other}"
+        )))),
+    }
+}
+
+fn git_host_error_to_activity_error(op: &str, err: GitHostError) -> ActivityError {
+    match err {
+        GitHostError::RateLimited {
+            retry_after_secs,
+            message,
+        } => ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!(
+                "git host '{op}' rate limited (retry after {retry_after_secs}s): {message}"
+            ))
+            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+            .next_retry_delay(Duration::from_secs(retry_after_secs.max(1)))
+            .build(),
+        )),
+        GitHostError::Provider(msg) | GitHostError::Conflict(msg) => {
+            ActivityError::Application(Box::new(
+                ApplicationFailure::builder(format!("git host '{op}' transient failure: {msg}"))
+                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                    .build(),
+            ))
+        }
+        other => ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+            "git host '{op}' failed: {other}"
+        )))),
+    }
+}
+
+struct ResolvedProjectProviderBindings {
+    tracker_id: TicketTrackerId,
+    tracker_repo_slug: String,
+    primary_git_host: GitHostId,
+}
+
+/// Resolve authoritative per-project Git host and Ticket tracker bindings from
+/// `<state_dir>/projects.toml`, failing closed when `projects.toml` is present on disk (or when
+/// non-GitHub providers are configured) and the project is missing, corrupt, or disabled (`P4H` P1-2).
+fn resolve_project_provider_bindings(
+    state_dir: &Path,
+    project_id: &str,
+    owner: &str,
+    repo: &str,
+    has_non_github_adapters: bool,
+    has_github: bool,
+) -> Result<ResolvedProjectProviderBindings, ActivityError> {
+    let projects_path = state_dir.join("projects.toml");
+    if projects_path.exists() {
+        let raw = std::fs::read_to_string(&projects_path).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "failed to read '{}': {e}",
+                projects_path.display()
+            ))))
+        })?;
+        let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "invalid projects.toml '{}': {e}",
+                projects_path.display()
+            ))))
+        })?;
+        let project = cfg
+            .projects
+            .into_iter()
+            .find(|p| p.project_id == project_id)
+            .ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "project '{project_id}' is not enrolled in '{}' (refusing implicit provider fallback)",
+                    projects_path.display()
+                ))))
+            })?;
+        if !project.enabled {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "project '{project_id}' is disabled in '{}'",
+                    projects_path.display()
+                )),
+            )));
+        }
+        let tracker_id = project.effective_ticket_tracker_id();
+        let primary_git_host = project
+            .primary_repo()
+            .map(|r| r.effective_git_host_id())
+            .unwrap_or_else(GitHostId::github);
+        let tracker_repo_slug = project
+            .ticket_tracker_repository
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{owner}/{repo}"));
+        return Ok(ResolvedProjectProviderBindings {
+            tracker_id,
+            tracker_repo_slug,
+            primary_git_host,
+        });
+    }
+
+    if has_non_github_adapters || !has_github {
+        return Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(format!(
+                "missing '{}' for project '{project_id}' on multi-provider/non-GitHub worker (refusing implicit GitHub fallback)",
+                projects_path.display()
+            )),
+        )));
+    }
+
+    Ok(ResolvedProjectProviderBindings {
+        tracker_id: TicketTrackerId::github(),
+        tracker_repo_slug: format!("{owner}/{repo}"),
+        primary_git_host: GitHostId::github(),
+    })
+}
 
 /// Injectable execution seam for `OrchestratorActivities::fetch_workitem_context`.
 pub trait WorkItemContextFetcher: Send + Sync {
@@ -137,30 +277,24 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
     ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            // 0. Resolve per-project Git host and Ticket tracker bindings from `projects.toml`.
-            let projects_path = self.state_dir.join("projects.toml");
-            let project_entry = std::fs::read_to_string(&projects_path)
-                .ok()
-                .and_then(|raw| ProjectsConfig::from_toml_str(&raw).ok())
-                .and_then(|cfg| {
-                    cfg.projects
-                        .into_iter()
-                        .find(|p| p.project_id == input.project_id)
-                });
-            let tracker_id = project_entry
-                .as_ref()
-                .map(|p| p.effective_ticket_tracker_id())
-                .unwrap_or_else(TicketTrackerId::github);
-            let primary_git_host = project_entry
-                .as_ref()
-                .and_then(|p| p.primary_repo())
-                .map(|r| r.effective_git_host_id())
-                .unwrap_or_else(GitHostId::github);
-            let tracker_repo_slug = project_entry
-                .as_ref()
-                .and_then(|p| p.ticket_tracker_repository.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("{}/{}", input.owner, input.repo));
+            // 0. Resolve per-project Git host and Ticket tracker bindings from `projects.toml`
+            //    fail-closed (P1-2).
+            let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+                || self
+                    .ticket_trackers
+                    .keys()
+                    .any(|k| *k != TicketTrackerId::github());
+            let bindings = resolve_project_provider_bindings(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.github.is_some(),
+            )?;
+            let tracker_id = bindings.tracker_id;
+            let primary_git_host = bindings.primary_git_host;
+            let tracker_repo_slug = bindings.tracker_repo_slug;
 
             // 1. Fetch issue details, comments, and native open `blocked_by` count from the
             //    authoritative Ticket tracker (never routing non-GitHub trackers to GitHub!).
@@ -176,12 +310,20 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     display_key: format!("#{}", input.issue_number),
                     web_url: None,
                 };
-                let snap = tracker.read(&ticket_ref).await.map_err(|err| {
-                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                        "ticket tracker '{}' read failed for {}: {err}",
-                        tracker_id, ticket_ref.ticket_id
-                    ))))
-                })?;
+                let snap = tracker
+                    .read(&ticket_ref)
+                    .await
+                    .map_err(|err| ticket_tracker_error_to_activity_error("read", err))?;
+                let Some(open_blockers) = snap.open_blocker_count else {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::builder(format!(
+                            "ticket tracker '{}' did not return open_blocker_count for {} (failing closed so blocked dependencies cannot be bypassed)",
+                            tracker_id, ticket_ref.ticket_id
+                        ))
+                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                        .build(),
+                    )));
+                };
                 let comments = snap
                     .comments
                     .into_iter()
@@ -192,12 +334,7 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                         body: c.body,
                     })
                     .collect();
-                (
-                    snap.title,
-                    snap.body,
-                    snap.open_blocker_count.unwrap_or(0),
-                    comments,
-                )
+                (snap.title, snap.body, open_blockers, comments)
             } else if tracker_id == TicketTrackerId::github()
                 && let Some(gh) = &self.github
             {
@@ -261,45 +398,58 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     .collect()
             };
 
-            // 3. Resolve base branch tip SHA via the Project's authoritative Git host adapter
-            //    (or local bare mirror fallback) — never routing Forgejo Git hosts to GitHub!
+            // 3. Resolve configured `input.base_branch` tip SHA via the Project's authoritative
+            //    Git host adapter (or local bare mirror fallback) — never routing Forgejo Git hosts
+            //    to GitHub and never silently substituting default-branch SHA when a non-default
+            //    `input.base_branch` was requested (P1-6).
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-            let remote_base_sha: Option<String> = if let Some(host) =
-                self.git_hosts.get(&primary_git_host)
+            let mut is_default_branch_match = true;
+            let remote_base_sha: Option<String> = if primary_git_host == GitHostId::github()
+                && let Some(gh) = &self.github
             {
+                gh.get_branch_sha(&input.owner, &input.repo, &input.base_branch)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("get_branch_sha", err))?
+            } else if let Some(host) = self.git_hosts.get(&primary_git_host) {
                 let repo_ref = RepositoryRef {
                     git_host: primary_git_host.clone(),
                     repository: format!("{}/{}", input.owner, input.repo),
                     web_url: None,
                 };
                 match host.inspect(&repo_ref).await {
-                    Ok(snap) => snap.default_branch_head_sha,
+                    Ok(snap) => {
+                        if snap.default_branch == input.base_branch {
+                            snap.default_branch_head_sha
+                        } else {
+                            is_default_branch_match = false;
+                            None
+                        }
+                    }
                     Err(err) => {
-                        return Err(ActivityError::Application(Box::new(
-                            ApplicationFailure::builder(format!(
-                                "git host '{}' inspect failed for {}/{}: {err}",
-                                primary_git_host, input.owner, input.repo
-                            ))
-                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                            .build(),
-                        )));
+                        return Err(git_host_error_to_activity_error("inspect", err));
                     }
                 }
-            } else if primary_git_host == GitHostId::github()
-                && let Some(gh) = &self.github
-            {
-                gh.get_branch_sha(&input.owner, &input.repo, &input.base_branch)
-                    .await
-                    .map_err(|err| github_error_to_activity_error("get_branch_sha", err))?
             } else {
                 None
             };
             let base_sha = match remote_base_sha {
                 Some(sha) => sha,
-                None => mirrors
-                    .resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
-                    .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
-                    .map_err(|e| {
+                None => {
+                    let exact = mirrors
+                        .resolve_commit_sha(
+                            &input.owner,
+                            &input.repo,
+                            &format!("refs/heads/{}", input.base_branch),
+                        )
+                        .or_else(|_| {
+                            mirrors.resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
+                        });
+                    let resolved = if is_default_branch_match {
+                        exact.or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
+                    } else {
+                        exact
+                    };
+                    resolved.map_err(|e| {
                         ActivityError::Application(Box::new(
                             ApplicationFailure::builder(format!(
                                 "unable to resolve base branch '{}' for {}/{}: {e}",
@@ -308,7 +458,8 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                             .type_name(FaultCode::NetworkBlip.as_str().to_string())
                             .build(),
                         ))
-                    })?,
+                    })?
+                }
             };
 
             let repo_checks: Vec<PromptCheckInput> = mirrors
@@ -449,17 +600,90 @@ pub struct ImplementPublisherConfig {
 }
 
 /// Production retryable `PublishImplementEffects` executor on `orchestrator` (Spec §2.1 #1, ADR-0004).
+///
+/// Independently routes ticket-side updates to the Project's configured [`TicketTracker`] and
+/// Git/PR operations to each repository's configured [`GitHost`] (`P4H`, ADR-0020).
 pub struct LiveImplementEffectsPublisher {
-    cfg: ImplementPublisherConfig,
+    state_dir: PathBuf,
+    ledger: Arc<Mutex<RunsLedger>>,
+    github: Option<Arc<dyn HumanSurface>>,
+    secret_store: Arc<dyn SecretStore>,
+    signing_key_account: String,
+    committer_name: String,
+    committer_email: String,
+    git_remote_base_url: Option<String>,
+    raw_artifact_url_base: Option<String>,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
     circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
 }
 
 impl LiveImplementEffectsPublisher {
     pub fn new(cfg: ImplementPublisherConfig) -> Self {
         Self {
-            cfg,
+            state_dir: cfg.state_dir,
+            ledger: cfg.ledger,
+            github: Some(cfg.github),
+            secret_store: cfg.secret_store,
+            signing_key_account: cfg.signing_key_account,
+            committer_name: cfg.committer_name,
+            committer_email: cfg.committer_email,
+            git_remote_base_url: cfg.git_remote_base_url,
+            raw_artifact_url_base: cfg.raw_artifact_url_base,
+            ops_sink: cfg.ops_sink,
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
             circuit_breaker: None,
         }
+    }
+
+    /// Construct a multi-provider [`LiveImplementEffectsPublisher`] serving GitHub, Forgejo,
+    /// and hybrid Projects independently — including Forgejo-only workers without a GitHub App
+    /// (`P4H`, ADR-0020).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Option<Arc<dyn HumanSurface>>,
+        secret_store: Arc<dyn SecretStore>,
+        signing_key_account: String,
+        committer_name: String,
+        committer_email: String,
+        git_remote_base_url: Option<String>,
+        raw_artifact_url_base: Option<String>,
+        ops_sink: Option<Arc<dyn OpsAlertSink>>,
+        git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
+            github,
+            secret_store,
+            signing_key_account,
+            committer_name,
+            committer_email,
+            git_remote_base_url,
+            raw_artifact_url_base,
+            ops_sink,
+            git_hosts,
+            ticket_trackers,
+            circuit_breaker: None,
+        }
+    }
+
+    pub fn with_git_hosts(mut self, git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>) -> Self {
+        self.git_hosts.extend(git_hosts);
+        self
+    }
+
+    pub fn with_ticket_trackers(
+        mut self,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        self.ticket_trackers.extend(ticket_trackers);
+        self
     }
 
     pub fn with_circuit_breaker(
@@ -470,30 +694,305 @@ impl LiveImplementEffectsPublisher {
         self
     }
 
-    fn resolve_remote_url(&self, owner: &str, repo: &str) -> (String, bool) {
-        match &self.cfg.git_remote_base_url {
-            Some(base) => {
-                let url = format!("{}/{owner}/{repo}.git", base.trim_end_matches('/'));
-                let is_local = url.starts_with('/')
-                    || url.starts_with("./")
-                    || url.starts_with("../")
-                    || url.starts_with("file://");
-                (url, is_local)
-            }
-            None => (format!("https://github.com/{owner}/{repo}.git"), false),
+    fn resolve_bindings(
+        &self,
+        input: &PublishImplementEffectsInput,
+    ) -> Result<ResolvedProjectProviderBindings, ActivityError> {
+        let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+            || self
+                .ticket_trackers
+                .keys()
+                .any(|k| *k != TicketTrackerId::github());
+        resolve_project_provider_bindings(
+            &self.state_dir,
+            &input.project_id,
+            &input.owner,
+            &input.repo,
+            has_non_github,
+            self.github.is_some(),
+        )
+    }
+
+    fn resolve_repo_git_host(
+        &self,
+        project_id: &str,
+        owner: &str,
+        repo: &str,
+        default_host: &GitHostId,
+    ) -> GitHostId {
+        let projects_path = self.state_dir.join("projects.toml");
+        if let Ok(raw) = std::fs::read_to_string(&projects_path)
+            && let Ok(cfg) = ProjectsConfig::from_toml_str(&raw)
+            && let Some(proj) = cfg.projects.iter().find(|p| p.project_id == project_id)
+            && let Ok(Some(entry)) = proj.resolve_repo_for_host(None, owner, repo)
+        {
+            return entry.effective_git_host_id();
         }
+        default_host.clone()
+    }
+
+    fn ticket_update_refs(
+        bindings: &ResolvedProjectProviderBindings,
+        issue_number: u64,
+    ) -> (RepositoryRef, TicketRef) {
+        let repo_ref = RepositoryRef {
+            git_host: GitHostId::new(bindings.tracker_id.as_str())
+                .unwrap_or_else(|_| bindings.primary_git_host.clone()),
+            repository: bindings.tracker_repo_slug.clone(),
+            web_url: None,
+        };
+        let ticket_ref = TicketRef {
+            tracker: bindings.tracker_id.clone(),
+            ticket_id: format!("{}#{issue_number}", bindings.tracker_repo_slug),
+            display_key: format!("#{issue_number}"),
+            web_url: None,
+        };
+        (repo_ref, ticket_ref)
+    }
+
+    async fn ticket_add_labels(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        labels: &[String],
+    ) -> Result<(), ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
+            tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::AddLabels {
+                        labels: labels.to_vec(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| ticket_tracker_error_to_activity_error("add_labels", err))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.add_labels(owner, repo, issue_number, labels)
+                .await
+                .map_err(|err| github_error_to_activity_error("add_labels", err))
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' is not configured for add_labels (refusing cross-provider fallback)",
+                    bindings.tracker_id
+                )),
+            )))
+        }
+    }
+
+    async fn ticket_remove_label(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<(), ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
+            tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::RemoveLabel {
+                        label: label.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| ticket_tracker_error_to_activity_error("remove_label", err))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.remove_label(owner, repo, issue_number, label)
+                .await
+                .map_err(|err| github_error_to_activity_error("remove_label", err))
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' is not configured for remove_label (refusing cross-provider fallback)",
+                    bindings.tracker_id
+                )),
+            )))
+        }
+    }
+
+    async fn ticket_create_comment(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        body: &str,
+    ) -> Result<(), ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
+            tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::Comment {
+                        body: body.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| ticket_tracker_error_to_activity_error("create_comment", err))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.create_comment(owner, repo, issue_number, body)
+                .await
+                .map(|_| ())
+                .map_err(|err| github_error_to_activity_error("create_comment", err))
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' is not configured for create_comment (refusing cross-provider fallback)",
+                    bindings.tracker_id
+                )),
+            )))
+        }
+    }
+
+    async fn ticket_upsert_pinned_status(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        workitem_id: &str,
+        body: &str,
+    ) -> Result<u64, ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
+            let receipt = tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::PinnedStatusComment {
+                        workitem_id: workitem_id.to_string(),
+                        body: body.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map_err(|err| {
+                    ticket_tracker_error_to_activity_error("upsert_pinned_status_comment", err)
+                })?;
+            Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok())
+                .or_else(|| receipt.external_id.parse::<u64>().ok())
+                .unwrap_or(0))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.upsert_pinned_status_comment(owner, repo, issue_number, workitem_id, body)
+                .await
+                .map_err(|err| {
+                    github_error_to_activity_error("upsert_pinned_status_comment", err)
+                })
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' is not configured for upsert_pinned_status_comment (refusing cross-provider fallback)",
+                    bindings.tracker_id
+                )),
+            )))
+        }
+    }
+
+    async fn resolve_target_remote_and_auth(
+        &self,
+        owner: &str,
+        repo: &str,
+        target_git_host: &GitHostId,
+    ) -> Result<(String, GitAuth), ActivityError> {
+        if let Some(base) = &self.git_remote_base_url {
+            let url = format!("{}/{owner}/{repo}.git", base.trim_end_matches('/'));
+            let is_local = url.starts_with('/')
+                || url.starts_with("./")
+                || url.starts_with("../")
+                || url.starts_with("file://");
+            if is_local {
+                return Ok((url, GitAuth::None));
+            }
+            if *target_git_host != GitHostId::github() {
+                let auth = resolve_non_github_repo_remote_and_auth(&self.state_dir, owner, repo)
+                    .ok()
+                    .flatten()
+                    .map(|(_, _, a)| a)
+                    .unwrap_or(GitAuth::None);
+                return Ok((url, auth));
+            }
+            let gh = self.github.as_ref().ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                    "GitHub client not configured for mint_contents_write_token",
+                )))
+            })?;
+            let tok = gh
+                .mint_contents_write_token(owner, repo)
+                .await
+                .map_err(|err| github_error_to_activity_error("mint_contents_write_token", err))?;
+            return Ok((url, GitAuth::HttpsBearerToken(tok)));
+        }
+
+        if *target_git_host != GitHostId::github() {
+            if let Ok(Some((_, base_url, auth))) =
+                resolve_non_github_repo_remote_and_auth(&self.state_dir, owner, repo)
+            {
+                return Ok((
+                    format!("{}/{owner}/{repo}.git", base_url.trim_end_matches('/')),
+                    auth,
+                ));
+            }
+            if let Some(host) = self.git_hosts.get(target_git_host) {
+                let web = host.repository_web_url(&format!("{owner}/{repo}"));
+                return Ok((format!("{}.git", web.trim_end_matches('/')), GitAuth::None));
+            }
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "non-GitHub git_host '{target_git_host}' is not configured for {owner}/{repo}"
+                )),
+            )));
+        }
+
+        let gh = self.github.as_ref().ok_or_else(|| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                "GitHub client not configured for mint_contents_write_token",
+            )))
+        })?;
+        let tok = gh
+            .mint_contents_write_token(owner, repo)
+            .await
+            .map_err(|err| github_error_to_activity_error("mint_contents_write_token", err))?;
+        Ok((
+            format!("https://github.com/{owner}/{repo}.git"),
+            GitAuth::HttpsBearerToken(tok),
+        ))
     }
 
     fn load_signer(&self) -> Result<SshCommitSigner, ActivityError> {
         let pem_bytes = self
-            .cfg
             .secret_store
-            .read_secret(&self.cfg.signing_key_account)
+            .read_secret(&self.signing_key_account)
             .map_err(|e| {
                 ActivityError::Application(Box::new(
                     ApplicationFailure::builder(format!(
                         "failed to read SSH signing key '{}' from keychain: {e}",
-                        self.cfg.signing_key_account
+                        self.signing_key_account
                     ))
                     .type_name(FaultCode::AuthFailed.as_str().to_string())
                     .non_retryable(true)
@@ -535,7 +1034,7 @@ impl LiveImplementEffectsPublisher {
         };
         let repo_slug = format!("{}/{}", input.owner, input.repo);
         let landed_at_ms = entry.head_sha.as_ref().map(|_| now_ms);
-        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
         let record = RunRecord {
             run_ulid: input.run_id.to_string(),
             workitem_id: input.workitem_id.clone(),
@@ -630,6 +1129,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
         Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let bindings = self.resolve_bindings(&input)?;
             let effective_role = match &input.effect {
                 ImplementEffectKind::CodeChange { task_role, .. } => task_role.or(input.task_role),
                 ImplementEffectKind::ReworkCapReached { .. } => Some(AgentTaskRole::Rework),
@@ -647,19 +1147,15 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         "`Implement` parked quietly: waiting on **{open_blockers}** open `blocked_by` dependency issue(s)."
                     );
                     let cid = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &msg,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
@@ -703,7 +1199,6 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     };
                     // 1. Load host-persisted artifacts from `runs/<ulid>/` so retries NEVER re-spend LLM tokens.
                     let run_dir = self
-                        .cfg
                         .state_dir
                         .join("runs")
                         .join(input.run_id.to_string());
@@ -748,16 +1243,16 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     // 2. Load Ed25519 SSH signing key strictly in memory & discover modified working bundles
                     //    (`primary` + any enrolled `companion_working`, physically excluding `public_release`).
                     let signer = self.load_signer()?;
-                    let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+                    let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
 
                     let enrolled_companions = load_companion_working_repos(
-                        &self.cfg.state_dir,
+                        &self.state_dir,
                         &input.project_id,
                         &input.owner,
                         &input.repo,
                     );
                     let active_companions: Vec<PersistedCompanionBundleMeta> =
-                        read_companion_bundles_meta(&self.cfg.state_dir, input.run_id)
+                        read_companion_bundles_meta(&self.state_dir, input.run_id)
                             .into_iter()
                             .filter(|meta| {
                                 enrolled_companions.iter().any(|c| {
@@ -822,9 +1317,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             run_dir.display()
                         );
                         let pinned_id = self
-                            .cfg
-                            .github
-                            .upsert_pinned_status_comment(
+                            .ticket_upsert_pinned_status(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -918,9 +1412,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 };
                                 let detail = err.to_string();
                                 let _ = self
-                                    .cfg
-                                    .github
-                                    .add_labels(
+                                    .ticket_add_labels(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -928,9 +1421,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     )
                                     .await;
                                 let pinned_id = self
-                                    .cfg
-                                    .github
-                                    .upsert_pinned_status_comment(
+                                    .ticket_upsert_pinned_status(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -943,9 +1435,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     .await
                                     .ok();
                                 let _ = self
-                                    .cfg
-                                    .github
-                                    .create_comment(
+                                    .ticket_create_comment(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -1004,9 +1495,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         {
                             let detail = screen_errs.join("; ");
                             let pinned_id = self
-                                .cfg
-                                .github
-                                .upsert_pinned_status_comment(
+                                .ticket_upsert_pinned_status(
+                                    &bindings,
                                     &input.owner,
                                     &input.repo,
                                     input.issue_number,
@@ -1061,9 +1551,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             ) => {
                                 let detail = err.to_string();
                                 let _ = self
-                                    .cfg
-                                    .github
-                                    .add_labels(
+                                    .ticket_add_labels(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -1071,9 +1560,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     )
                                     .await;
                                 let pinned_id = self
-                                    .cfg
-                                    .github
-                                    .upsert_pinned_status_comment(
+                                    .ticket_upsert_pinned_status(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -1085,9 +1573,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     .await
                                     .ok();
                                 let _ = self
-                                    .cfg
-                                    .github
-                                    .create_comment(
+                                    .ticket_create_comment(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -1178,9 +1665,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             floor.relaxations.join("; ")
                                         );
                                         let _ = self
-                                            .cfg
-                                            .github
-                                            .add_labels(
+                                            .ticket_add_labels(
+                                                &bindings,
                                                 &input.owner,
                                                 &input.repo,
                                                 input.issue_number,
@@ -1188,9 +1674,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             )
                                             .await;
                                         let pinned_id = self
-                                            .cfg
-                                            .github
-                                            .upsert_pinned_status_comment(
+                                            .ticket_upsert_pinned_status(
+                                                &bindings,
                                                 &input.owner,
                                                 &input.repo,
                                                 input.issue_number,
@@ -1202,9 +1687,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             .await
                                             .ok();
                                         let _ = self
-                                            .cfg
-                                            .github
-                                            .create_comment(
+                                            .ticket_create_comment(
+                                                &bindings,
                                                 &input.owner,
                                                 &input.repo,
                                                 input.issue_number,
@@ -1248,9 +1732,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             "ForbiddenPath: .tsf.toml deleted relative to base_sha under autonomous_squash"
                                                 .to_string();
                                         let _ = self
-                                            .cfg
-                                            .github
-                                            .add_labels(
+                                            .ticket_add_labels(
+                                                &bindings,
                                                 &input.owner,
                                                 &input.repo,
                                                 input.issue_number,
@@ -1258,9 +1741,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             )
                                             .await;
                                         let pinned_id = self
-                                            .cfg
-                                            .github
-                                            .upsert_pinned_status_comment(
+                                            .ticket_upsert_pinned_status(
+                                                &bindings,
                                                 &input.owner,
                                                 &input.repo,
                                                 input.issue_number,
@@ -1317,9 +1799,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         let detail = failure.errors.join("; ");
                         if fault_code == FaultCode::ForbiddenPath {
                             let _ = self
-                                .cfg
-                                .github
-                                .add_labels(
+                                .ticket_add_labels(
+                                    &bindings,
                                     &input.owner,
                                     &input.repo,
                                     input.issue_number,
@@ -1327,9 +1808,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 )
                                 .await;
                             let _ = self
-                                .cfg
-                                .github
-                                .create_comment(
+                                .ticket_create_comment(
+                                    &bindings,
                                     &input.owner,
                                     &input.repo,
                                     input.issue_number,
@@ -1340,9 +1820,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .await;
                         }
                         let pinned_id = self
-                            .cfg
-                            .github
-                            .upsert_pinned_status_comment(
+                            .ticket_upsert_pinned_status(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -1386,21 +1865,19 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         Vec::with_capacity(targets.len());
 
                     for target in targets {
-                        let (t_remote_url, t_is_local) =
-                            self.resolve_remote_url(&target.owner, &target.repo);
-                        let t_git_auth = if t_is_local {
-                            GitAuth::None
-                        } else {
-                            let tok = self
-                                .cfg
-                                .github
-                                .mint_contents_write_token(&target.owner, &target.repo)
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error("mint_contents_write_token", err)
-                                })?;
-                            GitAuth::HttpsBearerToken(tok)
-                        };
+                        let target_git_host = self.resolve_repo_git_host(
+                            &input.project_id,
+                            &target.owner,
+                            &target.repo,
+                            &bindings.primary_git_host,
+                        );
+                        let (t_remote_url, t_git_auth) = self
+                            .resolve_target_remote_and_auth(
+                                &target.owner,
+                                &target.repo,
+                                &target_git_host,
+                            )
+                            .await?;
                         let t_mirror_path = mirrors
                             .repo_mirror_path(&target.owner, &target.repo)
                             .map_err(|e| {
@@ -1421,8 +1898,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             allow_force_with_lease_rebase: *allow_force_with_lease_rebase,
                             remote_url: t_remote_url.clone(),
                             auth: t_git_auth.clone(),
-                            committer_name: self.cfg.committer_name.clone(),
-                            committer_email: self.cfg.committer_email.clone(),
+                            committer_name: self.committer_name.clone(),
+                            committer_email: self.committer_email.clone(),
                             timestamp_secs: manifest_ts_secs,
                             immutable_globs: target.immutable_globs,
                         };
@@ -1450,9 +1927,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 };
                                 let detail = err.to_string();
                                 let _ = self
-                                    .cfg
-                                    .github
-                                    .add_labels(
+                                    .ticket_add_labels(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -1460,33 +1936,31 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     )
                                     .await;
                                 let pinned_id = self
-                                        .cfg
-                                        .github
-                                        .upsert_pinned_status_comment(
-                                            &input.owner,
-                                            &input.repo,
-                                            input.issue_number,
-                                            &input.workitem_id,
-                                            &format!(
-                                                "`{task_display}` refused on host validation (`{}`): {detail}\n\nNo branch was pushed.",
-                                                fault_code.as_str()
-                                            ),
-                                        )
-                                        .await
-                                        .ok();
+                                    .ticket_upsert_pinned_status(
+                                        &bindings,
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &input.workitem_id,
+                                        &format!(
+                                            "`{task_display}` refused on host validation (`{}`): {detail}\n\nNo branch was pushed.",
+                                            fault_code.as_str()
+                                        ),
+                                    )
+                                    .await
+                                    .ok();
                                 let _ = self
-                                        .cfg
-                                        .github
-                                        .create_comment(
-                                            &input.owner,
-                                            &input.repo,
-                                            input.issue_number,
-                                            &format!(
-                                                "@mikeacjones `{task_display}` failed closed (`{}`): {detail}",
-                                                fault_code.as_str()
-                                            ),
-                                        )
-                                        .await;
+                                    .ticket_create_comment(
+                                        &bindings,
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &format!(
+                                            "@mikeacjones `{task_display}` failed closed (`{}`): {detail}",
+                                            fault_code.as_str()
+                                        ),
+                                    )
+                                    .await;
                                 self.record_ledger_run(
                                     &input,
                                     ImplementLedgerEntry {
@@ -1516,23 +1990,34 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             }
                             Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
                                 let detail = err.to_string();
-                                let observed_remote = match self
-                                    .cfg
-                                    .github
-                                    .get_branch_sha(&target.owner, &target.repo, branch_name)
-                                    .await
-                                    .ok()
-                                    .flatten()
+                                let observed_remote = if target_git_host == GitHostId::github()
+                                    && let Some(gh) = &self.github
                                 {
-                                    Some(sha) => Some(sha),
-                                    None => ls_remote_branch_sha(
+                                    match gh
+                                        .get_branch_sha(&target.owner, &target.repo, branch_name)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    {
+                                        Some(sha) => Some(sha),
+                                        None => ls_remote_branch_sha(
+                                            &t_mirror_path,
+                                            &t_remote_url,
+                                            branch_name,
+                                            &t_git_auth,
+                                        )
+                                        .ok()
+                                        .flatten(),
+                                    }
+                                } else {
+                                    ls_remote_branch_sha(
                                         &t_mirror_path,
                                         &t_remote_url,
                                         branch_name,
                                         &t_git_auth,
                                     )
                                     .ok()
-                                    .flatten(),
+                                    .flatten()
                                 };
                                 let status_msg = match &observed_remote {
                                     Some(remote_sha) => format!(
@@ -1544,9 +2029,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     ),
                                 };
                                 let pinned_id = self
-                                    .cfg
-                                    .github
-                                    .upsert_pinned_status_comment(
+                                    .ticket_upsert_pinned_status(
+                                        &bindings,
                                         &input.owner,
                                         &input.repo,
                                         input.issue_number,
@@ -1623,35 +2107,89 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             )
                         };
 
-                        let existing_pr = self
-                            .cfg
-                            .github
-                            .find_open_pr_for_branch(&target.owner, &target.repo, branch_name)
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("find_open_pr_for_branch", err)
+                        let t_pr = if target_git_host != GitHostId::github() {
+                            let host = self.git_hosts.get(&target_git_host).ok_or_else(|| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "git host '{target_git_host}' is not configured for open_or_update_pr on {target_slug}"
+                                    )),
+                                ))
                             })?;
-
-                        let t_pr = match existing_pr {
-                            Some(found) => found,
-                            None => self
-                                .cfg
-                                .github
-                                .create_draft_pull_request(
-                                    &target.owner,
-                                    &target.repo,
-                                    &CreatePullRequestRequest {
+                            let snap = host
+                                .open_or_update_pr(
+                                    &PullRequestMutation {
+                                        repository: RepositoryRef {
+                                            git_host: target_git_host.clone(),
+                                            repository: target_slug.clone(),
+                                            web_url: Some(host.repository_web_url(&target_slug)),
+                                        },
+                                        base_branch: target.base_branch.clone(),
+                                        head_branch: branch_name.clone(),
                                         title: effective_proposal.pr_title.clone(),
-                                        head: branch_name.clone(),
-                                        base: target.base_branch.clone(),
                                         body: initial_body,
                                         draft: true,
+                                        existing_pull_request_id: pr_number_hint
+                                            .filter(|_| target.is_primary)
+                                            .map(|n| n.to_string()),
                                     },
+                                    AuthorityContext::Factory,
                                 )
                                 .await
                                 .map_err(|err| {
-                                    github_error_to_activity_error("create_draft_pull_request", err)
-                                })?,
+                                    git_host_error_to_activity_error("open_or_update_pr", err)
+                                })?;
+                            let pr_num = snap
+                                .pull_request
+                                .pull_request_id
+                                .parse::<u64>()
+                                .unwrap_or(0);
+                            PullRequestInfo {
+                                number: pr_num,
+                                title: snap.title,
+                                body: snap.body,
+                                draft: snap.is_draft,
+                                head_ref: snap.head_branch,
+                                head_sha: snap.head_sha,
+                                base_ref: snap.base_branch,
+                                base_sha: snap.base_sha,
+                                html_url: snap.pull_request.web_url,
+                            }
+                        } else {
+                            let gh = self.github.as_ref().ok_or_else(|| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(
+                                        "GitHub client not configured for pull request publication",
+                                    ),
+                                ))
+                            })?;
+                            let existing_pr = gh
+                                .find_open_pr_for_branch(&target.owner, &target.repo, branch_name)
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error("find_open_pr_for_branch", err)
+                                })?;
+                            match existing_pr {
+                                Some(found) => found,
+                                None => gh
+                                    .create_draft_pull_request(
+                                        &target.owner,
+                                        &target.repo,
+                                        &CreatePullRequestRequest {
+                                            title: effective_proposal.pr_title.clone(),
+                                            head: branch_name.clone(),
+                                            base: target.base_branch.clone(),
+                                            body: initial_body,
+                                            draft: true,
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        github_error_to_activity_error(
+                                            "create_draft_pull_request",
+                                            err,
+                                        )
+                                    })?,
+                            }
                         };
 
                         published_repos.push(PublishedWorkingRepo {
@@ -1683,10 +2221,10 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                         artifact_ids: staged_artifact_ids.clone(),
                                         remote_url: pub_repo.remote_url.clone(),
                                         auth: pub_repo.git_auth.clone(),
-                                        committer_name: self.cfg.committer_name.clone(),
-                                        committer_email: self.cfg.committer_email.clone(),
+                                        committer_name: self.committer_name.clone(),
+                                        committer_email: self.committer_email.clone(),
                                         timestamp_secs: manifest_ts_secs,
-                                        raw_url_base: self.cfg.raw_artifact_url_base.clone(),
+                                        raw_url_base: self.raw_artifact_url_base.clone(),
                                     },
                                     &signer,
                                 )
@@ -1751,20 +2289,64 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     &pub_repo.url_rewrites,
                                 )
                             };
-                            pub_repo.pr = self
-                                .cfg
-                                .github
-                                .update_pull_request_body(
-                                    &pub_repo.owner,
-                                    &pub_repo.repo,
-                                    pub_repo.pr.number,
-                                    None,
-                                    &body,
-                                )
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error("update_pull_request_body", err)
+                            let pub_git_host = self.resolve_repo_git_host(
+                                &input.project_id,
+                                &pub_repo.owner,
+                                &pub_repo.repo,
+                                &bindings.primary_git_host,
+                            );
+                            if pub_git_host != GitHostId::github() {
+                                let host = self.git_hosts.get(&pub_git_host).ok_or_else(|| {
+                                    ActivityError::Application(Box::new(
+                                        ApplicationFailure::non_retryable(format!(
+                                            "git host '{pub_git_host}' not configured for update_pull_request_body"
+                                        )),
+                                    ))
                                 })?;
+                                let snap = host
+                                    .open_or_update_pr(
+                                        &PullRequestMutation {
+                                            repository: RepositoryRef {
+                                                git_host: pub_git_host.clone(),
+                                                repository: target_slug.clone(),
+                                                web_url: Some(
+                                                    host.repository_web_url(&target_slug),
+                                                ),
+                                            },
+                                            base_branch: pub_repo.pr.base_ref.clone(),
+                                            head_branch: pub_repo.pr.head_ref.clone(),
+                                            title: pub_repo.pr.title.clone(),
+                                            body,
+                                            draft: pub_repo.pr.draft,
+                                            existing_pull_request_id: Some(
+                                                pub_repo.pr.number.to_string(),
+                                            ),
+                                        },
+                                        AuthorityContext::Factory,
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        git_host_error_to_activity_error("open_or_update_pr", err)
+                                    })?;
+                                pub_repo.pr.body = snap.body;
+                                pub_repo.pr.html_url = snap.pull_request.web_url;
+                            } else if let Some(gh) = &self.github {
+                                pub_repo.pr = gh
+                                    .update_pull_request_body(
+                                        &pub_repo.owner,
+                                        &pub_repo.repo,
+                                        pub_repo.pr.number,
+                                        None,
+                                        &body,
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        github_error_to_activity_error(
+                                            "update_pull_request_body",
+                                            err,
+                                        )
+                                    })?;
+                            }
                         }
                     }
 
@@ -1791,18 +2373,28 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         if body.is_empty() {
                             continue;
                         }
+                        if bindings.primary_git_host != GitHostId::github()
+                            || self.github.is_none()
+                        {
+                            let _ = self
+                                .ticket_create_comment(
+                                    &bindings,
+                                    &input.owner,
+                                    &input.repo,
+                                    input.issue_number,
+                                    &format!("Re `{}`: {body}", reply.thread_id),
+                                )
+                                .await;
+                            continue;
+                        }
+                        let gh = self.github.as_ref().expect("checked is_some above");
                         let raw_tid = reply
                             .thread_id
                             .trim()
                             .trim_start_matches("comment-")
                             .trim_start_matches("thread-");
                         if raw_tid.starts_with("PRRT_") {
-                            // GraphQL PR review thread ID (e.g. from JudgementCallArbiter rework, #99):
-                            // reply directly in-thread and resolve it so subsequent arbiter passes
-                            // never re-read already-addressed threads.
-                            if self
-                                .cfg
-                                .github
+                            if gh
                                 .reply_pull_request_review_thread(
                                     &display_repo.owner,
                                     &display_repo.repo,
@@ -1812,9 +2404,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .await
                                 .is_ok()
                             {
-                                let _ = self
-                                    .cfg
-                                    .github
+                                let _ = gh
                                     .resolve_pull_request_review_thread(
                                         &display_repo.owner,
                                         &display_repo.repo,
@@ -1822,9 +2412,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     )
                                     .await;
                             } else {
-                                let _ = self
-                                    .cfg
-                                    .github
+                                let _ = gh
                                     .create_comment(
                                         &display_repo.owner,
                                         &display_repo.repo,
@@ -1834,9 +2422,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     .await;
                             }
                         } else if let Ok(comment_id) = raw_tid.parse::<u64>() {
-                            if self
-                                .cfg
-                                .github
+                            if gh
                                 .reply_to_review_comment(
                                     &display_repo.owner,
                                     &display_repo.repo,
@@ -1847,9 +2433,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .await
                                 .is_err()
                             {
-                                let _ = self
-                                    .cfg
-                                    .github
+                                let _ = gh
                                     .create_comment(
                                         &display_repo.owner,
                                         &display_repo.repo,
@@ -1859,9 +2443,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     .await;
                             }
                         } else {
-                            let _ = self
-                                .cfg
-                                .github
+                            let _ = gh
                                 .create_comment(
                                     &display_repo.owner,
                                     &display_repo.repo,
@@ -1892,19 +2474,15 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         )
                     };
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &pinned_msg,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     // 7. Record `runs` and `runs_fts` in `RunsLedger`.
                     let summary = if is_rework || is_simplify {
@@ -1954,16 +2532,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     options,
                     operator_login,
                 } => {
-                    self.cfg
-                        .github
-                        .add_labels(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            &["needs-human".into()],
-                        )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    self.ticket_add_labels(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &["needs-human".into()],
+                    )
+                    .await?;
 
                     let loud_body = render_clarification_comment(
                         operator_login,
@@ -1974,16 +2550,18 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             options: options.clone(),
                         },
                     );
-                    self.cfg
-                        .github
-                        .create_comment(&input.owner, &input.repo, input.issue_number, &loud_body)
-                        .await
-                        .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                    self.ticket_create_comment(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &loud_body,
+                    )
+                    .await?;
 
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
@@ -1992,10 +2570,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 "Parked on `needs-human` (`NeedsClarification`, `prompt_rev={prompt_rev}`)."
                             ),
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     self.record_ledger_run(
                         &input,
@@ -2032,9 +2607,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     reason,
                 } => {
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
@@ -2043,10 +2617,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 "Ignored stale clarification reply (expected `prompt_rev={expected_prompt_rev}`, observed `{observed_prompt_rev:?}`): {reason}"
                             ),
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
@@ -2065,25 +2636,24 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                 }
 
                 ImplementEffectKind::ClarificationResumed => {
-                    self.cfg
-                        .github
-                        .remove_label(&input.owner, &input.repo, input.issue_number, "needs-human")
-                        .await
-                        .map_err(|err| github_error_to_activity_error("remove_label", err))?;
+                    self.ticket_remove_label(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        "needs-human",
+                    )
+                    .await?;
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             "Clarification received; resuming `Implement`.",
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
@@ -2111,11 +2681,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     if *escalate_needs_human {
                         labels.push("needs-human".to_string());
                     }
-                    self.cfg
-                        .github
-                        .add_labels(&input.owner, &input.repo, input.issue_number, &labels)
-                        .await
-                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    self.ticket_add_labels(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &labels,
+                    )
+                    .await?;
 
                     let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                     let reset_note = if resets_at_ms.is_some() {
@@ -2133,33 +2706,27 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         )
                     };
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &pinned_msg,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     if *escalate_needs_human {
-                        self.cfg
-                            .github
-                            .create_comment(
-                                &input.owner,
-                                &input.repo,
-                                input.issue_number,
-                                &format!(
-                                    "@{operator_login} `QuotaExhausted` exceeds the 24h auto-pause ceiling ({reset_note}): {reason}"
-                                ),
-                            )
-                            .await
-                            .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                        self.ticket_create_comment(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &format!(
+                                "@{operator_login} `QuotaExhausted` exceeds the 24h auto-pause ceiling ({reset_note}): {reason}"
+                            ),
+                        )
+                        .await?;
                     }
 
                     self.record_ledger_run(
@@ -2192,30 +2759,24 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                 }
 
                 ImplementEffectKind::QuotaResumed => {
-                    self.cfg
-                        .github
-                        .remove_label(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            "tsf:paused-quota",
-                        )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("remove_label", err))?;
+                    self.ticket_remove_label(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        "tsf:paused-quota",
+                    )
+                    .await?;
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &format!("Quota reset timer fired; resuming `{default_task_display}` (0 strikes)."),
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
@@ -2246,19 +2807,15 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         head_sha.as_deref().unwrap_or("unknown")
                     );
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &reminder,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
@@ -2285,11 +2842,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     trigger_global_ops,
                 } => {
                     if !add_labels.is_empty() {
-                        self.cfg
-                            .github
-                            .add_labels(&input.owner, &input.repo, input.issue_number, add_labels)
-                            .await
-                            .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                        self.ticket_add_labels(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            add_labels,
+                        )
+                        .await?;
                     }
                     let pinned_msg = if *loud_escalation || !add_labels.is_empty() {
                         format!(
@@ -2303,35 +2863,29 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         )
                     };
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &pinned_msg,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
                     if *loud_escalation {
-                        self.cfg
-                            .github
-                            .create_comment(
-                                &input.owner,
-                                &input.repo,
-                                input.issue_number,
-                                &format!(
-                                    "@{operator_login} `{default_task_display}` halted (`{}`): {message}",
-                                    fault_code.as_str()
-                                ),
-                            )
-                            .await
-                            .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                        self.ticket_create_comment(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &format!(
+                                "@{operator_login} `{default_task_display}` halted (`{}`): {message}",
+                                fault_code.as_str()
+                            ),
+                        )
+                        .await?;
                     }
-                    if *trigger_global_ops && let Some(sink) = &self.cfg.ops_sink {
+                    if *trigger_global_ops && let Some(sink) = &self.ops_sink {
                         let _ = sink
                             .report_ops_fault(OpsFaultReport {
                                 fault_code: *fault_code,
@@ -2382,47 +2936,39 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     max_attempts,
                     operator_login,
                 } => {
-                    self.cfg
-                        .github
-                        .add_labels(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            &["needs-human".into()],
-                        )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    self.ticket_add_labels(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &["needs-human".into()],
+                    )
+                    .await?;
                     let msg = format!(
                         "Halted at `PolicyStop:ReworkCapReached` (`{attempts}/{max_attempts}` automated Rework attempts exhausted in epoch `{}` after `{}`).",
                         input.epoch_id,
                         triggering_fault.as_str()
                     );
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &msg,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
-                    self.cfg
-                        .github
-                        .create_comment(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            &format!(
-                                "@{operator_login} {msg} Push a fix commit, request changes, re-apply `tsf:ready`, or comment `/tsf rework [instructions]` / `/tsf retry` to start a new epoch."
-                            ),
-                        )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                        .await?;
+                    self.ticket_create_comment(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &format!(
+                            "@{operator_login} {msg} Push a fix commit, request changes, re-apply `tsf:ready`, or comment `/tsf rework [instructions]` / `/tsf retry` to start a new epoch."
+                        ),
+                    )
+                    .await?;
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
@@ -2469,30 +3015,24 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                 }
 
                 ImplementEffectKind::OperatorPaused { pr_number } => {
-                    self.cfg
-                        .github
-                        .add_labels(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            &["tsf:paused".into()],
-                        )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    self.ticket_add_labels(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &["tsf:paused".into()],
+                    )
+                    .await?;
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             "Paused by operator (`/tsf pause`). Automated Runs are suppressed until resumed.",
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
@@ -2516,23 +3056,26 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                 } => {
                     for label in labels {
                         let _ = self
-                            .cfg
-                            .github
-                            .remove_label(&input.owner, &input.repo, input.issue_number, label)
-                            .await;
-                    }
-                    let pinned_id = if let Some(msg) = status_message {
-                        self.cfg
-                            .github
-                            .upsert_pinned_status_comment(
+                            .ticket_remove_label(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
-                                &input.workitem_id,
-                                msg,
+                                label,
                             )
-                            .await
-                            .ok()
+                            .await;
+                    }
+                    let pinned_id = if let Some(msg) = status_message {
+                        self.ticket_upsert_pinned_status(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            msg,
+                        )
+                        .await
+                        .ok()
                     } else {
                         None
                     };
@@ -2558,45 +3101,37 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     reason,
                     operator_login,
                 } => {
-                    self.cfg
-                        .github
-                        .add_labels(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            &["needs-human".into()],
-                        )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    self.ticket_add_labels(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &["needs-human".into()],
+                    )
+                    .await?;
                     let msg = format!(
                         "Halted on dependency closure: blocking issue #{blocker_issue_number} closed as `{reason:?}`."
                     );
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
                             &msg,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
-                    self.cfg
-                        .github
-                        .create_comment(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            &format!(
-                                "@{operator_login} Blocking dependency #{blocker_issue_number} closed as `{reason:?}` instead of `completed`; re-apply `tsf:ready` or `/tsf retry` if work should proceed."
-                            ),
-                        )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                        .await?;
+                    self.ticket_create_comment(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        input.issue_number,
+                        &format!(
+                            "@{operator_login} Blocking dependency #{blocker_issue_number} closed as `{reason:?}` instead of `completed`; re-apply `tsf:ready` or `/tsf retry` if work should proceed."
+                        ),
+                    )
+                    .await?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,

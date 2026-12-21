@@ -598,9 +598,19 @@ impl ProjectEntry {
                 ))
             })?;
         }
+        if let Some(tracker_repo) = &self.ticket_tracker_repository {
+            let trimmed = tracker_repo.trim();
+            if trimmed.is_empty() || trimmed != tracker_repo || !trimmed.contains('/') {
+                return Err(ConfigError::validation(format!(
+                    "project '{}' has invalid ticket_tracker_repository '{tracker_repo}' (expected '<owner>/<repo>')",
+                    self.project_id
+                )));
+            }
+        }
 
         let mut primary_count = 0usize;
         let mut public_release_count = 0usize;
+        let mut has_non_github_working_repo = false;
 
         for repo in &self.repos {
             let git_host_id = match &repo.git_host {
@@ -612,6 +622,9 @@ impl ProjectEntry {
                 })?,
                 None => GitHostId::github(),
             };
+            if git_host_id != GitHostId::github() && repo.role != RepoRole::PublicRelease {
+                has_non_github_working_repo = true;
+            }
 
             let has_owner = !repo.owner.trim().is_empty();
             let has_name = !repo.name.trim().is_empty();
@@ -736,6 +749,16 @@ impl ProjectEntry {
             fp.validate().map_err(|msg| {
                 ConfigError::validation(format!("project '{}': {msg}", self.project_id))
             })?;
+        }
+
+        if self.enabled
+            && has_non_github_working_repo
+            && self.autonomy_mode == AutonomyMode::AutonomousSquash
+        {
+            return Err(ConfigError::validation(format!(
+                "project '{}' attaches a non-GitHub working repository and cannot enable autonomy_mode = \"autonomous_squash\" (degraded native protection guarantees require human_merge; ADR-0020)",
+                self.project_id
+            )));
         }
 
         Ok(())
