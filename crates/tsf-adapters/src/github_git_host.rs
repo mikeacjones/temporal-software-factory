@@ -550,6 +550,9 @@ impl GitHost for GitHubGitHost {
                         base_branch: pr_info.base_ref,
                         base_sha: pr_info.base_sha,
                         mergeable: None,
+                        labels: Vec::new(),
+                        author_login: String::new(),
+                        author_is_bot: false,
                     })
                 }
                 AuthorityContext::Operator => {
@@ -597,6 +600,9 @@ impl GitHost for GitHubGitHost {
                         base_branch: req.base_branch.clone(),
                         base_sha: String::new(),
                         mergeable: None,
+                        labels: Vec::new(),
+                        author_login: String::new(),
+                        author_is_bot: false,
                     })
                 }
             }

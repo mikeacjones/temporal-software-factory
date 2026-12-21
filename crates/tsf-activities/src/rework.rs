@@ -13,11 +13,14 @@ use std::sync::{Arc, Mutex};
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_host::GitHost;
 use tsf_adapters::git_mirror::{BareMirrorStore, git_commit_exists};
 use tsf_adapters::github::{GitHubAppClient, HumanSurface};
 use tsf_adapters::ledger::{RunListFilter, RunsLedger};
 use tsf_adapters::runner::decode_zstd_bytes;
+use tsf_adapters::ticket_tracker::TicketTracker;
 use tsf_adapters::time::current_unix_ms;
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, is_bot_status_comment,
 };
@@ -32,8 +35,12 @@ use tsf_workflows::activities::{
 };
 
 use crate::github_error_to_activity_error;
+use crate::implement::{
+    git_host_error_to_activity_error, resolve_project_provider_bindings,
+    ticket_tracker_error_to_activity_error,
+};
 use crate::runner_common::{
-    MirrorRunSyncParams, resolve_pr_head_refspecs, sync_bare_mirror_for_run,
+    MirrorRunSyncParams, resolve_pr_head_refspecs, sync_bare_mirror_for_run_with_host,
 };
 
 const MAX_REWORK_CHECK_LOG_BYTES: usize = 64 * 1024;
@@ -46,13 +53,15 @@ pub trait ReworkContextFetcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<FetchReworkContextOutput, ActivityError>> + Send + 'a>>;
 }
 
-/// Production `FetchReworkContext` executor enforcing `Rework`'s bounded read grants (`#33` AC 1).
+/// Production `FetchReworkContext` executor enforcing `Rework`'s bounded read grants (`#33` AC 1, `P4H` P1-7).
 pub struct LiveReworkContextFetcher {
     state_dir: PathBuf,
     ledger: Arc<Mutex<RunsLedger>>,
-    github: Arc<dyn HumanSurface>,
+    github: Option<Arc<dyn HumanSurface>>,
     github_app_client: Option<Arc<GitHubAppClient>>,
     git_remote_base_url: Option<String>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveReworkContextFetcher {
@@ -64,9 +73,31 @@ impl LiveReworkContextFetcher {
         Self {
             state_dir,
             ledger,
+            github: Some(github),
+            github_app_client: None,
+            git_remote_base_url: None,
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
+        }
+    }
+
+    /// Multi-provider [`LiveReworkContextFetcher`] supporting GitHub, Forgejo, and hybrid
+    /// Projects independently (`P4H` P1-7, ADR-0020).
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Option<Arc<dyn HumanSurface>>,
+        git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
             github,
             github_app_client: None,
             git_remote_base_url: None,
+            git_hosts,
+            ticket_trackers,
         }
     }
 
@@ -88,37 +119,101 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
     ) -> Pin<Box<dyn Future<Output = Result<FetchReworkContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let pr = self
-                .github
-                .get_pull_request(&input.owner, &input.repo, input.pr_number)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+            let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+                || self
+                    .ticket_trackers
+                    .keys()
+                    .any(|k| *k != TicketTrackerId::github());
+            let bindings = resolve_project_provider_bindings(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.github.is_some(),
+            )?;
+
+            let (pr_number, pr_title, pr_draft, pr_head_ref, pr_head_sha, pr_base_ref, pr_base_sha) =
+                if bindings.primary_git_host != GitHostId::github() {
+                    let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "git host '{}' not configured for FetchReworkContext on project '{}'",
+                                bindings.primary_git_host, input.project_id
+                            ),
+                        )))
+                    })?;
+                    let repo_slug = format!("{}/{}", input.owner, input.repo);
+                    let pr_ref = PullRequestRef {
+                        repository: RepositoryRef {
+                            git_host: bindings.primary_git_host.clone(),
+                            repository: repo_slug.clone(),
+                            web_url: Some(host.repository_web_url(&repo_slug)),
+                        },
+                        pull_request_id: input.pr_number.to_string(),
+                        display_key: format!("#{}", input.pr_number),
+                        web_url: Some(
+                            host.pull_request_web_url(&repo_slug, &input.pr_number.to_string()),
+                        ),
+                    };
+                    let snap = host.get_pull_request(&pr_ref).await.map_err(|err| {
+                        git_host_error_to_activity_error("get_pull_request(rework)", err)
+                    })?;
+                    (
+                        input.pr_number,
+                        snap.title,
+                        snap.is_draft,
+                        snap.head_branch,
+                        snap.head_sha,
+                        snap.base_branch,
+                        snap.base_sha,
+                    )
+                } else {
+                    let gh = self.github.as_ref().ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            "GitHub client not configured for FetchReworkContext",
+                        )))
+                    })?;
+                    let pr = gh
+                        .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+                    (
+                        pr.number,
+                        pr.title,
+                        pr.draft,
+                        pr.head_ref,
+                        pr.head_sha,
+                        pr.base_ref,
+                        pr.base_sha,
+                    )
+                };
 
             let head_sha = input
                 .head_sha_hint
                 .clone()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| pr.head_sha.clone());
+                .unwrap_or(pr_head_sha);
             let base_sha = input
                 .base_sha_hint
                 .clone()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| pr.base_sha.clone());
-            let head_branch = if !pr.head_ref.is_empty() {
-                pr.head_ref.clone()
+                .unwrap_or(pr_base_sha);
+            let head_branch = if !pr_head_ref.is_empty() {
+                pr_head_ref
             } else {
                 input.branch_name_hint.clone().unwrap_or_default()
             };
-            let base_branch = if !pr.base_ref.is_empty() {
-                pr.base_ref.clone()
+            let base_branch = if !pr_base_ref.is_empty() {
+                pr_base_ref
             } else {
                 "main".into()
             };
 
-            // 1. Sync bare mirror so `base_sha` and `head_sha` are ready for Runner clone & conflict inspection.
+            // 1. Sync provider-qualified bare mirror so `base_sha` and `head_sha` are ready.
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
-                .repo_mirror_path(&input.owner, &input.repo)
+                .repo_mirror_path_for_host(&bindings.primary_git_host, &input.owner, &input.repo)
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("invalid repository identifier: {e}"),
@@ -128,12 +223,14 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 || (!head_sha.is_empty() && !git_commit_exists(&mirror_dir, &head_sha))
                 || (!base_sha.is_empty() && !git_commit_exists(&mirror_dir, &base_sha));
             if needs_sync
-                && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
+                && (self.github_app_client.is_some()
+                    || self.git_remote_base_url.is_some()
+                    || bindings.primary_git_host != GitHostId::github())
             {
                 let mut extra = resolve_pr_head_refspecs(
                     &input.owner,
                     &input.repo,
-                    pr.number,
+                    pr_number,
                     Some(head_sha.clone()),
                     self.git_remote_base_url.as_deref(),
                 );
@@ -142,15 +239,18 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         "+refs/heads/{head_branch}:refs/heads/{head_branch}"
                     ));
                 }
-                let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                    state_dir: &self.state_dir,
-                    github_client: self.github_app_client.as_ref(),
-                    git_remote_base_url: self.git_remote_base_url.as_deref(),
-                    owner: &input.owner,
-                    repo: &input.repo,
-                    target_sha: &head_sha,
-                    extra_refspecs: &extra,
-                })
+                let _ = sync_bare_mirror_for_run_with_host(
+                    MirrorRunSyncParams {
+                        state_dir: &self.state_dir,
+                        github_client: self.github_app_client.as_ref(),
+                        git_remote_base_url: self.git_remote_base_url.as_deref(),
+                        owner: &input.owner,
+                        repo: &input.repo,
+                        target_sha: &head_sha,
+                        extra_refspecs: &extra,
+                    },
+                    Some(&bindings.primary_git_host),
+                )
                 .await;
             }
 
@@ -276,13 +376,15 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     reviewer,
                     summary_body_hint,
                 } => {
-                    let (resolved_reviewer, summary_body) = if review_id > 0 {
-                        match self
-                            .github
+                    let (resolved_reviewer, summary_body) = if review_id > 0
+                        && bindings.primary_git_host == GitHostId::github()
+                        && let Some(gh) = &self.github
+                    {
+                        match gh
                             .get_pull_request_review(
                                 &input.owner,
                                 &input.repo,
-                                pr.number,
+                                pr_number,
                                 review_id,
                             )
                             .await
@@ -305,16 +407,18 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         (reviewer.clone(), summary_body_hint.unwrap_or_default())
                     };
 
-                    let raw_inline = if review_id > 0 {
-                        self.github
-                            .list_pull_request_review_comments(
-                                &input.owner,
-                                &input.repo,
-                                pr.number,
-                                review_id,
-                            )
-                            .await
-                            .unwrap_or_default()
+                    let raw_inline = if review_id > 0
+                        && bindings.primary_git_host == GitHostId::github()
+                        && let Some(gh) = &self.github
+                    {
+                        gh.list_pull_request_review_comments(
+                            &input.owner,
+                            &input.repo,
+                            pr_number,
+                            review_id,
+                        )
+                        .await
+                        .unwrap_or_default()
                     } else {
                         Vec::new()
                     };
@@ -378,7 +482,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         head_branch: head_branch.clone(),
                         head_sha: head_sha.clone(),
                         conflicted_files,
-                        rebase_allowed: rebase_allowed && pr.draft,
+                        rebase_allowed: rebase_allowed && pr_draft,
                     }
                 }
             };
@@ -386,20 +490,61 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
             // 4. Fetch originating ticket spec + human comments (bot status stripped) for Delivery Work items.
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
                 (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
-                    let issue = self
-                        .github
-                        .get_issue(&input.owner, &input.repo, issue_num)
-                        .await
-                        .map_err(|err| github_error_to_activity_error("get_issue", err))?;
-                    let gh_comments = self
-                        .github
-                        .list_issue_comments(&input.owner, &input.repo, issue_num)
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("list_issue_comments", err)
-                        })?;
+                    let (issue_title, issue_body, prompt_comments) =
+                        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+                            let ticket_ref = TicketRef {
+                                tracker: bindings.tracker_id.clone(),
+                                ticket_id: format!("{}#{issue_num}", bindings.tracker_repo_slug),
+                                display_key: format!("#{issue_num}"),
+                                web_url: None,
+                            };
+                            let snap = tracker.read(&ticket_ref).await.map_err(|err| {
+                                ticket_tracker_error_to_activity_error("read(rework)", err)
+                            })?;
+                            let comments: Vec<PromptCommentInput> = snap
+                                .comments
+                                .into_iter()
+                                .map(|c| PromptCommentInput {
+                                    id: c.comment_id.parse::<u64>().unwrap_or(0),
+                                    author: c.author,
+                                    is_bot: c.is_bot,
+                                    body: c.body,
+                                })
+                                .collect();
+                            (snap.title, snap.body, comments)
+                        } else if bindings.tracker_id == TicketTrackerId::github()
+                            && let Some(gh) = &self.github
+                        {
+                            let issue = gh
+                                .get_issue(&input.owner, &input.repo, issue_num)
+                                .await
+                                .map_err(|err| github_error_to_activity_error("get_issue", err))?;
+                            let gh_comments = gh
+                                .list_issue_comments(&input.owner, &input.repo, issue_num)
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error("list_issue_comments", err)
+                                })?;
+                            let comments: Vec<PromptCommentInput> = gh_comments
+                                .into_iter()
+                                .map(|c| PromptCommentInput {
+                                    id: c.id,
+                                    author: c.author,
+                                    is_bot: c.is_bot,
+                                    body: c.body,
+                                })
+                                .collect();
+                            (issue.title, issue.body, comments)
+                        } else {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "ticket tracker '{}' is not configured for FetchReworkContext on project '{}'",
+                                    bindings.tracker_id, input.project_id
+                                )),
+                            )));
+                        };
 
-                    let broker_comments: Vec<BrokerContextItemDto> = gh_comments
+                    let broker_comments: Vec<BrokerContextItemDto> = prompt_comments
                         .iter()
                         .filter(|c| !c.is_bot && !is_bot_status_comment(&c.body))
                         .map(|c| {
@@ -417,21 +562,11 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         })
                         .collect();
 
-                    let prompt_comments: Vec<PromptCommentInput> = gh_comments
-                        .into_iter()
-                        .map(|c| PromptCommentInput {
-                            id: c.id,
-                            author: c.author,
-                            is_bot: c.is_bot,
-                            body: c.body,
-                        })
-                        .collect();
-
                     (
                         ReworkOrigin::Delivery {
                             issue_number: issue_num,
-                            issue_title: issue.title,
-                            issue_body: issue.body,
+                            issue_title,
+                            issue_body,
                             comments: prompt_comments,
                         },
                         broker_comments,
@@ -439,8 +574,8 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 }
                 _ => (
                     ReworkOrigin::StandalonePr {
-                        pr_number: pr.number,
-                        pr_title: pr.title.clone(),
+                        pr_number,
+                        pr_title: pr_title.clone(),
                     },
                     Vec::new(),
                 ),
@@ -449,7 +584,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
             let packet = build_rework_prompt_packet(&ReworkPromptInput {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
-                pr_number: pr.number,
+                pr_number,
                 head_branch: head_branch.clone(),
                 head_sha: head_sha.clone(),
                 base_branch: base_branch.clone(),
@@ -469,17 +604,17 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     id: head_sha.clone(),
                     summary: format!(
                         "PR #{} branch '{head_branch}' on base '{base_sha}'",
-                        pr.number
+                        pr_number
                     ),
                     unresolved: false,
                 });
             }
 
             Ok(FetchReworkContextOutput {
-                pr_number: pr.number,
+                pr_number,
                 issue_number: input.issue_number,
-                pr_title: pr.title,
-                pr_is_draft: pr.draft,
+                pr_title,
+                pr_is_draft: pr_draft,
                 head_branch,
                 head_sha,
                 base_branch,

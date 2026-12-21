@@ -574,6 +574,75 @@ impl TicketTracker for ForgejoTicketTracker {
         })
     }
 
+    fn list_open_tickets<'a>(
+        &'a self,
+        repository: &'a RepositoryRef,
+    ) -> BoxTicketTrackerFuture<'a, Vec<TicketSnapshot>> {
+        Box::pin(async move {
+            let (owner, repo) = repository
+                .repository
+                .split_once('/')
+                .filter(|(o, r)| !o.trim().is_empty() && !r.trim().is_empty() && !r.contains('/'))
+                .ok_or_else(|| {
+                    TicketTrackerError::InvalidTarget(format!(
+                        "invalid repository '{}': expected 'owner/repo'",
+                        repository.repository
+                    ))
+                })?;
+            let issues = self
+                .client
+                .list_issues(owner, repo, "open", AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            let mut out = Vec::new();
+            for issue in issues {
+                if issue.pull_request.is_some() {
+                    continue;
+                }
+                let raw_comments = self
+                    .client
+                    .list_issue_comments(owner, repo, issue.number, AuthorityContext::Factory)
+                    .await
+                    .map_err(Self::map_forgejo_error)?;
+                let comments = raw_comments
+                    .into_iter()
+                    .map(|c| {
+                        let author = c
+                            .user
+                            .as_ref()
+                            .map(|u| u.login.clone())
+                            .unwrap_or_default();
+                        let is_bot = author.ends_with("[bot]")
+                            || author.eq_ignore_ascii_case("tsf-factory");
+                        TicketCommentSnapshot {
+                            comment_id: c.id.to_string(),
+                            author,
+                            is_bot,
+                            body: c.body,
+                        }
+                    })
+                    .collect();
+                let ticket = TicketRef {
+                    tracker: self.tracker_id.clone(),
+                    ticket_id: format!("{owner}/{repo}#{}", issue.number),
+                    display_key: format!("#{}", issue.number),
+                    web_url: Some(self.ticket_web_url(&format!("{owner}/{repo}"), &issue.number.to_string())),
+                };
+                out.push(TicketSnapshot {
+                    ticket,
+                    repository: Some(repository.clone()),
+                    title: issue.title,
+                    body: issue.body,
+                    state: issue.state,
+                    labels: issue.labels.into_iter().map(|l| l.name).collect(),
+                    comments,
+                    open_blocker_count: None,
+                });
+            }
+            Ok(out)
+        })
+    }
+
     fn publish_update<'a>(
         &'a self,
         update: &'a TicketUpdate,

@@ -154,6 +154,73 @@ pub fn load_companion_working_repos(
         .collect()
 }
 
+/// Resolve the configured [`GitHostId`] for `(owner, repo)` from `<state_dir>/projects.toml`
+/// (`P4H` P1-1, P1-6). Fails closed (`Err`) if `projects.toml` is corrupt or if `project_id` is
+/// omitted and `(owner, repo)` matches multiple distinct enabled Git hosts. Defaults to
+/// [`GitHostId::github()`] when `projects.toml` is absent or the repo is not enrolled.
+pub fn resolve_repo_git_host_for_slug(
+    state_dir: &Path,
+    project_id: Option<&str>,
+    owner: &str,
+    repo: &str,
+) -> Result<GitHostId, String> {
+    let projects_path = state_dir.join("projects.toml");
+    if !projects_path.exists() {
+        return Ok(GitHostId::github());
+    }
+    let raw = fs::read_to_string(&projects_path)
+        .map_err(|e| format!("failed to read '{}': {e}", projects_path.display()))?;
+    let cfg = ProjectsConfig::from_toml_str(&raw)
+        .map_err(|e| format!("invalid projects.toml '{}': {e}", projects_path.display()))?;
+
+    let matches_slug = |entry: &ProjectRepoEntry| -> bool {
+        entry
+            .effective_owner_and_name()
+            .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+            .unwrap_or_else(|| {
+                entry.owner.eq_ignore_ascii_case(owner) && entry.name.eq_ignore_ascii_case(repo)
+            })
+    };
+
+    if let Some(pid) = project_id
+        && !pid.trim().is_empty()
+        && let Some(proj) = cfg.projects.iter().find(|p| p.project_id == pid)
+    {
+        if let Some(entry) = proj.repos.iter().find(|r| matches_slug(r)) {
+            return Ok(entry.effective_git_host_id());
+        }
+        if let Some(primary) = proj.primary_repo() {
+            return Ok(primary.effective_git_host_id());
+        }
+    }
+
+    let mut matched_hosts: Vec<GitHostId> = Vec::new();
+    for proj in &cfg.projects {
+        if !proj.enabled {
+            continue;
+        }
+        for entry in &proj.repos {
+            if matches_slug(entry) {
+                let h = entry.effective_git_host_id();
+                if !matched_hosts.contains(&h) {
+                    matched_hosts.push(h);
+                }
+            }
+        }
+    }
+    if matched_hosts.len() > 1 {
+        let hosts: Vec<&str> = matched_hosts.iter().map(|h| h.as_str()).collect();
+        return Err(format!(
+            "ambiguous git_host bindings for {owner}/{repo} in projects.toml: {}",
+            hosts.join(", ")
+        ));
+    }
+    Ok(matched_hosts
+        .into_iter()
+        .next()
+        .unwrap_or_else(GitHostId::github))
+}
+
 /// Discover a non-default delivery branch name in `(owner, repo)`'s bare mirror pointing at `head_sha`.
 pub fn find_delivery_branch_at_sha(
     mirrors: &BareMirrorStore,
@@ -162,7 +229,28 @@ pub fn find_delivery_branch_at_sha(
     head_sha: &str,
     base_branch: &str,
 ) -> Option<String> {
-    let mirror_path = mirrors.repo_mirror_path(owner, repo).ok()?;
+    find_delivery_branch_at_sha_for_host(
+        mirrors,
+        &GitHostId::github(),
+        owner,
+        repo,
+        head_sha,
+        base_branch,
+    )
+}
+
+/// Provider-qualified [`find_delivery_branch_at_sha`] (`P4H` P1-1).
+pub fn find_delivery_branch_at_sha_for_host(
+    mirrors: &BareMirrorStore,
+    git_host: &GitHostId,
+    owner: &str,
+    repo: &str,
+    head_sha: &str,
+    base_branch: &str,
+) -> Option<String> {
+    let mirror_path = mirrors
+        .repo_mirror_path_for_host(git_host, owner, repo)
+        .ok()?;
     if !mirror_path.exists() {
         return None;
     }
@@ -206,8 +294,25 @@ pub fn resolve_companion_mirror_state(
     repo: &str,
     delivery_branch: Option<&str>,
 ) -> Result<CompanionMirrorState, String> {
+    resolve_companion_mirror_state_for_host(
+        mirrors,
+        &GitHostId::github(),
+        owner,
+        repo,
+        delivery_branch,
+    )
+}
+
+/// Provider-qualified [`resolve_companion_mirror_state`] (`P4H` P1-1).
+pub fn resolve_companion_mirror_state_for_host(
+    mirrors: &BareMirrorStore,
+    git_host: &GitHostId,
+    owner: &str,
+    repo: &str,
+    delivery_branch: Option<&str>,
+) -> Result<CompanionMirrorState, String> {
     let head_cfg = mirrors
-        .read_blob(owner, repo, "HEAD", ".tsf.toml")
+        .read_blob_for_host(git_host, owner, repo, "HEAD", ".tsf.toml")
         .ok()
         .flatten()
         .and_then(|b| String::from_utf8(b).ok())
@@ -218,21 +323,21 @@ pub fn resolve_companion_mirror_state(
         .unwrap_or_else(|| "main".to_string());
 
     let base_sha = mirrors
-        .resolve_commit_sha(owner, repo, &format!("refs/heads/{base_branch}"))
-        .or_else(|_| mirrors.resolve_commit_sha(owner, repo, &base_branch))
-        .or_else(|_| mirrors.resolve_commit_sha(owner, repo, "HEAD"))
+        .resolve_commit_sha_for_host(git_host, owner, repo, &format!("refs/heads/{base_branch}"))
+        .or_else(|_| mirrors.resolve_commit_sha_for_host(git_host, owner, repo, &base_branch))
+        .or_else(|_| mirrors.resolve_commit_sha_for_host(git_host, owner, repo, "HEAD"))
         .map_err(|e| format!("unable to resolve base branch '{base_branch}' for {owner}/{repo}: {e}"))?;
 
     let existing_tip = delivery_branch.and_then(|br| {
         mirrors
-            .resolve_commit_sha(owner, repo, &format!("refs/heads/{br}"))
-            .or_else(|_| mirrors.resolve_commit_sha(owner, repo, br))
+            .resolve_commit_sha_for_host(git_host, owner, repo, &format!("refs/heads/{br}"))
+            .or_else(|_| mirrors.resolve_commit_sha_for_host(git_host, owner, repo, br))
             .ok()
     });
 
     let checkout_sha = existing_tip.clone().unwrap_or_else(|| base_sha.clone());
     let checkout_cfg = mirrors
-        .read_blob(owner, repo, &checkout_sha, ".tsf.toml")
+        .read_blob_for_host(git_host, owner, repo, &checkout_sha, ".tsf.toml")
         .ok()
         .flatten()
         .and_then(|b| String::from_utf8(b).ok())

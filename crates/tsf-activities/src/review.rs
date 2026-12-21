@@ -20,9 +20,7 @@ use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
-use tsf_policy::identity::{
-    GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId, VerificationTarget,
-};
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::implement::{
     CLARIFICATION_MARKER_PREFIX, PromptCommentInput, is_bot_status_comment,
 };
@@ -48,7 +46,8 @@ use crate::implement::{
 };
 use crate::runner_common::{
     CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
-    resolve_companion_mirror_state, resolve_pr_head_refspecs, sync_bare_mirror_for_run_with_host,
+    resolve_companion_mirror_state_for_host, resolve_pr_head_refspecs,
+    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -211,26 +210,24 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                         host.pull_request_web_url(&repo_slug, &input.pr_number.to_string()),
                     ),
                 };
-                let resolved = host
-                    .resolve_verification_target(&pr_ref, VerificationTarget::PullRequestHead)
+                let pr_snap = host
+                    .get_pull_request(&pr_ref)
                     .await
-                    .map_err(|err| {
-                        git_host_error_to_activity_error("resolve_verification_target(review)", err)
-                    })?;
+                    .map_err(|err| git_host_error_to_activity_error("get_pull_request(review)", err))?;
                 (
                     input.pr_number,
-                    format!("pr-{}", input.pr_number),
-                    format!("PR #{}", input.pr_number),
-                    "open".to_string(),
-                    false,
-                    format!("pr-{}", input.pr_number),
-                    resolved.head_sha,
-                    "main".to_string(),
-                    resolved.base_sha,
-                    String::new(),
-                    false,
-                    String::new(),
-                    Vec::<String>::new(),
+                    format!("pr-{}", pr_snap.pull_request.pull_request_id),
+                    pr_snap.title,
+                    pr_snap.state,
+                    pr_snap.is_draft,
+                    pr_snap.head_branch,
+                    pr_snap.head_sha,
+                    pr_snap.base_branch,
+                    pr_snap.base_sha,
+                    pr_snap.author_login,
+                    pr_snap.author_is_bot,
+                    pr_snap.body,
+                    pr_snap.labels,
                 )
             } else {
                 let gh = self.github.as_ref().ok_or_else(|| {
@@ -343,8 +340,9 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                     base_sha: comp_base,
                     existing_delivery_tip: Some(_),
                     ..
-                }) = resolve_companion_mirror_state(
+                }) = resolve_companion_mirror_state_for_host(
                     &mirrors,
+                    &comp_host,
                     &comp.owner,
                     &comp.name,
                     Some(&pr_head_ref),
@@ -513,6 +511,14 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
     ) -> Pin<Box<dyn Future<Output = Result<FetchOpenReviewThreadsOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let repo_git_host =
+                resolve_repo_git_host_for_slug(&self.state_dir, None, &input.owner, &input.repo)
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                    })?;
+            if repo_git_host != GitHostId::github() {
+                return Ok(FetchOpenReviewThreadsOutput::default());
+            }
             let Some(gh) = &self.github else {
                 return Ok(FetchOpenReviewThreadsOutput::default());
             };
@@ -868,9 +874,29 @@ impl LiveReviewEffectsPublisher {
         operator_login: &str,
     ) -> Result<(bool, bool), ActivityError> {
         if bindings.primary_git_host != GitHostId::github() {
-            // Non-GitHub Git host (e.g. Forgejo): handoff status is communicated via the
-            // authoritative Ticket tracker pinned status + published `tsf/automated-review` status.
-            return Ok((false, false));
+            let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "git host '{}' not configured for handoff_draft_pr_to_human_reviewer",
+                    bindings.primary_git_host
+                ))))
+            })?;
+            let repo_slug = format!("{owner}/{repo}");
+            let pr_ref = PullRequestRef {
+                repository: RepositoryRef {
+                    git_host: bindings.primary_git_host.clone(),
+                    repository: repo_slug.clone(),
+                    web_url: Some(host.repository_web_url(&repo_slug)),
+                },
+                pull_request_id: pr_number.to_string(),
+                display_key: format!("#{pr_number}"),
+                web_url: Some(host.pull_request_web_url(&repo_slug, &pr_number.to_string())),
+            };
+            return host
+                .handoff_pr_to_human_review(&pr_ref, operator_login)
+                .await
+                .map_err(|err| {
+                    git_host_error_to_activity_error("handoff_pr_to_human_review", err)
+                });
         }
         let gh = self.github.as_ref().ok_or_else(|| {
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
@@ -1751,6 +1777,14 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
         Box::pin(async move {
             let short_sha = &input.head_sha[..input.head_sha.len().min(12)];
             let mut out = ApplyJudgementCallDispositionsOutput::default();
+            let repo_git_host =
+                resolve_repo_git_host_for_slug(&self.state_dir, None, &input.owner, &input.repo)
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                    })?;
+            if repo_git_host != GitHostId::github() {
+                return Ok(out);
+            }
             let Some(gh) = &self.github else {
                 return Ok(out);
             };

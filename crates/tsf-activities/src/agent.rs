@@ -49,8 +49,9 @@ use tsf_adapters::stage_home::{
     build_agy_workspace_mcp_json_for_stage2, build_claude_mcp_json_for_pool,
     build_claude_mcp_json_for_stage2, build_claude_settings_json_for_hooks_path,
     build_codex_config_toml_for_profile, build_codex_hooks_json_for_hooks_path,
-    extract_base_pinned_instructions_from_mirror, extract_repo_base_skills_from_mirror,
-    harden_command_spec_for_cold_brake, preflight_agy_quota, stage_runner_home_with_options,
+    extract_base_pinned_instructions_from_mirror_for_host,
+    extract_repo_base_skills_from_mirror_for_host, harden_command_spec_for_cold_brake,
+    preflight_agy_quota, stage_runner_home_with_options,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
@@ -88,10 +89,11 @@ use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteA
 use crate::execution_plan::stale_execution_plan_activity_error;
 use crate::runner_common::{
     CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
-    PersistedCompanionBundleMeta, ensure_egress_guard, find_delivery_branch_at_sha,
+    PersistedCompanionBundleMeta, ensure_egress_guard, find_delivery_branch_at_sha_for_host,
     load_companion_working_repos, make_lease_pgid_updater, resolve_checkout_refspecs,
-    resolve_companion_mirror_state, resolve_public_release_project_context,
-    sync_bare_mirror_for_run, write_companion_bundles_atomic, write_initial_active_run_lease,
+    resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
+    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
+    write_companion_bundles_atomic, write_initial_active_run_lease,
 };
 
 // Re-export isolated-process-group deadline-yield helper confined in `tsf-adapters` (ADR-0010).
@@ -675,10 +677,24 @@ impl RunnerAgentRunExecutor {
                 .head_sha
                 .clone()
                 .unwrap_or_else(|| input.base_sha.clone());
+            let repo_git_host = resolve_repo_git_host_for_slug(
+                &self.cfg.state_dir,
+                Some(&input.project_id),
+                &input.owner,
+                &input.repo,
+            )
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?;
             let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
             let skip_sync = input.role == AgentTaskRole::PublicRelease
                 && mirrors
-                    .resolve_commit_sha(&input.owner, &input.repo, &checkout_sha)
+                    .resolve_commit_sha_for_host(
+                        &repo_git_host,
+                        &input.owner,
+                        &input.repo,
+                        &checkout_sha,
+                    )
                     .is_ok();
             if self.cfg.sync_mirror_before_checkout && !skip_sync {
                 let gh_for_sync = if input.role == AgentTaskRole::PublicRelease {
@@ -691,15 +707,18 @@ impl RunnerAgentRunExecutor {
                     &input.extra_refspecs,
                     self.cfg.git_remote_base_url.as_deref(),
                 );
-                let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                    state_dir: &self.cfg.state_dir,
-                    github_client: gh_for_sync,
-                    git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                    owner: &input.owner,
-                    repo: &input.repo,
-                    target_sha: &checkout_sha,
-                    extra_refspecs: &effective_refspecs,
-                })
+                let sync_res = sync_bare_mirror_for_run_with_host(
+                    MirrorRunSyncParams {
+                        state_dir: &self.cfg.state_dir,
+                        github_client: gh_for_sync,
+                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                        owner: &input.owner,
+                        repo: &input.repo,
+                        target_sha: &checkout_sha,
+                        extra_refspecs: &effective_refspecs,
+                    },
+                    Some(&repo_git_host),
+                )
                 .await?;
                 if let Err(err) = sync_res {
                     return Ok(start_failed_output(
@@ -712,7 +731,13 @@ impl RunnerAgentRunExecutor {
             }
 
             let repo_cfg = mirrors
-                .read_blob(&input.owner, &input.repo, &checkout_sha, ".tsf.toml")
+                .read_blob_for_host(
+                    &repo_git_host,
+                    &input.owner,
+                    &input.repo,
+                    &checkout_sha,
+                    ".tsf.toml",
+                )
                 .ok()
                 .flatten()
                 .and_then(|b| String::from_utf8(b).ok())
@@ -721,7 +746,13 @@ impl RunnerAgentRunExecutor {
                 repo_cfg.clone()
             } else {
                 mirrors
-                    .read_blob(&input.owner, &input.repo, &input.base_sha, ".tsf.toml")
+                    .read_blob_for_host(
+                        &repo_git_host,
+                        &input.owner,
+                        &input.repo,
+                        &input.base_sha,
+                        ".tsf.toml",
+                    )
                     .ok()
                     .flatten()
                     .and_then(|b| String::from_utf8(b).ok())
@@ -779,9 +810,14 @@ impl RunnerAgentRunExecutor {
                             .strip_prefix("refs/remotes/origin/")
                             .map(|b| format!("refs/heads/{b}"));
                         let resolved = mirrors
-                            .resolve_commit_sha(&input.owner, &input.repo, dst)
+                            .resolve_commit_sha_for_host(&repo_git_host, &input.owner, &input.repo, dst)
                             .or_else(|err| match &branch_fallback {
-                                Some(fb) => mirrors.resolve_commit_sha(&input.owner, &input.repo, fb),
+                                Some(fb) => mirrors.resolve_commit_sha_for_host(
+                                    &repo_git_host,
+                                    &input.owner,
+                                    &input.repo,
+                                    fb,
+                                ),
                                 None => Err(err),
                             });
                         if let Ok(sha) = resolved {
@@ -794,8 +830,20 @@ impl RunnerAgentRunExecutor {
                 let origin_ref = format!("refs/remotes/origin/{primary_base_branch}");
                 let head_ref = format!("refs/heads/{primary_base_branch}");
                 if let Ok(sha) = mirrors
-                    .resolve_commit_sha(&input.owner, &input.repo, &origin_ref)
-                    .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, &head_ref))
+                    .resolve_commit_sha_for_host(
+                        &repo_git_host,
+                        &input.owner,
+                        &input.repo,
+                        &origin_ref,
+                    )
+                    .or_else(|_| {
+                        mirrors.resolve_commit_sha_for_host(
+                            &repo_git_host,
+                            &input.owner,
+                            &input.repo,
+                            &head_ref,
+                        )
+                    })
                 {
                     extra_refs.push((origin_ref, sha));
                 }
@@ -815,10 +863,11 @@ impl RunnerAgentRunExecutor {
                 remote_url: None,
             };
             let mirrors_clone = mirrors.clone();
+            let repo_git_host_clone = repo_git_host.clone();
             let tar_bytes = tokio::task::spawn_blocking(move || {
                 let mut buf = Vec::new();
                 mirrors_clone
-                    .stream_checkout_tar(&checkout_req, &mut buf)
+                    .stream_checkout_tar_for_host(&repo_git_host_clone, &checkout_req, &mut buf)
                     .map(|_| buf)
             })
             .await
@@ -840,8 +889,9 @@ impl RunnerAgentRunExecutor {
             };
 
             let delivery_branch = input.head_sha.as_deref().and_then(|h| {
-                find_delivery_branch_at_sha(
+                find_delivery_branch_at_sha_for_host(
                     &mirrors,
+                    &repo_git_host,
                     &input.owner,
                     &input.repo,
                     h,
@@ -861,16 +911,20 @@ impl RunnerAgentRunExecutor {
             };
             let mut staged_companions = Vec::with_capacity(comp_entries.len());
             for comp in comp_entries {
+                let comp_git_host = comp.effective_git_host_id();
                 if self.cfg.sync_mirror_before_checkout {
-                    let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                        state_dir: &self.cfg.state_dir,
-                        github_client: self.cfg.github_client.as_ref(),
-                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                        owner: &comp.owner,
-                        repo: &comp.name,
-                        target_sha: "HEAD",
-                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
-                    })
+                    let sync_res = sync_bare_mirror_for_run_with_host(
+                        MirrorRunSyncParams {
+                            state_dir: &self.cfg.state_dir,
+                            github_client: self.cfg.github_client.as_ref(),
+                            git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                            owner: &comp.owner,
+                            repo: &comp.name,
+                            target_sha: "HEAD",
+                            extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                        },
+                        Some(&comp_git_host),
+                    )
                     .await?;
                     if let Err(err) = sync_res {
                         return Ok(start_failed_output(
@@ -891,8 +945,9 @@ impl RunnerAgentRunExecutor {
                     existing_delivery_tip: comp_existing_tip,
                     base_branch: comp_base_branch,
                     repo_cfg: comp_cfg,
-                } = match resolve_companion_mirror_state(
+                } = match resolve_companion_mirror_state_for_host(
                     &mirrors,
+                    &comp_git_host,
                     &comp.owner,
                     &comp.name,
                     delivery_branch.as_deref(),
@@ -927,10 +982,11 @@ impl RunnerAgentRunExecutor {
                     remote_url: None,
                 };
                 let mirrors_c = mirrors.clone();
+                let comp_git_host_c = comp_git_host.clone();
                 let comp_tar = tokio::task::spawn_blocking(move || {
                     let mut buf = Vec::new();
                     mirrors_c
-                        .stream_checkout_tar(&comp_req, &mut buf)
+                        .stream_checkout_tar_for_host(&comp_git_host_c, &comp_req, &mut buf)
                         .map(|_| buf)
                 })
                 .await
@@ -969,8 +1025,9 @@ impl RunnerAgentRunExecutor {
             // Extract authoritative repository instructions strictly from trusted `base_sha`
             // for cold Brakes, and base-pinned `.tsf/skills/` strictly for non-cold profiles (Spec §4.3–§4.4).
             let base_instructions = if input.role.is_cold_brake() {
-                extract_base_pinned_instructions_from_mirror(
+                extract_base_pinned_instructions_from_mirror_for_host(
                     &mirrors,
+                    &repo_git_host,
                     &input.owner,
                     &input.repo,
                     &input.base_sha,
@@ -981,8 +1038,9 @@ impl RunnerAgentRunExecutor {
             let repo_base_skills = if input.role.is_cold_brake() {
                 Vec::new()
             } else {
-                extract_repo_base_skills_from_mirror(
+                extract_repo_base_skills_from_mirror_for_host(
                     &mirrors,
+                    &repo_git_host,
                     &input.owner,
                     &input.repo,
                     &input.base_sha,

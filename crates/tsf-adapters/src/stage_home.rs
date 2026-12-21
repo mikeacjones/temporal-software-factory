@@ -1454,11 +1454,28 @@ pub fn extract_base_pinned_instructions_from_mirror(
     repo: &str,
     base_sha: &str,
 ) -> BasePinnedInstructions {
+    extract_base_pinned_instructions_from_mirror_for_host(
+        mirrors,
+        &tsf_policy::identity::GitHostId::github(),
+        owner,
+        repo,
+        base_sha,
+    )
+}
+
+/// Provider-qualified [`extract_base_pinned_instructions_from_mirror`] (`P4H` P1-1).
+pub fn extract_base_pinned_instructions_from_mirror_for_host(
+    mirrors: &BareMirrorStore,
+    git_host: &tsf_policy::identity::GitHostId,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> BasePinnedInstructions {
     let mut files = Vec::new();
     let mut seen = BTreeSet::new();
 
     for path in ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "GEMINI.md"] {
-        if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, base_sha, path)
+        if let Ok(Some(bytes)) = mirrors.read_blob_for_host(git_host, owner, repo, base_sha, path)
             && let Ok(text) = String::from_utf8(bytes)
             && !text.trim().is_empty()
             && seen.insert(path.to_string())
@@ -1467,12 +1484,15 @@ pub fn extract_base_pinned_instructions_from_mirror(
         }
     }
 
-    if let Ok(agent_docs) = mirrors.list_tree_paths(owner, repo, base_sha, "docs/agents") {
+    if let Ok(agent_docs) =
+        mirrors.list_tree_paths_for_host(git_host, owner, repo, base_sha, "docs/agents")
+    {
         for path in agent_docs {
             if !path.ends_with(".md") || !seen.insert(path.clone()) {
                 continue;
             }
-            if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, base_sha, &path)
+            if let Ok(Some(bytes)) =
+                mirrors.read_blob_for_host(git_host, owner, repo, base_sha, &path)
                 && let Ok(text) = String::from_utf8(bytes)
                 && !text.trim().is_empty()
             {
@@ -1492,7 +1512,26 @@ pub fn extract_repo_base_skills_from_mirror(
     repo: &str,
     base_sha: &str,
 ) -> Vec<SkillBundle> {
-    let Ok(paths) = mirrors.list_tree_paths(owner, repo, base_sha, ".tsf/skills") else {
+    extract_repo_base_skills_from_mirror_for_host(
+        mirrors,
+        &tsf_policy::identity::GitHostId::github(),
+        owner,
+        repo,
+        base_sha,
+    )
+}
+
+/// Provider-qualified [`extract_repo_base_skills_from_mirror`] (`P4H` P1-1).
+pub fn extract_repo_base_skills_from_mirror_for_host(
+    mirrors: &BareMirrorStore,
+    git_host: &tsf_policy::identity::GitHostId,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> Vec<SkillBundle> {
+    let Ok(paths) =
+        mirrors.list_tree_paths_for_host(git_host, owner, repo, base_sha, ".tsf/skills")
+    else {
         return Vec::new();
     };
     let mut by_skill: BTreeMap<String, Vec<SkillFile>> = BTreeMap::new();
@@ -1506,7 +1545,9 @@ pub fn extract_repo_base_skills_from_mirror(
         if !is_valid_skill_id(skill_id) || validate_skill_rel_path(skill_id, rel_path).is_err() {
             continue;
         }
-        if let Ok(Some(contents)) = mirrors.read_blob(owner, repo, base_sha, &full_path) {
+        if let Ok(Some(contents)) =
+            mirrors.read_blob_for_host(git_host, owner, repo, base_sha, &full_path)
+        {
             by_skill
                 .entry(skill_id.to_string())
                 .or_default()

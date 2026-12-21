@@ -892,16 +892,16 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
 
         if let Some(gh) = gh_client {
             let human_surface: Arc<dyn HumanSurface> = Arc::clone(&gh) as Arc<dyn HumanSurface>;
-            if let Some(rework_gh) = human_surface_opt {
-                orch_impl = orch_impl.with_rework_context_fetcher(Arc::new(
-                    tsf_activities::rework::LiveReworkContextFetcher::new(
-                        state_dir.clone(),
-                        Arc::clone(&ledger),
-                        rework_gh,
-                    )
-                    .with_github_app_client(Arc::clone(&gh)),
-                ));
-            }
+            orch_impl = orch_impl.with_rework_context_fetcher(Arc::new(
+                tsf_activities::rework::LiveReworkContextFetcher::new_multi_provider(
+                    state_dir.clone(),
+                    Arc::clone(&ledger),
+                    human_surface_opt.or_else(|| Some(Arc::clone(&human_surface))),
+                    git_hosts_registry.clone(),
+                    ticket_trackers_registry.clone(),
+                )
+                .with_github_app_client(Arc::clone(&gh)),
+            ));
             orch_impl = orch_impl
                 .with_review_context_fetcher(Arc::new(
                     LiveReviewContextFetcher::new_multi_provider(
@@ -1141,6 +1141,15 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             }
         } else if !git_hosts_registry.is_empty() || !ticket_trackers_registry.is_empty() {
             orch_impl = orch_impl
+                .with_rework_context_fetcher(Arc::new(
+                    tsf_activities::rework::LiveReworkContextFetcher::new_multi_provider(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        None,
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
+                    ),
+                ))
                 .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new_multi_provider(
                     state_dir.clone(),
                     Arc::clone(&ledger),

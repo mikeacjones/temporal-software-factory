@@ -133,6 +133,12 @@ pub struct PullRequestSnapshot {
     pub base_sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeable: Option<bool>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub author_login: String,
+    #[serde(default)]
+    pub author_is_bot: bool,
 }
 
 /// Atomic conditional merge request requiring `expected_head_sha` (ADR-0011, ADR-0020).
@@ -223,6 +229,30 @@ pub trait GitHost: Send + Sync {
         req: &'a PullRequestMutation,
         authority: AuthorityContext,
     ) -> BoxGitHostFuture<'a, PullRequestSnapshot>;
+
+    /// Fetch the live provider [`PullRequestSnapshot`] for `target` (`P4H` P1-4).
+    fn get_pull_request<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+    ) -> BoxGitHostFuture<'a, PullRequestSnapshot> {
+        let host = self.host_id().clone();
+        let pr_id = target.pull_request_id.clone();
+        Box::pin(async move {
+            Err(GitHostError::UnsupportedCapability(format!(
+                "git host '{host}' does not implement get_pull_request(#{pr_id})"
+            )))
+        })
+    }
+
+    /// Perform the provider-native Draft -> Ready for review transition and reviewer request
+    /// handoff for `target`, returning `(undrafted, review_requested)` (`P4H` P1-5, ADR-0009).
+    fn handoff_pr_to_human_review<'a>(
+        &'a self,
+        _target: &'a PullRequestRef,
+        _reviewer_login: &'a str,
+    ) -> BoxGitHostFuture<'a, (bool, bool)> {
+        Box::pin(async { Ok((false, false)) })
+    }
 
     /// Conditionally merge a pull request enforcing `req.expected_head_sha`.
     fn merge_pr<'a>(

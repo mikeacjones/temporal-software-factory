@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use thiserror::Error;
+use tsf_policy::identity::GitHostId;
 use zeroize::Zeroizing;
 
 use crate::crypto::sha256_hex;
@@ -488,7 +489,18 @@ impl BareMirrorStore {
         repo: &str,
         rev: &str,
     ) -> Result<String, GitMirrorError> {
-        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        self.resolve_commit_sha_for_host(&GitHostId::github(), owner, repo, rev)
+    }
+
+    /// Provider-qualified [`Self::resolve_commit_sha`] (`P4H` P1-1, ADR-0020).
+    pub fn resolve_commit_sha_for_host(
+        &self,
+        git_host: &GitHostId,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+    ) -> Result<String, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path_for_host(git_host, owner, repo)?;
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
         }
@@ -503,7 +515,19 @@ impl BareMirrorStore {
         rev: &str,
         file_path: &str,
     ) -> Result<Option<Vec<u8>>, GitMirrorError> {
-        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        self.read_blob_for_host(&GitHostId::github(), owner, repo, rev, file_path)
+    }
+
+    /// Provider-qualified [`Self::read_blob`] (`P4H` P1-1, ADR-0020).
+    pub fn read_blob_for_host(
+        &self,
+        git_host: &GitHostId,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+        file_path: &str,
+    ) -> Result<Option<Vec<u8>>, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path_for_host(git_host, owner, repo)?;
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
         }
@@ -523,7 +547,25 @@ impl BareMirrorStore {
         commit_sha: &str,
         file_path: &str,
     ) -> Result<Option<Vec<u8>>, GitMirrorError> {
-        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        self.read_blob_at_verified_commit_for_host(
+            &GitHostId::github(),
+            owner,
+            repo,
+            commit_sha,
+            file_path,
+        )
+    }
+
+    /// Provider-qualified [`Self::read_blob_at_verified_commit`] (`P4H` P1-1, ADR-0020).
+    pub fn read_blob_at_verified_commit_for_host(
+        &self,
+        git_host: &GitHostId,
+        owner: &str,
+        repo: &str,
+        commit_sha: &str,
+        file_path: &str,
+    ) -> Result<Option<Vec<u8>>, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path_for_host(git_host, owner, repo)?;
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
         }
@@ -539,7 +581,19 @@ impl BareMirrorStore {
         rev: &str,
         path_prefix: &str,
     ) -> Result<Vec<String>, GitMirrorError> {
-        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        self.list_tree_paths_for_host(&GitHostId::github(), owner, repo, rev, path_prefix)
+    }
+
+    /// Provider-qualified [`Self::list_tree_paths`] (`P4H` P1-1, ADR-0020).
+    pub fn list_tree_paths_for_host(
+        &self,
+        git_host: &GitHostId,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+        path_prefix: &str,
+    ) -> Result<Vec<String>, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path_for_host(git_host, owner, repo)?;
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
         }
@@ -575,7 +629,17 @@ impl BareMirrorStore {
         req: &CheckoutStreamRequest,
         writer: &mut dyn Write,
     ) -> Result<CheckoutStreamSummary, GitMirrorError> {
-        let mirror_path = self.repo_mirror_path(&req.owner, &req.repo)?;
+        self.stream_checkout_tar_for_host(&GitHostId::github(), req, writer)
+    }
+
+    /// Provider-qualified [`Self::stream_checkout_tar`] (`P4H` P1-1, ADR-0020).
+    pub fn stream_checkout_tar_for_host(
+        &self,
+        git_host: &GitHostId,
+        req: &CheckoutStreamRequest,
+        writer: &mut dyn Write,
+    ) -> Result<CheckoutStreamSummary, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path_for_host(git_host, &req.owner, &req.repo)?;
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
         }

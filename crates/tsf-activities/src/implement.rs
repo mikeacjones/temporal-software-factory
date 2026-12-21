@@ -439,20 +439,29 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     // (or `refs/remotes/origin/<branch>`) so a same-named tag cannot satisfy a
                     // missing branch lookup!
                     let exact = mirrors
-                        .resolve_commit_sha(
+                        .resolve_commit_sha_for_host(
+                            &primary_git_host,
                             &input.owner,
                             &input.repo,
                             &format!("refs/heads/{}", input.base_branch),
                         )
                         .or_else(|_| {
-                            mirrors.resolve_commit_sha(
+                            mirrors.resolve_commit_sha_for_host(
+                                &primary_git_host,
                                 &input.owner,
                                 &input.repo,
                                 &format!("refs/remotes/origin/{}", input.base_branch),
                             )
                         });
                     let resolved = if is_default_branch_match {
-                        exact.or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
+                        exact.or_else(|_| {
+                            mirrors.resolve_commit_sha_for_host(
+                                &primary_git_host,
+                                &input.owner,
+                                &input.repo,
+                                "HEAD",
+                            )
+                        })
                     } else {
                         exact
                     };
@@ -470,12 +479,24 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
             };
 
             let repo_checks: Vec<PromptCheckInput> = mirrors
-                .read_blob(&input.owner, &input.repo, &base_sha, ".tsf.toml")
+                .read_blob_for_host(
+                    &primary_git_host,
+                    &input.owner,
+                    &input.repo,
+                    &base_sha,
+                    ".tsf.toml",
+                )
                 .ok()
                 .flatten()
                 .or_else(|| {
                     mirrors
-                        .read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+                        .read_blob_for_host(
+                            &primary_git_host,
+                            &input.owner,
+                            &input.repo,
+                            "HEAD",
+                            ".tsf.toml",
+                        )
                         .ok()
                         .flatten()
                 })
@@ -1318,7 +1339,13 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     let mut targets = Vec::new();
                     if resolved_bundle.exists() {
                         let primary_screen_globs = mirrors
-                            .read_blob(&input.owner, &input.repo, base_sha, ".tsf.toml")
+                            .read_blob_for_host(
+                                &bindings.primary_git_host,
+                                &input.owner,
+                                &input.repo,
+                                base_sha,
+                                ".tsf.toml",
+                            )
                             .ok()
                             .flatten()
                             .and_then(|b| String::from_utf8(b).ok())
@@ -1684,8 +1711,16 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .iter()
                             .any(|p| p == ".tsf.toml")
                         {
+                            let target_git_host = crate::runner_common::resolve_repo_git_host_for_slug(
+                                &self.state_dir,
+                                Some(&input.project_id),
+                                &target.owner,
+                                &target.repo,
+                            )
+                            .unwrap_or_else(|_| bindings.primary_git_host.clone());
                             let base_cfg = mirrors
-                                .read_blob(
+                                .read_blob_for_host(
+                                    &target_git_host,
                                     &target.owner,
                                     &target.repo,
                                     &base_inspection.effective_base_sha,

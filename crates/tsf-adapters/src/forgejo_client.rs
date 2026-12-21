@@ -230,6 +230,10 @@ pub struct ForgejoPullRequest {
     pub head: ForgejoPrBranchInfo,
     #[serde(default)]
     pub base: ForgejoPrBranchInfo,
+    #[serde(default)]
+    pub user: Option<ForgejoUser>,
+    #[serde(default)]
+    pub labels: Vec<ForgejoLabel>,
 }
 
 /// Request body for `POST /api/v1/repos/{owner}/{repo}/pulls`.
@@ -795,6 +799,40 @@ impl ForgejoClient {
             "update_pull_request",
         )
         .await
+    }
+
+    pub async fn request_pull_request_reviewers(
+        &self,
+        owner: &str,
+        repo: &str,
+        index: u64,
+        reviewers: &[String],
+        authority: AuthorityContext,
+    ) -> Result<(), ForgejoError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            reviewers: &'a [String],
+        }
+        let path = format!(
+            "repos/{}/{}/pulls/{index}/requested_reviewers",
+            encode_path_segment(owner),
+            encode_path_segment(repo)
+        );
+        let (status, headers, text) = self
+            .send_raw(
+                Method::POST,
+                &path,
+                &[],
+                Some(&Body { reviewers }),
+                authority,
+                "request_pull_request_reviewers",
+            )
+            .await?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(map_error_status(status, &headers, &text))
+        }
     }
 
     pub async fn merge_pull_request(

@@ -80,9 +80,10 @@ use crate::execution_plan::{
 };
 use crate::runner_common::{
     ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError,
-    MirrorRunSyncParams, ensure_egress_guard, exec_cancellable_params, find_delivery_branch_at_sha,
-    load_companion_working_repos, resolve_checkout_refspecs, resolve_companion_mirror_state,
-    resolve_public_release_project_context, sync_bare_mirror_for_run,
+    MirrorRunSyncParams, ensure_egress_guard, exec_cancellable_params,
+    find_delivery_branch_at_sha_for_host, load_companion_working_repos, resolve_checkout_refspecs,
+    resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
+    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
     write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, git_host_error_to_activity_error, github_error_to_activity_error};
@@ -403,6 +404,15 @@ impl RunnerCheckRunExecutor {
         //    (falling back to paired `primary` `.tsf.toml` for zero-bot `public_release` clean-room Checks)
         //    plus `<base_sha>:.tsf.toml` policy floors (`#45`, `#46` AC 2).
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+        let repo_git_host = resolve_repo_git_host_for_slug(
+            &self.cfg.state_dir,
+            Some(&input.project_id),
+            &input.owner,
+            &input.repo,
+        )
+        .map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+        })?;
         let public_release_ctx = resolve_public_release_project_context(
             &self.cfg.state_dir,
             &input.project_id,
@@ -411,7 +421,12 @@ impl RunnerCheckRunExecutor {
         );
         let skip_sync = public_release_ctx.is_some()
             && mirrors
-                .resolve_commit_sha(&input.owner, &input.repo, &input.head_sha)
+                .resolve_commit_sha_for_host(
+                    &repo_git_host,
+                    &input.owner,
+                    &input.repo,
+                    &input.head_sha,
+                )
                 .is_ok();
         let filtered_refspecs: Vec<String> = input
             .extra_refspecs
@@ -430,15 +445,18 @@ impl RunnerCheckRunExecutor {
             } else {
                 self.cfg.github_client.as_ref()
             };
-            let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                state_dir: &self.cfg.state_dir,
-                github_client: gh_for_sync,
-                git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                owner: &input.owner,
-                repo: &input.repo,
-                target_sha: &input.head_sha,
-                extra_refspecs: &effective_refspecs,
-            })
+            let sync_res = sync_bare_mirror_for_run_with_host(
+                MirrorRunSyncParams {
+                    state_dir: &self.cfg.state_dir,
+                    github_client: gh_for_sync,
+                    git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    target_sha: &input.head_sha,
+                    extra_refspecs: &effective_refspecs,
+                },
+                Some(&repo_git_host),
+            )
             .await?;
             if let Err(err) = sync_res {
                 let finished_at_ms = current_unix_ms();
@@ -459,22 +477,26 @@ impl RunnerCheckRunExecutor {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let mut base_blob = mirrors.read_blob_at_verified_commit(
+                let mut base_blob = mirrors.read_blob_at_verified_commit_for_host(
+                    &repo_git_host,
                     &input.owner,
                     &input.repo,
                     bsha,
                     ".tsf.toml",
                 );
                 if base_blob.is_err() && self.cfg.sync_mirror_before_checkout && !skip_sync {
-                    let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                        state_dir: &self.cfg.state_dir,
-                        github_client: self.cfg.github_client.as_ref(),
-                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                        owner: &input.owner,
-                        repo: &input.repo,
-                        target_sha: bsha,
-                        extra_refspecs: &[],
-                    })
+                    let sync_res = sync_bare_mirror_for_run_with_host(
+                        MirrorRunSyncParams {
+                            state_dir: &self.cfg.state_dir,
+                            github_client: self.cfg.github_client.as_ref(),
+                            git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                            owner: &input.owner,
+                            repo: &input.repo,
+                            target_sha: bsha,
+                            extra_refspecs: &[],
+                        },
+                        Some(&repo_git_host),
+                    )
                     .await?;
                     if let Err(err) = sync_res {
                         return Err(ActivityError::Application(Box::new(
@@ -484,7 +506,8 @@ impl RunnerCheckRunExecutor {
                             )),
                         )));
                     }
-                    base_blob = mirrors.read_blob_at_verified_commit(
+                    base_blob = mirrors.read_blob_at_verified_commit_for_host(
+                        &repo_git_host,
                         &input.owner,
                         &input.repo,
                         bsha,
@@ -528,24 +551,31 @@ impl RunnerCheckRunExecutor {
             None
         };
 
-        let blob_res =
-            match mirrors.read_blob(&input.owner, &input.repo, &input.head_sha, ".tsf.toml") {
-                Ok(None) if public_release_ctx.is_some() => {
-                    let (primary_entry, _) = public_release_ctx.as_ref().unwrap();
-                    let primary_rev = input
-                        .extra_refspecs
-                        .iter()
-                        .find_map(|r| r.strip_prefix("tsf-primary-config:"))
-                        .unwrap_or("HEAD");
-                    mirrors.read_blob(
-                        &primary_entry.owner,
-                        &primary_entry.name,
-                        primary_rev,
-                        ".tsf.toml",
-                    )
-                }
-                other => other,
-            };
+        let blob_res = match mirrors.read_blob_for_host(
+            &repo_git_host,
+            &input.owner,
+            &input.repo,
+            &input.head_sha,
+            ".tsf.toml",
+        ) {
+            Ok(None) if public_release_ctx.is_some() => {
+                let (primary_entry, _) = public_release_ctx.as_ref().unwrap();
+                let primary_host = primary_entry.effective_git_host_id();
+                let primary_rev = input
+                    .extra_refspecs
+                    .iter()
+                    .find_map(|r| r.strip_prefix("tsf-primary-config:"))
+                    .unwrap_or("HEAD");
+                mirrors.read_blob_for_host(
+                    &primary_host,
+                    &primary_entry.owner,
+                    &primary_entry.name,
+                    primary_rev,
+                    ".tsf.toml",
+                )
+            }
+            other => other,
+        };
 
         let raw_tsf_toml = match blob_res {
             Ok(Some(bytes)) => match String::from_utf8(bytes) {
@@ -869,7 +899,7 @@ impl RunnerCheckRunExecutor {
                         && let Some(ref base_sha) = input.base_sha
                     {
                         match mirrors
-                            .repo_mirror_path(&input.owner, &input.repo)
+                            .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
                             .map_err(|e| format!("failed to locate bare mirror: {e}"))
                             .and_then(|mirror_dir| {
                                 list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha)
@@ -966,7 +996,7 @@ impl RunnerCheckRunExecutor {
             && let Some(ref base_sha) = input.base_sha
         {
             match mirrors
-                .repo_mirror_path(&input.owner, &input.repo)
+                .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
                 .map_err(|e| format!("failed to locate bare mirror: {e}"))
                 .and_then(|mirror_dir| {
                     list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha)
@@ -1121,6 +1151,7 @@ impl RunnerCheckRunExecutor {
             );
             let harness_files = collect_base_harness_files(
                 &mirrors,
+                &repo_git_host,
                 &input.owner,
                 &input.repo,
                 base_sha,
@@ -1140,7 +1171,7 @@ impl RunnerCheckRunExecutor {
             && !effective_ui_globs.is_empty()
         {
             let ui_err_opt = match mirrors
-                .repo_mirror_path(&input.owner, &input.repo)
+                .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
                 .map_err(|e| format!("failed to locate bare mirror: {e}"))
                 .and_then(|mirror_dir| {
                     list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha)
@@ -1229,10 +1260,11 @@ impl RunnerCheckRunExecutor {
             remote_url: None,
         };
         let mirrors_clone = mirrors.clone();
+        let repo_git_host_clone = repo_git_host.clone();
         let tar_bytes = tokio::task::spawn_blocking(move || {
             let mut buf = Vec::new();
             mirrors_clone
-                .stream_checkout_tar(&checkout_req, &mut buf)
+                .stream_checkout_tar_for_host(&repo_git_host_clone, &checkout_req, &mut buf)
                 .map(|_| buf)
         })
         .await
@@ -1274,10 +1306,11 @@ impl RunnerCheckRunExecutor {
                 remote_url: None,
             };
             let mirrors_base = mirrors.clone();
+            let repo_git_host_base = repo_git_host.clone();
             let base_res = tokio::task::spawn_blocking(move || {
                 let mut buf = Vec::new();
                 mirrors_base
-                    .stream_checkout_tar(&base_req, &mut buf)
+                    .stream_checkout_tar_for_host(&repo_git_host_base, &base_req, &mut buf)
                     .map(|_| buf)
             })
             .await
@@ -1307,8 +1340,9 @@ impl RunnerCheckRunExecutor {
         let delivery_branch = if input.is_base_check {
             None
         } else {
-            find_delivery_branch_at_sha(
+            find_delivery_branch_at_sha_for_host(
                 &mirrors,
+                &repo_git_host,
                 &input.owner,
                 &input.repo,
                 &input.head_sha,
@@ -1327,16 +1361,20 @@ impl RunnerCheckRunExecutor {
         };
         let mut companion_checkouts: Vec<CompanionCheckCheckout> = Vec::new();
         for comp in &companion_entries {
+            let comp_git_host = comp.effective_git_host_id();
             if self.cfg.sync_mirror_before_checkout {
-                let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                    state_dir: &self.cfg.state_dir,
-                    github_client: self.cfg.github_client.as_ref(),
-                    git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                    owner: &comp.owner,
-                    repo: &comp.name,
-                    target_sha: "HEAD",
-                    extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
-                })
+                let sync_res = sync_bare_mirror_for_run_with_host(
+                    MirrorRunSyncParams {
+                        state_dir: &self.cfg.state_dir,
+                        github_client: self.cfg.github_client.as_ref(),
+                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                        owner: &comp.owner,
+                        repo: &comp.name,
+                        target_sha: "HEAD",
+                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                    },
+                    Some(&comp_git_host),
+                )
                 .await?;
                 if let Err(err) = sync_res {
                     let finished_at_ms = current_unix_ms();
@@ -1358,8 +1396,9 @@ impl RunnerCheckRunExecutor {
                 existing_delivery_tip: existing_tip,
                 base_branch: comp_base_branch,
                 repo_cfg: comp_cfg,
-            }) = resolve_companion_mirror_state(
+            }) = resolve_companion_mirror_state_for_host(
                 &mirrors,
+                &comp_git_host,
                 &comp.owner,
                 &comp.name,
                 delivery_branch.as_deref(),
@@ -1380,10 +1419,11 @@ impl RunnerCheckRunExecutor {
                     remote_url: None,
                 };
                 let mirrors_c = mirrors.clone();
+                let comp_git_host_c = comp_git_host.clone();
                 let comp_tar = tokio::task::spawn_blocking(move || {
                     let mut buf = Vec::new();
                     mirrors_c
-                        .stream_checkout_tar(&comp_req, &mut buf)
+                        .stream_checkout_tar_for_host(&comp_git_host_c, &comp_req, &mut buf)
                         .map(|_| buf)
                 })
                 .await
@@ -4021,16 +4061,30 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         && let Some(state_dir) = &self.state_dir
                     {
                         let mirrors = BareMirrorStore::in_state_dir(state_dir);
+                        let primary_git_host = resolve_repo_git_host_for_slug(
+                            state_dir,
+                            Some(&input.project_id),
+                            &input.owner,
+                            &input.repo,
+                        )
+                        .unwrap_or_else(|_| GitHostId::github());
                         let base_branch = mirrors
-                            .read_blob(&input.owner, &input.repo, &input.head_sha, ".tsf.toml")
+                            .read_blob_for_host(
+                                &primary_git_host,
+                                &input.owner,
+                                &input.repo,
+                                &input.head_sha,
+                                ".tsf.toml",
+                            )
                             .ok()
                             .flatten()
                             .and_then(|b| String::from_utf8(b).ok())
                             .and_then(|s| RepoConfig::from_toml_str(&s).ok())
                             .map(|c| c.git.base_branch)
                             .unwrap_or_else(|| "main".into());
-                        if let Some(delivery_branch) = find_delivery_branch_at_sha(
+                        if let Some(delivery_branch) = find_delivery_branch_at_sha_for_host(
                             &mirrors,
+                            &primary_git_host,
                             &input.owner,
                             &input.repo,
                             &input.head_sha,
@@ -5369,6 +5423,7 @@ fn reconcile_perf_unit(existing: &mut Option<String>, observed: &str) -> Result<
 
 fn collect_base_harness_files(
     mirrors: &BareMirrorStore,
+    git_host: &GitHostId,
     owner: &str,
     repo: &str,
     base_sha: &str,
@@ -5386,14 +5441,14 @@ fn collect_base_harness_files(
     if globs.is_empty() {
         return BTreeMap::new();
     }
-    let Ok(paths) = mirrors.list_tree_paths(owner, repo, base_sha, "") else {
+    let Ok(paths) = mirrors.list_tree_paths_for_host(git_host, owner, repo, base_sha, "") else {
         return BTreeMap::new();
     };
     let mut files = BTreeMap::new();
     for path in paths {
         let norm = path.trim().trim_start_matches("./");
         if globs.iter().any(|g| glob_match(g, norm))
-            && let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, base_sha, norm)
+            && let Ok(Some(bytes)) = mirrors.read_blob_for_host(git_host, owner, repo, base_sha, norm)
         {
             files.insert(norm.to_string(), bytes);
         }

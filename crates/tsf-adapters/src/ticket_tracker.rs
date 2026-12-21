@@ -191,4 +191,16 @@ pub trait TicketTracker: Send + Sync {
         &'a self,
         update: &'a TicketUpdate,
     ) -> BoxTicketTrackerFuture<'a, PublicationReceipt>;
+
+    /// Enumerate open tickets in `repository` for scheduled triage / Explore (`P4H` P1-8).
+    fn list_open_tickets<'a>(
+        &'a self,
+        _repository: &'a RepositoryRef,
+    ) -> BoxTicketTrackerFuture<'a, Vec<TicketSnapshot>> {
+        Box::pin(async {
+            Err(TicketTrackerError::Configuration(
+                "list_open_tickets is not supported by this TicketTracker".into(),
+            ))
+        })
+    }
 }

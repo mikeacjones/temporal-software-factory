@@ -191,6 +191,14 @@ impl ForgejoGitHost {
             Some(self.pull_request_web_url(&repo.repository, &pr_id))
         };
         let is_draft = is_forgejo_draft_pr(Some(pr.draft), &pr.title);
+        let author_login = pr
+            .user
+            .as_ref()
+            .map(|u| u.login.clone())
+            .unwrap_or_default();
+        let author_is_bot = author_login.ends_with("[bot]")
+            || author_login.eq_ignore_ascii_case("tsf-factory");
+        let labels = pr.labels.into_iter().map(|l| l.name).collect();
         PullRequestSnapshot {
             pull_request: PullRequestRef {
                 repository: repo.clone(),
@@ -212,6 +220,9 @@ impl ForgejoGitHost {
             base_branch: pr.base.git_ref,
             base_sha: pr.base.sha,
             mergeable: pr.mergeable,
+            labels,
+            author_login,
+            author_is_bot,
         }
     }
 }
@@ -667,6 +678,82 @@ impl GitHost for ForgejoGitHost {
             };
 
             Ok(self.snapshot_from_pr(&req.repository, pr))
+        })
+    }
+
+    fn get_pull_request<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+    ) -> BoxGitHostFuture<'a, PullRequestSnapshot> {
+        Box::pin(async move {
+            self.validate_repo_host(&target.repository)?;
+            let (owner, repo) = split_forgejo_repo(&target.repository)?;
+            let pr_num = parse_forgejo_pr_number(target)?;
+            let pr = self
+                .client
+                .get_pull_request(owner, repo, pr_num, AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            Ok(self.snapshot_from_pr(&target.repository, pr))
+        })
+    }
+
+    fn handoff_pr_to_human_review<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+        reviewer_login: &'a str,
+    ) -> BoxGitHostFuture<'a, (bool, bool)> {
+        Box::pin(async move {
+            self.validate_repo_host(&target.repository)?;
+            let (owner, repo) = split_forgejo_repo(&target.repository)?;
+            let pr_num = parse_forgejo_pr_number(target)?;
+            let pr = self
+                .client
+                .get_pull_request(owner, repo, pr_num, AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+
+            let mut undrafted = false;
+            if is_forgejo_draft_pr(Some(pr.draft), &pr.title) {
+                let ready_title = format_forgejo_pr_title(&pr.title, false);
+                let updated = self
+                    .client
+                    .update_pull_request(
+                        owner,
+                        repo,
+                        pr_num,
+                        &ForgejoUpdatePullRequest {
+                            title: Some(ready_title),
+                            body: None,
+                            base: None,
+                            state: None,
+                        },
+                        AuthorityContext::Factory,
+                    )
+                    .await
+                    .map_err(Self::map_forgejo_error)?;
+                undrafted = !is_forgejo_draft_pr(Some(updated.draft), &updated.title);
+            }
+
+            let mut review_requested = false;
+            let reviewer = reviewer_login.trim();
+            if !reviewer.is_empty()
+                && self
+                    .client
+                    .request_pull_request_reviewers(
+                        owner,
+                        repo,
+                        pr_num,
+                        std::slice::from_ref(&reviewer.to_string()),
+                        AuthorityContext::Factory,
+                    )
+                    .await
+                    .is_ok()
+            {
+                review_requested = true;
+            }
+
+            Ok((undrafted, review_requested))
         })
     }
 

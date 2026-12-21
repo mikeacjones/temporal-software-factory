@@ -306,20 +306,29 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 None => {
                     let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
                     let exact = mirrors
-                        .resolve_commit_sha(
+                        .resolve_commit_sha_for_host(
+                            &bindings.primary_git_host,
                             &input.owner,
                             &input.repo,
                             &format!("refs/heads/{}", input.base_branch),
                         )
                         .or_else(|_| {
-                            mirrors.resolve_commit_sha(
+                            mirrors.resolve_commit_sha_for_host(
+                                &bindings.primary_git_host,
                                 &input.owner,
                                 &input.repo,
                                 &format!("refs/remotes/origin/{}", input.base_branch),
                             )
                         });
                     let resolved = if is_default_branch_match {
-                        exact.or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
+                        exact.or_else(|_| {
+                            mirrors.resolve_commit_sha_for_host(
+                                &bindings.primary_git_host,
+                                &input.owner,
+                                &input.repo,
+                                "HEAD",
+                            )
+                        })
                     } else {
                         exact
                     };
@@ -498,12 +507,22 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 }
             }
 
+            let primary_git_host = project
+                .primary_repo()
+                .map(|r| r.effective_git_host_id())
+                .unwrap_or_else(GitHostId::github);
+            let tracker_id = project.effective_ticket_tracker_id();
+            let tracker_repo_slug = project
+                .effective_ticket_tracker_repository()
+                .unwrap_or_else(|| format!("{}/{}", input.owner, input.repo));
+
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mut base_branch = "main".to_string();
             let mut pool = input.pool;
             let mut timeout_minutes = project.max_timeout_minutes;
             let mut prompt_addon = String::new();
-            if let Ok(Some(bytes)) = mirrors.read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+            if let Ok(Some(bytes)) =
+                mirrors.read_blob_for_host(&primary_git_host, &input.owner, &input.repo, "HEAD", ".tsf.toml")
                 && let Ok(raw_toml) = String::from_utf8(bytes)
                 && let Ok(repo_cfg) = RepoConfig::from_toml_str(&raw_toml)
             {
@@ -517,19 +536,133 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 }
             }
             if !input.prompt_file.trim().is_empty()
-                && let Ok(Some(p_bytes)) =
-                    mirrors.read_blob(&input.owner, &input.repo, "HEAD", input.prompt_file.trim())
+                && let Ok(Some(p_bytes)) = mirrors.read_blob_for_host(
+                    &primary_git_host,
+                    &input.owner,
+                    &input.repo,
+                    "HEAD",
+                    input.prompt_file.trim(),
+                )
                 && let Ok(p_str) = String::from_utf8(p_bytes)
                 && !p_str.trim().is_empty()
             {
                 prompt_addon = p_str;
             }
 
-            let Some(gh) = &self.github else {
+            let mut selected_issue: Option<u64> = None;
+            if let Some(tracker) = self.ticket_trackers.get(&tracker_id) {
+                let repo_ref = RepositoryRef {
+                    git_host: GitHostId::new(tracker_id.as_str())
+                        .unwrap_or_else(|_| primary_git_host.clone()),
+                    repository: tracker_repo_slug.clone(),
+                    web_url: None,
+                };
+                let mut open_tickets = tracker
+                    .list_open_tickets(&repo_ref)
+                    .await
+                    .map_err(|err| {
+                        ticket_tracker_error_to_activity_error(
+                            "list_open_tickets(scheduled_explore)",
+                            err,
+                        )
+                    })?;
+                let parse_num = |t: &tsf_adapters::ticket_tracker::TicketSnapshot| -> Option<u64> {
+                    t.ticket
+                        .ticket_id
+                        .rsplit_once('#')
+                        .and_then(|(_, n)| n.parse::<u64>().ok())
+                        .or_else(|| {
+                            t.ticket
+                                .display_key
+                                .trim_start_matches('#')
+                                .parse::<u64>()
+                                .ok()
+                        })
+                };
+                open_tickets.sort_by_key(|t| parse_num(t).unwrap_or(u64::MAX));
+
+                for cand in open_tickets {
+                    if !cand.state.eq_ignore_ascii_case("open") {
+                        continue;
+                    }
+                    let Some(num) = parse_num(&cand) else {
+                        continue;
+                    };
+                    let is_intake_or_explore = cand
+                        .labels
+                        .iter()
+                        .any(|l| l == "tsf:intake" || l == "tsf:explore");
+                    let is_blocked_or_paused = cand.labels.iter().any(|l| {
+                        l == "needs-human" || l == "tsf:ready" || l.starts_with("tsf:paused")
+                    });
+                    if !is_intake_or_explore || is_blocked_or_paused {
+                        continue;
+                    }
+                    let body_sha = tsf_policy::implement::compute_issue_body_sha256(&cand.body);
+                    if cand.comments.iter().any(|c| {
+                        parse_explore_report_marker(&c.body)
+                            .is_some_and(|m| m.issue_body_sha256 == body_sha)
+                    }) {
+                        continue;
+                    }
+                    selected_issue = Some(num);
+                    break;
+                }
+            } else if tracker_id == TicketTrackerId::github()
+                && let Some(gh) = &self.github
+            {
+                let (t_owner, t_repo) = tracker_repo_slug
+                    .split_once('/')
+                    .unwrap_or((&input.owner, &input.repo));
+                let mut open_issues = gh
+                    .list_repo_issues_detailed(t_owner, t_repo)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error(
+                            "list_repo_issues_detailed(scheduled_explore)",
+                            err,
+                        )
+                    })?;
+                open_issues.sort_by_key(|i| i.number);
+
+                for cand in open_issues {
+                    if !cand.state.eq_ignore_ascii_case("open") {
+                        continue;
+                    }
+                    let is_intake_or_explore = cand
+                        .labels
+                        .iter()
+                        .any(|l| l == "tsf:intake" || l == "tsf:explore");
+                    let is_blocked_or_paused = cand.labels.iter().any(|l| {
+                        l == "needs-human" || l == "tsf:ready" || l.starts_with("tsf:paused")
+                    });
+                    if !is_intake_or_explore || is_blocked_or_paused {
+                        continue;
+                    }
+                    let comments = gh
+                        .list_issue_comments(t_owner, t_repo, cand.number)
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error(
+                                "list_issue_comments(scheduled_explore)",
+                                err,
+                            )
+                        })?;
+                    let body_sha = tsf_policy::implement::compute_issue_body_sha256(&cand.body);
+                    if comments.iter().any(|c| {
+                        parse_explore_report_marker(&c.body)
+                            .is_some_and(|m| m.issue_body_sha256 == body_sha)
+                    }) {
+                        continue;
+                    }
+                    selected_issue = Some(cand.number);
+                    break;
+                }
+            } else {
                 return Ok(FetchScheduledExploreTargetOutput {
                     skip_reason: Some(format!(
-                        "scheduled Explore target listing requires GitHub surface for project '{}'",
-                        project.project_id
+                        "ticket tracker '{}' is not configured for scheduled Explore on project '{}'",
+                        tracker_id, project.project_id
                     )),
                     target_issue_number: None,
                     explore_auto_ready: false,
@@ -540,48 +673,6 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                     operator_login: DEFAULT_OPERATOR_LOGIN.into(),
                     context: None,
                 });
-            };
-            let mut open_issues = gh
-                .list_repo_issues_detailed(&input.owner, &input.repo)
-                .await
-                .map_err(|err| {
-                    github_error_to_activity_error("list_repo_issues_detailed(scheduled_explore)", err)
-                })?;
-            open_issues.sort_by_key(|i| i.number);
-
-            let mut selected_issue: Option<u64> = None;
-            for cand in open_issues {
-                if !cand.state.eq_ignore_ascii_case("open") {
-                    continue;
-                }
-                let is_intake_or_explore = cand
-                    .labels
-                    .iter()
-                    .any(|l| l == "tsf:intake" || l == "tsf:explore");
-                let is_blocked_or_paused = cand.labels.iter().any(|l| {
-                    l == "needs-human" || l == "tsf:ready" || l.starts_with("tsf:paused")
-                });
-                if !is_intake_or_explore || is_blocked_or_paused {
-                    continue;
-                }
-                let comments = gh
-                    .list_issue_comments(&input.owner, &input.repo, cand.number)
-                    .await
-                    .map_err(|err| {
-                        github_error_to_activity_error(
-                            "list_issue_comments(scheduled_explore)",
-                            err,
-                        )
-                    })?;
-                let body_sha = tsf_policy::implement::compute_issue_body_sha256(&cand.body);
-                if comments.iter().any(|c| {
-                    parse_explore_report_marker(&c.body)
-                        .is_some_and(|m| m.issue_body_sha256 == body_sha)
-                }) {
-                    continue;
-                }
-                selected_issue = Some(cand.number);
-                break;
             }
 
             let Some(issue_number) = selected_issue else {

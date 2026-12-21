@@ -28,7 +28,9 @@ use tsf_workflows::activities::{
 };
 use tsf_workflows::run::STALE_EXECUTION_PLAN_ERROR_TYPE;
 
-use crate::runner_common::{MirrorRunSyncParams, sync_bare_mirror_for_run};
+use crate::runner_common::{
+    MirrorRunSyncParams, resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
+};
 
 /// Build a typed non-retryable `StaleExecutionPlan` [`ActivityError`] so `RunWorkflow` and
 /// `InteractiveTurnWorkflow` release their capacity lease and cleanly re-resolve + re-admit
@@ -126,6 +128,7 @@ impl LiveExecutionPlanResolver {
 
     async fn read_pinned_repo_config(
         &self,
+        project_id: Option<&str>,
         owner: Option<&str>,
         repo: Option<&str>,
         commit_sha: Option<&str>,
@@ -139,18 +142,33 @@ impl LiveExecutionPlanResolver {
             return Ok(None);
         };
 
+        let repo_git_host =
+            resolve_repo_git_host_for_slug(&self.state_dir, project_id, owner, repo).map_err(
+                |e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                },
+            )?;
         let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-        let mut blob = mirrors.read_blob_at_verified_commit(owner, repo, commit_sha, ".tsf.toml");
+        let mut blob = mirrors.read_blob_at_verified_commit_for_host(
+            &repo_git_host,
+            owner,
+            repo,
+            commit_sha,
+            ".tsf.toml",
+        );
         if blob.is_err() && self.sync_mirror_if_missing {
-            let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                state_dir: &self.state_dir,
-                github_client: self.github_client.as_ref(),
-                git_remote_base_url: self.git_remote_base_url.as_deref(),
-                owner,
-                repo,
-                target_sha: commit_sha,
-                extra_refspecs: &[],
-            })
+            let sync_res = sync_bare_mirror_for_run_with_host(
+                MirrorRunSyncParams {
+                    state_dir: &self.state_dir,
+                    github_client: self.github_client.as_ref(),
+                    git_remote_base_url: self.git_remote_base_url.as_deref(),
+                    owner,
+                    repo,
+                    target_sha: commit_sha,
+                    extra_refspecs: &[],
+                },
+                Some(&repo_git_host),
+            )
             .await?;
             if let Err(sync_err) = sync_res {
                 return Err(ActivityError::Application(Box::new(
@@ -159,7 +177,13 @@ impl LiveExecutionPlanResolver {
                     )),
                 )));
             }
-            blob = mirrors.read_blob_at_verified_commit(owner, repo, commit_sha, ".tsf.toml");
+            blob = mirrors.read_blob_at_verified_commit_for_host(
+                &repo_git_host,
+                owner,
+                repo,
+                commit_sha,
+                ".tsf.toml",
+            );
         }
 
         match blob {
@@ -291,8 +315,16 @@ impl LiveExecutionPlanResolver {
         if commit_sha.is_none()
             && let (Some(o), Some(r)) = (&owner, &repo)
         {
+            let repo_git_host = resolve_repo_git_host_for_slug(
+                &self.state_dir,
+                effective_project_id.as_deref(),
+                o,
+                r,
+            )
+            .unwrap_or_else(|_| tsf_policy::identity::GitHostId::github());
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-            if let Ok(head_sha) = mirrors.resolve_commit_sha(o, r, "HEAD") {
+            if let Ok(head_sha) = mirrors.resolve_commit_sha_for_host(&repo_git_host, o, r, "HEAD")
+            {
                 commit_sha = Some(head_sha);
             }
         }
@@ -318,6 +350,7 @@ impl LiveExecutionPlanResolver {
             };
         let mut repo_cfg = self
             .read_pinned_repo_config(
+                Some(input.project_id.as_str()),
                 eff_owner.as_deref(),
                 eff_repo.as_deref(),
                 eff_commit_sha.as_deref(),
@@ -337,6 +370,7 @@ impl LiveExecutionPlanResolver {
         {
             repo_cfg = self
                 .read_pinned_repo_config(
+                    Some(input.project_id.as_str()),
                     Some(primary_owner.as_str()),
                     Some(primary_repo.as_str()),
                     Some(primary_rev),
@@ -369,6 +403,7 @@ impl LiveExecutionPlanResolver {
             ExecutionPlanTaskKind::Check => {
                 let base_cfg = if input.base_sha.is_some() {
                     self.read_pinned_repo_config(
+                        Some(input.project_id.as_str()),
                         eff_owner.as_deref(),
                         eff_repo.as_deref(),
                         input.base_sha.as_deref(),

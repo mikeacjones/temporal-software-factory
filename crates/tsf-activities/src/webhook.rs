@@ -1839,13 +1839,33 @@ impl WebhookProcessor {
                     }
                 };
 
-                // P1-7: When a primary PR merges on a hybrid or separate-ticket-repo Project,
-                // the PR intentionally omits local `Closes #N`; reconcile and close the
-                // authoritative Ticket tracker item here when registered on `WebhookProcessor`.
+                let pr_base_ref = delivery
+                    .payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("base"))
+                    .and_then(|b| b.get("ref"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let repo_default_branch = delivery
+                    .payload
+                    .get("repository")
+                    .and_then(|r| r.get("default_branch"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(base_branch.as_str());
+
+                // P1-3 (Round 8): When a primary PR merges onto the repository's default branch
+                // on a hybrid or separate-ticket-repo Project, the PR intentionally omits local
+                // `Closes #N`; reconcile and close the authoritative Ticket tracker item here,
+                // failing closed and releasing `delivery_guid` if the tracker is missing or
+                // closure fails so webhook redelivery retries durably.
                 if pr_merged
                     && is_primary_source
                     && !is_human_revert_pr
                     && !is_retro_pr
+                    && pr_base_ref == Some(repo_default_branch)
                     && let Some(merged_issue_num) = issue_number
                     && let Some(proj) = project_entry
                 {
@@ -1859,9 +1879,21 @@ impl WebhookProcessor {
                         .unwrap_or_else(|| format!("{owner_clone}/{repo_clone}"));
                     let same_provider_and_repo = tracker_id.as_str() == primary_host.as_str()
                         && tracker_repo.eq_ignore_ascii_case(&format!("{owner_clone}/{repo_clone}"));
-                    if !same_provider_and_repo
-                        && let Some(tracker) = self.ticket_trackers.get(&tracker_id)
-                    {
+                    if !same_provider_and_repo {
+                        let Some(tracker) = self.ticket_trackers.get(&tracker_id) else {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                            if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                                let _ = guard.delete_webhook_delivery(echo_guid);
+                            }
+                            return Err(WebhookProcessError::Dispatch {
+                                workflow_id,
+                                message: format!(
+                                    "ticket tracker '{}' is not configured on WebhookProcessor to close external ticket '{}#{}' after hybrid PR merge",
+                                    tracker_id, tracker_repo, merged_issue_num
+                                ),
+                            });
+                        };
                         let repo_ref = RepositoryRef {
                             git_host: GitHostId::new(tracker_id.as_str())
                                 .unwrap_or_else(|_| primary_host.clone()),
@@ -1888,13 +1920,17 @@ impl WebhookProcessor {
                             })
                             .await
                         {
-                            tracing::warn!(
-                                project_id = %proj.project_id,
-                                tracker = %tracker_id,
-                                ticket = %format!("{tracker_repo}#{merged_issue_num}"),
-                                error = %err,
-                                "failed to close external authoritative ticket after hybrid PR merge"
-                            );
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                            if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                                let _ = guard.delete_webhook_delivery(echo_guid);
+                            }
+                            return Err(WebhookProcessError::Dispatch {
+                                workflow_id,
+                                message: format!(
+                                    "failed to close external authoritative ticket '{tracker_repo}#{merged_issue_num}' on tracker '{tracker_id}' after hybrid PR merge: {err}"
+                                ),
+                            });
                         }
                     }
                 }
@@ -1908,22 +1944,6 @@ impl WebhookProcessor {
                     && !is_retro_pr
                     && let Some(merged_pr_num) = pr_number
                 {
-                    let pr_base_ref = delivery
-                        .payload
-                        .get("pull_request")
-                        .and_then(|p| p.get("base"))
-                        .and_then(|b| b.get("ref"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let repo_default_branch = delivery
-                        .payload
-                        .get("repository")
-                        .and_then(|r| r.get("default_branch"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(base_branch.as_str());
                     let merge_commit_sha = delivery
                         .payload
                         .get("pull_request")

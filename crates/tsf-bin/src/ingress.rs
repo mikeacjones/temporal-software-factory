@@ -647,33 +647,45 @@ pub async fn run_ingress_daemon(
 
     // Wire configured Forgejo Git hosts and Ticket trackers from `host.toml` + Keychain
     // into `:7335` `POST /webhooks/forgejo/{provider_id}` and per-provider reverse-dependency
-    // resolution (`P4H`, ADR-0020).
-    let mut forgejo_providers: std::collections::BTreeMap<String, (Option<String>, Option<String>)> =
+    // resolution (`P4H` P1-2, ADR-0020). Keep `git_hosts` and `ticket_trackers` independent so
+    // same-ID entries with distinct `base_url` / `credential_account` never overwrite each other.
+    let mut webhook_endpoints_by_id: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     for (id, cfg) in &host_cfg.git_hosts {
-        if cfg.adapter == GitHostAdapterKind::Forgejo {
-            forgejo_providers.insert(
-                id.clone(),
-                (cfg.base_url.clone(), cfg.credential_account.clone()),
-            );
+        if cfg.adapter == GitHostAdapterKind::Forgejo
+            && let Some(base_url) = cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            webhook_endpoints_by_id.insert(id.clone(), base_url.to_string());
         }
     }
     for (id, cfg) in &host_cfg.ticket_trackers {
-        if cfg.adapter == TicketTrackerAdapterKind::Forgejo {
-            forgejo_providers.entry(id.clone()).or_insert_with(|| {
-                (cfg.base_url.clone(), cfg.credential_account.clone())
-            });
+        if cfg.adapter == TicketTrackerAdapterKind::Forgejo
+            && let Some(base_url) = cfg
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if let Some(existing_url) = webhook_endpoints_by_id.get(id) {
+                if !existing_url.eq_ignore_ascii_case(base_url) {
+                    tracing::warn!(
+                        provider_id = %id,
+                        git_host_base_url = %existing_url,
+                        ticket_tracker_base_url = %base_url,
+                        "same provider_id configured in both [git_hosts] and [ticket_trackers] with different base_url; webhook endpoint retains git_hosts base_url while ticket tracker client uses ticket_trackers config"
+                    );
+                }
+            } else {
+                webhook_endpoints_by_id.insert(id.clone(), base_url.to_string());
+            }
         }
     }
-    for (provider_id, (base_url_opt, cred_acct_opt)) in forgejo_providers {
-        let Some(base_url) = base_url_opt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Ok(git_host) = GitHostId::new(&provider_id) else {
+    for (provider_id, base_url) in &webhook_endpoints_by_id {
+        let Ok(git_host) = GitHostId::new(provider_id) else {
             continue;
         };
         let secret_acct = format!("forgejo-webhook-secret-{provider_id}");
@@ -683,11 +695,42 @@ pub async fn run_ingress_daemon(
             processor_builder =
                 processor_builder.with_forgejo_webhook_endpoint(ForgejoWebhookEndpoint {
                     git_host,
-                    web_base_url: base_url.to_string(),
+                    web_base_url: base_url.clone(),
                     webhook_secret: secret.to_vec(),
                     tracker_bindings: Vec::new(),
                 });
         }
+    }
+
+    // Build Ticket tracker clients & reverse-dependency resolvers strictly from `ticket_trackers`
+    // first, falling back to `git_hosts` ONLY when no dedicated `ticket_trackers[id]` entry exists.
+    let mut tracker_provider_configs: std::collections::BTreeMap<
+        String,
+        (Option<String>, Option<String>),
+    > = std::collections::BTreeMap::new();
+    for (id, cfg) in &host_cfg.ticket_trackers {
+        if cfg.adapter == TicketTrackerAdapterKind::Forgejo {
+            tracker_provider_configs.insert(
+                id.clone(),
+                (cfg.base_url.clone(), cfg.credential_account.clone()),
+            );
+        }
+    }
+    for (id, cfg) in &host_cfg.git_hosts {
+        if cfg.adapter == GitHostAdapterKind::Forgejo {
+            tracker_provider_configs.entry(id.clone()).or_insert_with(|| {
+                (cfg.base_url.clone(), cfg.credential_account.clone())
+            });
+        }
+    }
+    for (provider_id, (base_url_opt, cred_acct_opt)) in tracker_provider_configs {
+        let Some(base_url) = base_url_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         let token_acct = cred_acct_opt
             .clone()
             .unwrap_or_else(|| format!("forgejo-factory-token-{provider_id}"));

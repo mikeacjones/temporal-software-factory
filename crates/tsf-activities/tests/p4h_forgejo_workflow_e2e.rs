@@ -39,6 +39,7 @@ use tsf_activities::review::{
     LiveReviewContextFetcher, LiveReviewEffectsPublisher, ReviewContextFetcher,
     ReviewEffectsPublisher,
 };
+use tsf_activities::rework::{LiveReworkContextFetcher, ReworkContextFetcher};
 use tsf_activities::runner_common::{
     MirrorRunSyncParams, sync_bare_mirror_for_run_with_host,
 };
@@ -57,7 +58,7 @@ use tsf_adapters::forgejo_webhook::{
     decode_and_route_forgejo_webhook_with_bindings, extract_forgejo_event_type,
 };
 use tsf_adapters::git_host::GitHost;
-use tsf_adapters::git_mirror::BareMirrorStore;
+use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::ledger::{RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::ticket_tracker::{
@@ -681,7 +682,7 @@ max_timeout_minutes = 30
 max_concurrent_workitems = 2
 explore_auto_ready = false
 schedules_enabled = false
-max_scheduled_runs_per_day = 0
+max_scheduled_runs_per_day = 4
 scheduled_ticket_policy = "intake"
 ticket_tracker = "forgejo_local"
 
@@ -1107,6 +1108,88 @@ desktop_notifications = false
                 "Forgejo mirror MUST live under provider-namespaced path, got {}",
                 namespaced_mirror.display()
             );
+            // Round-8 P1-1: Verify provider-qualified mirror reads & tar checkout streaming work
+            // directly against the provider-namespaced Forgejo bare mirror!
+            let resolved_sha = mirrors_check
+                .resolve_commit_sha_for_host(&forgejo_host_id, "operator", "forgejo-app", "HEAD")
+                .expect("resolve_commit_sha_for_host on Forgejo mirror");
+            assert_eq!(resolved_sha, live_head_for_mirror);
+            let mut tar_buf = Vec::new();
+            let tar_summary = mirrors_check
+                .stream_checkout_tar_for_host(
+                    &forgejo_host_id,
+                    &CheckoutStreamRequest {
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        commit_sha: live_head_for_mirror.clone(),
+                        extra_shas: Vec::new(),
+                        extra_refs: Vec::new(),
+                        workspace_dir_name: Some("forgejo-app".into()),
+                        remote_url: None,
+                    },
+                    &mut tar_buf,
+                )
+                .expect("stream_checkout_tar_for_host on Forgejo mirror");
+            assert_eq!(tar_summary.commit_sha, live_head_for_mirror);
+            assert!(!tar_buf.is_empty(), "streamed Forgejo checkout tar must be non-empty");
+
+            // Round-8 P1-8: Verify scheduled Explore enumerates live Forgejo `tsf:intake` tickets
+            // via `TicketTracker::list_open_tickets` (zero GitHub client)!
+            let sched_intake_num = forgejo
+                .create_issue(
+                    "forgejo-app",
+                    "Scheduled Explore Forgejo Intake",
+                    "Should be picked by fetch_scheduled_explore_target.",
+                )
+                .await;
+            let intake_ids = client
+                .ensure_label_ids(
+                    "operator",
+                    "forgejo-app",
+                    &["tsf:intake".to_string()],
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("ensure tsf:intake");
+            client
+                .add_issue_labels(
+                    "operator",
+                    "forgejo-app",
+                    sched_intake_num,
+                    &intake_ids,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("label scheduled intake issue");
+            let explore_fetcher = LiveExploreContextFetcher::new_multi_provider(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                None,
+                git_hosts_map.clone(),
+                trackers_map.clone(),
+            );
+            let sched_target = explore_fetcher
+                .fetch_scheduled_explore_target(
+                    tsf_workflows::activities::FetchScheduledExploreTargetInput {
+                        run_id: RunId::from_parts(1_700_000_000_164, 19),
+                        project_id: "forgejo-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        schedule_name: "nightly-intake".into(),
+                        prompt_file: String::new(),
+                        pool: RunnerPool::LinuxStandard,
+                        schedule_ticket_policy: None,
+                        manual_trigger: true,
+                        now_ms: 1_700_000_000_164,
+                    },
+                )
+                .await
+                .expect("scheduled Explore target fetch on live Forgejo 11");
+            assert_eq!(
+                sched_target.target_issue_number,
+                Some(sched_intake_num),
+                "scheduled Explore MUST select live Forgejo tsf:intake ticket via TicketTracker::list_open_tickets, got {sched_target:?}"
+            );
 
             // P1-5: Verify REAL multi-provider `LiveExploreContextFetcher` + `LiveExploreEffectsPublisher`
             // (zero GitHub client) read and publish Explore findings directly onto live Forgejo 11!
@@ -1234,6 +1317,14 @@ desktop_notifications = false
                 .await
                 .expect("FetchReviewContext on live Forgejo 11 PR");
             assert_eq!(rev_ctx.head_sha, fj_pr.head.sha);
+            // Round-8 P1-4: Real Forgejo PR metadata (head/base branches, title, draft state)!
+            assert_eq!(rev_ctx.head_branch, "tsf/p4h-review-branch");
+            assert_eq!(rev_ctx.base_branch, "main");
+            assert_eq!(rev_ctx.pr_title, "WIP: P4H review verification PR");
+            assert!(
+                rev_ctx.pr_is_draft,
+                "WIP: Forgejo PR MUST report pr_is_draft=true in FetchReviewContext"
+            );
             let review_pub = LiveReviewEffectsPublisher::new_multi_provider(
                 state_dir.clone(),
                 Arc::clone(&ledger),
@@ -1274,6 +1365,61 @@ desktop_notifications = false
                 .await
                 .expect("PublishReviewEffects on live Forgejo 11 PR");
             assert_eq!(rev_out.conclusion, Some(CheckRunConclusion::Success));
+            // Round-8 P1-5: Verify Forgejo PR was genuinely undrafted (`WIP:` stripped)!
+            assert!(
+                rev_out.undrafted,
+                "handoff_to_human_review MUST undraft WIP: Forgejo PR"
+            );
+            let pr_after_handoff = client
+                .get_pull_request("operator", "forgejo-app", fj_pr.number, AuthorityContext::Factory)
+                .await
+                .expect("refetch Forgejo PR after handoff");
+            assert!(
+                !pr_after_handoff.draft && !pr_after_handoff.title.starts_with("WIP:"),
+                "Forgejo PR MUST be undrafted after human review handoff, got title='{}' draft={}",
+                pr_after_handoff.title,
+                pr_after_handoff.draft
+            );
+
+            // Round-8 P1-7: Verify multi-provider `LiveReworkContextFetcher::new_multi_provider`
+            // (zero GitHub client) fetches real Forgejo PR + ticket context cleanly!
+            let rework_fetcher = LiveReworkContextFetcher::new_multi_provider(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                None,
+                git_hosts_map.clone(),
+                trackers_map.clone(),
+            );
+            let rework_ctx = rework_fetcher
+                .fetch_rework_context(tsf_workflows::activities::FetchReworkContextInput {
+                    workitem_id: expected_blocker_wf.clone(),
+                    project_id: "forgejo-proj".into(),
+                    owner: "operator".into(),
+                    repo: "forgejo-app".into(),
+                    pr_number: fj_pr.number,
+                    kind: WorkItemKind::Delivery,
+                    issue_number: Some(blocker_num),
+                    epoch_id: 1,
+                    attempt_in_epoch: 1,
+                    max_attempts_in_epoch: 3,
+                    head_sha_hint: Some(fj_pr.head.sha.clone()),
+                    base_sha_hint: Some(fj_pr.base.sha.clone()),
+                    branch_name_hint: None,
+                    trigger: tsf_workflows::activities::ReworkTriggerSpec::CheckFailed {
+                        check_run_id: "check-forgejo-1".into(),
+                        failing_step: "unit-tests".into(),
+                        exit_code: Some(1),
+                        excerpt: "assert failed".into(),
+                    },
+                })
+                .await
+                .expect("LiveReworkContextFetcher on live Forgejo 11 PR + ticket");
+            assert_eq!(rework_ctx.head_branch, "tsf/p4h-review-branch");
+            assert_eq!(rework_ctx.base_branch, "main");
+            assert!(
+                rework_ctx.prompt_packet_md.contains("Blocker issue"),
+                "Forgejo Rework prompt packet MUST contain originating Forgejo ticket title"
+            );
             let pr_statuses = client
                 .list_commit_statuses(
                     "operator",
@@ -2187,9 +2333,9 @@ role = "primary"
                 received_labels: Mutex::new(Vec::new()),
             });
             let merge_close_proc = WebhookProcessor::new(
-                merge_close_ledger,
+                Arc::clone(&merge_close_ledger),
                 Arc::new(StaticProjectsProvider::new(projects.clone())),
-                merge_close_client,
+                Arc::clone(&merge_close_client) as Arc<dyn WebhookTriggerClient>,
             )
             .with_operator_login("operator")
             .with_ticket_tracker(Arc::clone(
@@ -2197,6 +2343,51 @@ role = "primary"
                     .get(&TicketTrackerId::new("forgejo_local").unwrap())
                     .unwrap(),
             ));
+            // Round-8 P1-3: Hybrid PR merge onto a NON-default branch MUST NOT close the external
+            // Forgejo ticket; and missing external tracker on a default-branch merge MUST fail
+            // closed and release `delivery_guid` so redelivery retries durably!
+            let non_default_payload = json!({
+                "action": "closed",
+                "repository": {
+                    "name": "code-repo",
+                    "default_branch": "main",
+                    "owner": { "login": "mikeacjones" }
+                },
+                "sender": { "login": "operator" },
+                "pull_request": {
+                    "number": 98,
+                    "title": "Backport hybrid ticket",
+                    "body": format!("<!-- tsf-workitem: issue/{merge_close_issue} -->\nTracks operator/hybrid-tickets#{merge_close_issue}"),
+                    "merged": true,
+                    "merge_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "head": { "ref": "tsf/hybrid-98", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+                    "base": { "ref": "release/v1", "sha": "cccccccccccccccccccccccccccccccccccccccc" }
+                }
+            });
+            let _ = merge_close_proc
+                .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+                    delivery_guid: "gh-hybrid-merge-non-default-1".into(),
+                    owner_app: "mikeacjones".into(),
+                    event_type: "pull_request".into(),
+                    payload: non_default_payload,
+                    received_at_ms: 1_700_000_000_735,
+                })
+                .await
+                .expect("non-default hybrid merge processed");
+            let still_open_issue = client
+                .get_issue(
+                    "operator",
+                    "hybrid-tickets",
+                    merge_close_issue,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("fetch Forgejo ticket after non-default merge");
+            assert_eq!(
+                still_open_issue.state, "open",
+                "hybrid PR merge into non-default branch MUST NOT close external Forgejo ticket"
+            );
+
             let gh_merged_pr_payload = json!({
                 "action": "closed",
                 "repository": {
@@ -2215,6 +2406,26 @@ role = "primary"
                     "base": { "ref": "main", "sha": "cccccccccccccccccccccccccccccccccccccccc" }
                 }
             });
+            // Missing tracker on WebhookProcessor MUST fail closed and release `delivery_guid`!
+            let missing_tracker_proc = WebhookProcessor::new(
+                Arc::clone(&merge_close_ledger),
+                Arc::new(StaticProjectsProvider::new(projects.clone())),
+                Arc::clone(&merge_close_client) as Arc<dyn WebhookTriggerClient>,
+            )
+            .with_operator_login("operator");
+            let missing_err = missing_tracker_proc
+                .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+                    delivery_guid: "gh-hybrid-merge-close-1".into(),
+                    owner_app: "mikeacjones".into(),
+                    event_type: "pull_request".into(),
+                    payload: gh_merged_pr_payload.clone(),
+                    received_at_ms: 1_700_000_000_738,
+                })
+                .await
+                .expect_err("missing external tracker on hybrid merge MUST fail closed");
+            assert!(matches!(missing_err, WebhookProcessError::Dispatch { .. }));
+
+            // Redelivery of the EXACT same `delivery_guid` once tracker is wired succeeds & closes!
             let _ = merge_close_proc
                 .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
                     delivery_guid: "gh-hybrid-merge-close-1".into(),
@@ -2224,7 +2435,7 @@ role = "primary"
                     received_at_ms: 1_700_000_000_740,
                 })
                 .await
-                .expect("hybrid GitHub PR merge processed");
+                .expect("hybrid GitHub PR merge redelivery succeeds after delivery_guid release");
             let closed_hyb_issue = client
                 .get_issue(
                     "operator",
