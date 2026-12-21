@@ -266,6 +266,7 @@ async fn run_single_public_clean_room_check_child(
             climb_name: None,
             resolved_plan,
             check_group_name,
+            config_source_ref: Some(format!("tsf-primary-config:{}", prep.primary_tag_sha)),
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,

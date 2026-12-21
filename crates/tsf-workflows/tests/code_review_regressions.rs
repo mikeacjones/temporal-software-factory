@@ -1816,6 +1816,7 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                             climb_name: None,
                             resolved_plan: None,
                             check_group_name: None,
+                            config_source_ref: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),

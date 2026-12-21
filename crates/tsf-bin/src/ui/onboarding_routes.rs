@@ -3064,6 +3064,9 @@ pub struct LiveDisposableOnboardingDryRunExecutor {
     /// When `None`, inherits `UiConsoleState.onboarding_capacity_admitter` or falls back to
     /// [`shared_local_capacity_admission_guard`].
     pub capacity_admitter: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+    /// Optional periodic heartbeat refresh interval override (defaults to
+    /// [`ONBOARDING_HEARTBEAT_REFRESH_INTERVAL`] = `30s`).
+    pub heartbeat_refresh_interval: Option<Duration>,
 }
 
 impl std::fmt::Debug for LiveDisposableOnboardingDryRunExecutor {
@@ -3085,6 +3088,7 @@ impl std::fmt::Debug for LiveDisposableOnboardingDryRunExecutor {
             )
             .field("capacity_groups_override", &self.capacity_groups_override)
             .field("has_capacity_admitter", &self.capacity_admitter.is_some())
+            .field("heartbeat_refresh_interval", &self.heartbeat_refresh_interval)
             .finish()
     }
 }
@@ -3102,6 +3106,7 @@ impl Default for LiveDisposableOnboardingDryRunExecutor {
             registry_override: None,
             capacity_groups_override: None,
             capacity_admitter: None,
+            heartbeat_refresh_interval: None,
         }
     }
 }
@@ -3264,6 +3269,79 @@ impl Drop for RunnerBackendReconcileDropGuard {
     }
 }
 
+/// RAII drop guard owning an admitted [`GrantedOnboardingCapacityLease`] across EVERY `.await`
+/// point between grant and handoff into [`RunnerBackendReconcileDropGuard`] (eliminating any
+/// window where aborting/dropping the future during initial heartbeat creation could strand a
+/// granted coordinator lease).
+struct GrantedLeaseGuard {
+    admitter: Arc<dyn OnboardingCapacityAdmitter>,
+    lease: Option<GrantedOnboardingCapacityLease>,
+}
+
+impl GrantedLeaseGuard {
+    fn new(
+        admitter: Arc<dyn OnboardingCapacityAdmitter>,
+        lease: GrantedOnboardingCapacityLease,
+    ) -> Self {
+        Self {
+            admitter,
+            lease: Some(lease),
+        }
+    }
+
+    fn run_id(&self) -> RunId {
+        self.lease
+            .as_ref()
+            .expect("GrantedLeaseGuard lease already transferred")
+            .run_id
+    }
+
+    fn transfer_lease(&mut self) -> GrantedOnboardingCapacityLease {
+        self.lease
+            .take()
+            .expect("GrantedLeaseGuard lease already transferred")
+    }
+
+    async fn release_now(mut self) {
+        if let Some(lease) = self.lease.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.admitter.release_lease(lease),
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for GrantedLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let admitter = Arc::clone(&self.admitter);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        admitter.release_lease(lease),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+}
+
+/// Acquire a capacity lease and IMMEDIATELY wrap it in an armed [`GrantedLeaseGuard`] on the same
+/// poll without any intermediate `.await`, closing the handoff gap between `acquire_lease` grant
+/// and [`RunnerBackendReconcileDropGuard`] arming.
+async fn acquire_guarded_lease(
+    admitter: Arc<dyn OnboardingCapacityAdmitter>,
+    request: OnboardingCapacityLeaseRequest,
+    deadline: Instant,
+) -> Result<GrantedLeaseGuard, OnboardingCapacityError> {
+    let granted = admitter.acquire_lease(request, deadline).await?;
+    Ok(GrantedLeaseGuard::new(admitter, granted))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_admitted_with_deadline_and_reconcile(
     backend: Arc<dyn RunnerBackend>,
@@ -3271,17 +3349,14 @@ async fn execute_admitted_with_deadline_and_reconcile(
     workload: RunnerWorkload,
     ownership: ResourceOwnership,
     admitter: Arc<dyn OnboardingCapacityAdmitter>,
-    granted_lease: GrantedOnboardingCapacityLease,
+    mut lease_guard: GrantedLeaseGuard,
     heartbeat_state_dir: Option<PathBuf>,
+    heartbeat_refresh_interval: Duration,
     deadline: Instant,
 ) -> (Result<ExecutionOutcome, RunnerError>, bool) {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            admitter.release_lease(granted_lease),
-        )
-        .await;
+        lease_guard.release_now().await;
         return (
             Err(RunnerError::Cancelled {
                 reason: "disposable runner step exceeded bounded timeout ceiling".into(),
@@ -3296,6 +3371,7 @@ async fn execute_admitted_with_deadline_and_reconcile(
     // Create/refresh `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` immediately BEFORE
     // launching `RunnerBackend::execute` and refresh periodically so `OrphanReaper` preserves
     // live long-running onboarding dry-runs beyond the 2m grace window.
+    // `lease_guard` remains armed across this `.await` so any abort releases the granted lease!
     // Fail closed BEFORE launching any Runner if initial heartbeat creation fails.
     if let Some(ref state_dir) = heartbeat_state_dir {
         let init_dir = state_dir.clone();
@@ -3306,11 +3382,7 @@ async fn execute_admitted_with_deadline_and_reconcile(
         match touch_res {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    admitter.release_lease(granted_lease),
-                )
-                .await;
+                lease_guard.release_now().await;
                 return (
                     Err(RunnerError::VerificationFailed {
                         reason: format!(
@@ -3322,11 +3394,7 @@ async fn execute_admitted_with_deadline_and_reconcile(
                 );
             }
             Err(join_err) => {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    admitter.release_lease(granted_lease),
-                )
-                .await;
+                lease_guard.release_now().await;
                 return (
                     Err(RunnerError::VerificationFailed {
                         reason: format!(
@@ -3338,30 +3406,56 @@ async fn execute_admitted_with_deadline_and_reconcile(
             }
         }
     }
+
+    let heartbeat_failed_flag = Arc::new(AtomicBool::new(false));
+    let heartbeat_failure_reason: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
     let heartbeat_task = heartbeat_state_dir.as_ref().map(|state_dir| {
         let dir = state_dir.clone();
+        let cancel_for_hb = cancel.clone();
+        let hb_failed_for_task = Arc::clone(&heartbeat_failed_flag);
+        let hb_reason_for_task = Arc::clone(&heartbeat_failure_reason);
+        let refresh_every = heartbeat_refresh_interval.max(Duration::from_millis(5));
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(ONBOARDING_HEARTBEAT_REFRESH_INTERVAL);
+            let mut interval = tokio::time::interval(refresh_every);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
                 interval.tick().await;
                 let touch_dir = dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = touch_onboarding_heartbeat(&touch_dir, run_id) {
-                        tracing::warn!(
-                            run_id = %run_id,
-                            state_dir = %touch_dir.display(),
-                            error = %err,
-                            "failed to refresh onboarding dry-run heartbeat marker"
-                        );
-                    }
+                let touch_res = tokio::task::spawn_blocking(move || {
+                    touch_onboarding_heartbeat(&touch_dir, run_id)
                 })
                 .await;
+                let err_reason = match touch_res {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(err)) => Some(format!(
+                        "failed to refresh onboarding dry-run heartbeat marker in '{}': {err}",
+                        dir.display()
+                    )),
+                    Err(join_err) => Some(format!(
+                        "onboarding dry-run heartbeat refresh task panicked: {join_err}"
+                    )),
+                };
+                if let Some(reason) = err_reason {
+                    tracing::error!(
+                        run_id = %run_id,
+                        state_dir = %dir.display(),
+                        reason = %reason,
+                        "onboarding dry-run heartbeat renewal failed; cancelling Runner immediately before 120s TTL expiry"
+                    );
+                    if let Ok(mut slot) = hb_reason_for_task.lock() {
+                        *slot = Some(reason);
+                    }
+                    hb_failed_for_task.store(true, Ordering::SeqCst);
+                    cancel_for_hb.cancel();
+                    break;
+                }
             }
         })
     });
 
+    // Synchronous zero-gap handoff from `GrantedLeaseGuard` into `RunnerBackendReconcileDropGuard`.
+    let granted_lease = lease_guard.transfer_lease();
     let mut guard = RunnerBackendReconcileDropGuard::new(
         Arc::clone(&backend),
         ownership.clone(),
@@ -3404,16 +3498,18 @@ async fn execute_admitted_with_deadline_and_reconcile(
     }
 
     let timed_out = timed_out_flag.load(Ordering::SeqCst);
+    let heartbeat_renewal_failed = heartbeat_failed_flag.load(Ordering::SeqCst);
 
     // Spec #3 (Strict Cleanup-Before-Release):
-    // - `Ok(_)` (not timed out): `RunnerBackend::execute` guarantees container/VM removal already
-    //   succeeded (otherwise it returns `Err(RunnerError::CleanupFailed)`).
-    // - `Err(RunnerError::StaleExecutionPlan { .. })` (not timed out): aborted before launch.
-    // - ANY other `Err(_)` (including `CleanupFailed`, timeout, cancel, or execution error) OR
-    //   `timed_out`: MUST invoke `backend.reconcile(&ownership)` and CHECK its `Result`!
+    // - `Ok(_)` (not timed out & heartbeat healthy): `RunnerBackend::execute` guarantees
+    //   container/VM removal already succeeded (otherwise it returns `Err(RunnerError::CleanupFailed)`).
+    // - `Err(RunnerError::StaleExecutionPlan { .. })` (not timed out & heartbeat healthy): aborted before launch.
+    // - ANY other `Err(_)` (including `CleanupFailed`, timeout, cancel, or execution error),
+    //   `timed_out`, OR `heartbeat_renewal_failed`: MUST invoke `backend.reconcile(&ownership)` and
+    //   CHECK its `Result`!
     let needs_reconcile = match &exec_res {
-        Ok(_) => timed_out,
-        Err(RunnerError::StaleExecutionPlan { .. }) => timed_out,
+        Ok(_) => timed_out || heartbeat_renewal_failed,
+        Err(RunnerError::StaleExecutionPlan { .. }) => timed_out || heartbeat_renewal_failed,
         Err(_) => true,
     };
 
@@ -3462,6 +3558,17 @@ async fn execute_admitted_with_deadline_and_reconcile(
             if let Some(lease) = guard.disarm_and_take_lease() {
                 let _ = tokio::time::timeout(Duration::from_secs(10), admitter.release_lease(lease))
                     .await;
+            }
+            if heartbeat_renewal_failed {
+                let reason = heartbeat_failure_reason
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    .unwrap_or_else(|| {
+                        "onboarding dry-run heartbeat renewal failed; Runner cancelled and reconciled"
+                            .to_string()
+                    });
+                return (Err(RunnerError::VerificationFailed { reason }), false);
             }
             (exec_res, timed_out)
         }
@@ -3956,34 +4063,34 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let workitem_id = format!("onboarding/dry-run/step/{run_id}");
         let owner_workflow_id = format!("{ONBOARDING_WORKFLOW_ID_PREFIX}{run_id}");
         let admitter = self.resolve_admitter(None);
-        let granted_lease = admitter
-            .acquire_lease(
-                OnboardingCapacityLeaseRequest {
-                    lease: LeaseRequest {
-                        run_id,
-                        pool,
-                        cli_slot: None,
-                        fallback_cli_slot: None,
-                        workitem_id: Some(workitem_id.clone()),
-                        project_id: "onboarding/dry-run-step".to_string(),
-                        max_project_workitems: u32::MAX,
-                        priority: LeasePriority::P2,
-                        maintenance_barrier: false,
-                        trusted_macos_release: false,
-                        capacity_group: Some(resolved.capacity_group.0.clone()),
-                        memory_mib: Some(
-                            u32::try_from(resolved.allocation.memory_mib).unwrap_or(u32::MAX),
-                        ),
-                    },
-                    owner_workflow_id: owner_workflow_id.clone(),
-                    budget,
+        let lease_guard = acquire_guarded_lease(
+            Arc::clone(&admitter),
+            OnboardingCapacityLeaseRequest {
+                lease: LeaseRequest {
+                    run_id,
+                    pool,
+                    cli_slot: None,
+                    fallback_cli_slot: None,
+                    workitem_id: Some(workitem_id.clone()),
+                    project_id: "onboarding/dry-run-step".to_string(),
+                    max_project_workitems: u32::MAX,
+                    priority: LeasePriority::P2,
+                    maintenance_barrier: false,
+                    trusted_macos_release: false,
+                    capacity_group: Some(resolved.capacity_group.0.clone()),
+                    memory_mib: Some(
+                        u32::try_from(resolved.allocation.memory_mib).unwrap_or(u32::MAX),
+                    ),
                 },
-                deadline,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+                owner_workflow_id: owner_workflow_id.clone(),
+                budget,
+            },
+            deadline,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let admitted = AdmittedExecutionPlan {
-            run_id: granted_lease.run_id,
+            run_id: lease_guard.run_id(),
             workitem_id: Some(workitem_id.clone()),
             owner_workflow_id: Some(owner_workflow_id.clone()),
             plan: resolved,
@@ -4017,8 +4124,10 @@ impl LiveDisposableOnboardingDryRunExecutor {
             workload,
             ownership,
             admitter,
-            granted_lease,
+            lease_guard,
             None,
+            self.heartbeat_refresh_interval
+                .unwrap_or(ONBOARDING_HEARTBEAT_REFRESH_INTERVAL),
             deadline,
         )
         .await;
@@ -4171,40 +4280,40 @@ impl LiveDisposableOnboardingDryRunExecutor {
 
             // Acquire strict capacity admission BEFORE constructing `AdmittedExecutionPlan`
             // or launching any Runner (ADR-0021, unified 96 GiB budget + per-group + 2-macOS-VM cap).
-            let granted_lease = admitter
-                .acquire_lease(
-                    OnboardingCapacityLeaseRequest {
-                        lease: LeaseRequest {
-                            run_id,
-                            pool: lease_pool,
-                            cli_slot: None,
-                            fallback_cli_slot: None,
-                            workitem_id: Some(workitem_id.clone()),
-                            project_id,
-                            max_project_workitems: u32::MAX,
-                            priority: LeasePriority::P2,
-                            maintenance_barrier: false,
-                            trusted_macos_release: false,
-                            capacity_group: Some(resolved.capacity_group.0.clone()),
-                            memory_mib: Some(
+            let lease_guard = acquire_guarded_lease(
+                Arc::clone(&admitter),
+                OnboardingCapacityLeaseRequest {
+                    lease: LeaseRequest {
+                        run_id,
+                        pool: lease_pool,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(workitem_id.clone()),
+                        project_id,
+                        max_project_workitems: u32::MAX,
+                        priority: LeasePriority::P2,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some(resolved.capacity_group.0.clone()),
+                        memory_mib: Some(
                             u32::try_from(resolved.allocation.memory_mib).unwrap_or(u32::MAX),
                         ),
-                        },
-                        owner_workflow_id: owner_workflow_id.clone(),
-                        budget: capacity_budget.clone(),
                     },
-                    deadline,
+                    owner_workflow_id: owner_workflow_id.clone(),
+                    budget: capacity_budget.clone(),
+                },
+                deadline,
+            )
+            .await
+            .map_err(|err| {
+                format!(
+                    "{err} (check group '{}', capacity_group '{}')",
+                    group.name, resolved.capacity_group.0
                 )
-                .await
-                .map_err(|err| {
-                    format!(
-                        "{err} (check group '{}', capacity_group '{}')",
-                        group.name, resolved.capacity_group.0
-                    )
-                })?;
+            })?;
 
             let admitted = AdmittedExecutionPlan {
-                run_id: granted_lease.run_id,
+                run_id: lease_guard.run_id(),
                 workitem_id: Some(workitem_id.clone()),
                 owner_workflow_id: Some(owner_workflow_id.clone()),
                 plan: resolved,
@@ -4234,8 +4343,10 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 workload,
                 ownership,
                 Arc::clone(&admitter),
-                granted_lease,
+                lease_guard,
                 Some(input.state_dir.clone()),
+                self.heartbeat_refresh_interval
+                    .unwrap_or(ONBOARDING_HEARTBEAT_REFRESH_INTERVAL),
                 deadline,
             )
             .await;

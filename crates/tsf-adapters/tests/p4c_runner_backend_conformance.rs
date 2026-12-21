@@ -2321,3 +2321,595 @@ esac
         out.extracted_continuation_files
     );
 }
+
+/// R4 P1-1 regression: Whenever Docker container inventory OR Tart VM inventory returns `Err`,
+/// `OrphanReaper::reconcile_at` MUST preserve coordinator leases belonging to the failed runtime
+/// (and leases with unknown runtime metadata) and record diagnostic errors instead of treating a
+/// failed inventory as an empty container/VM list!
+#[tokio::test]
+async fn p4c_r4_p1_1_orphan_reaper_preserves_coordinator_leases_when_docker_or_tart_inventory_fails()
+{
+    use std::pin::Pin;
+    use tsf_adapters::reaper::{
+        ActiveRunDirEntry, CoordinatorLeaseEntry, FenceError, ManagedContainer,
+        ORPHAN_GRACE_WINDOW_MS, OrphanReaper, OrphanResourceBackend, RunWorkflowFenceStatus,
+        StagingRefEntry, WorkflowStatusFence,
+    };
+
+    struct AlwaysNotFoundFence;
+    impl WorkflowStatusFence for AlwaysNotFoundFence {
+        fn describe_run_workflow<'a>(
+            &'a self,
+            _workflow_id: &'a str,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = Result<RunWorkflowFenceStatus, FenceError>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(RunWorkflowFenceStatus::NotFound) })
+        }
+    }
+
+    struct FailingInventoryBackend {
+        fail_docker: bool,
+        fail_tart: bool,
+        leases: Vec<CoordinatorLeaseEntry>,
+    }
+
+    impl OrphanResourceBackend for FailingInventoryBackend {
+        fn current_boot_session_uuid(&self) -> Result<String, String> {
+            Ok("BOOT-R4-P1-1".into())
+        }
+        fn process_start_time_secs(&self, _pid: i32) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn kill_process_group(&self, _pgid: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_managed_docker_containers<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<ManagedContainer>, String>> + Send + 'a>>
+        {
+            let fail = self.fail_docker;
+            Box::pin(async move {
+                if fail {
+                    Err("docker daemon unreachable".into())
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        }
+        fn remove_docker_container<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_tart_vms<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+            let fail = self.fail_tart;
+            Box::pin(async move {
+                if fail {
+                    Err("tart list -q exited with status 1".into())
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        }
+        fn remove_tart_vm<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_staging_refs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<StagingRefEntry>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn delete_staging_ref<'a>(
+            &'a self,
+            _entry: &'a StagingRefEntry,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_active_run_dirs<'a>(
+            &'a self,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<ActiveRunDirEntry>, String>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_active_run_dir<'a>(
+            &'a self,
+            _path: &'a Path,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_coordinator_leases<'a>(
+            &'a self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let leases = self.leases.clone();
+            Box::pin(async move { Ok(leases) })
+        }
+        fn release_coordinator_lease<'a>(
+            &'a self,
+            _run_id: RunId,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let now_ms = 1_766_800_500_000_u64;
+    let old_ts = now_ms - ORPHAN_GRACE_WINDOW_MS - 60_000;
+    let linux_run = RunId::from_parts(old_ts, 11);
+    let macos_run = RunId::from_parts(old_ts, 12);
+    let unknown_run = RunId::from_parts(old_ts, 13);
+
+    let leases = vec![
+        CoordinatorLeaseEntry::new(linux_run, None)
+            .with_pool("linux-standard")
+            .with_capacity_group("studio-linux"),
+        CoordinatorLeaseEntry::new(macos_run, None)
+            .with_pool("macos-xcode")
+            .with_capacity_group("studio-macos"),
+        CoordinatorLeaseEntry::new(unknown_run, None),
+    ];
+
+    // Case A: Docker inventory fails -> Linux & unknown leases preserved; macOS lease released.
+    let docker_err_reaper = OrphanReaper::new(
+        Arc::new(AlwaysNotFoundFence),
+        Arc::new(FailingInventoryBackend {
+            fail_docker: true,
+            fail_tart: false,
+            leases: leases.clone(),
+        }),
+    );
+    let docker_report = docker_err_reaper
+        .reconcile_at(now_ms)
+        .await
+        .expect("reconcile_at must complete with diagnostic errors");
+    assert_eq!(
+        docker_report.released_leases,
+        vec![macos_run],
+        "Docker inventory failure MUST preserve Linux and unknown leases while allowing macOS lease release"
+    );
+    assert!(
+        docker_report
+            .inventory_errors
+            .iter()
+            .any(|e| e.contains("docker inventory failed")),
+        "expected diagnostic docker inventory error, got: {:?}",
+        docker_report.inventory_errors
+    );
+
+    // Case B: Tart inventory fails -> macOS & unknown leases preserved; Linux lease released.
+    let tart_err_reaper = OrphanReaper::new(
+        Arc::new(AlwaysNotFoundFence),
+        Arc::new(FailingInventoryBackend {
+            fail_docker: false,
+            fail_tart: true,
+            leases,
+        }),
+    );
+    let tart_report = tart_err_reaper
+        .reconcile_at(now_ms)
+        .await
+        .expect("reconcile_at must complete with diagnostic errors");
+    assert_eq!(
+        tart_report.released_leases,
+        vec![linux_run],
+        "Tart inventory failure MUST preserve macOS and unknown leases while allowing Linux lease release"
+    );
+    assert!(
+        tart_report
+            .inventory_errors
+            .iter()
+            .any(|e| e.contains("tart inventory failed")),
+        "expected diagnostic tart inventory error, got: {:?}",
+        tart_report.inventory_errors
+    );
+}
+
+/// R4 P1-6 regression: Native macOS Mach-O validation for Tart interactive turn MCP client
+/// selection MUST reject Linux ELF binaries (like `state_dir/bin/tsf-linux`) and non-Mach-O
+/// files while accepting native Mach-O binaries — and NEVER reuse `docker_cfg.tsf_bin_host_mount`
+/// when staging a macOS Tart guest!
+#[test]
+fn p4c_r4_p1_6_tart_mcp_client_rejects_elf_and_accepts_macho() {
+    use tsf_adapters::session_runtime::{is_macos_macho_magic, read_validated_macos_macho_binary};
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Linux ELF binary (`\x7fELF...`) -> MUST be rejected!
+    let elf_path = tmp.path().join("tsf-linux");
+    fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00linux-binary-body").unwrap();
+    assert!(!is_macos_macho_magic(b"\x7fELF\x02\x01\x01\x00"));
+    let elf_err = read_validated_macos_macho_binary(&elf_path)
+        .expect_err("ELF binary MUST be rejected for macOS Tart MCP client staging");
+    assert!(
+        elf_err.to_string().contains("ELF"),
+        "expected explicit ELF rejection error, got: {elf_err}"
+    );
+
+    // 2. Shell script / non-Mach-O -> MUST be rejected!
+    let script_path = tmp.path().join("tsf.sh");
+    fs::write(&script_path, b"#!/bin/sh\necho hi\n").unwrap();
+    let script_err = read_validated_macos_macho_binary(&script_path)
+        .expect_err("non-Mach-O script MUST be rejected");
+    assert!(
+        script_err.to_string().contains("non-Mach-O"),
+        "expected non-Mach-O rejection error, got: {script_err}"
+    );
+
+    // 3. Valid 64-bit little-endian Mach-O (`MH_MAGIC_64`: 0xCFFAEDFE) -> accepted!
+    let macho64_path = tmp.path().join("tsf-macos-arm64");
+    let macho64_bytes = vec![0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
+    fs::write(&macho64_path, &macho64_bytes).unwrap();
+    let loaded = read_validated_macos_macho_binary(&macho64_path)
+        .expect("native 64-bit Mach-O binary must be accepted");
+    assert_eq!(loaded, macho64_bytes);
+
+    // 4. Valid Universal Fat Mach-O (`FAT_MAGIC`: 0xCAFEBABE) -> accepted!
+    let fat_path = tmp.path().join("tsf-macos-universal");
+    let fat_bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02];
+    fs::write(&fat_path, &fat_bytes).unwrap();
+    let loaded_fat = read_validated_macos_macho_binary(&fat_path)
+        .expect("universal Fat Mach-O binary must be accepted");
+    assert_eq!(loaded_fat, fat_bytes);
+}
+
+/// R4 P1-7 regression: Cooperative yield on a Tart macOS interactive turn MUST stop the guest CLI,
+/// extract guest continuation files BEFORE VM teardown (`tart delete`), and surface any extraction
+/// failure explicitly rather than swallowing it or cancelling `backend_cancel` prematurely!
+#[tokio::test]
+async fn p4c_r4_p1_7_tart_cooperative_yield_extracts_guest_continuation_before_vm_teardown_and_surfaces_errors()
+{
+    use tsf_adapters::mcp_session::{TurnYieldReason, TurnYieldSignal};
+    use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig};
+    use tsf_adapters::session_runtime::{
+        DockerSessionContainerConfig, ExecuteTurnAttemptRequest, InteractiveCliAdapterKind,
+        RunnerSessionTurnExecutor, SessionTurnExecutor, TurnCancellationToken,
+    };
+    use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile};
+
+    let host_softnet = PathBuf::from(DEFAULT_SOFTNET_PATH);
+    if check_softnet_suid(&host_softnet).status != CheckStatus::Pass {
+        eprintln!(
+            "skipping Tart cooperative yield test: {} is not 04755 root:wheel",
+            host_softnet.display()
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let base_image = "tsf-macos-xcode-yield";
+
+    let host_workspace = tmp.path().join("host-workspace");
+    fs::create_dir_all(&host_workspace).unwrap();
+    fs::write(host_workspace.join("MARKER.txt"), "YIELD_WS\n").unwrap();
+
+    // Fake guest `codex` writes continuation state, emits a readiness line on stdout, and then
+    // blocks waiting for cooperative yield cancellation!
+    let fake_guest_bin = tmp.path().join("guest-bin");
+    fs::create_dir_all(&fake_guest_bin).unwrap();
+    let fake_codex = fake_guest_bin.join("codex");
+    write_executable(
+        &fake_codex,
+        r#"#!/bin/sh
+set -eu
+mkdir -p "$TSF_CONTINUATION_DIR"
+printf '{"yield_saved":true,"marker":"before-teardown"}\n' > "$TSF_CONTINUATION_DIR/thread.json"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"READY_TO_YIELD"}}\n'
+sleep 30
+"#,
+    );
+
+    let tart_state = tmp.path().join("tart-yield-state");
+    let tart_log = tmp.path().join("tart-yield.log");
+    let fail_extract_flag = tmp.path().join("fail-extract.flag");
+    fs::create_dir_all(tart_state.join("vms")).unwrap();
+    fs::write(
+        tart_state.join("vms").join(format!("{base_image}.json")),
+        r#"{"OS":"darwin","Arch":"arm64","CPU":6,"Memory":24576,"Disk":100,"State":"stopped","Running":false}"#,
+    )
+    .unwrap();
+    let fake_tart = tmp.path().join("fake-tart-yield.sh");
+    write_executable(
+        &fake_tart,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+STATE="{state}"
+LOG="{log}"
+FAIL_FLAG="{fail_flag}"
+VMS="$STATE/vms"
+GUESTS="$STATE/guests"
+mkdir -p "$VMS" "$GUESTS"
+CMD="${{1:-}}"
+case "$CMD" in
+  get)
+    cat "$VMS/$2.json"
+    exit 0
+    ;;
+  list)
+    echo "Source Name Disk Size State"
+    for f in "$VMS"/tsf-*; do
+      [ -e "$f" ] || continue
+      echo "local $(basename "$f") 100 10 running"
+    done
+    exit 0
+    ;;
+  clone)
+    SRC="$2"; DST="$3"
+    printf 'clone %s\n' "$DST" >> "$LOG"
+    cp "$VMS/$SRC.json" "$VMS/$DST.json"
+    touch "$VMS/$DST"
+    mkdir -p "$GUESTS/$DST/Users/admin/workspace" "$GUESTS/$DST/Users/admin/.tsf-run"
+    exit 0
+    ;;
+  set|run|stop)
+    exit 0
+    ;;
+  delete)
+    VM="$2"
+    printf 'delete %s\n' "$VM" >> "$LOG"
+    rm -f "$VMS/$VM" "$VMS/$VM.json"
+    rm -rf "$GUESTS/$VM"
+    exit 0
+    ;;
+  exec)
+    shift
+    if [ "${{1:-}}" = "-i" ]; then shift; fi
+    VM="$1"; shift
+    ROOT="$GUESTS/$VM"
+    if [ "${{1:-}}" = "true" ]; then
+      exit 0
+    fi
+    SH_BIN="$1"; SH_FLAG="$2"; SCRIPT="$3"
+    case "$SCRIPT" in
+      *"find . -maxdepth 5"*)
+        printf 'extract_list %s\n' "$VM" >> "$LOG"
+        if [ -f "$FAIL_FLAG" ]; then
+          echo "simulated guest continuation read error" >&2
+          exit 42
+        fi
+        ;;
+    esac
+    if [ ! -d "$ROOT" ]; then
+      echo "VM $VM already deleted before exec!" >&2
+      exit 99
+    fi
+    SCRIPT_ADJ=$(printf '%s' "$SCRIPT" | sed "s|/Users/admin|$ROOT/Users/admin|g" | sed "s|exec 'codex'|exec '{guest_bin}/codex'|g")
+    export PATH="{guest_bin}:$PATH"
+    exec "$SH_BIN" "$SH_FLAG" "$SCRIPT_ADJ"
+    ;;
+  *)
+    echo "unexpected fake tart command: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+            state = tart_state.display(),
+            log = tart_log.display(),
+            fail_flag = fail_extract_flag.display(),
+            guest_bin = fake_guest_bin.display(),
+        ),
+    );
+
+    let vm_bundles_dir = tmp.path().join("vm-bundles");
+    let base_bundle = vm_bundles_dir.join(base_image);
+    fs::create_dir_all(&base_bundle).unwrap();
+    fs::write(
+        base_bundle.join("config.json"),
+        r#"{"os":"darwin","arch":"arm64"}"#,
+    )
+    .unwrap();
+    fs::write(base_bundle.join("disk.img"), vec![0x77u8; 4096]).unwrap();
+    fs::write(
+        base_bundle.join("tsf-capabilities.json"),
+        r#"{"capabilities":["xcode","ios-simulator"]}"#,
+    )
+    .unwrap();
+
+    let platform = RunnerPlatformConfig {
+        id: PlatformId::new("studio-macos-xcode").unwrap(),
+        adapter: RunnerAdapterKind::TartMacos,
+        runtime: None,
+        image: None,
+        allow_mutable_tag: false,
+        base_image: Some(base_image.into()),
+        capacity_group: "studio-macos".into(),
+        os: RunnerOs::Macos,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from([
+            "macos".into(),
+            "arm64".into(),
+            "xcode".into(),
+            "ios-simulator".into(),
+        ]),
+    };
+
+    let tart_runner = TartRunner::new(TartRunnerConfig {
+        tart_bin: fake_tart,
+        base_image: base_image.into(),
+        softnet_bin: host_softnet,
+        exec_ready_timeout: Duration::from_secs(5),
+        exec_ready_poll_interval: Duration::from_millis(25),
+        ..TartRunnerConfig::default()
+    });
+    let mac_backend = Arc::new(
+        TartMacosRunnerBackend::with_runner(platform, tart_runner).with_vms_dir(&vm_bundles_dir),
+    );
+    let live_caps = mac_backend.inspect().await.expect("inspect mac backend");
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(Arc::clone(&mac_backend) as Arc<dyn RunnerBackend>);
+    let registry = Arc::new(reg);
+
+    let plan = ResolvedExecutionPlan {
+        platform_id: live_caps.platform_id.clone(),
+        platform_revision: live_caps.platform_revision.clone(),
+        image_revision: live_caps.image_revision.clone(),
+        capabilities: live_caps.capabilities.clone(),
+        allocation: ResourceTier::MacosSlot.default_allocation(),
+        capacity_group: tsf_policy::execution_plan::CapacityGroupId::new("studio-macos").unwrap(),
+        task_queue: "runner-macos".into(),
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        timeout_minutes: Some(15),
+    };
+
+    // Part 1: Cooperative yield extracts guest continuation BEFORE `tart delete`!
+    // Also attach a Linux ELF `tsf_bin_host_mount` to `docker_cfg` to verify Tart ignores it!
+    let dummy_linux_elf = tmp.path().join("tsf-linux");
+    fs::write(&dummy_linux_elf, b"\x7fELF\x02\x01\x01\x00linux-only").unwrap();
+    let yield_sig_1 = TurnYieldSignal::new();
+    let docker_cfg_1 = DockerSessionContainerConfig {
+        workspace_checkout_dir: Some(host_workspace.clone()),
+        scratch_root: Some(tmp.path().join("scratch-1")),
+        tsf_bin_host_mount: Some(dummy_linux_elf.clone()),
+        ..Default::default()
+    };
+    let executor_1 =
+        RunnerSessionTurnExecutor::new(DockerRunner::new(DockerRunnerConfig::default()).into())
+            .with_docker_config(docker_cfg_1)
+            .with_runner_backend_registry(Arc::clone(&registry))
+            .with_yield_signal(yield_sig_1.clone());
+
+    let (line_tx_1, mut line_rx_1) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let yield_trigger_1 = yield_sig_1.clone();
+    let trigger_task_1 = tokio::spawn(async move {
+        while let Some(line) = line_rx_1.recv().await {
+            if line.contains("READY_TO_YIELD") {
+                yield_trigger_1.trigger(TurnYieldReason::QuestionRequested);
+                break;
+            }
+        }
+    });
+
+    let run_id_1 = make_run_id(992);
+    let out_1 = executor_1
+        .execute_attempt_streaming_with_plan(
+            ExecuteTurnAttemptRequest {
+                session_id: "sess-tart-yield-1".into(),
+                turn_id: "turn-tart-yield-1".into(),
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                adapter_kind: InteractiveCliAdapterKind::CodexExecFallback,
+                prompt: "yield and preserve continuation".into(),
+                model: None,
+                cli_session_ref: None,
+                restored_continuation: None,
+                container_name: run_id_1.runner_name(),
+                owner_workflow_id: "session-turn/sess-tart-yield-1/turn-tart-yield-1".into(),
+                resumed_from_summary: false,
+                fallback_reason: None,
+                timeout_secs: Some(30),
+                remaining_timeout: Some(Duration::from_secs(30)),
+                project_id: Some("demo".into()),
+                repo: None,
+                pinned_sha: None,
+                authorized_principal: None,
+            },
+            TurnCancellationToken::new(),
+            line_tx_1,
+            Some(plan.clone()),
+        )
+        .await
+        .expect("cooperative yield on Tart must succeed after extracting continuation");
+    let _ = trigger_task_1.await;
+
+    assert_eq!(
+        out_1.yielded_reason,
+        Some(TurnYieldReason::QuestionRequested),
+        "expected cooperative yield reason"
+    );
+    assert!(
+        out_1
+            .extracted_continuation_files
+            .get("thread.json")
+            .is_some_and(|v| v.contains("before-teardown")),
+        "Tart guest continuation MUST be extracted BEFORE VM teardown on yield, got: {:?}",
+        out_1.extracted_continuation_files
+    );
+
+    let log_text = fs::read_to_string(&tart_log).expect("read tart log");
+    let extract_pos = log_text
+        .find(&format!("extract_list {}", run_id_1.runner_name()))
+        .unwrap_or_else(|| panic!("expected extract_list in tart log:\n{log_text}"));
+    let delete_pos = log_text
+        .find(&format!("delete {}", run_id_1.runner_name()))
+        .unwrap_or_else(|| panic!("expected delete in tart log:\n{log_text}"));
+    assert!(
+        extract_pos < delete_pos,
+        "continuation extraction MUST occur strictly BEFORE VM delete!\n{log_text}"
+    );
+
+    // Part 2: When continuation extraction fails during cooperative yield, the error MUST be
+    // surfaced explicitly (NEVER silently swallowed!).
+    fs::write(&fail_extract_flag, b"1").unwrap();
+    let yield_sig_2 = TurnYieldSignal::new();
+    let docker_cfg_2 = DockerSessionContainerConfig {
+        workspace_checkout_dir: Some(host_workspace),
+        scratch_root: Some(tmp.path().join("scratch-2")),
+        ..Default::default()
+    };
+    let executor_2 =
+        RunnerSessionTurnExecutor::new(DockerRunner::new(DockerRunnerConfig::default()).into())
+            .with_docker_config(docker_cfg_2)
+            .with_runner_backend_registry(registry)
+            .with_yield_signal(yield_sig_2.clone());
+
+    let (line_tx_2, mut line_rx_2) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let yield_trigger_2 = yield_sig_2.clone();
+    let trigger_task_2 = tokio::spawn(async move {
+        while let Some(line) = line_rx_2.recv().await {
+            if line.contains("READY_TO_YIELD") {
+                yield_trigger_2.trigger(TurnYieldReason::ApprovalRequested);
+                break;
+            }
+        }
+    });
+
+    let run_id_2 = make_run_id(993);
+    let err_2 = executor_2
+        .execute_attempt_streaming_with_plan(
+            ExecuteTurnAttemptRequest {
+                session_id: "sess-tart-yield-2".into(),
+                turn_id: "turn-tart-yield-2".into(),
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                adapter_kind: InteractiveCliAdapterKind::CodexExecFallback,
+                prompt: "yield with failing extraction".into(),
+                model: None,
+                cli_session_ref: None,
+                restored_continuation: None,
+                container_name: run_id_2.runner_name(),
+                owner_workflow_id: "session-turn/sess-tart-yield-2/turn-tart-yield-2".into(),
+                resumed_from_summary: false,
+                fallback_reason: None,
+                timeout_secs: Some(30),
+                remaining_timeout: Some(Duration::from_secs(30)),
+                project_id: Some("demo".into()),
+                repo: None,
+                pinned_sha: None,
+                authorized_principal: None,
+            },
+            TurnCancellationToken::new(),
+            line_tx_2,
+            Some(plan),
+        )
+        .await
+        .expect_err("Tart guest continuation extraction failure on yield MUST be surfaced as Err!");
+    let _ = trigger_task_2.await;
+    assert!(
+        err_2.to_string().contains("Tart guest continuation"),
+        "expected explicit Tart guest continuation error, got: {err_2}"
+    );
+}

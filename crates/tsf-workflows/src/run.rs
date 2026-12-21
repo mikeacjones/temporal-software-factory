@@ -123,6 +123,10 @@ pub struct RunCheckTaskInput {
     /// Optional `.tsf.toml` v2 Check group name executed atomically by this Run (Spec §3.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_group_name: Option<String>,
+    /// Optional pinned config source ref (e.g., `"tsf-primary-config:<tag_sha>"`) preserved across
+    /// `StaleExecutionPlan` re-admission for clean-room public release checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_source_ref: Option<String>,
 }
 
 const fn default_linux_standard() -> RunnerPool {
@@ -681,6 +685,17 @@ impl RunWorkflow {
                         {
                             p
                         } else {
+                            let config_source_ref = req.config_source_ref.clone().or_else(|| {
+                                req.extra_refspecs
+                                    .iter()
+                                    .find(|r| r.starts_with("tsf-primary-config:"))
+                                    .cloned()
+                            });
+                            let resolve_base_sha = if config_source_ref.is_some() {
+                                None
+                            } else {
+                                req.base_sha.clone()
+                            };
                             match resolve_execution_plan_activity(
                                 ctx,
                                 ResolveExecutionPlanInput {
@@ -690,9 +705,9 @@ impl RunWorkflow {
                                     owner: Some(req.owner.clone()),
                                     repo: Some(req.repo.clone()),
                                     commit_sha: Some(req.head_sha.clone()),
-                                    base_sha: req.base_sha.clone(),
+                                    base_sha: resolve_base_sha,
                                     task_kind: ExecutionPlanTaskKind::Check,
-                                    task_name: None,
+                                    task_name: config_source_ref,
                                     check_group_name: req.check_group_name.clone(),
                                     fallback_pool: req.pool,
                                     requested_timeout_minutes: req.timeout_minutes,

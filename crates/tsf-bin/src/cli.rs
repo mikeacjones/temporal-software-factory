@@ -706,6 +706,18 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                 ),
             ))
             .with_docker_config(session_docker_cfg);
+        if let Ok(tart_mcp_bin) = std::env::var("TSF_TART_MCP_CLIENT_BIN") {
+            let trimmed = tart_mcp_bin.trim();
+            if !trimmed.is_empty() {
+                session_turn_exec =
+                    session_turn_exec.with_tart_mcp_client_bin(PathBuf::from(trimmed));
+            }
+        } else if cfg!(target_os = "macos")
+            && let Ok(host_exe) = std::env::current_exe()
+            && host_exe.is_file()
+        {
+            session_turn_exec = session_turn_exec.with_tart_mcp_client_bin(host_exe);
+        }
         if let Some(reg) = &runner_backend_registry {
             session_turn_exec = session_turn_exec.with_runner_backend_registry(Arc::clone(reg));
         }

@@ -2801,3 +2801,198 @@ checks = [
     assert!(ok_out.passed);
     assert_eq!(base_backend.execute_calls.load(Ordering::SeqCst), 1);
 }
+
+/// R4 P1-3 regression: `LiveExecutionPlanResolver` MUST preserve `tsf-primary-config:<tag_sha>`
+/// resolution when `task_name` carries the primary config ref AND MUST FAIL CLOSED whenever a
+/// specific `check_group_name` is requested and either no `.tsf.toml` was resolved or the named
+/// group is absent (NEVER silently falling back to `fallback_pool`!).
+#[tokio::test]
+async fn p4c_r4_p1_3_resolver_preserves_primary_config_ref_and_fails_closed_on_missing_named_group()
+{
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed primary repo mirror WITH v2 `.tsf.toml` containing `rust-unit` and `web-e2e`.
+    let primary_tsf_toml = r#"
+version = 2
+[runner]
+os = "linux"
+arch = "arm64"
+timeout_minutes = 20
+
+[[check_groups]]
+name = "rust-unit"
+requires = ["rust"]
+[[check_groups.checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[[check_groups]]
+name = "web-e2e"
+requires = ["playwright"]
+[[check_groups.checks]]
+name = "e2e"
+tier = "hermetic"
+cmd = "pnpm test:e2e"
+"#;
+    tsf_policy::config::RepoConfig::from_toml_str(primary_tsf_toml)
+        .expect("primary test .tsf.toml must parse cleanly");
+    let primary_tag_sha = seed_repo_mirror(
+        &state_dir,
+        "mikeacjones",
+        "primary-private",
+        primary_tsf_toml,
+    );
+
+    // Seed public clean-room repo mirror WITHOUT `.tsf.toml`!
+    let public_work = tmp.path().join("public-work");
+    fs::create_dir_all(&public_work).unwrap();
+    git(&public_work, &["init", "-b", "main"]);
+    git(&public_work, &["config", "user.email", "tsf@test.local"]);
+    git(&public_work, &["config", "user.name", "TSF Test"]);
+    fs::write(public_work.join("README.md"), "public release\n").unwrap();
+    git(&public_work, &["add", "."]);
+    git(&public_work, &["commit", "-m", "public release tree"]);
+    let public_sha = git(&public_work, &["rev-parse", "HEAD"]);
+    let public_mirror = state_dir
+        .join("mirrors")
+        .join("mikeacjones")
+        .join("public-clean.git");
+    fs::create_dir_all(public_mirror.parent().unwrap()).unwrap();
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            public_work.to_str().unwrap(),
+            public_mirror.to_str().unwrap(),
+        ],
+    );
+
+    // Register primary project in `projects.toml` so `resolve_primary_repo_coordinates` finds it.
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "demo-public"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 40
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "primary-private"
+role = "primary"
+"#;
+    tsf_policy::config::ProjectsConfig::from_toml_str(projects_toml)
+        .expect("test projects.toml must parse cleanly");
+    fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
+
+    let base_backend = Arc::new(MockRunnerBackend::new(
+        sample_platform_cfg(
+            "studio-linux-base",
+            "tsf-linux-base@sha256:base-rev",
+            &["linux", "arm64", "rust"],
+        ),
+        "sha256:plat-base-rev",
+        "sha256:base-rev",
+    ));
+    let web_backend = Arc::new(MockRunnerBackend::new(
+        sample_platform_cfg(
+            "studio-linux-web",
+            "tsf-linux-web@sha256:web-rev",
+            &["linux", "arm64", "playwright"],
+        ),
+        "sha256:plat-web-rev",
+        "sha256:web-rev",
+    ));
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(base_backend);
+    reg.register(web_backend);
+    let registry = Arc::new(reg);
+    let resolver = LiveExecutionPlanResolver::with_capacity_groups(
+        state_dir,
+        registry,
+        default_linux_groups(),
+    );
+
+    // 1. With `tsf-primary-config:<tag_sha>` preserved, resolving named group `web-e2e` selects
+    //    `studio-linux-web` (NOT generic fallback!).
+    let resolved = resolver
+        .resolve_direct(ResolveExecutionPlanInput {
+            run_id: RunId::from_parts(1_766_500_000_981, 981),
+            workitem_id: Some("workitem/demo-public/release/1".into()),
+            project_id: "demo-public".into(),
+            owner: Some("mikeacjones".into()),
+            repo: Some("public-clean".into()),
+            commit_sha: Some(public_sha.clone()),
+            base_sha: None,
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: Some(format!("tsf-primary-config:{primary_tag_sha}")),
+            check_group_name: Some("web-e2e".into()),
+            fallback_pool: RunnerPool::LinuxStandard,
+            requested_timeout_minutes: Some(20),
+            explicit_requirements: None,
+        })
+        .await
+        .expect("tsf-primary-config ref must resolve named group web-e2e");
+    assert_eq!(resolved.plan.platform_id.0, "studio-linux-web");
+    assert_eq!(resolved.check_groups.len(), 1);
+    assert_eq!(resolved.check_groups[0].name, "web-e2e");
+
+    // 2. Without `tsf-primary-config:<tag_sha>` (no `.tsf.toml` resolved), requesting named group
+    //    `web-e2e` MUST FAIL CLOSED (NEVER silently fall back to `fallback_pool`!).
+    let missing_cfg_err = resolver
+        .resolve_direct(ResolveExecutionPlanInput {
+            run_id: RunId::from_parts(1_766_500_000_982, 982),
+            workitem_id: Some("workitem/demo-public/release/2".into()),
+            project_id: "demo-public".into(),
+            owner: Some("mikeacjones".into()),
+            repo: Some("public-clean".into()),
+            commit_sha: Some(public_sha.clone()),
+            base_sha: None,
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: None,
+            check_group_name: Some("web-e2e".into()),
+            fallback_pool: RunnerPool::LinuxStandard,
+            requested_timeout_minutes: Some(20),
+            explicit_requirements: None,
+        })
+        .await
+        .expect_err("named check_group_name without any resolved .tsf.toml MUST fail closed");
+    assert!(
+        format!("{missing_cfg_err:?}").contains("web-e2e"),
+        "expected error naming missing group 'web-e2e', got: {missing_cfg_err:?}"
+    );
+
+    // 3. Even WITH `tsf-primary-config:<tag_sha>`, requesting a nonexistent group MUST FAIL CLOSED!
+    let missing_group_err = resolver
+        .resolve_direct(ResolveExecutionPlanInput {
+            run_id: RunId::from_parts(1_766_500_000_983, 983),
+            workitem_id: Some("workitem/demo-public/release/3".into()),
+            project_id: "demo-public".into(),
+            owner: Some("mikeacjones".into()),
+            repo: Some("public-clean".into()),
+            commit_sha: Some(public_sha),
+            base_sha: None,
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: Some(format!("tsf-primary-config:{primary_tag_sha}")),
+            check_group_name: Some("does-not-exist".into()),
+            fallback_pool: RunnerPool::LinuxStandard,
+            requested_timeout_minutes: Some(20),
+            explicit_requirements: None,
+        })
+        .await
+        .expect_err("unknown named check_group_name MUST fail closed");
+    assert!(
+        format!("{missing_group_err:?}").contains("does-not-exist"),
+        "expected error naming 'does-not-exist', got: {missing_group_err:?}"
+    );
+}

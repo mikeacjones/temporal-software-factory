@@ -313,6 +313,10 @@ pub struct CoordinatorLeaseEntry {
     pub run_id: RunId,
     #[serde(default)]
     pub owner_workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_group: Option<String>,
 }
 
 impl CoordinatorLeaseEntry {
@@ -320,7 +324,74 @@ impl CoordinatorLeaseEntry {
         Self {
             run_id,
             owner_workflow_id,
+            pool: None,
+            capacity_group: None,
         }
+    }
+
+    pub fn with_pool(mut self, pool: impl Into<String>) -> Self {
+        self.pool = Some(pool.into());
+        self
+    }
+
+    pub fn with_capacity_group(mut self, capacity_group: impl Into<String>) -> Self {
+        self.capacity_group = Some(capacity_group.into());
+        self
+    }
+
+    /// Returns `true` when this lease requires a healthy Docker container inventory before it may
+    /// be released (Linux/Docker leases AND leases with unknown runtime metadata fail closed).
+    pub fn requires_docker_inventory(&self) -> bool {
+        !self.is_explicitly_macos_tart()
+    }
+
+    /// Returns `true` when this lease requires a healthy Tart VM inventory before it may be
+    /// released (macOS/Tart leases AND leases with unknown runtime metadata fail closed).
+    pub fn requires_tart_inventory(&self) -> bool {
+        !self.is_explicitly_linux_docker()
+    }
+
+    fn is_explicitly_macos_tart(&self) -> bool {
+        let pool_macos = self
+            .pool
+            .as_deref()
+            .map(|p| {
+                let p = p.to_ascii_lowercase();
+                p.contains("macos") || p.contains("tart") || p.contains("xcode")
+            })
+            .unwrap_or(false);
+        let group_macos = self
+            .capacity_group
+            .as_deref()
+            .map(|g| {
+                let g = g.to_ascii_lowercase();
+                g.contains("macos") || g.contains("tart") || g.contains("xcode")
+            })
+            .unwrap_or(false);
+        pool_macos || group_macos
+    }
+
+    fn is_explicitly_linux_docker(&self) -> bool {
+        if self.is_explicitly_macos_tart() {
+            return false;
+        }
+        let pool_linux = self
+            .pool
+            .as_deref()
+            .map(|p| {
+                let p = p.to_ascii_lowercase();
+                p.contains("linux") || p.contains("docker")
+            })
+            .unwrap_or(false);
+        let group_linux = self
+            .capacity_group
+            .as_deref()
+            .map(|g| {
+                let g = g.to_ascii_lowercase();
+                g.contains("linux") || g.contains("docker")
+            })
+            .unwrap_or(false);
+        pool_linux || group_linux
     }
 }
 
@@ -347,6 +418,10 @@ pub struct OrphanReconcileReport {
     pub reaped_inception_reservations: Vec<String>,
     pub skipped_grace_window: u64,
     pub skipped_running: u64,
+    /// Diagnostic errors recorded when Docker/Tart inventory failed and affected coordinator
+    /// leases were preserved fail-closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inventory_errors: Vec<String>,
 }
 
 /// Object-safe backend seam over host Docker, Tart, bare-mirror refs, active-run scratch, and coordinator leases.
@@ -551,17 +626,36 @@ impl OrphanReaper {
     pub async fn reconcile_at(&self, now_ms: u64) -> Result<OrphanReconcileReport, ReaperError> {
         let mut report = OrphanReconcileReport::default();
 
-        // 1. Scan all resource classes (read-only phase)
-        let containers = self
-            .backend
-            .list_managed_docker_containers()
-            .await
-            .map_err(ReaperError::Backend)?;
-        let tart_vms = self
-            .backend
-            .list_tart_vms()
-            .await
-            .unwrap_or_default();
+        // 1. Scan all resource classes (read-only phase).
+        //    Track Docker and Tart inventory health independently so a failed runtime inventory
+        //    is NEVER treated as an empty container/VM list when reconciling coordinator leases!
+        let (containers, docker_inventory_ok) =
+            match self.backend.list_managed_docker_containers().await {
+                Ok(list) => (list, true),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Docker container inventory failed during orphan scan; preserving Linux/Docker coordinator leases"
+                    );
+                    report
+                        .inventory_errors
+                        .push(format!("docker inventory failed: {err}"));
+                    (Vec::new(), false)
+                }
+            };
+        let (tart_vms, tart_inventory_ok) = match self.backend.list_tart_vms().await {
+            Ok(list) => (list, true),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Tart VM inventory failed during orphan scan; preserving macOS/Tart coordinator leases"
+                );
+                report
+                    .inventory_errors
+                    .push(format!("tart inventory failed: {err}"));
+                (Vec::new(), false)
+            }
+        };
         let staging_refs = self
             .backend
             .list_staging_refs()
@@ -859,6 +953,24 @@ impl OrphanReaper {
 
         for (lease, owner_opt) in coord_leases.into_iter().zip(lease_owners.iter()) {
             if is_owner_reapable(owner_opt) {
+                if !docker_inventory_ok && lease.requires_docker_inventory() {
+                    let msg = format!(
+                        "skipping coordinator lease release for {} because Docker container inventory failed",
+                        lease.run_id
+                    );
+                    tracing::warn!(run_id = %lease.run_id, "{msg}");
+                    report.inventory_errors.push(msg);
+                    continue;
+                }
+                if !tart_inventory_ok && lease.requires_tart_inventory() {
+                    let msg = format!(
+                        "skipping coordinator lease release for {} because Tart VM inventory failed",
+                        lease.run_id
+                    );
+                    tracing::warn!(run_id = %lease.run_id, "{msg}");
+                    report.inventory_errors.push(msg);
+                    continue;
+                }
                 if failed_removal_run_ids.contains(&lease.run_id) {
                     tracing::warn!(
                         run_id = %lease.run_id,
@@ -1405,13 +1517,22 @@ pub async fn remove_host_docker_container(docker_bin: &Path, name: &str) -> Resu
     Ok(())
 }
 
-/// List `tsf-run-<ulid>` Tart VM clones (`tart list`), returning empty when `tart` is absent.
+/// List `tsf-run-<ulid>` / `tsf-session-<ulid>` Tart VM clones (`tart list -q`), returning `Err`
+/// whenever `tart` cannot be executed or exits non-zero so `OrphanReaper` never mistakes a broken
+/// Tart inventory for an empty VM list.
 pub async fn list_host_tart_vms() -> Result<Vec<String>, String> {
-    let Ok(output) = TokioCommand::new("tart").args(["list", "-q"]).output().await else {
-        return Ok(Vec::new());
-    };
+    let output = TokioCommand::new("tart")
+        .args(["list", "-q"])
+        .output()
+        .await
+        .map_err(|e| format!("failed to run tart list -q: {e}"))?;
     if !output.status.success() {
-        return Ok(Vec::new());
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("tart list -q exited with status {}", output.status)
+        } else {
+            stderr
+        });
     }
     let vms = String::from_utf8_lossy(&output.stdout)
         .lines()

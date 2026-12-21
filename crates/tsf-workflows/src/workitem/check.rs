@@ -269,6 +269,7 @@ async fn execute_child_check_run(
             climb_name: req.climb_name,
             resolved_plan: req.resolved_plan,
             check_group_name: req.check_group_name,
+            config_source_ref: None,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,
@@ -1913,7 +1914,7 @@ async fn finalize_climb_check_flow(
                             ResolvedCheckGroupPlan,
                             ExecuteCheckRunOutput,
                         )> = Vec::with_capacity(plan_out.check_groups.len());
-                        for group in &plan_out.check_groups {
+                        for (idx, group) in plan_out.check_groups.iter().enumerate() {
                             match execute_child_check_run(
                                 ctx,
                                 input,
@@ -1925,7 +1926,7 @@ async fn finalize_climb_check_flow(
                                     pr_number: pending.pr_number,
                                     is_base_check: true,
                                     watch_head_sha: &pending.head_sha,
-                                    climb_name: Some(climb_name.to_string()),
+                                    climb_name: (idx == 0).then(|| climb_name.to_string()),
                                     resolved_plan: Some(group.plan.clone()),
                                     check_group_name: Some(group.name.clone()),
                                 },

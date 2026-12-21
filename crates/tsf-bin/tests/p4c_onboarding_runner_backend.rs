@@ -3235,3 +3235,216 @@ checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
         "non-NotFound heartbeat I/O error MUST be treated fail-closed as alive (skipped_running)"
     );
 }
+
+/// R4 P1-2 & P2-1 regression:
+/// 1. When periodic onboarding dry-run heartbeat renewal fails (`touch_onboarding_heartbeat`
+///    returns `Err` mid-flight), `execute_admitted_with_deadline_and_reconcile` MUST immediately
+///    cancel the running `RunnerBackend::execute`, invoke `backend.reconcile(&ownership)`,
+///    release the capacity lease after confirmed cleanup, and return a clear failure BEFORE the
+///    120s heartbeat TTL can expire!
+#[tokio::test]
+async fn p4c_r4_p1_2_heartbeat_renewal_failure_triggers_immediate_cancel_and_reconcile() {
+    use tsf_adapters::runner_backend::{
+        BoxRunnerBackendFuture, CleanupOutcome, StepExecutionRecord,
+    };
+    use tsf_policy::execution_plan::RunnerCapabilities;
+    use tsf_bin::ui::onboarding_routes::{
+        LocalCapacityAdmissionGuard, OnboardingCapacityAdmitter, OnboardingDryRunExecutionInput,
+        OnboardingDryRunExecutor,
+    };
+    use tsf_policy::capacity::CapacityBudget;
+    use tsf_policy::config::{RepoConfig, RunnerPool};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (bare_repo, base_sha) = create_bare_repo_with_commit(tmp.path());
+
+    let tsf_toml = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "unit"
+checks = [{ name = "long-check", tier = "hermetic", cmd = "sleep 30" }]
+"#;
+    let repo_cfg = RepoConfig::from_toml_str(tsf_toml).unwrap();
+
+    struct CorruptHeartbeatMidRunBackend {
+        platform: RunnerPlatformConfig,
+        state_dir: PathBuf,
+        cancelled_seen: Arc<AtomicBool>,
+        reconcile_calls: Arc<AtomicUsize>,
+    }
+
+    impl RunnerBackend for CorruptHeartbeatMidRunBackend {
+        fn platform_id(&self) -> &PlatformId {
+            &self.platform.id
+        }
+
+        fn platform_config(&self) -> &RunnerPlatformConfig {
+            &self.platform
+        }
+
+        fn inspect(&self) -> BoxRunnerBackendFuture<'_, RunnerCapabilities> {
+            let platform = self.platform.clone();
+            Box::pin(async move {
+                Ok(RunnerCapabilities {
+                    platform_id: platform.id,
+                    platform_revision: "rev-hb-fail-1".into(),
+                    image_revision: "sha256:hb-fail-1".into(),
+                    os: "linux".into(),
+                    arch: "arm64".into(),
+                    isolation: platform.isolation,
+                    capabilities: BTreeSet::from([
+                        RunnerCapability::new("linux").unwrap(),
+                        RunnerCapability::new("arm64").unwrap(),
+                        RunnerCapability::new("rust").unwrap(),
+                    ]),
+                    verified: true,
+                    diagnostics: Vec::new(),
+                })
+            })
+        }
+
+        fn execute(
+            &self,
+            admitted: &AdmittedExecutionPlan,
+            _workload: RunnerWorkload,
+            cancel: CancellationToken,
+        ) -> BoxRunnerBackendFuture<'_, ExecutionOutcome> {
+            let run_id = admitted.run_id;
+            let platform_id = self.platform.id.clone();
+            Box::pin(async move {
+                // Replace the active run's heartbeat file with a directory so the very next
+                // periodic `touch_onboarding_heartbeat` call fails with EISDIR!
+                let hb_path =
+                    tsf_adapters::reaper::onboarding_heartbeat_path(&self.state_dir, run_id);
+                assert!(
+                    hb_path.is_file(),
+                    "initial onboarding heartbeat file must exist before RunnerBackend::execute starts"
+                );
+                fs::remove_file(&hb_path).unwrap();
+                fs::create_dir_all(&hb_path).unwrap();
+
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        self.cancelled_seen.store(true, Ordering::SeqCst);
+                        Err(RunnerError::Cancelled {
+                            reason: "cancelled by heartbeat renewal failure".into(),
+                        })
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                        Ok(ExecutionOutcome {
+                            platform_id,
+                            platform_revision: "rev-hb-fail-1".into(),
+                            image_revision: "sha256:hb-fail-1".into(),
+                            run_id,
+                            passed: true,
+                            exit_code: Some(0),
+                            oom_killed: false,
+                            combined_output: "unexpectedly ran to completion".into(),
+                            steps: vec![StepExecutionRecord {
+                                name: "long-check".into(),
+                                phase: "check".into(),
+                                exit_code: Some(0),
+                                passed: true,
+                                output: "ok".into(),
+                            }],
+                            failure_artifacts: Vec::new(),
+                            extracted_files: Vec::new(),
+                            duration_ms: 30_000,
+                        })
+                    }
+                }
+            })
+        }
+
+        fn reconcile(
+            &self,
+            _ownership: &ResourceOwnership,
+        ) -> BoxRunnerBackendFuture<'_, CleanupOutcome> {
+            Box::pin(async move {
+                self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(CleanupOutcome::default())
+            })
+        }
+    }
+
+    let cancelled_seen = Arc::new(AtomicBool::new(false));
+    let reconcile_calls = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(CorruptHeartbeatMidRunBackend {
+        platform: mock_linux_platform(),
+        state_dir: state_dir.clone(),
+        cancelled_seen: Arc::clone(&cancelled_seen),
+        reconcile_calls: Arc::clone(&reconcile_calls),
+    });
+
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(backend);
+    let mut cap_groups = BTreeMap::new();
+    cap_groups.insert(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 32_768,
+            max_concurrent_runs: 4,
+            is_macos_guest: false,
+        },
+    );
+    let admitter = Arc::new(LocalCapacityAdmissionGuard::new(CapacityBudget {
+        capacity_groups: cap_groups.clone(),
+        ..CapacityBudget::default()
+    }));
+
+    let exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(reg)),
+        capacity_groups_override: Some(cap_groups),
+        capacity_admitter: Some(Arc::clone(&admitter) as Arc<dyn OnboardingCapacityAdmitter>),
+        heartbeat_refresh_interval: Some(Duration::from_millis(25)),
+        ..Default::default()
+    };
+
+    let started = std::time::Instant::now();
+    let err = exec
+        .execute_dry_run(OnboardingDryRunExecutionInput {
+            state_dir: state_dir.clone(),
+            owner: "mikeacjones".into(),
+            repo: "hb-renew-fail".into(),
+            base_sha,
+            tsf_toml: tsf_toml.into(),
+            repo_cfg,
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+        })
+        .await
+        .expect_err("periodic heartbeat renewal failure MUST abort dry-run with error");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "Runner MUST be cancelled immediately upon heartbeat renewal failure, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        cancelled_seen.load(Ordering::SeqCst),
+        "heartbeat renewal failure MUST cancel the running RunnerBackend::execute token"
+    );
+    assert_eq!(
+        reconcile_calls.load(Ordering::SeqCst),
+        1,
+        "heartbeat renewal failure MUST trigger RunnerBackend::reconcile cleanup"
+    );
+    assert!(
+        err.contains("refresh onboarding dry-run heartbeat"),
+        "error must explain heartbeat renewal failure, got: {err}"
+    );
+    assert_eq!(
+        admitter.active_lease_count(),
+        0,
+        "capacity lease MUST be released cleanly after confirmed reconcile"
+    );
+}

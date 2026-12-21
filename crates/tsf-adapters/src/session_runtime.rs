@@ -11101,6 +11101,56 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
     }
 }
 
+/// Bounded timeout for extracting Tart guest continuation files before VM teardown.
+const TART_CONTINUATION_EXTRACT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounded grace window after cooperative yield cancels `turn_yield_cancel` before escalating to
+/// hard `backend_cancel` (strictly greater than [`TART_CONTINUATION_EXTRACT_TIMEOUT`] so Tart VM
+/// teardown NEVER preempts continuation extraction during cooperative yield!).
+const TART_YIELD_BACKEND_CANCEL_GRACE: Duration = Duration::from_secs(15);
+
+/// Check whether `bytes` begins with a valid Apple Mach-O or Fat/Universal Mach-O binary magic.
+pub fn is_macos_macho_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    matches!(
+        [bytes[0], bytes[1], bytes[2], bytes[3]],
+        [0xCF, 0xFA, 0xED, 0xFE] // MH_MAGIC_64 (arm64/x86_64 macOS LE)
+            | [0xFE, 0xED, 0xFA, 0xCF] // MH_CIGAM_64 (BE)
+            | [0xCE, 0xFA, 0xED, 0xFE] // MH_MAGIC (32-bit LE)
+            | [0xFE, 0xED, 0xFA, 0xCE] // MH_CIGAM (32-bit BE)
+            | [0xCA, 0xFE, 0xBA, 0xBE] // FAT_MAGIC (Universal Mach-O)
+            | [0xBE, 0xBA, 0xFE, 0xCA] // FAT_CIGAM
+            | [0xCA, 0xFE, 0xBA, 0xBF] // FAT_MAGIC_64
+            | [0xBF, 0xBA, 0xFE, 0xCA] // FAT_CIGAM_64
+    )
+}
+
+/// Read and strictly validate a native macOS Mach-O executable for staging into a Tart macOS VM,
+/// explicitly rejecting Linux ELF binaries (such as `state_dir/bin/tsf-linux`) and non-Mach-O files.
+pub fn read_validated_macos_macho_binary(path: &Path) -> Result<Vec<u8>, SessionRuntimeError> {
+    let bytes = fs::read(path).map_err(|e| {
+        SessionRuntimeError::Executor(format!(
+            "failed reading Tart macOS MCP client binary '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if bytes.starts_with(b"\x7fELF") {
+        return Err(SessionRuntimeError::Executor(format!(
+            "refusing Linux ELF binary '{}' for macOS Tart guest MCP client; configure a native macOS Mach-O tsf binary",
+            path.display()
+        )));
+    }
+    if !is_macos_macho_magic(&bytes) {
+        return Err(SessionRuntimeError::Executor(format!(
+            "refusing non-Mach-O binary '{}' for macOS Tart guest MCP client",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Live disposable-container [`SessionTurnExecutor`] backed by [`DockerSessionContainerExecutor`]
 /// (and routing admitted `DisposableRunner` turns through [`RunnerBackendRegistry`] when provided,
 /// Spec §3.3, ADR-0021).
@@ -11108,6 +11158,8 @@ pub struct RunnerSessionTurnExecutor {
     runner: Arc<dyn Runner>,
     docker_executor: DockerSessionContainerExecutor,
     runner_backend_registry: Option<Arc<RunnerBackendRegistry>>,
+    tart_mcp_client_bin: Option<PathBuf>,
+    yield_signal_override: Option<TurnYieldSignal>,
 }
 
 impl RunnerSessionTurnExecutor {
@@ -11116,6 +11168,8 @@ impl RunnerSessionTurnExecutor {
             runner,
             docker_executor: DockerSessionContainerExecutor::default(),
             runner_backend_registry: None,
+            tart_mcp_client_bin: None,
+            yield_signal_override: None,
         }
     }
 
@@ -11132,6 +11186,21 @@ impl RunnerSessionTurnExecutor {
         registry: Arc<RunnerBackendRegistry>,
     ) -> Self {
         self.runner_backend_registry = Some(registry);
+        self
+    }
+
+    /// Configure the native macOS (`Mach-O`) `tsf` binary staged into Tart macOS VMs for
+    /// interactive turn MCP bridging (strictly separate from
+    /// `DockerSessionContainerConfig::tsf_bin_host_mount`, which holds the Linux ELF binary).
+    pub fn with_tart_mcp_client_bin(mut self, bin_path: impl Into<PathBuf>) -> Self {
+        self.tart_mcp_client_bin = Some(bin_path.into());
+        self
+    }
+
+    /// Attach a caller-controlled [`TurnYieldSignal`] (used by tests to trigger cooperative yield
+    /// deterministically on a live interactive turn).
+    pub fn with_yield_signal(mut self, signal: TurnYieldSignal) -> Self {
+        self.yield_signal_override = Some(signal);
         self
     }
 
@@ -11203,7 +11272,7 @@ impl RunnerSessionTurnExecutor {
         //    checkout, continuation restore, and per-turn MCP session host broker with cooperative
         //    yield — 100% parity with `DockerSessionContainerExecutor`, Spec §2.5 & §3.3).
         let cfg = &self.docker_executor.config;
-        let yield_signal = TurnYieldSignal::new();
+        let yield_signal = self.yield_signal_override.clone().unwrap_or_default();
         let staging = EphemeralTurnStagingDir::create(
             cfg.scratch_root.as_deref(),
             &req.session_id,
@@ -11266,11 +11335,6 @@ impl RunnerSessionTurnExecutor {
         let guest_mcp_config_path = format!("{guest_mcp_dir}/tsf-mcp-session.json");
         let guest_mcp_broker_sock = format!("{guest_mcp_dir}/broker.sock");
         let tart_relay_guest_path = format!("{TART_GUEST_RUN_DIR}/tsf-mcp-relay");
-        let guest_tsf_bin_path = if is_tart_vm && cfg.tsf_bin_host_mount.is_some() {
-            format!("{TART_GUEST_RUN_DIR}/tsf")
-        } else {
-            cfg.tsf_bin_container_path.clone()
-        };
 
         let mut broker_guard: Option<McpSessionHostBroker> = None;
         let mut tart_relay_bin_bytes: Option<Vec<u8>> = None;
@@ -11323,6 +11387,38 @@ impl RunnerSessionTurnExecutor {
             }
             broker_guard = Some(broker);
         }
+
+        // For Tart macOS VMs, NEVER reuse `cfg.tsf_bin_host_mount` (`tsf-linux` ELF)!
+        // Select strictly from `self.tart_mcp_client_bin` (or `std::env::current_exe()` on macOS
+        // when the MCP broker is active) and validate that it is a native Mach-O binary.
+        let mut tart_mcp_client_bytes: Option<Vec<u8>> = None;
+        if is_tart_vm {
+            let candidate_path = if let Some(ref explicit) = self.tart_mcp_client_bin {
+                Some(explicit.clone())
+            } else if broker_guard.is_some() && cfg!(target_os = "macos") {
+                std::env::current_exe().ok()
+            } else {
+                None
+            };
+            if let Some(ref bin_path) = candidate_path {
+                match read_validated_macos_macho_binary(bin_path) {
+                    Ok(bytes) => {
+                        tart_mcp_client_bytes = Some(bytes);
+                    }
+                    Err(err) => {
+                        if let Some(broker) = broker_guard.take() {
+                            broker.shutdown().await;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let guest_tsf_bin_path = if is_tart_vm && tart_mcp_client_bytes.is_some() {
+            format!("{TART_GUEST_RUN_DIR}/tsf")
+        } else {
+            cfg.tsf_bin_container_path.clone()
+        };
 
         let broker_sock_container = broker_guard
             .as_ref()
@@ -11521,10 +11617,7 @@ impl RunnerSessionTurnExecutor {
                     owner: None,
                 });
             }
-            if let Some(ref host_tsf_bin) = cfg.tsf_bin_host_mount
-                && host_tsf_bin.is_file()
-                && let Ok(bin_bytes) = fs::read(host_tsf_bin)
-            {
+            if let Some(bin_bytes) = tart_mcp_client_bytes {
                 injected_files.push(GuestFileInjection {
                     guest_path: guest_tsf_bin_path.clone(),
                     bytes: bin_bytes,
@@ -11638,6 +11731,8 @@ impl RunnerSessionTurnExecutor {
         let hook_line_tx = line_tx.clone();
         let hook_cancel_ext = cancel.clone();
         let hook_yield = yield_signal.clone();
+        let turn_yield_cancel = BackendCancellationToken::new();
+        let hook_turn_yield_cancel = turn_yield_cancel.clone();
         let hook_host_broker_sock = broker_guard
             .as_ref()
             .map(|b| b.socket_path().to_path_buf());
@@ -11660,6 +11755,7 @@ impl RunnerSessionTurnExecutor {
             let line_tx_c = hook_line_tx.clone();
             let cancel_ext = hook_cancel_ext.clone();
             let yield_sig = hook_yield.clone();
+            let yield_cancel = hook_turn_yield_cancel.clone();
             let slot = Arc::clone(&hook_result_slot_inner);
             let host_broker_sock = hook_host_broker_sock.clone();
             let guest_mcp_sock = hook_guest_mcp_sock.clone();
@@ -11844,6 +11940,14 @@ impl RunnerSessionTurnExecutor {
                                 interrupted = true;
                                 break;
                             }
+                            _ = yield_cancel.cancelled() => {
+                                yielded_reason = Some(
+                                    yield_sig
+                                        .reason()
+                                        .unwrap_or(TurnYieldReason::QuestionRequested),
+                                );
+                                break;
+                            }
                             reason = yield_sig.yielded() => {
                                 yielded_reason = Some(reason);
                                 break;
@@ -12002,6 +12106,14 @@ impl RunnerSessionTurnExecutor {
                                 interrupted = true;
                                 break;
                             }
+                            _ = yield_cancel.cancelled() => {
+                                yielded_reason = Some(
+                                    yield_sig
+                                        .reason()
+                                        .unwrap_or(TurnYieldReason::QuestionRequested),
+                                );
+                                break;
+                            }
                             reason = yield_sig.yielded() => {
                                 yielded_reason = Some(reason);
                                 break;
@@ -12068,24 +12180,47 @@ impl RunnerSessionTurnExecutor {
 
                 // On Tart macOS VMs, continuation state lives inside the guest VM (not a host bind
                 // mount). Extract updated continuation files back into `staging.continuation_dir`
-                // BEFORE returning so `TartMacosRunnerBackend` teardown does not discard them.
+                // BEFORE returning so `TartMacosRunnerBackend` teardown does not discard them,
+                // propagating any extraction failure or timeout explicitly!
                 if runner_kind == "tart"
                     && stream_err.is_none()
                     && (exit_code == Some(0) || yielded_reason.is_some())
-                    && let Err(err) = retrieve_tart_guest_continuation_dir(
-                        runner.as_ref(),
-                        &container_name,
-                        &guest_cont_dir_c,
-                        &host_cont_dir_c,
+                {
+                    match tokio::time::timeout(
+                        TART_CONTINUATION_EXTRACT_TIMEOUT,
+                        retrieve_tart_guest_continuation_dir(
+                            runner.as_ref(),
+                            &container_name,
+                            &guest_cont_dir_c,
+                            &host_cont_dir_c,
+                        ),
                     )
                     .await
-                {
-                    tracing::warn!(
-                        vm = %container_name,
-                        guest_dir = %guest_cont_dir_c,
-                        error = %err,
-                        "failed retrieving Tart guest continuation files before VM teardown"
-                    );
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::error!(
+                                vm = %container_name,
+                                guest_dir = %guest_cont_dir_c,
+                                error = %err,
+                                "failed retrieving Tart guest continuation files before VM teardown"
+                            );
+                            stream_err = Some(err);
+                        }
+                        Err(_) => {
+                            let err = SessionRuntimeError::Executor(format!(
+                                "timed out after {}s retrieving Tart guest continuation dir '{guest_cont_dir_c}' from VM '{container_name}' before teardown",
+                                TART_CONTINUATION_EXTRACT_TIMEOUT.as_secs()
+                            ));
+                            tracing::error!(
+                                vm = %container_name,
+                                guest_dir = %guest_cont_dir_c,
+                                error = %err,
+                                "timed out retrieving Tart guest continuation files before VM teardown"
+                            );
+                            stream_err = Some(err);
+                        }
+                    }
                 }
 
                 let passed = stream_err.is_none()
@@ -12192,9 +12327,15 @@ impl RunnerSessionTurnExecutor {
         });
 
         let yield_bridge = yield_signal.clone();
+        let turn_yield_cancel_for_yield = turn_yield_cancel.clone();
         let backend_cancel_for_yield = backend_cancel.clone();
         let yield_task = tokio::spawn(async move {
             let _ = yield_bridge.yielded().await;
+            // Signal cooperative yield to the hook FIRST so Tart guest continuation extraction
+            // completes while the VM is still alive, and ONLY escalate to hard `backend_cancel`
+            // if the hook fails to finish extraction within `TART_YIELD_BACKEND_CANCEL_GRACE`!
+            turn_yield_cancel_for_yield.cancel();
+            tokio::time::sleep(TART_YIELD_BACKEND_CANCEL_GRACE).await;
             backend_cancel_for_yield.cancel();
         });
 
@@ -12245,6 +12386,14 @@ impl RunnerSessionTurnExecutor {
             }),
             Err(RunnerError::Cancelled { .. }) => {
                 if let Some(y_reason) = did_yield {
+                    if let Some(Err(hook_err)) = hook_slot_out {
+                        return Err(hook_err);
+                    }
+                    if is_tart_vm && hook_slot_out.is_none() {
+                        return Err(SessionRuntimeError::Executor(
+                            "Tart interactive turn cancelled during cooperative yield before guest continuation extraction completed".into(),
+                        ));
+                    }
                     let (extracted_continuation_files, continuation_oversized) =
                         capture_continuation_dir(&staging.continuation_dir)?;
                     let (stdout_lines, stderr_tail) = match hook_slot_out {
@@ -12639,12 +12788,15 @@ async fn retrieve_tart_guest_continuation_dir(
     const MAX_GUEST_CONTINUATION_FILES: usize = 64;
     for rel in rel_paths.into_iter().take(MAX_GUEST_CONTINUATION_FILES) {
         let guest_file = format!("{guest_cont_dir}/{rel}");
-        if let Ok(bytes) = runner
+        let bytes = runner
             .read_file_from_guest(vm_name, &guest_file, per_file_cap)
             .await
-        {
-            write_confined_file(host_cont_dir, Path::new(&rel), &bytes, 0o600)?;
-        }
+            .map_err(|e| {
+                SessionRuntimeError::Executor(format!(
+                    "failed reading Tart guest continuation file '{guest_file}': {e}"
+                ))
+            })?;
+        write_confined_file(host_cont_dir, Path::new(&rel), &bytes, 0o600)?;
     }
     Ok(())
 }

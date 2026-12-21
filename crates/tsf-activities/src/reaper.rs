@@ -141,15 +141,7 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
     fn list_managed_docker_containers<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ManagedContainer>, String>> + Send + 'a>> {
-        Box::pin(async move {
-            match list_host_managed_docker_containers(&self.docker_bin).await {
-                Ok(list) => Ok(list),
-                Err(err) => {
-                    tracing::warn!(error = %err, "docker ps unavailable during orphan scan");
-                    Ok(Vec::new())
-                }
-            }
-        })
+        Box::pin(async move { list_host_managed_docker_containers(&self.docker_bin).await })
     }
 
     fn remove_docker_container<'a>(
@@ -230,6 +222,8 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
                     .map(|(run_id, lease)| CoordinatorLeaseEntry {
                         run_id,
                         owner_workflow_id: lease.owner_workflow_id,
+                        pool: (!lease.pool.trim().is_empty()).then_some(lease.pool),
+                        capacity_group: lease.capacity_group,
                     })
                     .collect()),
                 Err(err) => {

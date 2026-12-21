@@ -350,6 +350,7 @@ async fn run_post_merge_check_child(
             climb_name: None,
             resolved_plan,
             check_group_name,
+            config_source_ref: None,
         }),
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
         timing: trigger_input.timing,

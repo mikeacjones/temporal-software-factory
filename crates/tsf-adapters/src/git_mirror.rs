@@ -771,8 +771,13 @@ pub fn read_blob_from_git_dir(
 }
 
 /// Read `<commit_sha>:<file_path>` from a local git directory while strictly verifying that
-/// `<commit_sha>^{commit}` exists first so missing/unreadable commit objects are NEVER
-/// confused with a legitimately absent file (`Ok(None)`).
+/// `<commit_sha>^{commit}` and `<commit_sha>^{tree}` exist and establishing path presence via
+/// `git ls-tree -z <commit_sha> -- <file_path>`.
+///
+/// - If `ls-tree` succeeds with empty output -> path is verifiably absent (`Ok(None)`).
+/// - If `ls-tree` succeeds with non-empty output -> the tree explicitly references an object at
+///   `<file_path>`, so `git cat-file -p <commit_sha>:<file_path>` MUST succeed; ANY failure
+///   (e.g. deleted/corrupt loose blob object) fails closed with `Err(...)`!
 pub fn read_blob_at_verified_commit_from_git_dir(
     git_dir: &Path,
     commit_sha: &str,
@@ -797,42 +802,50 @@ pub fn read_blob_at_verified_commit_from_git_dir(
         });
     }
 
-    let spec = format!("{commit_sha}:{file_path}");
-    let exists_check = git_command(&GitAuth::None, false)
+    let tree_spec = format!("{commit_sha}^{{tree}}");
+    let tree_check = git_command(&GitAuth::None, false)
         .arg("--git-dir")
         .arg(git_dir)
-        .args(["cat-file", "-e", &spec])
+        .args(["cat-file", "-e", &tree_spec])
         .output()?;
-    if !exists_check.status.success() {
-        // Double-check the commit's tree is readable so mirror corruption still fails closed.
-        let tree_spec = format!("{commit_sha}^{{tree}}");
-        let tree_check = git_command(&GitAuth::None, false)
-            .arg("--git-dir")
-            .arg(git_dir)
-            .args(["cat-file", "-e", &tree_spec])
-            .output()?;
-        if !tree_check.status.success() {
-            return Err(GitMirrorError::GitCommandFailed {
-                args: format!("--git-dir {} cat-file -e {tree_spec}", git_dir.display()),
-                stderr: String::from_utf8_lossy(&tree_check.stderr).trim().to_string(),
-            });
-        }
-        let stderr = String::from_utf8_lossy(&exists_check.stderr);
-        if stderr.trim().is_empty()
-            || stderr.contains("Not a valid object name")
-            || stderr.contains("does not exist")
-            || stderr.contains("exists on disk, but not in")
-            || stderr.contains("path '")
-            || stderr.contains("bad file")
-        {
-            return Ok(None);
-        }
+    if !tree_check.status.success() {
+        let stderr = String::from_utf8_lossy(&tree_check.stderr);
+        let detail = if stderr.trim().is_empty() {
+            format!("tree object for commit '{commit_sha}' is missing or unreadable")
+        } else {
+            stderr.trim().to_string()
+        };
         return Err(GitMirrorError::GitCommandFailed {
-            args: format!("--git-dir {} cat-file -e {spec}", git_dir.display()),
-            stderr: stderr.trim().to_string(),
+            args: format!("--git-dir {} cat-file -e {tree_spec}", git_dir.display()),
+            stderr: detail,
         });
     }
 
+    let ls_tree = git_command(&GitAuth::None, false)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["ls-tree", "-z", commit_sha, "--", file_path])
+        .output()?;
+    if !ls_tree.status.success() {
+        let stderr = String::from_utf8_lossy(&ls_tree.stderr);
+        let detail = if stderr.trim().is_empty() {
+            format!("git ls-tree failed for '{commit_sha}' -- '{file_path}'")
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(GitMirrorError::GitCommandFailed {
+            args: format!(
+                "--git-dir {} ls-tree -z {commit_sha} -- {file_path}",
+                git_dir.display()
+            ),
+            stderr: detail,
+        });
+    }
+    if ls_tree.stdout.is_empty() {
+        return Ok(None);
+    }
+
+    let spec = format!("{commit_sha}:{file_path}");
     let output = git_command(&GitAuth::None, false)
         .arg("--git-dir")
         .arg(git_dir)
@@ -841,9 +854,15 @@ pub fn read_blob_at_verified_commit_from_git_dir(
     if output.status.success() {
         return Ok(Some(output.stdout));
     }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = if stderr.trim().is_empty() {
+        format!("referenced blob '{spec}' is missing or unreadable")
+    } else {
+        stderr.trim().to_string()
+    };
     Err(GitMirrorError::GitCommandFailed {
         args: format!("--git-dir {} cat-file -p {spec}", git_dir.display()),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        stderr: detail,
     })
 }
 

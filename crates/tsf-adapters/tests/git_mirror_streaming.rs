@@ -640,3 +640,70 @@ fn stream_checkout_tar_materializes_extra_refs_for_offline_origin_base_merge() {
             .is_err()
     );
 }
+
+/// R4 P1-5 regression: `read_blob_at_verified_commit_from_git_dir` MUST establish absence via
+/// `git ls-tree -z` and fail closed (`Err(...)`) when a commit's tree references a blob whose
+/// underlying object is missing/corrupt — while returning `Ok(None)` when `.tsf.toml` is
+/// genuinely absent from the commit's tree.
+#[test]
+fn p4c_r4_p1_5_read_blob_at_verified_commit_rejects_missing_referenced_blob_and_allows_absent_file()
+{
+    use tsf_adapters::git_mirror::read_blob_at_verified_commit_from_git_dir;
+
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.email", "tsf@test.local"]);
+    git(&work, &["config", "user.name", "TSF Test"]);
+
+    // Commit 1: genuinely lacks `.tsf.toml`.
+    fs::write(work.join("README.md"), "# no config\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "init without tsf toml"]);
+    let sha_without_toml = git(&work, &["rev-parse", "HEAD"]);
+
+    // Commit 2: includes `.tsf.toml`.
+    fs::write(
+        work.join(".tsf.toml"),
+        "version = 1\n[runner]\npool = \"linux-standard\"\n[[checks]]\nname = \"ok\"\ncmd = \"true\"\n",
+    )
+    .unwrap();
+    git(&work, &["add", ".tsf.toml"]);
+    git(&work, &["commit", "-m", "add tsf toml"]);
+    let sha_with_toml = git(&work, &["rev-parse", "HEAD"]);
+    let blob_oid = git(&work, &["rev-parse", &format!("{sha_with_toml}:.tsf.toml")]);
+    assert_eq!(blob_oid.len(), 40);
+
+    let git_dir = work.join(".git");
+
+    // 1. Genuinely absent `.tsf.toml` -> Ok(None).
+    let absent = read_blob_at_verified_commit_from_git_dir(&git_dir, &sha_without_toml, ".tsf.toml")
+        .expect("verified commit genuinely lacking .tsf.toml must return Ok(None)");
+    assert!(absent.is_none());
+
+    // 2. Present readable `.tsf.toml` -> Ok(Some(...)).
+    let present = read_blob_at_verified_commit_from_git_dir(&git_dir, &sha_with_toml, ".tsf.toml")
+        .expect("readable .tsf.toml must succeed")
+        .expect("blob bytes expected");
+    assert!(String::from_utf8_lossy(&present).contains("linux-standard"));
+
+    // 3. Delete the loose blob object while leaving commit & tree intact -> MUST FAIL CLOSED (`Err`)!
+    let loose_blob_path = git_dir
+        .join("objects")
+        .join(&blob_oid[..2])
+        .join(&blob_oid[2..]);
+    assert!(
+        loose_blob_path.is_file(),
+        "expected loose blob object at {}",
+        loose_blob_path.display()
+    );
+    fs::remove_file(&loose_blob_path).expect("delete loose blob object");
+
+    let corrupt_res =
+        read_blob_at_verified_commit_from_git_dir(&git_dir, &sha_with_toml, ".tsf.toml");
+    assert!(
+        corrupt_res.is_err(),
+        "commit whose tree references a missing/deleted blob MUST return Err (fail closed), NOT Ok(None)! got: {corrupt_res:?}"
+    );
+}

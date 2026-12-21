@@ -479,6 +479,15 @@ impl LiveExecutionPlanResolver {
                         check_groups: out_groups,
                     })
                 } else {
+                    if let Some(ref target_name) = input.check_group_name {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "check group '{target_name}' requested, but no .tsf.toml was resolved for {}/{}",
+                                eff_owner.as_deref().unwrap_or("<unknown>"),
+                                eff_repo.as_deref().unwrap_or("<unknown>"),
+                            )),
+                        )));
+                    }
                     let req = portable_requirements_from_v1_pool(input.fallback_pool);
                     let plan = resolve_execution_plan(
                         &req,

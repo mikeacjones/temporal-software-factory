@@ -336,6 +336,7 @@ mod main_v1_workitem_fixture {
                             climb_name: None,
                             resolved_plan: None,
                             check_group_name: None,
+                            config_source_ref: None,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,

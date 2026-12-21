@@ -685,6 +685,7 @@ async fn run_workflow_records_plan_before_admission_and_handles_stale_plan_drift
                             climb_name: None,
                             resolved_plan: None,
                             check_group_name: None,
+                            config_source_ref: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -777,6 +778,7 @@ async fn run_workflow_records_plan_before_admission_and_handles_stale_plan_drift
                             climb_name: None,
                             resolved_plan: None,
                             check_group_name: None,
+                            config_source_ref: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -1658,6 +1660,7 @@ async fn live_coordinator_update_budget_immediately_admits_newly_added_capacity_
                             climb_name: None,
                             resolved_plan: Some(vm_plan),
                             check_group_name: Some("container-verify".into()),
+                            config_source_ref: None,
                         }),
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_id.workflow_id()).build(),
@@ -2665,11 +2668,15 @@ async fn p4c_r3_p1_3_multi_group_v2_climb_baseline_cache_miss_executes_each_grou
                     base_checks.iter().all(|c| c.resolved_plan.is_some()),
                     "every climb baseline group run MUST carry an admitted ResolvedExecutionPlan"
                 );
-                assert!(
-                    base_checks
-                        .iter()
-                        .all(|c| c.climb_name.as_deref() == Some("throughput")),
-                    "every climb baseline group run MUST carry climb_name"
+                assert_eq!(
+                    base_checks[0].climb_name.as_deref(),
+                    Some("throughput"),
+                    "climb baseline group 0 MUST carry climb_name to measure baseline score"
+                );
+                assert_eq!(
+                    base_checks[1].climb_name.as_deref(),
+                    None,
+                    "climb baseline secondary groups MUST NOT carry climb_name (matching head execution)"
                 );
                 assert_eq!(
                     st.recorded_climb_base_scores.len(),
@@ -2716,3 +2723,177 @@ async fn p4c_r3_p1_3_multi_group_v2_climb_baseline_cache_miss_executes_each_grou
         .await;
 }
 
+/// R4 P1-3 regression: When a public-release clean-room `RunWorkflow` hits `StaleExecutionPlan`
+/// drift and re-admits, it MUST preserve `config_source_ref` (`tsf-primary-config:<tag_sha>`)
+/// in `ResolveExecutionPlanInput.task_name` (and `base_sha = None`) along with `check_group_name`!
+#[tokio::test]
+async fn p4c_r4_p1_3_public_release_stale_plan_readmission_preserves_primary_config_ref() {
+    let env = start_env().await;
+    let client = env.client().clone();
+
+    let stale_plan = ResolvedExecutionPlan {
+        platform_id: PlatformId("studio-linux-web".into()),
+        platform_revision: "sha256:stale-plat-0".into(),
+        image_revision: "sha256:stale-web-0".into(),
+        capabilities: std::collections::BTreeSet::from([
+            tsf_policy::execution_plan::RunnerCapability("linux".into()),
+            tsf_policy::execution_plan::RunnerCapability("arm64".into()),
+            tsf_policy::execution_plan::RunnerCapability("playwright".into()),
+        ]),
+        allocation: ResourceAllocation {
+            memory_mib: 8_192,
+            vcpus: 4,
+            ephemeral_disk_gib: None,
+        },
+        capacity_group: CapacityGroupId("studio-linux".into()),
+        task_queue: RUNNER_LINUX_TASK_QUEUE.into(),
+        isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+        timeout_minutes: Some(20),
+    };
+
+    let state = Arc::new(Mutex::new(P4cTestState {
+        multi_group_v2: true,
+        stale_check_failures_remaining: 1,
+        ..Default::default()
+    }));
+    let activities = P4cTestActivities {
+        state: Arc::clone(&state),
+    };
+
+    let rt = Runtime::from_current_tokio(Default::default()).expect("runtime");
+    let mut orch_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<RunWorkflow>()
+            .unwrap()
+            .register_activities(activities.clone())
+            .build(),
+    )
+    .expect("orch worker");
+    let mut runner_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+            .register_activities(activities)
+            .build(),
+    )
+    .expect("runner worker");
+
+    let orch_handle = orch_worker.shutdown_handle();
+    let runner_handle = runner_worker.shutdown_handle();
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let w1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: unified_128gib_budget(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start coordinator");
+
+            let run_id = RunId::from_parts(1_766_900_000_001, 413);
+            let primary_ref =
+                "tsf-primary-config:deadbeef1234567890deadbeef1234567890abcd".to_string();
+            let wf = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id,
+                        workitem_id: Some("workitem/mikeacjones/demo-public/release/413".into()),
+                        project_id: "demo-public".into(),
+                        task_kind: RunTaskKind::Check(RunCheckTaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "demo-public".into(),
+                            head_sha: "1111111111111111111111111111111111111111".into(),
+                            base_sha: Some("2222222222222222222222222222222222222222".into()),
+                            pr_number: None,
+                            is_base_check: false,
+                            pool: RunnerPool::LinuxStandard,
+                            timeout_minutes: Some(20),
+                            extra_refspecs: vec![primary_ref.clone()],
+                            checkout_target: None,
+                            priority: LeasePriority::P1,
+                            max_project_workitems: 2,
+                            verification_contract: None,
+                            autonomy_mode: AutonomyMode::HumanMerge,
+                            climb_name: None,
+                            resolved_plan: Some(stale_plan),
+                            check_group_name: Some("playwright-e2e".into()),
+                            config_source_ref: Some(primary_ref.clone()),
+                        }),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_id.workflow_id())
+                        .build(),
+                )
+                .await
+                .expect("start public-release RunWorkflow");
+
+            let out = wf.get_result(Default::default()).await.expect("run result");
+            assert!(out.succeeded, "re-admitted public-release check must succeed");
+            assert!(out.lease_released);
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(
+                    st.resolve_inputs.len(),
+                    1,
+                    "expected exactly 1 re-admission ResolveExecutionPlan call"
+                );
+                let req = &st.resolve_inputs[0];
+                assert_eq!(
+                    req.task_name.as_deref(),
+                    Some(primary_ref.as_str()),
+                    "StaleExecutionPlan re-admission MUST preserve tsf-primary-config:<tag_sha>!"
+                );
+                assert_eq!(
+                    req.base_sha, None,
+                    "public-release re-admission with tsf-primary-config MUST pass base_sha=None matching initial resolution"
+                );
+                assert_eq!(
+                    req.check_group_name.as_deref(),
+                    Some("playwright-e2e"),
+                    "re-admission MUST preserve check_group_name"
+                );
+                assert_eq!(st.check_inputs.len(), 2);
+                assert_eq!(
+                    st.check_inputs[1]
+                        .resolved_plan
+                        .as_ref()
+                        .unwrap()
+                        .image_revision,
+                    "sha256:img-rev-1"
+                );
+            }
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("shutdown coordinator");
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_handle();
+            runner_handle();
+            let _ = w1.await;
+            let _ = w2.await;
+        })
+        .await;
+}
