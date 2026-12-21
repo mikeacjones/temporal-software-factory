@@ -1238,7 +1238,7 @@ impl WebhookProcessor {
                         );
                         let short_sha = &after_sha[..after_sha.len().min(12)];
                         let wf_id = format!(
-                            "sched/{}/post-merge-base-check-{}-{}-{}-{short_sha}",
+                            "sched/{}/post-merge-base-check-{}/{}/{}/{short_sha}",
                             push.project_id,
                             push_git_host.as_str(),
                             push.source_owner.to_ascii_lowercase(),

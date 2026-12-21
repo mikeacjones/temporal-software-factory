@@ -329,7 +329,7 @@ async fn execute_child_check_run(
             }
             RaceOutcome::Second(_) => {
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework(
+                    s.process_mailbox_with_rework_cancel(
                         true,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
@@ -339,6 +339,7 @@ async fn execute_child_check_run(
                             git_host: req.git_host.as_deref(),
                             head_sha: req.watch_head_sha,
                         },
+                        true,
                     )
                 });
                 if should_cancel {

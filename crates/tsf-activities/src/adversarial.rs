@@ -286,17 +286,15 @@ impl RunnerAdversarialStage1Executor {
         }
 
         // 3. Sync provider-qualified bare mirror so both `base_sha` and `head_sha` are present locally.
-        let repo_git_host = if let Some(raw_host) = input
+        let repo_git_host_res = if let Some(raw_host) = input
             .git_host
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             GitHostId::new(raw_host).map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                    "invalid explicit git_host '{raw_host}' for ExecuteAdversarialStage1Run: {e}"
-                ))))
-            })?
+                format!("invalid explicit git_host '{raw_host}' for ExecuteAdversarialStage1Run: {e}")
+            })
         } else {
             resolve_workitem_repo_git_host(
                 &self.cfg.state_dir,
@@ -305,9 +303,18 @@ impl RunnerAdversarialStage1Executor {
                 &input.owner,
                 &input.repo,
             )
-            .map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-            })?
+        };
+        let repo_git_host = match repo_git_host_res {
+            Ok(host) => host,
+            Err(detail) => {
+                return Ok(adv_runner_failed(
+                    input.run_id,
+                    evaluated_change_kind,
+                    RunnerFailureKind::StartFailed,
+                    detail,
+                    started_at_ms,
+                ));
+            }
         };
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
         let effective_refspecs = resolve_checkout_refspecs(

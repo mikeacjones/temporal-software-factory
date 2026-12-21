@@ -462,6 +462,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                 }
 
                 if pub_out.published_pr {
+                    ctx.deprecate_patch("p4h-provider-qualified-companion-queue-v1");
                     let coding_family = agent_out.observed_model_family.unwrap_or_else(|| {
                         infer_coding_model_family(agent_out.harness, agent_out.model.as_deref())
                     });

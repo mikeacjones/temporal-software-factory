@@ -40,26 +40,16 @@ fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
 }
 
 fn cancel_if_superseded(
+    wf: &WorkItemWorkflow,
     active_run: ActiveChildRun<'_>,
     repo_git_host: Option<&str>,
     repo_owner: &str,
     repo_name: &str,
     new_sha: &str,
+    provider_qualified_cancel: bool,
 ) -> bool {
     match active_run {
         ActiveChildRun::Check {
-            owner,
-            repo,
-            git_host,
-            head_sha,
-        }
-        | ActiveChildRun::Adversarial {
-            owner,
-            repo,
-            git_host,
-            head_sha,
-        }
-        | ActiveChildRun::Review {
             owner,
             repo,
             git_host,
@@ -72,6 +62,28 @@ fn cancel_if_superseded(
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
                 _ => false,
+            };
+            host_matches
+                && owner.eq_ignore_ascii_case(repo_owner)
+                && repo.eq_ignore_ascii_case(repo_name)
+                && head_sha != new_sha
+        }
+        ActiveChildRun::Adversarial {
+            owner,
+            repo,
+            git_host,
+            head_sha,
+        }
+        | ActiveChildRun::Review {
+            owner,
+            repo,
+            git_host,
+            head_sha,
+        } => {
+            let host_matches = if provider_qualified_cancel {
+                wf.effective_target_host(git_host) == wf.effective_target_host(repo_git_host)
+            } else {
+                true
             };
             host_matches
                 && owner.eq_ignore_ascii_case(repo_owner)
@@ -98,18 +110,6 @@ impl WorkItemWorkflow {
         sig_pr
             .or(self.last_pr_number)
             .or_else(|| parse_pr_number_from_workitem_id(&self.workitem_id))
-    }
-
-    fn primary_git_host(&self) -> String {
-        let segs: Vec<&str> = self.workitem_id.split('/').collect();
-        if matches!(
-            segs.as_slice(),
-            ["workitem", "v2", "pr", _, _, _] | ["workitem", "v2", "ticket", _, _, _, _]
-        ) && let Ok(id) = tsf_policy::identity::WorkItemIdentity::from_workflow_id(&self.workitem_id)
-        {
-            return id.repository().git_host.as_str().to_string();
-        }
-        "github".to_string()
     }
 
     fn companion_source(&self, sig: &WorkItemSignal) -> Option<(Option<String>, String, String)> {
@@ -332,6 +332,23 @@ impl WorkItemWorkflow {
         implement_enabled: bool,
         rework_enabled: bool,
         active_run: ActiveChildRun<'_>,
+    ) -> bool {
+        self.process_mailbox_with_rework_cancel(
+            checks_enabled,
+            implement_enabled,
+            rework_enabled,
+            active_run,
+            true,
+        )
+    }
+
+    pub(crate) fn process_mailbox_with_rework_cancel(
+        &mut self,
+        checks_enabled: bool,
+        implement_enabled: bool,
+        rework_enabled: bool,
+        active_run: ActiveChildRun<'_>,
+        provider_qualified_cancel: bool,
     ) -> bool {
         let drained = std::mem::take(&mut self.mailbox);
         let mut cancel_active = false;
@@ -994,6 +1011,8 @@ impl WorkItemWorkflow {
                                     self.stall_deadline_ms = None;
                                     self.pending_check = None;
                                     self.pending_companion_checks.clear();
+                                    self.pending_companion_reviews.clear();
+                                    self.pending_companion_adversarials.clear();
                                     self.pending_adversarial = None;
                                     self.pending_adversarial_stage2 = None;
                                     self.pending_automerge = None;
@@ -1099,7 +1118,7 @@ impl WorkItemWorkflow {
                                             sig.pr_number.or(comp.pr_number),
                                             comp.active_head_sha.clone(),
                                         ) {
-                                            self.pending_review = Some(PendingReview {
+                                            self.enqueue_pending_review(PendingReview {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
                                                 base_sha: comp.base_sha.clone(),
@@ -1150,19 +1169,74 @@ impl WorkItemWorkflow {
                                                 .clone()
                                                 .or_else(|| comp.git_host.clone());
                                             if skip_allowed {
-                                                self.pending_review = None;
-                                                if self.quota_resume_review.take().is_some() {
+                                                if self.pending_review.as_ref().is_some_and(|r| {
+                                                    self.target_identity_matches(
+                                                        r.target_git_host.as_deref(),
+                                                        r.target_owner.as_deref(),
+                                                        r.target_repo.as_deref(),
+                                                        resolved_host.as_deref(),
+                                                        Some(comp_owner.as_str()),
+                                                        Some(comp_repo.as_str()),
+                                                    )
+                                                }) {
+                                                    self.pending_review = None;
+                                                }
+                                                let target_host_ref = resolved_host.as_deref();
+                                                let primary_owner = self.primary_owner.clone();
+                                                let primary_repo = self.primary_repo.clone();
+                                                let primary_host = self.primary_git_host();
+                                                let target_eff_host = target_host_ref
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .unwrap_or(&primary_host)
+                                                    .to_string();
+                                                self.pending_companion_reviews.retain(|r| {
+                                                    let ro = r
+                                                        .target_owner
+                                                        .as_deref()
+                                                        .unwrap_or(&primary_owner);
+                                                    let rr = r
+                                                        .target_repo
+                                                        .as_deref()
+                                                        .unwrap_or(&primary_repo);
+                                                    let rh = r
+                                                        .target_git_host
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .unwrap_or(&primary_host);
+                                                    !(ro.eq_ignore_ascii_case(comp_owner)
+                                                        && rr.eq_ignore_ascii_case(comp_repo)
+                                                        && rh == target_eff_host)
+                                                });
+                                                if self
+                                                    .quota_resume_review
+                                                    .as_ref()
+                                                    .is_some_and(|r| {
+                                                        self.target_identity_matches(
+                                                            r.target_git_host.as_deref(),
+                                                            r.target_owner.as_deref(),
+                                                            r.target_repo.as_deref(),
+                                                            resolved_host.as_deref(),
+                                                            Some(comp_owner.as_str()),
+                                                            Some(comp_repo.as_str()),
+                                                        )
+                                                    })
+                                                {
+                                                    self.quota_resume_review = None;
                                                     self.quota_resume_at_ms = None;
                                                 }
                                                 if matches!(
                                                     active_run,
                                                     ActiveChildRun::Review { owner, repo, git_host, .. }
-                                                        if owner.eq_ignore_ascii_case(comp_owner)
-                                                            && repo.eq_ignore_ascii_case(comp_repo)
-                                                            && match (git_host, resolved_host.as_deref()) {
-                                                                (Some(a), Some(b)) => a == b,
-                                                                (None, _) | (_, None) => true,
-                                                            }
+                                                        if self.target_identity_matches(
+                                                            git_host,
+                                                            Some(owner),
+                                                            Some(repo),
+                                                            resolved_host.as_deref(),
+                                                            Some(comp_owner.as_str()),
+                                                            Some(comp_repo.as_str()),
+                                                        )
                                                 ) {
                                                     cancel_active = true;
                                                 }
@@ -1184,19 +1258,43 @@ impl WorkItemWorkflow {
                                         self.active_head_sha.clone(),
                                     ) {
                                         if skip_allowed {
-                                            self.pending_review = None;
-                                            if self.quota_resume_review.take().is_some() {
+                                            if self.pending_review.as_ref().is_some_and(|r| {
+                                                self.target_identity_matches(
+                                                    r.target_git_host.as_deref(),
+                                                    r.target_owner.as_deref(),
+                                                    r.target_repo.as_deref(),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                )
+                                            }) {
+                                                self.pending_review = None;
+                                            }
+                                            if self.quota_resume_review.as_ref().is_some_and(|r| {
+                                                self.target_identity_matches(
+                                                    r.target_git_host.as_deref(),
+                                                    r.target_owner.as_deref(),
+                                                    r.target_repo.as_deref(),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                )
+                                            }) {
+                                                self.quota_resume_review = None;
                                                 self.quota_resume_at_ms = None;
                                             }
                                             if matches!(
                                                 active_run,
-                                                ActiveChildRun::Review { owner, repo, git_host: None, .. }
+                                                ActiveChildRun::Review { owner, repo, git_host, .. }
                                                     if self.primary_repo.is_empty()
-                                                        || (owner.eq_ignore_ascii_case(
-                                                            &self.primary_owner,
-                                                        ) && repo.eq_ignore_ascii_case(
-                                                            &self.primary_repo,
-                                                        ))
+                                                        || self.target_identity_matches(
+                                                            git_host,
+                                                            Some(owner),
+                                                            Some(repo),
+                                                            None,
+                                                            None,
+                                                            None,
+                                                        )
                                             ) {
                                                 cancel_active = true;
                                             }
@@ -1227,7 +1325,7 @@ impl WorkItemWorkflow {
                                             let resolved_host = comp_host
                                                 .clone()
                                                 .or_else(|| comp.git_host.clone());
-                                            self.pending_adversarial = Some(PendingAdversarial {
+                                            self.enqueue_pending_adversarial(PendingAdversarial {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
                                                 base_sha: comp.base_sha.clone(),
@@ -1775,11 +1873,13 @@ impl WorkItemWorkflow {
                                 self.reset_epoch_with_effects(rework_enabled);
                             }
                             if cancel_if_superseded(
+                                self,
                                 active_run,
                                 resolved_host.as_deref(),
                                 &comp_owner,
                                 &comp_repo,
                                 &new_sha,
+                                provider_qualified_cancel,
                             ) {
                                 cancel_active = true;
                             }
@@ -1819,11 +1919,13 @@ impl WorkItemWorkflow {
                             self.consecutive_runner_faults = 0;
                             self.halted = false;
                             if cancel_if_superseded(
+                                self,
                                 active_run,
                                 resolved_host.as_deref(),
                                 &comp_owner,
                                 &comp_repo,
                                 &sha,
+                                provider_qualified_cancel,
                             ) {
                                 cancel_active = true;
                             }
@@ -1831,7 +1933,7 @@ impl WorkItemWorkflow {
                                 && sig.check_name.as_deref() == Some(AUTOMATED_REVIEW_CHECK_NAME)
                                 && let Some(pr) = pr_num
                             {
-                                self.pending_review = Some(PendingReview {
+                                self.enqueue_pending_review(PendingReview {
                                     pr_number: pr,
                                     head_sha: sha,
                                     base_sha,
@@ -1845,7 +1947,7 @@ impl WorkItemWorkflow {
                                 && sig.check_name.as_deref() == Some(ADVERSARIAL_VERIFY_CHECK_NAME)
                                 && let Some(pr) = pr_num
                             {
-                                self.pending_adversarial = Some(PendingAdversarial {
+                                self.enqueue_pending_adversarial(PendingAdversarial {
                                     pr_number: pr,
                                     head_sha: sha,
                                     base_sha,
@@ -1932,11 +2034,13 @@ impl WorkItemWorkflow {
                             self.pending_rework = None;
                         }
                         if cancel_if_superseded(
+                            self,
                             active_run,
                             None,
                             &primary_owner,
                             &primary_repo,
                             &new_sha,
+                            provider_qualified_cancel,
                         )
                         {
                             cancel_active = true;
@@ -2065,7 +2169,15 @@ impl WorkItemWorkflow {
                         self.active_head_sha = Some(sha.clone());
                         self.consecutive_runner_faults = 0;
                         self.halted = false;
-                        if cancel_if_superseded(active_run, None, &primary_owner, &primary_repo, &sha) {
+                        if cancel_if_superseded(
+                            self,
+                            active_run,
+                            None,
+                            &primary_owner,
+                            &primary_repo,
+                            &sha,
+                            provider_qualified_cancel,
+                        ) {
                             cancel_active = true;
                         }
                         if implement_enabled

@@ -161,8 +161,10 @@ async fn execute_child_adversarial_run(
             RaceOutcome::Second(_) => {
                 let checks_enabled =
                     input.enable_check_execution || input.coordinator_workflow_id.is_some();
+                let provider_qualified_cancel =
+                    ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework(
+                    s.process_mailbox_with_rework_cancel(
                         checks_enabled,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
@@ -172,6 +174,7 @@ async fn execute_child_adversarial_run(
                             git_host,
                             head_sha,
                         },
+                        provider_qualified_cancel,
                     )
                 });
                 if should_cancel {
@@ -666,7 +669,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                     WorkItemKind::Delivery | WorkItemKind::Planning => {
                         if input.enable_implement_execution {
                             if !s.reviewed_keys.contains(&rev_key) {
-                                s.pending_review = Some(PendingReview {
+                                s.enqueue_pending_review(PendingReview {
                                     pr_number: pending.pr_number,
                                     head_sha: pending.head_sha,
                                     base_sha: Some(base_sha),
@@ -728,7 +731,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                             && should_review
                             && !s.reviewed_keys.contains(&rev_key)
                         {
-                            s.pending_review = Some(PendingReview {
+                            s.enqueue_pending_review(PendingReview {
                                 pr_number: pending.pr_number,
                                 head_sha: pending.head_sha,
                                 base_sha: Some(base_sha),
@@ -922,7 +925,7 @@ pub(crate) async fn run_skip_verify_task(
                     || (input.kind == WorkItemKind::PrReview
                         && (!s.pr_is_draft || s.has_tsf_review_label))
                 {
-                    s.pending_review = Some(PendingReview {
+                    s.enqueue_pending_review(PendingReview {
                         pr_number: skip.pr_number,
                         head_sha: skip.head_sha,
                         base_sha: (!base_sha.is_empty()).then_some(base_sha),
@@ -1205,7 +1208,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                             WorkItemKind::Delivery | WorkItemKind::Planning => {
                                 if input.enable_implement_execution {
                                     if !s.reviewed_keys.contains(&rev_key) {
-                                        s.pending_review = Some(PendingReview {
+                                        s.enqueue_pending_review(PendingReview {
                                             pr_number: stage2_ctx.pr_number,
                                             head_sha: stage2_ctx.head_sha,
                                             base_sha: Some(stage2_ctx.base_sha),
@@ -1271,7 +1274,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                                     && should_review
                                     && !s.reviewed_keys.contains(&rev_key)
                                 {
-                                    s.pending_review = Some(PendingReview {
+                                    s.enqueue_pending_review(PendingReview {
                                         pr_number: stage2_ctx.pr_number,
                                         head_sha: stage2_ctx.head_sha,
                                         base_sha: Some(stage2_ctx.base_sha),
@@ -1279,7 +1282,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                                         force: false,
                                         target_owner: pending.target_owner,
                                         target_repo: pending.target_repo,
-                                        target_git_host: None,
+                                        target_git_host: pending.target_git_host,
                                     });
                                 } else {
                                     s.phase_label = "report_only_idle".into();

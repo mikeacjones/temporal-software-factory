@@ -435,8 +435,8 @@ pub(crate) async fn run_automated_review_task(
         .then_some(pending.target_git_host.as_deref())
         .flatten();
 
-    let idem_key = super::scoped_review_idempotency_key_with_host(
-        key_host,
+    let idem_key_qual = super::scoped_review_idempotency_key_with_host(
+        pending.target_git_host.as_deref(),
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -444,7 +444,25 @@ pub(crate) async fn run_automated_review_task(
         pending.pr_number,
         &pending.head_sha,
     );
-    if !pending.force && ctx.state(|s| s.reviewed_keys.contains(&idem_key)) {
+    let idem_key_legacy = super::scoped_review_idempotency_key_with_host(
+        None,
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        pending.pr_number,
+        &pending.head_sha,
+    );
+    if !pending.force
+        && ctx.state(|s| {
+            if p4h_qualified_review_keys {
+                s.reviewed_keys.contains(&idem_key_qual)
+            } else {
+                s.reviewed_keys.contains(&idem_key_qual)
+                    || s.reviewed_keys.contains(&idem_key_legacy)
+            }
+        })
+    {
         return Ok(());
     }
 
@@ -470,6 +488,24 @@ pub(crate) async fn run_automated_review_task(
 
     let live_idem_key = super::scoped_review_idempotency_key_with_host(
         key_host,
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        context.pr_number,
+        &context.head_sha,
+    );
+    let live_idem_key_qual = super::scoped_review_idempotency_key_with_host(
+        pending.target_git_host.as_deref(),
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        context.pr_number,
+        &context.head_sha,
+    );
+    let live_idem_key_legacy = super::scoped_review_idempotency_key_with_host(
+        None,
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -514,7 +550,13 @@ pub(crate) async fn run_automated_review_task(
             if context.has_tsf_review_label {
                 s.has_tsf_review_label = true;
             }
-            if !pending.force && s.reviewed_keys.contains(&live_idem_key) {
+            let already_reviewed_live = if p4h_qualified_review_keys {
+                s.reviewed_keys.contains(&live_idem_key_qual)
+            } else {
+                s.reviewed_keys.contains(&live_idem_key_qual)
+                    || s.reviewed_keys.contains(&live_idem_key_legacy)
+            };
+            if !pending.force && already_reviewed_live {
                 skip = true;
             } else if input.kind == WorkItemKind::PrReview
                 && !pending.force

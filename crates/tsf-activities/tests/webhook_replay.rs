@@ -1985,7 +1985,86 @@ role = "companion_working"
             gh_wf_id, fj_wf_id,
             "identical-SHA pushes on github vs forgejo_local MUST get distinct scheduled workflow IDs"
         );
-        assert!(gh_wf_id.contains("github-org-app-333333333333"));
-        assert!(fj_wf_id.contains("forgejo_local-org-app-333333333333"));
+        assert!(gh_wf_id.contains("github/org/app/333333333333"));
+        assert!(fj_wf_id.contains("forgejo_local/org/app/333333333333"));
+    }
+
+    // 4. Round-21 P2-3: Hyphenated owner/repo ambiguity (`github:org-a/lib` vs `github:org/a-lib`)
+    //    MUST produce strictly distinct scheduled workflow IDs for identical SHAs!
+    let projects_hyphen = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "hyphen-collision"
+enabled = true
+autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+
+[projects.ci]
+publish_base_checks = true
+
+[[projects.repos]]
+git_host = "github"
+repository = "org-a/lib"
+role = "primary"
+
+[[projects.repos]]
+git_host = "github"
+repository = "org/a-lib"
+role = "companion_working"
+"#,
+    )
+    .unwrap();
+    let hyphen_trigger = Arc::new(RecordingP4hTrigger::default());
+    let hyphen_proc = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::new(StaticProjectsProvider::new(projects_hyphen)),
+        Arc::clone(&hyphen_trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_operator_login("mikeacjones");
+    for (guid, owner, repo) in [
+        ("gh-r21-hyphen-1", "org-a", "lib"),
+        ("gh-r21-hyphen-2", "org", "a-lib"),
+    ] {
+        let out = hyphen_proc
+            .process_delivery(IncomingWebhookDelivery {
+                delivery_guid: guid.into(),
+                owner_app: owner.into(),
+                event_type: "push".into(),
+                payload: json!({
+                    "ref": "refs/heads/main",
+                    "before": "1111111111111111111111111111111111111111",
+                    "after": "4444444444444444444444444444444444444444",
+                    "repository": {
+                        "name": repo,
+                        "full_name": format!("{owner}/{repo}"),
+                        "default_branch": "main",
+                        "owner": { "login": owner }
+                    },
+                    "commits": [{ "id": "4444444444444444444444444444444444444444", "message": "feat: hyphen", "modified": ["src/lib.rs"] }],
+                    "sender": { "login": "mikeacjones" }
+                }),
+                received_at_ms: 1_796_920_020_000,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out, WebhookProcessOutcome::BaseBranchSwept { .. }));
+    }
+    {
+        let checks = hyphen_trigger.base_checks.lock().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_ne!(
+            checks[0].0, checks[1].0,
+            "github:org-a/lib and github:org/a-lib MUST NOT collide on scheduled workflow ID"
+        );
+        assert!(checks[0].0.contains("github/org-a/lib/444444444444"));
+        assert!(checks[1].0.contains("github/org/a-lib/444444444444"));
     }
 }

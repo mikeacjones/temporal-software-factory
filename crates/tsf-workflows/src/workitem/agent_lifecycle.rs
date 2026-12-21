@@ -135,12 +135,17 @@ pub(crate) async fn execute_child_agent_run(
             RaceOutcome::Second(_) => {
                 let checks_enabled =
                     input.enable_check_execution || input.coordinator_workflow_id.is_some();
+                let provider_qualified_cancel = matches!(
+                    active_run,
+                    ActiveChildRun::Review { .. } | ActiveChildRun::Adversarial { .. }
+                ) && ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework(
+                    s.process_mailbox_with_rework_cancel(
                         checks_enabled,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
                         active_run,
+                        provider_qualified_cancel,
                     )
                 });
                 if should_cancel {
@@ -730,5 +735,160 @@ mod round19_replay_tests {
             Some("forgejo_local")
         );
         assert!(post_patch_wf.companion_repos.contains_key("github:org/lib"));
+    }
+
+    #[test]
+    fn round21_companion_skip_review_and_versioned_cancel_isolate_same_slug_primary_review() {
+        use super::super::{PendingReview, WorkItemSignal};
+
+        // P1-4: Primary `github:org/lib` + companion `forgejo_local:org/lib`.
+        // Skipping `forgejo_local:org/lib` MUST NOT cancel active primary Review or clear primary pending_review!
+        let mut wf = WorkItemWorkflow {
+            workitem_id: "workitem/org/lib/issue/50".into(),
+            primary_owner: "org".into(),
+            primary_repo: "lib".into(),
+            kind: Some(WorkItemKind::Delivery),
+            operator_login: "mikeacjones".into(),
+            ..Default::default()
+        };
+        wf.companion_repos.insert(
+            "forgejo_local:org/lib".into(),
+            CompanionWorkItemState {
+                owner: "org".into(),
+                repo: "lib".into(),
+                git_host: Some("forgejo_local".into()),
+                pr_number: Some(22),
+                active_head_sha: Some("fj-sha".into()),
+                base_sha: Some("fj-base".into()),
+                last_auto_checked_sha: None,
+                pr_is_draft: true,
+            },
+        );
+        wf.pending_review = Some(PendingReview {
+            pr_number: 10,
+            head_sha: "gh-sha".into(),
+            base_sha: Some("gh-base".into()),
+            issue_number: Some(50),
+            force: false,
+            target_owner: None,
+            target_repo: None,
+            target_git_host: None,
+        });
+        wf.mailbox.push(WorkItemSignal {
+            delivery_id: "d-r21-skip-fj".into(),
+            event_type: "issue_comment".into(),
+            action: Some("created".into()),
+            sender: Some("mikeacjones".into()),
+            comment_body: Some("/tsf skip-review companion only".into()),
+            pr_number: Some(22),
+            issue_number: Some(50),
+            by_human: Some(true),
+            source_owner: Some("org".into()),
+            source_repo: Some("lib".into()),
+            source_git_host: Some("forgejo_local".into()),
+            ..Default::default()
+        });
+        let cancelled = wf.process_mailbox_with_rework_cancel(
+            true,
+            true,
+            false,
+            ActiveChildRun::Review {
+                owner: "org",
+                repo: "lib",
+                git_host: None,
+                head_sha: "gh-sha",
+            },
+            true,
+        );
+        assert!(
+            !cancelled,
+            "companion forgejo_local /tsf skip-review MUST NOT cancel primary github Review"
+        );
+        assert!(
+            wf.pending_review.is_some(),
+            "companion forgejo_local /tsf skip-review MUST NOT clear primary pending_review"
+        );
+        assert_eq!(
+            wf.pending_skip_review
+                .as_ref()
+                .and_then(|s| s.target_git_host.as_deref()),
+            Some("forgejo_local")
+        );
+
+        // P1-3: Versioned supersession cancellation preserves pre-patch replay (`false`) while
+        // isolating cross-provider same-slug Review on fresh patched runs (`true`).
+        let superseding_sig = WorkItemSignal {
+            delivery_id: "d-r21-fj-push".into(),
+            event_type: "pull_request".into(),
+            action: Some("synchronize".into()),
+            sender: Some("mikeacjones".into()),
+            pr_number: Some(22),
+            issue_number: Some(50),
+            head_sha: Some("fj-sha-2".into()),
+            base_sha: Some("fj-base".into()),
+            by_human: Some(true),
+            source_owner: Some("org".into()),
+            source_repo: Some("lib".into()),
+            source_git_host: Some("forgejo_local".into()),
+            ..Default::default()
+        };
+        let make_wf = || {
+            let mut w = WorkItemWorkflow {
+                workitem_id: "workitem/org/lib/issue/50".into(),
+                primary_owner: "org".into(),
+                primary_repo: "lib".into(),
+                kind: Some(WorkItemKind::Delivery),
+                operator_login: "mikeacjones".into(),
+                ..Default::default()
+            };
+            w.companion_repos.insert(
+                "forgejo_local:org/lib".into(),
+                CompanionWorkItemState {
+                    owner: "org".into(),
+                    repo: "lib".into(),
+                    git_host: Some("forgejo_local".into()),
+                    pr_number: Some(22),
+                    active_head_sha: Some("fj-sha".into()),
+                    base_sha: Some("fj-base".into()),
+                    last_auto_checked_sha: None,
+                    pr_is_draft: true,
+                },
+            );
+            w
+        };
+        let mut wf_pre = make_wf();
+        wf_pre.mailbox.push(superseding_sig.clone());
+        assert!(
+            wf_pre.process_mailbox_with_rework_cancel(
+                true,
+                true,
+                false,
+                ActiveChildRun::Review {
+                    owner: "org",
+                    repo: "lib",
+                    git_host: None,
+                    head_sha: "gh-sha",
+                },
+                false,
+            ),
+            "pre-patch replay (provider_qualified_cancel=false) preserves legacy slug cancellation"
+        );
+        let mut wf_post = make_wf();
+        wf_post.mailbox.push(superseding_sig);
+        assert!(
+            !wf_post.process_mailbox_with_rework_cancel(
+                true,
+                true,
+                false,
+                ActiveChildRun::Review {
+                    owner: "org",
+                    repo: "lib",
+                    git_host: None,
+                    head_sha: "gh-sha",
+                },
+                true,
+            ),
+            "post-patch (provider_qualified_cancel=true) isolates forgejo_local push from github Review"
+        );
     }
 }

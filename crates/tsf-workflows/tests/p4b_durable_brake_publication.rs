@@ -2166,3 +2166,211 @@ async fn p4h_r20_companion_review_skip_review_and_replayer_preserve_git_host() {
         .await
         .expect("legacy already-reviewed companion history MUST replay cleanly without [TMPRL1100]");
 }
+
+#[tokio::test]
+async fn p4h_r21_two_passing_same_slug_companions_both_receive_downstream_review() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BrakePubTestState::default()));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    let hist_json = local
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        budget: CapacityBudget::default(),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = "workitem/org/app/issue/922".to_string();
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "multi-host-dual-review".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        kind: WorkItemKind::Delivery,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: true,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r21-dual-gh".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "github companion PR".into(),
+                        pr_number: Some(11),
+                        issue_number: Some(922),
+                        head_sha: Some("sha-dual-gh-111".into()),
+                        base_sha: Some("sha-base".into()),
+                        head_branch: Some("tsf/issue-922".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("github".into()),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            // Queue second same-slug companion on `forgejo_local` immediately so BOTH Checks
+            // pass before Review runs (P1-5: neither pending Review may overwrite the other!).
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r21-dual-fj".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "forgejo companion PR".into(),
+                        pr_number: Some(22),
+                        issue_number: Some(922),
+                        head_sha: Some("sha-dual-fj-222".into()),
+                        base_sha: Some("sha-base".into()),
+                        head_branch: Some("tsf/issue-922".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("forgejo_local".into()),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 2 && s.completed_review_runs >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            let hist = handle
+                .fetch_history(WorkflowFetchHistoryOptions::default())
+                .to_json()
+                .await
+                .unwrap();
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+            hist
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.publish_review_inputs.len(), 2, "BOTH same-slug companions MUST receive downstream AutomatedReview verdicts");
+        let hosts: Vec<Option<&str>> = st
+            .publish_review_inputs
+            .iter()
+            .map(|r| r.git_host.as_deref())
+            .collect();
+        assert!(hosts.contains(&Some("github")), "missing github review verdict: {hosts:?}");
+        assert!(
+            hosts.contains(&Some("forgejo_local")),
+            "missing forgejo_local review verdict: {hosts:?}"
+        );
+    }
+
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<WorkItemWorkflow>()
+        .expect("register WorkItemWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+    replayer
+        .replay_workflow(WorkflowHistory::from_json(&hist_json).expect("parse dual review history"))
+        .await
+        .expect("dual companion Review history MUST replay deterministically");
+}
