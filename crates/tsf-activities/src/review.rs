@@ -179,16 +179,29 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             // P1-2 (Round 9) & P1-3 (Round 11): Resolve the reviewed repository's OWN GitHostId
             // preferring provider-qualified `workitem/v2/pr/<git_host>/...` and failing closed on
             // same-slug ambiguity!
-            let reviewed_git_host = resolve_workitem_repo_git_host(
-                &self.state_dir,
-                &input.workitem_id,
-                &input.project_id,
-                &input.owner,
-                &input.repo,
-            )
-            .map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-            })?;
+            let reviewed_git_host = if let Some(raw_host) = input
+                .git_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                GitHostId::new(raw_host).map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("invalid explicit git_host '{raw_host}' for FetchReviewContext: {e}"),
+                    )))
+                })?
+            } else {
+                resolve_workitem_repo_git_host(
+                    &self.state_dir,
+                    &input.workitem_id,
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                })?
+            };
 
             let (
                 pr_number,
@@ -679,16 +692,29 @@ impl LiveReviewEffectsPublisher {
         // P1-2 & P1-7 (Round 9): Resolve the reviewed repository's own GitHostId so companion
         // PR reviews target the companion's host, and route standalone PR discussion directly
         // through `GitHost::publish_pr_discussion_update` without fabricating a TicketTrackerId.
-        let reviewed_git_host = resolve_workitem_repo_git_host(
-            &self.state_dir,
-            &input.workitem_id,
-            &input.project_id,
-            &input.owner,
-            &input.repo,
-        )
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-        })?;
+        let reviewed_git_host = if let Some(raw_host) = input
+            .git_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            GitHostId::new(raw_host).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "invalid explicit git_host '{raw_host}' for PublishReviewEffects: {e}"
+                ))))
+            })?
+        } else {
+            resolve_workitem_repo_git_host(
+                &self.state_dir,
+                &input.workitem_id,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            )
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?
+        };
         bindings.primary_git_host = reviewed_git_host;
         if input.issue_number.is_none() || input.workitem_id.contains("/pr/") {
             bindings.standalone_pr_mode = true;

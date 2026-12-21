@@ -1110,6 +1110,9 @@ impl WorkItemWorkflow {
                                                 force: true,
                                                 target_owner: Some(comp_owner.clone()),
                                                 target_repo: Some(comp_repo.clone()),
+                                                target_git_host: comp_host
+                                                    .clone()
+                                                    .or_else(|| comp.git_host.clone()),
                                             });
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
@@ -1125,6 +1128,7 @@ impl WorkItemWorkflow {
                                             force: true,
                                             target_owner: None,
                                             target_repo: None,
+                                            target_git_host: None,
                                         });
                                     }
                                 }
@@ -1626,6 +1630,7 @@ impl WorkItemWorkflow {
                                     force: true,
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                 });
                             }
                         }
@@ -1814,6 +1819,7 @@ impl WorkItemWorkflow {
                                     force: true,
                                     target_owner: Some(comp_owner),
                                     target_repo: Some(comp_repo),
+                                    target_git_host: resolved_host,
                                 });
                             } else if implement_enabled
                                 && sig.check_name.as_deref() == Some(ADVERSARIAL_VERIFY_CHECK_NAME)
@@ -1968,6 +1974,7 @@ impl WorkItemWorkflow {
                                     force: false,
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                 });
                             }
                         }
@@ -2021,6 +2028,7 @@ impl WorkItemWorkflow {
                                     force: false,
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                 });
                             }
                         }
@@ -2051,6 +2059,7 @@ impl WorkItemWorkflow {
                                 force: true,
                                 target_owner: None,
                                 target_repo: None,
+                                target_git_host: None,
                             });
                         } else if implement_enabled
                             && sig.check_name.as_deref() == Some(ADVERSARIAL_VERIFY_CHECK_NAME)

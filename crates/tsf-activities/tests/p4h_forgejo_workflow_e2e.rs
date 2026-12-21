@@ -1310,6 +1310,7 @@ desktop_notifications = false
                     project_id: "forgejo-proj".into(),
                     owner: "operator".into(),
                     repo: "forgejo-app".into(),
+                    git_host: Some("forgejo_local".into()),
                     pr_number: fj_pr.number,
                     kind: WorkItemKind::Delivery,
                     issue_number: Some(blocker_num),
@@ -1342,6 +1343,7 @@ desktop_notifications = false
                     project_id: "forgejo-proj".into(),
                     owner: "operator".into(),
                     repo: "forgejo-app".into(),
+                    git_host: Some("forgejo_local".into()),
                     pr_number: fj_pr.number,
                     issue_number: Some(blocker_num),
                     kind: WorkItemKind::Delivery,
@@ -1764,6 +1766,7 @@ role = "companion_working"
                         project_id: "comp-race-proj".into(),
                         owner: "operator".into(),
                         repo: "forgejo-app".into(),
+                        git_host: None,
                         pr_number: fj_pr.number,
                         issue_number: Some(blocker_num),
                         kind: WorkItemKind::Delivery,
@@ -1816,6 +1819,7 @@ role = "companion_working"
                         project_id: "comp-race-proj".into(),
                         owner: "operator".into(),
                         repo: "forgejo-app".into(),
+                        git_host: None,
                         pr_number: fj_pr.number,
                         issue_number: Some(blocker_num),
                         kind: WorkItemKind::Delivery,
@@ -3078,6 +3082,65 @@ role = "companion_working"
                 assert!(
                     format!("{missing_bundle_err:?}").contains("missing on disk"),
                     "expected missing-on-disk error, got: {missing_bundle_err:?}"
+                );
+
+                // Round-19 P1-2: Explicit primary `bundle_path` missing on disk MUST fail closed
+                // BEFORE pushing any companion commits!
+                let missing_primary_run = RunId::from_parts(1_700_000_000_214, 19);
+                let missing_primary_err = live_implement_publisher
+                    .publish_implement_effects(PublishImplementEffectsInput {
+                        run_id: missing_primary_run,
+                        workitem_id: "workitem/v2/ticket/forgejo_local/operator%2Fforgejo-app/issue/1".into(),
+                        project_id: "forgejo-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        issue_number: 1,
+                        epoch_id: 1,
+                        pool: RunnerPool::LinuxStandard,
+                        task_role: None,
+                        harness: None,
+                        model: None,
+                        duration_ms: 1,
+                        started_at_ms: 1,
+                        finished_at_ms: 2,
+                        usage: UsageStats::default(),
+                        effect: ImplementEffectKind::CodeChange {
+                            proposal: Box::new(CodeChangeProposal {
+                                pr_title: "Missing primary bundle test".into(),
+                                summary_md: "Summary".into(),
+                                evidence_md: "Evidence".into(),
+                                merge_danger_md: "Low".into(),
+                                change_kind: tsf_policy::mcp::ChangeKind::Bugfix,
+                                review_replies: Vec::new(),
+                            }),
+                            base_branch: "main".into(),
+                            base_sha: "1111111111111111111111111111111111111111".into(),
+                            branch_name: "tsf/issue-1".into(),
+                            expected_remote_tip: None,
+                            bundle_path: Some(
+                                state_dir
+                                    .join("runs")
+                                    .join(missing_primary_run.to_string())
+                                    .join("workspace-forgejo-app.bundle")
+                                    .display()
+                                    .to_string(),
+                            ),
+                            proposal_path: None,
+                            staged_artifact_ids: Vec::new(),
+                            immutable_globs: Vec::new(),
+                            task_role: None,
+                            pr_number_hint: None,
+                            allow_force_with_lease_rebase: false,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                        },
+                    })
+                    .await
+                    .expect_err("missing explicit primary bundle must fail closed before push");
+                assert!(
+                    format!("{missing_primary_err:?}").contains("primary workspace bundle"),
+                    "expected missing primary bundle error, got: {missing_primary_err:?}"
                 );
 
                 // Round-15/16 P2-2 & P2-3: Legacy GitHub owner `"v2"` IDs (including repos named

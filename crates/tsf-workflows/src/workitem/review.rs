@@ -432,7 +432,8 @@ pub(crate) async fn run_automated_review_task(
         .unwrap_or_else(|| input.repo.clone());
     let is_companion = pending.is_companion(&input.owner, &input.repo);
 
-    let idem_key = scoped_review_idempotency_key(
+    let idem_key = super::scoped_review_idempotency_key_with_host(
+        pending.target_git_host.as_deref(),
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -454,6 +455,7 @@ pub(crate) async fn run_automated_review_task(
             project_id: input.project_id.clone(),
             owner: eff_owner.clone(),
             repo: eff_repo.clone(),
+            git_host: pending.target_git_host.clone(),
             kind: input.kind,
             pr_number: pending.pr_number,
             issue_number: pending.issue_number,
@@ -463,7 +465,8 @@ pub(crate) async fn run_automated_review_task(
     )
     .await?;
 
-    let live_idem_key = scoped_review_idempotency_key(
+    let live_idem_key = super::scoped_review_idempotency_key_with_host(
+        pending.target_git_host.as_deref(),
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -475,15 +478,23 @@ pub(crate) async fn run_automated_review_task(
         let mut skip = false;
         ctx.state_mut(|s| {
             if is_companion {
-                let comp_key = format!("{eff_owner}/{eff_repo}");
+                let comp_key = s.resolve_companion_state_key(
+                    pending.target_git_host.as_deref(),
+                    &eff_owner,
+                    &eff_repo,
+                );
                 let entry =
                     s.companion_repos
                         .entry(comp_key)
                         .or_insert_with(|| CompanionWorkItemState {
                             owner: eff_owner.clone(),
                             repo: eff_repo.clone(),
+                            git_host: pending.target_git_host.clone(),
                             ..Default::default()
                         });
+                if entry.git_host.is_none() && pending.target_git_host.is_some() {
+                    entry.git_host = pending.target_git_host.clone();
+                }
                 entry.pr_number = Some(context.pr_number);
                 entry.active_head_sha = Some(context.head_sha.clone());
                 entry.base_sha = Some(context.base_sha.clone());
@@ -718,6 +729,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         project_id: input.project_id.clone(),
                         owner: eff_owner.clone(),
                         repo: eff_repo.clone(),
+                        git_host: pending.target_git_host.clone(),
                         kind: input.kind,
                         pr_number: context.pr_number,
                         issue_number: pending.issue_number,
@@ -1787,6 +1799,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             project_id: input.project_id.clone(),
                             owner: eff_owner.clone(),
                             repo: eff_repo.clone(),
+                            git_host: pending.target_git_host.clone(),
                             kind: input.kind,
                             pr_number: context.pr_number,
                             issue_number: pending.issue_number,
@@ -1861,10 +1874,12 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 s.last_halted_rework = None;
                                 if handoff_to_human_review {
                                     if is_companion {
-                                        if let Some(c) = s
-                                            .companion_repos
-                                            .get_mut(&format!("{eff_owner}/{eff_repo}"))
-                                        {
+                                        let comp_key = s.resolve_companion_state_key(
+                                            pending.target_git_host.as_deref(),
+                                            &eff_owner,
+                                            &eff_repo,
+                                        );
+                                        if let Some(c) = s.companion_repos.get_mut(&comp_key) {
                                             c.pr_is_draft = false;
                                         }
                                     } else {
@@ -1960,6 +1975,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         project_id: input.project_id.clone(),
                         owner: eff_owner,
                         repo: eff_repo,
+                        git_host: pending.target_git_host.clone(),
                         kind: input.kind,
                         pr_number: context.pr_number,
                         issue_number: pending.issue_number,
@@ -2000,6 +2016,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         project_id: input.project_id.clone(),
                         owner: eff_owner,
                         repo: eff_repo,
+                        git_host: pending.target_git_host.clone(),
                         kind: input.kind,
                         pr_number: context.pr_number,
                         issue_number: pending.issue_number,
@@ -2074,6 +2091,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 project_id: input.project_id.clone(),
                 owner: eff_owner,
                 repo: eff_repo,
+                git_host: pending.target_git_host.clone(),
                 kind: input.kind,
                 pr_number: context.pr_number,
                 issue_number: pending.issue_number,
@@ -2165,6 +2183,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
             project_id: input.project_id.clone(),
             owner: eff_owner,
             repo: eff_repo,
+            git_host: pending.target_git_host.clone(),
             kind: input.kind,
             pr_number: context.pr_number,
             issue_number: pending.issue_number,
@@ -2233,6 +2252,7 @@ pub(crate) async fn run_skip_review_task(
             project_id: input.project_id.clone(),
             owner: eff_owner,
             repo: eff_repo,
+            git_host: None,
             kind: input.kind,
             pr_number: skip.pr_number,
             issue_number: skip.issue_number,

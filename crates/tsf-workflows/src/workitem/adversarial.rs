@@ -217,6 +217,7 @@ async fn hydrate_context_if_missing_base(
                 project_id: input.project_id.clone(),
                 owner: owner.to_string(),
                 repo: repo.to_string(),
+                git_host: None,
                 kind: input.kind,
                 pr_number,
                 issue_number,
@@ -654,6 +655,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                                     force: false,
                                     target_owner: pending.target_owner,
                                     target_repo: pending.target_repo,
+                                    target_git_host: None,
                                 });
                             } else if matches!(
                                 s.last_review_conclusion,
@@ -713,6 +715,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                                 force: false,
                                 target_owner: pending.target_owner,
                                 target_repo: pending.target_repo,
+                                target_git_host: None,
                             });
                         } else {
                             s.phase_label = "report_only_idle".into();
@@ -898,6 +901,7 @@ pub(crate) async fn run_skip_verify_task(
                         force: false,
                         target_owner: skip.target_owner,
                         target_repo: skip.target_repo,
+                        target_git_host: None,
                     });
                 }
             } else if input.kind.is_ticket_workitem()
@@ -1170,6 +1174,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                                             force: false,
                                             target_owner: pending.target_owner,
                                             target_repo: pending.target_repo,
+                                            target_git_host: None,
                                         });
                                     } else if matches!(
                                         s.last_review_conclusion,
@@ -1233,6 +1238,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                                         force: false,
                                         target_owner: pending.target_owner,
                                         target_repo: pending.target_repo,
+                                        target_git_host: None,
                                     });
                                 } else {
                                     s.phase_label = "report_only_idle".into();

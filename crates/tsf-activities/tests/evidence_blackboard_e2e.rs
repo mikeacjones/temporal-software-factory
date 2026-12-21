@@ -341,6 +341,7 @@ async fn base_branch_push_webhook_stales_touched_discoveries_and_preserves_cold_
             project_id: "temporal-sdk-zig".into(),
             owner: "mikeacjones".into(),
             repo: "temporal-sdk-zig".into(),
+            git_host: None,
             kind: WorkItemKind::Delivery,
             pr_number: 19,
             issue_number: Some(7),

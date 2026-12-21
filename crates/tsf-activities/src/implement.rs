@@ -1545,6 +1545,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     }
 
                     let mut targets = Vec::new();
+                    if bundle_path.is_some() && !resolved_bundle.is_file() {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "primary workspace bundle '{}' referenced by CodeChange is missing on disk; refusing partial publication",
+                                resolved_bundle.display()
+                            )),
+                        )));
+                    }
                     if resolved_bundle.exists() {
                         let primary_screen_globs = mirrors
                             .read_blob_for_host(

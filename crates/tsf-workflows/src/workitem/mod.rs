@@ -102,6 +102,11 @@ pub const MAX_SIMPLIFY_PASSES_PER_EPOCH: u8 = 1;
 /// Maximum `JudgementCallArbiter`-triggered polish reworks permitted in a single epoch (`#99`).
 pub const MAX_ARBITER_REWORKS_PER_EPOCH: u8 = 1;
 
+/// ADR-0008 replay patch ID gating provider-qualified companion check queue reconciliation
+/// and provider-qualified `companion_repos` keys after coordinated primary publication (`P4H`).
+pub(crate) const P4H_PROVIDER_QUALIFIED_COMPANION_QUEUE_PATCH: &str =
+    "p4h-provider-qualified-companion-queue-v1";
+
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -677,10 +682,15 @@ pub struct PendingReview {
     pub target_owner: Option<String>,
     #[serde(default)]
     pub target_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_git_host: Option<String>,
 }
 
 impl PendingReview {
     pub(crate) fn is_companion(&self, primary_owner: &str, primary_repo: &str) -> bool {
+        if self.target_git_host.is_some() {
+            return true;
+        }
         let owner = self.target_owner.as_deref().unwrap_or(primary_owner);
         let repo = self.target_repo.as_deref().unwrap_or(primary_repo);
         !owner.eq_ignore_ascii_case(primary_owner) || !repo.eq_ignore_ascii_case(primary_repo)
@@ -789,8 +799,34 @@ pub(crate) fn scoped_review_idempotency_key(
     pr_number: u64,
     head_sha: &str,
 ) -> String {
+    scoped_review_idempotency_key_with_host(
+        None,
+        target_owner,
+        target_repo,
+        primary_owner,
+        primary_repo,
+        pr_number,
+        head_sha,
+    )
+}
+
+pub(crate) fn scoped_review_idempotency_key_with_host(
+    target_git_host: Option<&str>,
+    target_owner: Option<&str>,
+    target_repo: Option<&str>,
+    primary_owner: &str,
+    primary_repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> String {
     let owner = target_owner.unwrap_or(primary_owner);
     let repo = target_repo.unwrap_or(primary_repo);
+    if let Some(host) = target_git_host.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!(
+            "{host}:{owner}/{repo}:{}",
+            review_idempotency_key(pr_number, head_sha)
+        );
+    }
     if owner.eq_ignore_ascii_case(primary_owner) && repo.eq_ignore_ascii_case(primary_repo) {
         review_idempotency_key(pr_number, head_sha)
     } else {
@@ -1577,6 +1613,7 @@ impl WorkItemWorkflow {
                                         project_id: input.project_id.clone(),
                                         owner: input.owner.clone(),
                                         repo: input.repo.clone(),
+                                        git_host: None,
                                         kind: initial_kind,
                                         pr_number: pr_num,
                                         issue_number: None,
@@ -1774,6 +1811,7 @@ impl WorkItemWorkflow {
             if let Some(pending) = next_check {
                 let checked_target_owner = pending.target_owner.clone();
                 let checked_target_repo = pending.target_repo.clone();
+                let checked_target_git_host = pending.target_git_host.clone();
                 let checked_is_companion = pending.is_companion(&input.owner, &input.repo);
                 let checked_pr = pending.pr_number;
                 let checked_head_sha = pending.head_sha.clone();
@@ -1831,7 +1869,8 @@ impl WorkItemWorkflow {
                                                 pr,
                                                 &sha,
                                             );
-                                            let key = scoped_review_idempotency_key(
+                                            let key = scoped_review_idempotency_key_with_host(
+                                                checked_target_git_host.as_deref(),
                                                 checked_target_owner.as_deref(),
                                                 checked_target_repo.as_deref(),
                                                 &input.owner,
@@ -1860,6 +1899,7 @@ impl WorkItemWorkflow {
                                                     force: false,
                                                     target_owner: checked_target_owner,
                                                     target_repo: checked_target_repo,
+                                                    target_git_host: checked_target_git_host,
                                                 });
                                             } else if matches!(
                                                 s.last_review_conclusion,
@@ -1898,7 +1938,8 @@ impl WorkItemWorkflow {
                                                 pr,
                                                 &sha,
                                             );
-                                            let rev_key = scoped_review_idempotency_key(
+                                            let rev_key = scoped_review_idempotency_key_with_host(
+                                                checked_target_git_host.as_deref(),
                                                 checked_target_owner.as_deref(),
                                                 checked_target_repo.as_deref(),
                                                 &input.owner,
@@ -1927,6 +1968,7 @@ impl WorkItemWorkflow {
                                                     force: false,
                                                     target_owner: checked_target_owner,
                                                     target_repo: checked_target_repo,
+                                                    target_git_host: checked_target_git_host,
                                                 });
                                             } else {
                                                 s.phase_label = "report_only_idle".into();

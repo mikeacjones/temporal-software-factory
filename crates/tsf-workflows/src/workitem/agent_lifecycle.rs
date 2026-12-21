@@ -184,17 +184,22 @@ pub(crate) fn apply_published_companion_repos(
     s: &mut WorkItemWorkflow,
     pub_out: &PublishImplementEffectsOutput,
     issue_number: Option<u64>,
+    provider_qualified_queue: bool,
 ) {
     let companion_only_publish = pub_out.head_sha.is_none();
     for repo_eff in &pub_out.published_repos {
         if repo_eff.is_primary {
             continue;
         }
-        let key = companion_repo_state_key(
-            repo_eff.git_host.as_deref(),
-            &repo_eff.owner,
-            &repo_eff.repo,
-        );
+        let key = if provider_qualified_queue {
+            companion_repo_state_key(
+                repo_eff.git_host.as_deref(),
+                &repo_eff.owner,
+                &repo_eff.repo,
+            )
+        } else {
+            format!("{}/{}", repo_eff.owner, repo_eff.repo)
+        };
         if companion_only_publish {
             if !s.paused {
                 s.enqueue_companion_check(PendingCheck {
@@ -211,23 +216,37 @@ pub(crate) fn apply_published_companion_repos(
         } else {
             // Coordinated multi-repo primary Check covers this companion SHA; clear any stale
             // pre-publish companion check queued for this repo while Coding was in flight.
-            s.pending_companion_checks.retain(|c| {
-                !companion_target_matches(
-                    c.target_git_host.as_deref(),
-                    c.target_owner.as_deref(),
-                    c.target_repo.as_deref(),
-                    repo_eff.git_host.as_deref(),
-                    Some(repo_eff.owner.as_str()),
-                    Some(repo_eff.repo.as_str()),
-                )
-            });
+            // ADR-0008: Gate provider-qualified reconciliation behind
+            // `p4h-provider-qualified-companion-queue-v1` so pre-upgrade histories with
+            // `target_git_host: None` continue clearing identically during replay!
+            if provider_qualified_queue {
+                s.pending_companion_checks.retain(|c| {
+                    !companion_target_matches(
+                        c.target_git_host.as_deref(),
+                        c.target_owner.as_deref(),
+                        c.target_repo.as_deref(),
+                        repo_eff.git_host.as_deref(),
+                        Some(repo_eff.owner.as_str()),
+                        Some(repo_eff.repo.as_str()),
+                    )
+                });
+            } else {
+                s.pending_companion_checks.retain(|c| {
+                    !(c.target_owner.as_deref() == Some(repo_eff.owner.as_str())
+                        && c.target_repo.as_deref() == Some(repo_eff.repo.as_str()))
+                });
+            }
         }
         s.companion_repos.insert(
             key,
             CompanionWorkItemState {
                 owner: repo_eff.owner.clone(),
                 repo: repo_eff.repo.clone(),
-                git_host: repo_eff.git_host.clone(),
+                git_host: if provider_qualified_queue {
+                    repo_eff.git_host.clone()
+                } else {
+                    None
+                },
                 pr_number: Some(repo_eff.pr_number),
                 active_head_sha: Some(repo_eff.head_sha.clone()),
                 base_sha: Some(repo_eff.base_sha.clone()),
@@ -596,4 +615,102 @@ pub(crate) async fn handle_coding_agent_failure(
         s.last_fault_code = Some(fault_code);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod round19_replay_tests {
+    use super::*;
+    use crate::activities::PublishedRepoEffect;
+
+    #[test]
+    fn apply_published_companion_repos_preserves_pre_patch_replay_and_isolates_post_patch_hosts() {
+        let mut pre_patch_wf = WorkItemWorkflow {
+            primary_owner: "org".into(),
+            primary_repo: "app".into(),
+            ..Default::default()
+        };
+        pre_patch_wf.pending_companion_checks.push(PendingCheck {
+            head_sha: "old-sha".into(),
+            base_sha: Some("base".into()),
+            pr_number: Some(11),
+            issue_number: Some(1),
+            target_owner: Some("org".into()),
+            target_repo: Some("lib".into()),
+            target_git_host: None,
+            refresh_verification_contract: false,
+        });
+
+        let pub_out = PublishImplementEffectsOutput {
+            run_id: tsf_policy::id::RunId::from_parts(1_700_000_000_001, 1),
+            published_pr: true,
+            pr_number: Some(10),
+            pr_url: Some("https://github.com/org/app/pull/10".into()),
+            branch_name: Some("tsf/issue-1".into()),
+            head_sha: Some("primary-head".into()),
+            base_sha: Some("primary-base".into()),
+            pinned_comment_id: None,
+            fault_code: None,
+            fault_detail: None,
+            observed_remote_head_sha: None,
+            force_human_merge: false,
+            published_repos: vec![PublishedRepoEffect {
+                is_primary: false,
+                owner: "org".into(),
+                repo: "lib".into(),
+                git_host: Some("github".into()),
+                pr_number: 11,
+                pr_url: Some("https://github.com/org/lib/pull/11".into()),
+                branch_name: "tsf/issue-1".into(),
+                head_sha: "new-sha".into(),
+                base_sha: "base".into(),
+            }],
+        };
+
+        // Pre-patch replay (`provider_qualified_queue = false`): clears legacy `target_git_host: None`
+        // entry identically to `ff248e0` so replay never schedules an extra child workflow!
+        apply_published_companion_repos(&mut pre_patch_wf, &pub_out, Some(1), false);
+        assert!(
+            pre_patch_wf.pending_companion_checks.is_empty(),
+            "pre-patch replay MUST clear legacy target_git_host=None queued check"
+        );
+        assert!(pre_patch_wf.companion_repos.contains_key("org/lib"));
+
+        // Post-patch (`provider_qualified_queue = true`): clears `github:org/lib` while preserving
+        // distinct host `forgejo_local:org/lib`!
+        let mut post_patch_wf = WorkItemWorkflow {
+            primary_owner: "org".into(),
+            primary_repo: "app".into(),
+            ..Default::default()
+        };
+        post_patch_wf.pending_companion_checks.push(PendingCheck {
+            head_sha: "old-gh".into(),
+            base_sha: Some("base".into()),
+            pr_number: Some(11),
+            issue_number: Some(1),
+            target_owner: Some("org".into()),
+            target_repo: Some("lib".into()),
+            target_git_host: Some("github".into()),
+            refresh_verification_contract: false,
+        });
+        post_patch_wf.pending_companion_checks.push(PendingCheck {
+            head_sha: "old-fj".into(),
+            base_sha: Some("base".into()),
+            pr_number: Some(22),
+            issue_number: Some(1),
+            target_owner: Some("org".into()),
+            target_repo: Some("lib".into()),
+            target_git_host: Some("forgejo_local".into()),
+            refresh_verification_contract: false,
+        });
+
+        apply_published_companion_repos(&mut post_patch_wf, &pub_out, Some(1), true);
+        assert_eq!(post_patch_wf.pending_companion_checks.len(), 1);
+        assert_eq!(
+            post_patch_wf.pending_companion_checks[0]
+                .target_git_host
+                .as_deref(),
+            Some("forgejo_local")
+        );
+        assert!(post_patch_wf.companion_repos.contains_key("github:org/lib"));
+    }
 }

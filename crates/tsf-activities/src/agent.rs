@@ -90,8 +90,7 @@ use crate::execution_plan::stale_execution_plan_activity_error;
 use crate::runner_common::{
     CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     PersistedCompanionBundleMeta, WorkingRepoKey, allocate_companion_workspace_dirs,
-    ensure_egress_guard, find_delivery_branch_at_sha_for_host,
-    load_companion_working_repos_excluding_host, load_project_working_repos,
+    ensure_egress_guard, find_delivery_branch_at_sha_for_host, load_project_working_repos,
     make_lease_pgid_updater,
     read_reviewed_companion_shas, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
@@ -912,17 +911,21 @@ impl RunnerAgentRunExecutor {
                 &input.owner,
                 &input.repo,
             );
-            let comp_entries = if input.role == AgentTaskRole::PublicRelease {
-                Vec::new()
-            } else {
-                load_companion_working_repos_excluding_host(
-                    &self.cfg.state_dir,
-                    &input.project_id,
-                    &repo_git_host,
-                    &input.owner,
-                    &input.repo,
-                )
-            };
+            let comp_entries: Vec<tsf_policy::config::ProjectRepoEntry> =
+                if input.role == AgentTaskRole::PublicRelease {
+                    Vec::new()
+                } else {
+                    all_working_repos
+                        .iter()
+                        .filter(|r| {
+                            r.role == tsf_policy::config::RepoRole::CompanionWorking
+                                && !(r.effective_git_host_id() == repo_git_host
+                                    && r.owner.eq_ignore_ascii_case(&input.owner)
+                                    && r.name.eq_ignore_ascii_case(&input.repo))
+                        })
+                        .cloned()
+                        .collect()
+                };
             // P1-1 (Round 14): For AutomatedReview / AdversarialVerify, pin companion checkouts to
             // the exact SHA recorded by context fetching (never silently falling back to `base` on
             // mirror branch miss) AND persist the actual Runner-evaluated companion SHAs so
@@ -1065,21 +1068,28 @@ impl RunnerAgentRunExecutor {
                     .map(|e| e.require_pr_screenshots_on_globs.clone())
                     .unwrap_or_default();
 
-                // P1-3 (Round 18): Reuse the pre-verified collision-free workspace directory allocation
-                // across checkout and bundle extraction.
-                let comp_workspace_dir = allocated_companion_dirs
+                // P1-3 (Round 18) & P2-1 (Round 19): Reuse the pre-verified collision-free
+                // workspace directory allocation across checkout and bundle extraction, returning
+                // a classified Runner failure per ADR-0010 if an entry is unexpectedly absent.
+                let comp_workspace_dir = match allocated_companion_dirs
                     .get(&WorkingRepoKey::new(&comp_git_host, &comp.owner, &comp.name))
                     .cloned()
-                    .ok_or_else(|| {
-                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                {
+                    Some(dir) => dir,
+                    None => {
+                        return Ok(start_failed_output(
+                            input.run_id,
+                            &selected,
                             format!(
                                 "missing workspace directory allocation for companion {}/{}/{}",
                                 comp_git_host.as_str(),
                                 comp.owner,
                                 comp.name
                             ),
-                        )))
-                    })?;
+                            started_at_ms,
+                        ));
+                    }
+                };
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),
@@ -2946,7 +2956,7 @@ impl RunnerAgentRunExecutor {
             started_at_ms,
             finished_at_ms,
         };
-        let archive_paths = write_agent_archive_atomic(
+        let archive_paths = match write_agent_archive_atomic(
             &self.cfg.state_dir,
             &AgentArchiveInput {
                 run_id: input.run_id,
@@ -2957,8 +2967,23 @@ impl RunnerAgentRunExecutor {
                 bundle_bytes: bundle_bytes.as_deref(),
                 manifest: &manifest,
             },
-        )
-        .ok();
+        ) {
+            Ok(paths) => Some(paths),
+            Err(err) => {
+                // P1-2 (Round 19): Never discard primary archive persistence failures; classify as
+                // a Runner failure and clear `accepted_proposal` so partial companion-only
+                // publication cannot occur when primary bundle persistence fails.
+                succeeded = false;
+                failure_bucket = Some(FailureBucket::RunnerFault);
+                fault_code = Some(FaultCode::StartFailed);
+                runner_failure = Some(RunnerFailureKind::StartFailed);
+                error_detail = Some(format!(
+                    "failed to persist primary agent archive atomically: {err}"
+                ));
+                accepted_proposal = None;
+                None
+            }
+        };
 
         let resolved_model = harness_result
             .model

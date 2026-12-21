@@ -1734,3 +1734,188 @@ role = "primary"
         "/tsf stage-release on org/tickets MUST NOT start ReleaseStagingWorkflow"
     );
 }
+
+#[tokio::test]
+async fn p4h_r19_same_slug_companion_pr_and_canonical_base_push_preserve_incoming_git_host() {
+    #[derive(Default)]
+    struct RecordingP4hTrigger {
+        starts: Mutex<Vec<(WorkItemWorkflowInput, WorkItemSignal)>>,
+        signals: Mutex<Vec<(String, WorkItemSignal)>>,
+        base_checks: Mutex<Vec<(String, tsf_workflows::scheduled::ScheduledTriggerInput)>>,
+    }
+
+    impl WebhookTriggerClient for RecordingP4hTrigger {
+        fn signal_with_start_workitem<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+            signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.starts.lock().unwrap().push((input, signal));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_existing_workitem<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            self.signals.lock().unwrap().push((workflow_id, signal));
+            Box::pin(async { Ok(true) })
+        }
+
+        fn start_post_merge_base_check<'a>(
+            &'a self,
+            workflow_id: String,
+            input: tsf_workflows::scheduled::ScheduledTriggerInput,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.base_checks.lock().unwrap().push((workflow_id, input));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    // Project with:
+    // - Primary `github:org/app`
+    // - Same-slug companion `forgejo_local:org/app` (Phase 4 canonical `repository = "org/app"`)
+    // - Distinct canonical companion `forgejo_local:org/lib` (`repository = "org/lib"`, empty raw owner/name)
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "multi-host-canonical"
+enabled = true
+autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+
+[projects.ci]
+publish_base_checks = true
+
+[[projects.repos]]
+git_host = "github"
+repository = "org/app"
+role = "primary"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "org/app"
+role = "companion_working"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "org/lib"
+role = "companion_working"
+"#;
+    let projects = ProjectsConfig::from_toml_str(projects_toml).unwrap();
+    let trigger = Arc::new(RecordingP4hTrigger::default());
+    let processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::new(StaticProjectsProvider::new(projects)),
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_operator_login("mikeacjones");
+
+    // 1. P1-3: Linked Forgejo PR webhook from same-slug companion `forgejo_local:org/app`
+    //    MUST populate `source_git_host: Some("forgejo_local")` (NOT `None`!).
+    let pr_out = processor
+        .process_forgejo_delivery(tsf_activities::webhook::IncomingForgejoWebhookDelivery {
+            delivery_id: "fj-r19-same-slug-pr-1".into(),
+            git_host: tsf_policy::identity::GitHostId::new("forgejo_local").unwrap(),
+            web_base_url: "http://127.0.0.1:3000".into(),
+            event_type: "pull_request".into(),
+            payload: json!({
+                "action": "opened",
+                "repository": {
+                    "name": "app",
+                    "full_name": "org/app",
+                    "default_branch": "main",
+                    "owner": { "login": "org", "username": "org" }
+                },
+                "pull_request": {
+                    "number": 77,
+                    "title": "Companion change",
+                    "body": "Closes #5",
+                    "draft": true,
+                    "head": { "sha": "fjhead7777777777777777777777777777777777", "ref": "tsf/issue-5" },
+                    "base": { "sha": "fjbase0000000000000000000000000000000000", "ref": "main" }
+                },
+                "sender": { "login": "mikeacjones", "username": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_920_000_000,
+            tracker_bindings: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(pr_out, WebhookProcessOutcome::Dispatched { .. }));
+    {
+        let starts = trigger.starts.lock().unwrap();
+        let signals = trigger.signals.lock().unwrap();
+        let sig = starts
+            .first()
+            .map(|(_, s)| s)
+            .or_else(|| signals.first().map(|(_, s)| s))
+            .expect("expected dispatched signal for same-slug companion PR");
+        assert_eq!(sig.source_owner.as_deref(), Some("org"));
+        assert_eq!(sig.source_repo.as_deref(), Some("app"));
+        assert_eq!(
+            sig.source_git_host.as_deref(),
+            Some("forgejo_local"),
+            "same-slug Forgejo companion PR MUST preserve source_git_host = Some(\"forgejo_local\")"
+        );
+    }
+
+    // 2. P1-4: Base-branch push on canonical `repository = "org/lib"` on `forgejo_local`
+    //    MUST resolve `forgejo_local` via `resolve_repo_for_host` (NOT fall back to GitHub primary!).
+    let push_out = processor
+        .process_forgejo_delivery(tsf_activities::webhook::IncomingForgejoWebhookDelivery {
+            delivery_id: "fj-r19-canonical-push-1".into(),
+            git_host: tsf_policy::identity::GitHostId::new("forgejo_local").unwrap(),
+            web_base_url: "http://127.0.0.1:3000".into(),
+            event_type: "push".into(),
+            payload: json!({
+                "ref": "refs/heads/main",
+                "before": "1111111111111111111111111111111111111111",
+                "after": "2222222222222222222222222222222222222222",
+                "repository": {
+                    "name": "lib",
+                    "full_name": "org/lib",
+                    "default_branch": "main",
+                    "owner": { "login": "org", "username": "org" }
+                },
+                "commits": [{ "id": "2222222222222222222222222222222222222222", "message": "feat: lib", "modified": ["src/lib.rs"] }],
+                "sender": { "login": "mikeacjones", "username": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_920_005_000,
+            tracker_bindings: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        push_out,
+        WebhookProcessOutcome::BaseBranchSwept { .. }
+    ));
+    {
+        let base_checks = trigger.base_checks.lock().unwrap();
+        assert_eq!(base_checks.len(), 1);
+        match &base_checks[0].1.task_kind {
+            tsf_workflows::scheduled::ScheduledTaskKind::PostMergeBaseCheck(chk) => {
+                assert_eq!(chk.owner, "org");
+                assert_eq!(chk.repo, "lib");
+                assert_eq!(
+                    chk.git_host.as_deref(),
+                    Some("forgejo_local"),
+                    "canonical repository='org/lib' Forgejo base push MUST propagate git_host = Some(\"forgejo_local\")"
+                );
+            }
+            other => panic!("expected PostMergeBaseCheck, got {other:?}"),
+        }
+    }
+}

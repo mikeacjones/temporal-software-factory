@@ -1216,54 +1216,60 @@ impl WebhookProcessor {
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
                 {
-                    let incoming_git_host = provider_resolver_id.unwrap_or("github");
-                    let push_git_host = project
-                        .repos
-                        .iter()
-                        .find(|r| {
-                            r.effective_git_host_id().as_str() == incoming_git_host
-                                && r.owner.eq_ignore_ascii_case(&push.source_owner)
-                                && r.name.eq_ignore_ascii_case(&push.source_repo_name)
-                        })
-                        .or_else(|| {
-                            project.repos.iter().find(|r| {
-                                r.owner.eq_ignore_ascii_case(&push.source_owner)
-                                    && r.name.eq_ignore_ascii_case(&push.source_repo_name)
-                            })
-                        })
-                        .or_else(|| project.primary_repo())
-                        .map(|r| r.effective_git_host_id())
-                        .unwrap_or_else(GitHostId::github);
-                    let (default_pool, _, _) = self.resolve_repo_workflow_defaults(
-                        &push_git_host,
-                        &push.source_owner,
-                        &push.source_repo_name,
-                    );
-                    let short_sha = &after_sha[..after_sha.len().min(12)];
-                    let wf_id = format!(
-                        "sched/{}/post-merge-base-check-{short_sha}",
-                        push.project_id
-                    );
-                    let chk_input = ScheduledTriggerInput {
-                        schedule_name: format!("post-merge-base-check-{short_sha}"),
-                        project_id: push.project_id.clone(),
-                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
-                            ScheduledPostMergeBaseCheckInput {
-                                owner: push.source_owner.clone(),
-                                repo: push.source_repo_name.clone(),
-                                git_host: Some(push_git_host.as_str().to_string()),
-                                base_sha: after_sha.to_string(),
-                                pool: default_pool,
-                                autonomy_mode: project.autonomy_mode,
-                                publish_base_checks: Some(project.ci.publish_base_checks),
-                            },
-                        ),
-                        timing: WorkflowTimingConfig::default(),
-                    };
-                    let _ = self
-                        .trigger_client
-                        .start_post_merge_base_check(wf_id, chk_input)
-                        .await;
+                    let incoming_git_host_raw = provider_resolver_id.unwrap_or("github");
+                    let resolved_push_host = GitHostId::new(incoming_git_host_raw)
+                        .ok()
+                        .and_then(|incoming_host| {
+                            project
+                                .resolve_repo_for_host(
+                                    Some(&incoming_host),
+                                    &push.source_owner,
+                                    &push.source_repo_name,
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|r| r.effective_git_host_id())
+                        });
+                    if let Some(push_git_host) = resolved_push_host {
+                        let (default_pool, _, _) = self.resolve_repo_workflow_defaults(
+                            &push_git_host,
+                            &push.source_owner,
+                            &push.source_repo_name,
+                        );
+                        let short_sha = &after_sha[..after_sha.len().min(12)];
+                        let wf_id = format!(
+                            "sched/{}/post-merge-base-check-{short_sha}",
+                            push.project_id
+                        );
+                        let chk_input = ScheduledTriggerInput {
+                            schedule_name: format!("post-merge-base-check-{short_sha}"),
+                            project_id: push.project_id.clone(),
+                            task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                                ScheduledPostMergeBaseCheckInput {
+                                    owner: push.source_owner.clone(),
+                                    repo: push.source_repo_name.clone(),
+                                    git_host: Some(push_git_host.as_str().to_string()),
+                                    base_sha: after_sha.to_string(),
+                                    pool: default_pool,
+                                    autonomy_mode: project.autonomy_mode,
+                                    publish_base_checks: Some(project.ci.publish_base_checks),
+                                },
+                            ),
+                            timing: WorkflowTimingConfig::default(),
+                        };
+                        let _ = self
+                            .trigger_client
+                            .start_post_merge_base_check(wf_id, chk_input)
+                            .await;
+                    } else {
+                        tracing::warn!(
+                            project_id = %push.project_id,
+                            incoming_git_host = %incoming_git_host_raw,
+                            owner = %push.source_owner,
+                            repo = %push.source_repo_name,
+                            "refusing BaseBranchPush post-merge Check dispatch fail-closed: repository binding unresolved for incoming Git host"
+                        );
+                    }
                 }
 
                 let touches_tsf_toml = push.modified_paths.is_empty()
@@ -1575,8 +1581,15 @@ impl WebhookProcessor {
                     && project_entry
                         .and_then(|p| p.effective_ticket_tracker_repository())
                         .is_some_and(|tr| tr.eq_ignore_ascii_case(&routed.source_repo));
+                let routed_git_host = project_entry
+                    .and_then(|p| p.primary_repo())
+                    .map(|r| r.effective_git_host_id())
+                    .unwrap_or_else(GitHostId::github);
+                let incoming_git_host = provider_resolver_id.unwrap_or("github");
+                let is_companion_source_effective = routed.is_companion_source()
+                    || incoming_git_host != routed_git_host.as_str();
                 let is_primary_source =
-                    !routed.is_companion_source() || is_authoritative_ticket_tracker_source;
+                    !is_companion_source_effective || is_authoritative_ticket_tracker_source;
                 let owner_clone = routed.owner.clone();
                 let repo_clone = routed.repo.clone();
                 let source_owner_clone = routed.source_owner.clone();
@@ -1584,10 +1597,6 @@ impl WebhookProcessor {
                 let project_id_clone = routed.project_id.clone();
                 let sender_clone = routed.sender.clone();
 
-                let routed_git_host = project_entry
-                    .and_then(|p| p.primary_repo())
-                    .map(|r| r.effective_git_host_id())
-                    .unwrap_or_else(GitHostId::github);
                 let (default_pool, base_branch, branch_prefix) = self
                     .resolve_repo_workflow_defaults(&routed_git_host, &routed.owner, &routed.repo);
 
@@ -1663,8 +1672,7 @@ impl WebhookProcessor {
                     } else {
                         routed.source_repo_name
                     }),
-                    source_git_host: (!is_primary_source)
-                        .then(|| provider_resolver_id.unwrap_or("github").to_string()),
+                    source_git_host: (!is_primary_source).then(|| incoming_git_host.to_string()),
                     received_at_ms: Some(delivery.received_at_ms),
                     has_tsf_explore_label: has_tsf_explore_label_opt,
                     has_tsf_intake_label: has_tsf_intake_label_opt,

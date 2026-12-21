@@ -1646,6 +1646,7 @@ async fn publish_review_effects_maps_wake_rework_faults_to_failure_conclusion_an
                 project_id: "demo".into(),
                 owner: "mikeacjones".into(),
                 repo: "demo".into(),
+                git_host: None,
                 kind: WorkItemKind::Delivery,
                 pr_number: 44,
                 issue_number: Some(44),

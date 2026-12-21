@@ -1106,6 +1106,8 @@ pub struct FetchReviewContextInput {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub kind: WorkItemKind,
     pub pr_number: u64,
     #[serde(default)]
@@ -1198,6 +1200,8 @@ pub struct PublishReviewEffectsInput {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub kind: WorkItemKind,
     pub pr_number: u64,
     #[serde(default)]

@@ -461,11 +461,18 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                 }
 
                 if pub_out.published_pr {
+                    let provider_qualified_queue =
+                        ctx.patched(super::P4H_PROVIDER_QUALIFIED_COMPANION_QUEUE_PATCH);
                     let coding_family = agent_out.observed_model_family.unwrap_or_else(|| {
                         infer_coding_model_family(agent_out.harness, agent_out.model.as_deref())
                     });
                     ctx.state_mut(|s| {
-                        apply_published_companion_repos(s, &pub_out, Some(issue_number));
+                        apply_published_companion_repos(
+                            s,
+                            &pub_out,
+                            Some(issue_number),
+                            provider_qualified_queue,
+                        );
                         s.consecutive_runner_faults = 0;
                         s.halted = false;
                         s.awaiting_clarification = false;
