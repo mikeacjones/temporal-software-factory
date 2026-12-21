@@ -212,12 +212,14 @@ pub struct CapacityCoordinatorWorkflow {
     /// admission; when `false`, runs exact pre-Phase-4 legacy admission for historical replay.
     use_resource_group_admission: bool,
     /// Set `true` once `run()` has evaluated `ctx.patched(...)` and applied the initial budget.
-    /// Used strictly by new Phase-4 `enqueue_lease` signals so task-1 `enqueue_lease` calls wait
-    /// for `run()`'s budget initialization without changing pre-Phase-4 `request_lease` replay.
     initialized: bool,
-    /// Set `true` if an `update_budget` signal arrived before `run()` applied `input.budget`,
-    /// preventing `run()` from overwriting the newer signal-delivered budget.
+    /// Set `true` if an `update_budget` signal arrived before `run()` applied `input.budget`.
+    /// Preserved strictly on patched Phase-4 runs (`use_rg == true`) so pre-Phase-4 replay is unchanged.
     budget_updated_by_signal: bool,
+    /// Buffer isolating pre-initialization `enqueue_lease` calls from `self.admission` until
+    /// `run()` installs the authoritative budget and resource-group admission mode, preventing
+    /// any concurrent first-task signal (`set_draining(false)`, etc.) from granting them early.
+    pending_init_enqueue_leases: Vec<LeaseRequest>,
 }
 
 impl CapacityCoordinatorWorkflow {
@@ -270,10 +272,13 @@ impl CapacityCoordinatorWorkflow {
         let use_rg = ctx.patched(P4C_RESOURCE_GROUP_ADMISSION_PATCH);
         ctx.state_mut(|s| {
             s.use_resource_group_admission = s.use_resource_group_admission || use_rg;
-            if !s.budget_updated_by_signal {
+            if !(use_rg && s.budget_updated_by_signal) {
                 s.admission.update_budget(input.budget);
             }
             s.initialized = true;
+            for req in std::mem::take(&mut s.pending_init_enqueue_leases) {
+                s.admission.enqueue(req);
+            }
             s.admit_pending(init_now_ms);
         });
         let ttl = Duration::from_secs(input.timing.drain_lease_ttl_secs.max(1));
@@ -395,9 +400,7 @@ impl CapacityCoordinatorWorkflow {
     pub fn request_lease(&mut self, ctx: &mut SyncWorkflowContext<Self>, req: LeaseRequest) {
         self.external_poll_leases.remove(&req.run_id);
         self.admission.enqueue(req);
-        if self.initialized {
-            self.admit_pending(system_time_to_ms(ctx.workflow_time()));
-        }
+        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
     }
 
     /// Enqueue a budgeted priority lease request (`P1 > P2 > P3 > P4`) for an external
@@ -416,9 +419,13 @@ impl CapacityCoordinatorWorkflow {
         {
             self.grant_targets.insert(req.run_id, owner.clone());
         }
-        self.admission.enqueue(req);
         if self.initialized {
+            self.admission.enqueue(req);
             self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+        } else {
+            self.pending_init_enqueue_leases
+                .retain(|existing| existing.run_id != req.run_id);
+            self.pending_init_enqueue_leases.push(req);
         }
     }
 
@@ -442,6 +449,8 @@ impl CapacityCoordinatorWorkflow {
     /// Cancel a queued lease request or release an already-granted lease for `run_id`.
     #[signal(name = "cancel_lease_request")]
     pub fn cancel_lease_request(&mut self, ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
+        self.pending_init_enqueue_leases
+            .retain(|existing| existing.run_id != run_id);
         self.admission.cancel_waiter(run_id);
         self.grant_targets.remove(&run_id);
         self.external_poll_leases.remove(&run_id);
@@ -537,6 +546,8 @@ impl CapacityCoordinatorWorkflow {
     /// Release an active Runner capacity lease (or remove a queued request) for `run_id` and admit queued waiters.
     #[signal(name = "release_lease")]
     pub fn release_lease(&mut self, ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
+        self.pending_init_enqueue_leases
+            .retain(|existing| existing.run_id != run_id);
         self.admission.release(run_id);
         self.grant_targets.remove(&run_id);
         self.external_poll_leases.remove(&run_id);
