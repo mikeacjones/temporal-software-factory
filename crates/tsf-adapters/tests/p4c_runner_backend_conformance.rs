@@ -2462,7 +2462,8 @@ async fn p4c_r4_p1_1_orphan_reaper_preserves_coordinator_leases_when_docker_or_t
         CoordinatorLeaseEntry::new(unknown_run, None),
     ];
 
-    // Case A: Docker inventory fails -> Linux & unknown leases preserved; macOS lease released.
+    // Case A: Docker inventory fails -> ALL leases preserved fail-closed (immune to host.toml remaps
+    // or conflicting pool/group metadata).
     let docker_err_reaper = OrphanReaper::new(
         Arc::new(AlwaysNotFoundFence),
         Arc::new(FailingInventoryBackend {
@@ -2475,10 +2476,10 @@ async fn p4c_r4_p1_1_orphan_reaper_preserves_coordinator_leases_when_docker_or_t
         .reconcile_at(now_ms)
         .await
         .expect("reconcile_at must complete with diagnostic errors");
-    assert_eq!(
-        docker_report.released_leases,
-        vec![macos_run],
-        "Docker inventory failure MUST preserve Linux and unknown leases while allowing macOS lease release"
+    assert!(
+        docker_report.released_leases.is_empty(),
+        "Docker inventory failure MUST preserve ALL coordinator leases fail-closed; got {:?}",
+        docker_report.released_leases
     );
     assert!(
         docker_report
@@ -2489,23 +2490,23 @@ async fn p4c_r4_p1_1_orphan_reaper_preserves_coordinator_leases_when_docker_or_t
         docker_report.inventory_errors
     );
 
-    // Case B: Tart inventory fails -> macOS & unknown leases preserved; Linux lease released.
+    // Case B: Tart inventory fails -> ALL leases preserved fail-closed.
     let tart_err_reaper = OrphanReaper::new(
         Arc::new(AlwaysNotFoundFence),
         Arc::new(FailingInventoryBackend {
             fail_docker: false,
             fail_tart: true,
-            leases,
+            leases: leases.clone(),
         }),
     );
     let tart_report = tart_err_reaper
         .reconcile_at(now_ms)
         .await
         .expect("reconcile_at must complete with diagnostic errors");
-    assert_eq!(
-        tart_report.released_leases,
-        vec![linux_run],
-        "Tart inventory failure MUST preserve macOS and unknown leases while allowing Linux lease release"
+    assert!(
+        tart_report.released_leases.is_empty(),
+        "Tart inventory failure MUST preserve ALL coordinator leases fail-closed; got {:?}",
+        tart_report.released_leases
     );
     assert!(
         tart_report
@@ -2516,70 +2517,22 @@ async fn p4c_r4_p1_1_orphan_reaper_preserves_coordinator_leases_when_docker_or_t
         tart_report.inventory_errors
     );
 
-    // Case C (R5 P1): Conflicting legacy pool vs admitted capacity_group AND non-substring custom
-    // groups (`apple-silicon`, `starter` which contains "tart"!) MUST use authoritative host-owned
-    // mapping and fail closed requiring BOTH inventories when unmapped.
-    let conflicting_docker_run = RunId::from_parts(old_ts, 21);
-    let unmapped_apple_run = RunId::from_parts(old_ts, 22);
-    let mapped_starter_docker_run = RunId::from_parts(old_ts, 23);
-    let r5_leases = vec![
-        // Project default pool = macos-xcode, but actually admitted on studio-linux (Docker)!
-        CoordinatorLeaseEntry::new(conflicting_docker_run, None)
-            .with_pool("macos-xcode")
-            .with_capacity_group("studio-linux"),
-        // Project default pool = linux-standard, admitted on unmapped custom "apple-silicon"!
-        CoordinatorLeaseEntry::new(unmapped_apple_run, None)
-            .with_pool("linux-standard")
-            .with_capacity_group("apple-silicon"),
-        // Custom Docker group named "starter" (contains substring "tart"!) explicitly mapped to Docker!
-        CoordinatorLeaseEntry::new(mapped_starter_docker_run, None)
-            .with_pool("linux-standard")
-            .with_capacity_group("starter"),
-    ];
-    let mut custom_map = BTreeMap::new();
-    custom_map.insert(
-        "studio-linux".to_string(),
-        BTreeSet::from([tsf_policy::config::RunnerAdapterKind::Docker]),
-    );
-    custom_map.insert(
-        "starter".to_string(),
-        BTreeSet::from([tsf_policy::config::RunnerAdapterKind::Docker]),
-    );
-
-    // Docker fails -> conflicting `studio-linux`, unmapped `apple-silicon`, AND `starter` MUST ALL be preserved!
-    let r5_docker_fail = OrphanReaper::new(
-        Arc::new(AlwaysNotFoundFence),
-        Arc::new(FailingInventoryBackend {
-            fail_docker: true,
-            fail_tart: false,
-            leases: r5_leases.clone(),
-        }),
-    )
-    .with_capacity_group_adapters(custom_map.clone());
-    let r5_docker_report = r5_docker_fail.reconcile_at(now_ms).await.unwrap();
-    assert!(
-        r5_docker_report.released_leases.is_empty(),
-        "R5 P1: Docker inventory failure MUST preserve studio-linux (even with macos-xcode default pool), unmapped apple-silicon, and starter; got {:?}",
-        r5_docker_report.released_leases
-    );
-
-    // Tart fails -> unmapped `apple-silicon` MUST be preserved (even with linux-standard default pool),
-    // while explicitly Docker-mapped `studio-linux` and `starter` MAY be released!
-    let r5_tart_fail = OrphanReaper::new(
+    // Case C: Both Docker and Tart inventories succeed -> all orphaned leases ARE released.
+    let healthy_reaper = OrphanReaper::new(
         Arc::new(AlwaysNotFoundFence),
         Arc::new(FailingInventoryBackend {
             fail_docker: false,
-            fail_tart: true,
-            leases: r5_leases,
+            fail_tart: false,
+            leases,
         }),
-    )
-    .with_capacity_group_adapters(custom_map);
-    let r5_tart_report = r5_tart_fail.reconcile_at(now_ms).await.unwrap();
-    assert_eq!(
-        r5_tart_report.released_leases,
-        vec![conflicting_docker_run, mapped_starter_docker_run],
-        "R5 P1: Tart inventory failure MUST preserve unmapped apple-silicon while releasing authoritative Docker-only groups"
     );
+    let healthy_report = healthy_reaper.reconcile_at(now_ms).await.unwrap();
+    assert_eq!(
+        healthy_report.released_leases,
+        vec![linux_run, macos_run, unknown_run],
+        "when BOTH inventories succeed, orphaned leases MUST be released"
+    );
+    assert!(healthy_report.inventory_errors.is_empty());
 }
 
 /// R4 P1-6 regression: Native macOS Mach-O validation for Tart interactive turn MCP client

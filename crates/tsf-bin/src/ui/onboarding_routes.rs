@@ -3303,14 +3303,16 @@ impl GrantedLeaseGuard {
     }
 
     async fn release_now(mut self) {
-        if let Some(lease) = self.lease.clone() {
-            let _ = tokio::time::timeout(
+        if let Some(lease) = self.lease.clone()
+            && tokio::time::timeout(
                 Duration::from_secs(10),
                 self.admitter.release_lease(lease),
             )
-            .await;
-            // Disarm ONLY AFTER the awaited release finishes so aborting mid-await still
-            // triggers `Drop`'s detached release!
+            .await
+            .is_ok()
+        {
+            // Disarm ONLY AFTER the awaited release finishes without timing out so both
+            // external cancellation AND 10s timeouts trigger `Drop`'s detached release!
             self.lease = None;
         }
     }
@@ -3559,7 +3561,8 @@ async fn execute_admitted_with_deadline_and_reconcile(
                 .await;
             }
             if let Some(lease) = guard.disarm_and_take_lease() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), admitter.release_lease(lease))
+                GrantedLeaseGuard::new(Arc::clone(&admitter), lease)
+                    .release_now()
                     .await;
             }
             if heartbeat_renewal_failed {

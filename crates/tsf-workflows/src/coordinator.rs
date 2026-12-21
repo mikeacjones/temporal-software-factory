@@ -211,11 +211,17 @@ pub struct CapacityCoordinatorWorkflow {
     /// `update_budget` carrying explicit `capacity_groups`), runs Phase 4 unified resource-group
     /// admission; when `false`, runs exact pre-Phase-4 legacy admission for historical replay.
     use_resource_group_admission: bool,
+    /// Guard preventing signals delivered in the very first workflow task (before `run()` applies
+    /// `input.budget` and evaluates `ctx.patched(...)`) from admitting against `Default::default()`.
+    initialized: bool,
 }
 
 impl CapacityCoordinatorWorkflow {
     fn admit_pending(&mut self, now_ms: u64) {
         self.last_workflow_time_ms = self.last_workflow_time_ms.max(now_ms);
+        if !self.initialized {
+            return;
+        }
         let granted = if self.use_resource_group_admission {
             self.admission
                 .admit_ready_at(self.draining, self.last_workflow_time_ms)
@@ -264,6 +270,7 @@ impl CapacityCoordinatorWorkflow {
         ctx.state_mut(|s| {
             s.use_resource_group_admission = use_rg;
             s.admission.update_budget(input.budget);
+            s.initialized = true;
             s.admit_pending(init_now_ms);
         });
         let ttl = Duration::from_secs(input.timing.drain_lease_ttl_secs.max(1));

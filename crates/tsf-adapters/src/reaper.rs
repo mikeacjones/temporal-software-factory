@@ -2,7 +2,7 @@
 //! resource sweeper with direct `libc` `kern.bootsessionuuid` + `proc_pidinfo`
 //! recycled-PID protection (Spec §1.2, §1.4, ADR-0008, ADR-0010).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::io::Write as _;
@@ -17,7 +17,6 @@ use rusqlite::{OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::Command as TokioCommand;
-use tsf_policy::config::{HostConfig, RunnerAdapterKind};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::workitem_inception_workflow_id;
 
@@ -339,67 +338,6 @@ impl CoordinatorLeaseEntry {
         self.capacity_group = Some(capacity_group.into());
         self
     }
-
-    /// Authoritatively determine `(requires_docker_inventory, requires_tart_inventory)` for this
-    /// coordinator lease using the host-owned `capacity_group -> RunnerAdapterKind` mapping
-    /// (zero substring heuristics; fails closed requiring BOTH inventories whenever runtime
-    /// identity is unmapped, mixed, or ambiguous — ADR-0008, ADR-0021).
-    pub fn required_inventories(
-        &self,
-        group_adapters: &BTreeMap<String, BTreeSet<RunnerAdapterKind>>,
-    ) -> (bool, bool) {
-        if let Some(group) = self.capacity_group.as_deref().map(str::trim).filter(|g| !g.is_empty())
-        {
-            if let Some(adapters) = group_adapters.get(group)
-                && !adapters.is_empty()
-            {
-                let needs_docker = adapters.contains(&RunnerAdapterKind::Docker);
-                let needs_tart = adapters.contains(&RunnerAdapterKind::TartMacos)
-                    || adapters.contains(&RunnerAdapterKind::TartLinux);
-                return (needs_docker, needs_tart);
-            }
-            // Unmapped or empty capacity group fails closed: require BOTH inventories!
-            return (true, true);
-        }
-
-        // Pure pre-Phase-4 legacy lease (no capacity_group): accept ONLY exact canonical v1 pools;
-        // anything else fails closed requiring BOTH inventories.
-        match self.pool.as_deref().map(str::trim) {
-            Some("linux-standard" | "linux-heavy") => (true, false),
-            Some("macos-xcode") => (false, true),
-            _ => (true, true),
-        }
-    }
-}
-
-/// Build the authoritative `capacity_group -> BTreeSet<RunnerAdapterKind>` map from `HostConfig`.
-pub fn capacity_group_adapters_from_host_config(
-    host_cfg: &HostConfig,
-) -> BTreeMap<String, BTreeSet<RunnerAdapterKind>> {
-    let mut map: BTreeMap<String, BTreeSet<RunnerAdapterKind>> = BTreeMap::new();
-    for platform in host_cfg.effective_runner_platforms() {
-        map.entry(platform.capacity_group)
-            .or_default()
-            .insert(platform.adapter);
-    }
-    map
-}
-
-fn default_builtin_capacity_group_adapters() -> BTreeMap<String, BTreeSet<RunnerAdapterKind>> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "studio-linux".to_string(),
-        BTreeSet::from([RunnerAdapterKind::Docker]),
-    );
-    map.insert(
-        "studio-macos".to_string(),
-        BTreeSet::from([RunnerAdapterKind::TartMacos]),
-    );
-    map.insert(
-        "studio-linux-vm".to_string(),
-        BTreeSet::from([RunnerAdapterKind::TartLinux]),
-    );
-    map
 }
 
 /// Outcome of recycled-PID / boot-session verified `killpg` check.
@@ -572,7 +510,6 @@ pub struct OrphanReaper {
     backend: Arc<dyn OrphanResourceBackend>,
     session_turn_fence: Option<Arc<dyn SessionTurnLeaseFence>>,
     onboarding_fence: Option<Arc<dyn OnboardingLeaseFence>>,
-    capacity_group_adapters: BTreeMap<String, BTreeSet<RunnerAdapterKind>>,
     grace_window_ms: u64,
 }
 
@@ -586,25 +523,8 @@ impl OrphanReaper {
             backend,
             session_turn_fence: None,
             onboarding_fence: None,
-            capacity_group_adapters: default_builtin_capacity_group_adapters(),
             grace_window_ms: ORPHAN_GRACE_WINDOW_MS,
         }
-    }
-
-    /// Supply an authoritative host-owned `capacity_group -> RunnerAdapterKind` mapping
-    /// (replaces built-in defaults; any unmapped group fails closed requiring both inventories).
-    pub fn with_capacity_group_adapters(
-        mut self,
-        capacity_group_adapters: BTreeMap<String, BTreeSet<RunnerAdapterKind>>,
-    ) -> Self {
-        self.capacity_group_adapters = capacity_group_adapters;
-        self
-    }
-
-    /// Populate authoritative `capacity_group -> RunnerAdapterKind` mapping from [`HostConfig`].
-    pub fn with_host_config(mut self, host_cfg: &HostConfig) -> Self {
-        self.capacity_group_adapters = capacity_group_adapters_from_host_config(host_cfg);
-        self
     }
 
     pub fn with_grace_window_ms(mut self, grace_window_ms: u64) -> Self {
@@ -978,20 +898,12 @@ impl OrphanReaper {
 
         for (lease, owner_opt) in coord_leases.into_iter().zip(lease_owners.iter()) {
             if is_owner_reapable(owner_opt) {
-                let (needs_docker, needs_tart) =
-                    lease.required_inventories(&self.capacity_group_adapters);
-                if !docker_inventory_ok && needs_docker {
+                // Fail-closed (ADR-0008, ADR-0021): require BOTH Docker and Tart inventories to
+                // succeed before releasing any coordinator lease so host.toml remaps, mixed
+                // capacity groups, or stale mappings can NEVER release a lease for a still-live Runner.
+                if !docker_inventory_ok || !tart_inventory_ok {
                     let msg = format!(
-                        "skipping coordinator lease release for {} because Docker container inventory failed",
-                        lease.run_id
-                    );
-                    tracing::warn!(run_id = %lease.run_id, "{msg}");
-                    report.inventory_errors.push(msg);
-                    continue;
-                }
-                if !tart_inventory_ok && needs_tart {
-                    let msg = format!(
-                        "skipping coordinator lease release for {} because Tart VM inventory failed",
+                        "skipping coordinator lease release for {} because runner inventory is incomplete (docker_ok={docker_inventory_ok}, tart_ok={tart_inventory_ok})",
                         lease.run_id
                     );
                     tracing::warn!(run_id = %lease.run_id, "{msg}");
