@@ -410,6 +410,8 @@ pub fn build_golden_console_fixtures() -> BTreeMap<String, Value> {
         feature_planning: Some(FeaturePlanningLimits::default()),
         ci: Default::default(),
         ticket_tracker: None,
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     };
     let readiness_report = evaluate_project_readiness(&ProjectReadinessMetrics {
         project_id: "temporal-sdk-zig".to_string(),

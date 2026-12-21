@@ -730,6 +730,8 @@ pub fn onboard_project(
         feature_planning: None,
         ci: existing_project.map(|p| p.ci.clone()).unwrap_or_default(),
         ticket_tracker: existing_project.and_then(|p| p.ticket_tracker.clone()),
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     };
 
     // Validate candidate registry state before touching mirrors, GitHub, or disk.

@@ -229,6 +229,8 @@ fn schedule_id_and_reconciliation_plan_compute_create_update_delete_and_pause_st
         feature_planning: None,
         ci: Default::default(),
         ticket_tracker: None,
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     };
 
     let sched_a = ScheduleConfig {

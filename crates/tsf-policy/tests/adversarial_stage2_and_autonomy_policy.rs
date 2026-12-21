@@ -441,6 +441,8 @@ fn three_autonomy_circuit_breakers_and_project_demotion_pause_auto_ready_promoti
         feature_planning: None,
         ci: Default::default(),
         ticket_tracker: None,
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     };
     let diff = apply_autonomy_demotion_to_project(&mut project);
     assert!(diff.demoted_from_autonomous_squash);

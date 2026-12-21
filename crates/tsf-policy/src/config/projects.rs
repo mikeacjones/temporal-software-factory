@@ -58,6 +58,18 @@ pub struct ProjectEntry {
     /// Optional Ticket tracker binding ID from `host.toml` `[ticket_trackers.<id>]` (defaults to `"github"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_tracker: Option<String>,
+    /// Optional repository slug on the configured Ticket tracker when it differs from the primary
+    /// Git host repository (e.g. `"operator/tickets-only"` on a hybrid `GitHub + Forgejo` Project).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_tracker_repository: Option<String>,
+    /// Explicit operator acknowledgment of degraded native protection guarantees required when
+    /// enrolling non-GitHub `human_merge` Projects (ADR-0020, Spec §2.4, §2.7).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub operator_acknowledged_protection_limitations: bool,
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Host-owned `[projects.ci]` settings in `projects.toml` (Spec §2.3, §2.6).

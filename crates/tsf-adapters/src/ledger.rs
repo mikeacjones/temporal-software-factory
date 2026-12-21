@@ -694,6 +694,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_V2_SQL)?;
         self.conn.execute_batch(SCHEMA_V3_SQL)?;
         self.conn.execute_batch(SCHEMA_BRAKE_PUBLICATIONS_SQL)?;
+        self.conn.execute_batch(SCHEMA_FORGEJO_ISSUE_LABELS_SQL)?;
         migrate_brake_publications_status_constraint_if_needed(&self.conn)?;
         crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
         self.conn
@@ -1922,6 +1923,60 @@ impl RunsLedger {
     }
 
     /// Return `true` if `delivery_guid` is already recorded in `webhook_deliveries`.
+    /// Load the last observed label set for a Forgejo issue so `label_updated` webhooks can
+    /// compute exact added/removed trigger-label transitions (`P4H`, ADR-0020).
+    pub fn get_forgejo_issue_labels(
+        &self,
+        provider_id: &str,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, LedgerError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT labels_json FROM forgejo_issue_labels
+             WHERE provider_id = ?1 AND repo = ?2 AND issue_number = ?3",
+        )?;
+        let raw: Option<String> = stmt
+            .query_row(
+                params![provider_id, repo.to_ascii_lowercase(), issue_number as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json_str) => {
+                let set: std::collections::BTreeSet<String> =
+                    serde_json::from_str(&json_str).unwrap_or_default();
+                Ok(Some(set))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Persist the latest observed label set for a Forgejo issue (`P4H`, ADR-0020).
+    pub fn upsert_forgejo_issue_labels(
+        &self,
+        provider_id: &str,
+        repo: &str,
+        issue_number: u64,
+        labels: &std::collections::BTreeSet<String>,
+        updated_at_ms: i64,
+    ) -> Result<(), LedgerError> {
+        let labels_json = serde_json::to_string(labels).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT INTO forgejo_issue_labels (provider_id, repo, issue_number, labels_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(provider_id, repo, issue_number)
+             DO UPDATE SET labels_json = excluded.labels_json, updated_at_ms = excluded.updated_at_ms",
+            params![
+                provider_id,
+                repo.to_ascii_lowercase(),
+                issue_number as i64,
+                labels_json,
+                updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn has_webhook_delivery(&self, delivery_guid: &str) -> Result<bool, LedgerError> {
         let found: Option<i64> = self
             .conn
@@ -3340,6 +3395,17 @@ CREATE TABLE IF NOT EXISTS human_only_blockers (
 );
 CREATE INDEX IF NOT EXISTS idx_blockers_status ON human_only_blockers(status, created_at_ms DESC);
 ";
+
+const SCHEMA_FORGEJO_ISSUE_LABELS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS forgejo_issue_labels (
+    provider_id   TEXT NOT NULL,
+    repo          TEXT NOT NULL,
+    issue_number  INTEGER NOT NULL,
+    labels_json   TEXT NOT NULL DEFAULT '[]',
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, repo, issue_number)
+);
+"#;
 
 const SCHEMA_BRAKE_PUBLICATIONS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS brake_publications (

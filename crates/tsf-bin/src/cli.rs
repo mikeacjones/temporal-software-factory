@@ -39,7 +39,7 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::github_git_host::GitHubGitHost;
 use tsf_adapters::github_ticket_tracker::GitHubTicketTracker;
-use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
+use tsf_adapters::keychain::{FactoryKeychain, SecretStore, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
 use tsf_adapters::runner_backend::RunnerBackendRegistry;
@@ -776,6 +776,94 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             .as_ref()
             .map(|gh| Arc::new(GitHubTicketTracker::new(Arc::clone(gh))) as Arc<dyn TicketTracker>);
 
+        // Build multi-provider GitHost & TicketTracker registries from `host.toml` + Keychain
+        // so production workers independently serve GitHub, Forgejo, and hybrid Projects (`P4H`).
+        let mut git_hosts_registry: std::collections::BTreeMap<
+            tsf_policy::identity::GitHostId,
+            Arc<dyn GitHost>,
+        > = std::collections::BTreeMap::new();
+        let mut ticket_trackers_registry: std::collections::BTreeMap<
+            tsf_policy::identity::TicketTrackerId,
+            Arc<dyn TicketTracker>,
+        > = std::collections::BTreeMap::new();
+        if let Some(gh_host) = git_host_opt.as_ref() {
+            git_hosts_registry.insert(gh_host.host_id().clone(), Arc::clone(gh_host));
+        }
+        if let Some(gh_tracker) = ticket_tracker_opt.as_ref() {
+            ticket_trackers_registry.insert(gh_tracker.tracker_id().clone(), Arc::clone(gh_tracker));
+        }
+        if let Some(hc) = host_cfg.as_ref()
+            && let Some(kc) = FactoryKeychain::default_location().ok().map(Arc::new)
+        {
+            for (id, cfg) in &hc.git_hosts {
+                if cfg.adapter == tsf_policy::config::GitHostAdapterKind::Forgejo
+                    && let Some(base_url) = cfg
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Ok(host_id) = tsf_policy::identity::GitHostId::new(id)
+                    && let Ok(mut fclient) = tsf_adapters::forgejo_client::ForgejoClient::new(base_url)
+                {
+                    let token_acct = cfg
+                        .credential_account
+                        .clone()
+                        .unwrap_or_else(|| format!("forgejo-factory-token-{id}"));
+                    if let Ok(tok) = kc.read_secret(&token_acct)
+                        && let Ok(tok_s) = std::str::from_utf8(&tok)
+                        && !tok_s.trim().is_empty()
+                    {
+                        fclient = fclient.with_factory_token(tok_s.trim());
+                    }
+                    let op_acct = format!("forgejo-operator-token-{id}");
+                    if let Ok(op_tok) = kc.read_secret(&op_acct)
+                        && let Ok(op_s) = std::str::from_utf8(&op_tok)
+                        && !op_s.trim().is_empty()
+                    {
+                        fclient = fclient.with_operator_token(op_s.trim());
+                    }
+                    git_hosts_registry.insert(
+                        host_id.clone(),
+                        Arc::new(tsf_adapters::forgejo_git_host::ForgejoGitHost::new(
+                            host_id,
+                            Arc::new(fclient),
+                        )) as Arc<dyn GitHost>,
+                    );
+                }
+            }
+            for (id, cfg) in &hc.ticket_trackers {
+                if cfg.adapter == tsf_policy::config::TicketTrackerAdapterKind::Forgejo
+                    && let Some(base_url) = cfg
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Ok(tracker_id) = tsf_policy::identity::TicketTrackerId::new(id)
+                    && let Ok(mut fclient) = tsf_adapters::forgejo_client::ForgejoClient::new(base_url)
+                {
+                    let token_acct = cfg
+                        .credential_account
+                        .clone()
+                        .unwrap_or_else(|| format!("forgejo-factory-token-{id}"));
+                    if let Ok(tok) = kc.read_secret(&token_acct)
+                        && let Ok(tok_s) = std::str::from_utf8(&tok)
+                        && !tok_s.trim().is_empty()
+                    {
+                        fclient = fclient.with_factory_token(tok_s.trim());
+                    }
+                    ticket_trackers_registry.insert(
+                        tracker_id.clone(),
+                        Arc::new(
+                            tsf_adapters::forgejo_ticket_tracker::ForgejoTicketTracker::new(
+                                tracker_id,
+                                Arc::new(fclient),
+                            ),
+                        ) as Arc<dyn TicketTracker>,
+                    );
+                }
+            }
+        }
+
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
@@ -785,7 +873,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             ops_sink.clone(),
         )
         .with_state_dir(state_dir.clone())
-        .with_circuit_breaker(Arc::clone(&circuit_breaker));
+        .with_circuit_breaker(Arc::clone(&circuit_breaker))
+        .with_git_hosts(git_hosts_registry.clone());
         if let Some(git_host) = git_host_opt.as_ref() {
             check_publisher = check_publisher.with_git_host(Arc::clone(git_host));
         }
@@ -858,10 +947,12 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         .with_coordinator(COORDINATOR_WORKFLOW_ID),
                 );
             orch_impl = orch_impl
-                .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
+                .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new_multi_provider(
                     state_dir.clone(),
                     Arc::clone(&ledger),
-                    Arc::clone(&human_surface),
+                    Some(Arc::clone(&human_surface)),
+                    git_hosts_registry.clone(),
+                    ticket_trackers_registry.clone(),
                 )))
                 .with_explore_context_fetcher(Arc::new(
                     tsf_activities::explore::LiveExploreContextFetcher::new(
@@ -1038,6 +1129,16 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     exec
                 }));
             }
+        } else if !git_hosts_registry.is_empty() || !ticket_trackers_registry.is_empty() {
+            orch_impl = orch_impl.with_context_fetcher(Arc::new(
+                LiveWorkItemContextFetcher::new_multi_provider(
+                    state_dir.clone(),
+                    Arc::clone(&ledger),
+                    None,
+                    git_hosts_registry,
+                    ticket_trackers_registry,
+                ),
+            ));
         }
 
         if cfg!(target_os = "macos") {

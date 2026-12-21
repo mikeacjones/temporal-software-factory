@@ -8,6 +8,7 @@
 //! `WorkItemWorkflow` across BOTH `Forgejo + Forgejo` and hybrid `GitHub + Forgejo` projects,
 //! with zero provider-specific branches in `tsf-policy` or `tsf-workflows`.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::TcpListener as StdTcpListener;
 use std::pin::Pin;
@@ -25,27 +26,38 @@ use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, Wor
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_activities::agent::AgentRunExecutor;
-use tsf_activities::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
+use tsf_activities::check::{CheckEffectsPublisher, LiveCheckEffectsPublisher};
+use tsf_activities::implement::{
+    ImplementEffectsPublisher, LiveWorkItemContextFetcher, WorkItemContextFetcher,
+};
 use tsf_activities::webhook::{
     BlockerDependencyResolver, ForgejoBlockerDependencyResolver, StaticProjectsProvider,
     TemporalTriggerClient, WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
 };
 use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::forgejo_client::{ForgejoClient, ForgejoIssueDependencyRef};
+use tsf_adapters::forgejo_git_host::ForgejoGitHost;
+use tsf_adapters::forgejo_ticket_tracker::ForgejoTicketTracker;
 use tsf_adapters::forgejo_webhook::{
-    ForgejoTrackerProjectBinding, extract_forgejo_event_type,
+    decode_and_route_forgejo_webhook_with_bindings, extract_forgejo_event_type,
 };
+use tsf_adapters::git_host::GitHost;
 use tsf_adapters::ledger::{RunsLedger, WebhookDeliveryRow};
+use tsf_adapters::ticket_tracker::TicketTracker;
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::ProjectsConfig;
+use tsf_policy::config::{ProjectsConfig, RunnerPool};
+use tsf_policy::fault::CheckRunConclusion;
 use tsf_policy::harness::{HarnessKind, UsageStats};
+use tsf_policy::id::RunId;
 use tsf_policy::identity::{GitHostId, TicketTrackerId};
 use tsf_policy::mcp::{NeedsClarificationProposal, RunProposal};
 use tsf_policy::trigger::AuthorityContext;
+use tsf_policy::webhook::{WebhookDropReason, WebhookRouteDecision};
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    BrokerContextSnapshot, ExecuteAgentRunInput, ExecuteAgentRunOutput, FetchWorkItemContextInput,
-    FetchWorkItemContextOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    CiHealthKind, ExecuteAgentRunInput, ExecuteAgentRunOutput, PersistBrakeOutcomeInput,
+    PublishBrakeInput, PublishCheckEffectsInput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -478,42 +490,6 @@ async fn query_workitem_snapshot(
         .expect("query WorkItemWorkflow::snapshot")
 }
 
-struct RecordingForgejoContextFetcher {
-    fetched: Arc<Mutex<Vec<(String, u64)>>>,
-}
-
-impl WorkItemContextFetcher for RecordingForgejoContextFetcher {
-    fn fetch_workitem_context<'a>(
-        &'a self,
-        input: FetchWorkItemContextInput,
-    ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            self.fetched
-                .lock()
-                .unwrap()
-                .push((input.workitem_id.clone(), input.issue_number));
-            Ok(FetchWorkItemContextOutput {
-                issue_number: input.issue_number,
-                issue_title: format!("Forgejo ticket #{}", input.issue_number),
-                issue_body_sha256: "e2e-body-sha".into(),
-                open_blockers: 0,
-                base_branch: input.base_branch,
-                base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                branch_name: format!("{}issue-{}", input.branch_prefix, input.issue_number),
-                existing_pr_number: None,
-                existing_head_sha: None,
-                prompt_packet_md: "# Forgejo E2E Ticket".into(),
-                included_discoveries: 0,
-                stripped_bot_comments: 0,
-                broker_context: BrokerContextSnapshot::default(),
-                contract_sha256: None,
-                verification_contract: None,
-            })
-        })
-    }
-}
-
 struct StubImplementPublisher;
 
 impl ImplementEffectsPublisher for StubImplementPublisher {
@@ -626,11 +602,82 @@ async fn live_forgejo_webhooks_drive_real_workitem_workflow_and_blocker_wakeups_
     let temporal_client = env.client().clone();
     let runtime = Runtime::from_current_tokio(Default::default()).expect("Temporal runtime");
 
-    let fetched_implement_contexts = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().to_path_buf();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs.db")).expect("open RunsLedger"),
+    ));
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "forgejo-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[projects.ci]
+publish_base_checks = true
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "operator"
+name = "forgejo-app"
+role = "primary"
+
+[[projects]]
+project_id = "hybrid-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+ticket_tracker_repository = "operator/hybrid-tickets"
+
+[[projects.repos]]
+git_host = "github"
+owner = "mikeacjones"
+name = "code-repo"
+role = "primary"
+"#;
+    std::fs::write(state_dir.join("projects.toml"), projects_toml).expect("write projects.toml");
+
+    // Wire REAL production multi-provider `LiveWorkItemContextFetcher` + `ForgejoGitHost` +
+    // `ForgejoTicketTracker` (NO stub context fetcher — reads real Forgejo 11 issues & branches!).
+    let forgejo_host_id = GitHostId::new("forgejo_local").unwrap();
+    let forgejo_tracker_id = TicketTrackerId::new("forgejo_local").unwrap();
+    let forgejo_git_host: Arc<dyn GitHost> = Arc::new(ForgejoGitHost::new(
+        forgejo_host_id.clone(),
+        Arc::clone(&client),
+    ));
+    let forgejo_ticket_tracker: Arc<dyn TicketTracker> = Arc::new(
+        ForgejoTicketTracker::new(forgejo_tracker_id.clone(), Arc::clone(&client))
+            .with_git_host_id(forgejo_host_id.clone()),
+    );
+    let mut git_hosts_map: BTreeMap<GitHostId, Arc<dyn GitHost>> = BTreeMap::new();
+    git_hosts_map.insert(forgejo_host_id.clone(), Arc::clone(&forgejo_git_host));
+    let mut trackers_map: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>> = BTreeMap::new();
+    trackers_map.insert(forgejo_tracker_id, forgejo_ticket_tracker);
+
+    let live_context_fetcher = Arc::new(LiveWorkItemContextFetcher::new_multi_provider(
+        state_dir.clone(),
+        Arc::clone(&ledger),
+        None,
+        git_hosts_map.clone(),
+        trackers_map,
+    ));
     let orch_activities = OrchestratorActivitiesImpl::default()
-        .with_context_fetcher(Arc::new(RecordingForgejoContextFetcher {
-            fetched: Arc::clone(&fetched_implement_contexts),
-        }))
+        .with_context_fetcher(live_context_fetcher as Arc<dyn WorkItemContextFetcher>)
         .with_implement_publisher(Arc::new(StubImplementPublisher));
     let runner_activities =
         RunnerActivitiesImpl::default().with_agent_executor(Arc::new(StubImplementAgentExecutor));
@@ -667,49 +714,6 @@ async fn live_forgejo_webhooks_drive_real_workitem_workflow_and_blocker_wakeups_
 
     let test_result = local
         .run_until(async {
-            let tmp = TempDir::new().expect("tempdir");
-            let ledger = Arc::new(Mutex::new(
-                RunsLedger::open(tmp.path().join("runs.db")).expect("open RunsLedger"),
-            ));
-            let projects_toml = r#"
-version = 1
-
-[[projects]]
-project_id = "forgejo-proj"
-enabled = true
-autonomy_mode = "human_merge"
-max_timeout_minutes = 30
-max_concurrent_workitems = 2
-explore_auto_ready = false
-schedules_enabled = false
-max_scheduled_runs_per_day = 0
-scheduled_ticket_policy = "intake"
-ticket_tracker = "forgejo_local"
-
-[[projects.repos]]
-git_host = "forgejo_local"
-owner = "operator"
-name = "forgejo-app"
-role = "primary"
-
-[[projects]]
-project_id = "hybrid-proj"
-enabled = true
-autonomy_mode = "human_merge"
-max_timeout_minutes = 30
-max_concurrent_workitems = 2
-explore_auto_ready = false
-schedules_enabled = false
-max_scheduled_runs_per_day = 0
-scheduled_ticket_policy = "intake"
-ticket_tracker = "forgejo_local"
-
-[[projects.repos]]
-git_host = "github"
-owner = "mikeacjones"
-name = "code-repo"
-role = "primary"
-"#;
             // Start the real singleton CapacityCoordinatorWorkflow so `enable_implement_execution`
             // actively transitions `WorkItemWorkflow` out of idle on Forgejo `label_updated`!
             use temporalio_client::WorkflowStartOptions;
@@ -737,7 +741,7 @@ role = "primary"
                 Arc::new(ForgejoBlockerDependencyResolver::new(Arc::clone(&client)));
             let processor = WebhookProcessor::new(
                 Arc::clone(&ledger),
-                Arc::new(StaticProjectsProvider::new(projects)),
+                Arc::new(StaticProjectsProvider::new(projects.clone())),
                 trigger_client,
             )
             .with_operator_login("operator")
@@ -746,12 +750,10 @@ role = "primary"
                 Arc::clone(&forgejo_dep_resolver) as Arc<dyn BlockerDependencyResolver>,
             );
 
-            let forgejo_host = GitHostId::new("forgejo_local").unwrap();
-            let hybrid_bindings = vec![ForgejoTrackerProjectBinding {
-                tracker_id: TicketTrackerId::new("forgejo_local").unwrap(),
-                tracker_repository: "operator/hybrid-tickets".to_string(),
-                project_id: "hybrid-proj".to_string(),
-            }];
+            let forgejo_host = forgejo_host_id.clone();
+            // P1-1: Pass EMPTY `tracker_bindings` just like production `tsf ingress` — hybrid
+            // `GitHub + Forgejo` bindings MUST be derived automatically from `projects.toml`!
+            let hybrid_bindings = Vec::new();
 
             // =========================================================================
             // PART A: Forgejo + Forgejo (HMAC rejection, signal_with_start, dedupe, blocker wakeup)
@@ -861,15 +863,171 @@ role = "primary"
             assert_eq!(snap1.received_signals, 1);
             assert!(
                 snap1.completed_implement_runs >= 1 || snap1.awaiting_clarification,
-                "Forgejo label_updated(tsf:ready) MUST drive real WorkItemWorkflow Implement execution, got snapshot={snap1:?}"
+                "Forgejo label_updated(tsf:ready) MUST drive real WorkItemWorkflow Implement execution via LiveWorkItemContextFetcher, got snapshot={snap1:?}"
             );
             assert!(
-                fetched_implement_contexts
-                    .lock()
-                    .unwrap()
+                snap1.branch_name.as_deref().is_some_and(|b| b.contains("blocker-issue")),
+                "real LiveWorkItemContextFetcher MUST derive branch name from live Forgejo issue title, got {:?}",
+                snap1.branch_name
+            );
+
+            // P1-5: Adding an unrelated label (`priority:low`) while `tsf:ready` is ALREADY present
+            // on the awaiting-clarification issue MUST NOT synthesize a `tsf:ready` re-trigger or
+            // clear `awaiting_clarification` / launch a second Implement Run!
+            let prio_ids = client
+                .ensure_label_ids(
+                    "operator",
+                    "forgejo-app",
+                    &["priority:low".to_string()],
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("ensure priority:low");
+            client
+                .add_issue_labels(
+                    "operator",
+                    "forgejo-app",
+                    blocker_num,
+                    &prio_ids,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("add unrelated label priority:low");
+            let (hdr_prio, body_prio) = forgejo
+                .wait_for_webhook(|h, v| {
+                    extract_forgejo_event_type(h).as_deref() == Some("issues")
+                        && v["repository"]["name"].as_str() == Some("forgejo-app")
+                        && v["issue"]["number"].as_u64() == Some(blocker_num)
+                        && matches!(v["action"].as_str(), Some("labeled" | "label_updated"))
+                        && v["issue"]["labels"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|l| l["name"] == "priority:low"))
+                })
+                .await;
+            let _ = processor
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_prio,
+                    &body_prio,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_150,
+                    hybrid_bindings.clone(),
+                )
+                .await
+                .expect("unrelated label webhook processed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let snap_after_unrelated =
+                query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
+            assert!(
+                snap_after_unrelated.awaiting_clarification,
+                "unrelated label update on Forgejo MUST NOT clear awaiting_clarification or restart work!"
+            );
+            assert_eq!(
+                snap_after_unrelated.completed_implement_runs, snap1.completed_implement_runs,
+                "unrelated label update MUST NOT schedule a second Implement Run"
+            );
+
+            // P1-2: Prove production `LiveCheckEffectsPublisher::with_git_hosts` persists and
+            // publishes a real `tsf/check` commit status Brake directly to live Forgejo 11 via
+            // the Phase 4B durable 2-step `persist_brake_outcome` -> `publish_brake` pipeline!
+            let live_main_branch = client
+                .get_branch("operator", "forgejo-app", "main", AuthorityContext::Factory)
+                .await
+                .expect("live Forgejo main branch");
+            let check_publisher = LiveCheckEffectsPublisher::new(
+                Arc::clone(&ledger),
+                None,
+                None,
+            )
+            .with_state_dir(state_dir.clone())
+            .with_git_hosts(git_hosts_map.clone());
+            let run_id = RunId::from_parts(1_700_000_000_160, 77);
+            let persisted = check_publisher
+                .persist_brake_outcome(PersistBrakeOutcomeInput {
+                    effects: PublishCheckEffectsInput {
+                        run_id,
+                        workitem_id: expected_blocker_wf.clone(),
+                        project_id: "forgejo-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        pr_number: None,
+                        issue_number: Some(blocker_num),
+                        head_sha: live_main_branch.commit.id.clone(),
+                        base_sha: Some(live_main_branch.commit.id.clone()),
+                        epoch_id: 1,
+                        pool: RunnerPool::LinuxStandard,
+                        check_config_sha: "cfg-sha-e2e".into(),
+                        is_base_check: true,
+                        publish_github_check: true,
+                        conclusion: CheckRunConclusion::Success,
+                        ci_health_kind: CiHealthKind::Pass,
+                        fault_code: None,
+                        failing_step: None,
+                        failure_sig_hash: None,
+                        title: "tsf/check passed".into(),
+                        summary: "All checks passed on Forgejo".into(),
+                        excerpt: "all green".into(),
+                        duration_ms: 42,
+                        started_at_ms: 1_700_000_000_160,
+                        finished_at_ms: 1_700_000_000_202,
+                        pinned_status_message: None,
+                        loud_escalation_message: None,
+                        add_labels: Vec::new(),
+                        trigger_global_ops: false,
+                        step_results: Vec::new(),
+                        verified_companions: Vec::new(),
+                    },
+                    is_base_comparison: false,
+                    repo_role: None,
+                    publish_base_checks_override: None,
+                })
+                .await
+                .expect("persist_brake_outcome for live Forgejo");
+            assert!(persisted.ledger_recorded);
+            let pub_out = check_publisher
+                .publish_brake(PublishBrakeInput {
+                    run_id,
+                    workitem_id: expected_blocker_wf.clone(),
+                    project_id: "forgejo-proj".into(),
+                    owner: "operator".into(),
+                    repo: "forgejo-app".into(),
+                    git_host: Some("forgejo_local".into()),
+                    head_sha: live_main_branch.commit.id.clone(),
+                    external_id: persisted.external_id.clone(),
+                    policy: persisted.policy,
+                    conclusion: CheckRunConclusion::Success,
+                    title: "tsf/check passed".into(),
+                    summary: "All checks passed on Forgejo".into(),
+                    excerpt: "all green".into(),
+                    is_base_check: true,
+                    pr_number: None,
+                    issue_number: Some(blocker_num),
+                    pinned_status_message: None,
+                    loud_escalation_message: None,
+                    add_labels: Vec::new(),
+                    verified_companions: Vec::new(),
+                })
+                .await
+                .expect("publish_brake to live Forgejo");
+            assert_eq!(
+                pub_out.status,
+                tsf_policy::trigger::BrakePublicationStatus::Published
+            );
+            let live_statuses = client
+                .list_commit_statuses(
+                    "operator",
+                    "forgejo-app",
+                    &live_main_branch.commit.id,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("live Forgejo commit statuses");
+            assert!(
+                live_statuses
                     .iter()
-                    .any(|(wf, num)| wf == &expected_blocker_wf && *num == blocker_num),
-                "FetchWorkItemContext MUST be invoked for the Forgejo ticket workflow"
+                    .any(|s| s.context == "tsf/check" && s.status == "success"),
+                "expected published tsf/check status on live Forgejo, got {live_statuses:?}"
             );
 
             // 3. Replaying the exact same Forgejo HTTP delivery short-circuits as Duplicate
@@ -891,7 +1049,7 @@ role = "primary"
             let snap1_after_dup =
                 query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
             assert_eq!(
-                snap1_after_dup.received_signals, 1,
+                snap1_after_dup.received_signals, snap_after_unrelated.received_signals,
                 "duplicate Forgejo HTTP delivery must NOT re-signal Temporal WorkItemWorkflow"
             );
 
@@ -1078,7 +1236,7 @@ role = "primary"
                     webhook_secret,
                     &hdr_hyb_closed,
                     &body_hyb_closed,
-                    forgejo_host,
+                    forgejo_host.clone(),
                     forgejo.base_url.clone(),
                     1_700_000_000_500,
                     hybrid_bindings,
@@ -1123,6 +1281,81 @@ role = "primary"
             assert_eq!(
                 reopened_dep.remaining_open_blockers, 1,
                 "reopened blocker MUST be counted so stale close webhooks never prematurely unblock"
+            );
+
+            // P1-3: Missing Forgejo provider resolver MUST fail closed on `issues.closed` instead
+            // of falling back to GitHub's default resolver!
+            let missing_resolver_ledger = Arc::new(Mutex::new(
+                RunsLedger::open(state_dir.join("runs-missing-resolver.db")).unwrap(),
+            ));
+            let missing_resolver_proc = WebhookProcessor::new(
+                missing_resolver_ledger,
+                Arc::new(StaticProjectsProvider::new(projects.clone())),
+                Arc::new(TemporalTriggerClient::new(temporal_client.clone())),
+            )
+            .with_operator_login("operator");
+            let missing_err = missing_resolver_proc
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_closed,
+                    &body_closed,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_600,
+                    Vec::new(),
+                )
+                .await
+                .expect_err("missing Forgejo dependency resolver must fail closed");
+            assert!(matches!(missing_err, WebhookProcessError::Dispatch { .. }));
+
+            // P1-4: Reciprocal authoritative Ticket tracker guard: Forgejo `issues.closed` on a
+            // Forgejo Git repo whose authoritative `ticket_tracker = "github"` MUST be dropped!
+            let reciprocal_projects = ProjectsConfig::from_toml_str(
+                r#"
+version = 1
+
+[[projects]]
+project_id = "fj-git-gh-tickets"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "operator"
+name = "forgejo-app"
+role = "primary"
+"#,
+            )
+            .unwrap();
+            let closed_json: Value = serde_json::from_slice(&body_closed).unwrap();
+            let reciprocal_drop = decode_and_route_forgejo_webhook_with_bindings(
+                &forgejo_host,
+                &forgejo.base_url,
+                "issues",
+                "reciprocal-guard-1",
+                1_700_000_000_650,
+                &closed_json,
+                &reciprocal_projects,
+                &[],
+                "operator",
+                None,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    reciprocal_drop,
+                    WebhookRouteDecision::Drop {
+                        reason: WebhookDropReason::IgnoredAction { ref action, .. }
+                    } if action.contains("non_authoritative_ticket_tracker:github")
+                ),
+                "Forgejo issues.closed must be dropped when project's authoritative tracker is GitHub, got {reciprocal_drop:?}"
             );
 
             worker_shutdown();

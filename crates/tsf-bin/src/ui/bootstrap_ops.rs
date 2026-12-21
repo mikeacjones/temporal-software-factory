@@ -6207,6 +6207,8 @@ fn validate_configure_testflight_payload(
         feature_planning: None,
         ci: Default::default(),
         ticket_tracker: None,
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     };
     let wrapper = ProjectsConfig {
         version: 1,

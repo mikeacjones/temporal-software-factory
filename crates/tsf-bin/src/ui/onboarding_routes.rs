@@ -1712,6 +1712,8 @@ pub fn synthesize_draft_project_entry(
         feature_planning: None,
         ci: Default::default(),
         ticket_tracker: None,
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     }
 }
 

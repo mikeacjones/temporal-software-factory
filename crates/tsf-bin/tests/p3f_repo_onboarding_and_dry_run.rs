@@ -10507,6 +10507,8 @@ async fn codex_p1_5_companion_working_repo_digest_binding_fails_closed_on_sha_or
         feature_planning: None,
         ci: Default::default(),
         ticket_tracker: None,
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     };
 
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
@@ -10975,6 +10977,8 @@ async fn codex_p1_6_crash_between_generation_bump_and_receipt_unlink_rejected_by
         feature_planning: None,
         ci: Default::default(),
         ticket_tracker: None,
+        ticket_tracker_repository: None,
+        operator_acknowledged_protection_limitations: false,
     };
     let propose_req = json!({
         "jsonrpc": "2.0",

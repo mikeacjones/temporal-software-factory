@@ -501,6 +501,8 @@ fn release_staging_readiness_skips_when_disabled_and_verifies_asc_key_and_signin
             feature_planning: None,
             ci: Default::default(),
             ticket_tracker: None,
+            ticket_tracker_repository: None,
+            operator_acknowledged_protection_limitations: false,
         }],
     };
 

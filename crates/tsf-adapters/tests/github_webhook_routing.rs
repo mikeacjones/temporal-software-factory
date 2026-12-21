@@ -1133,6 +1133,8 @@ fn webhook_routes_climb_label_and_climb_pr_to_delivery_workitem() {
             feature_planning: None,
             ci: Default::default(),
             ticket_tracker: None,
+            ticket_tracker_repository: None,
+            operator_acknowledged_protection_limitations: false,
         }],
     };
 
@@ -1538,6 +1540,8 @@ fn webhook_routing_extracts_explore_and_intake_labels_contract_sha_and_operator_
             feature_planning: None,
             ci: Default::default(),
             ticket_tracker: None,
+            ticket_tracker_repository: None,
+            operator_acknowledged_protection_limitations: false,
         }],
     };
 
@@ -1850,6 +1854,8 @@ fn webhook_routing_extracts_issue_close_state_reason_pr_mergeable_and_review_bod
             feature_planning: None,
             ci: Default::default(),
             ticket_tracker: None,
+            ticket_tracker_repository: None,
+            operator_acknowledged_protection_limitations: false,
         }],
     };
 
@@ -1977,6 +1983,8 @@ fn webhook_routes_wayfinder_issues_and_operator_replies_to_serialized_issue_work
             feature_planning: None,
             ci: Default::default(),
             ticket_tracker: None,
+            ticket_tracker_repository: None,
+            operator_acknowledged_protection_limitations: false,
         }],
     };
 

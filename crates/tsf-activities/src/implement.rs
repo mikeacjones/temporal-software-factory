@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_host::GitHost;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
     ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
@@ -21,8 +22,10 @@ use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::runner::RunArchiveManifest;
 use tsf_adapters::signing::SshCommitSigner;
+use tsf_adapters::ticket_tracker::TicketTracker;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
-use tsf_policy::config::{AutonomyMode, RepoConfig};
+use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig};
+use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, validate_code_change_against_contract,
 };
@@ -68,10 +71,16 @@ pub trait ImplementEffectsPublisher: Send + Sync {
 /// Production `FetchWorkItemContext` executor assembling `<= 32 KiB` prompt packets
 /// (ticket spec + human clarifications with bot status stripped + `<= 8 KiB` active
 /// `<project>/discoveries`) and checking native open `blocked_by` dependencies.
+///
+/// Independently selects the configured [`TicketTracker`] and [`GitHost`] per Project from
+/// `projects.toml` (`P4H`, ADR-0020) so Forgejo and hybrid Projects never read unrelated GitHub
+/// issues or branches.
 pub struct LiveWorkItemContextFetcher {
     state_dir: PathBuf,
     ledger: Arc<Mutex<RunsLedger>>,
-    github: Arc<dyn HumanSurface>,
+    github: Option<Arc<dyn HumanSurface>>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveWorkItemContextFetcher {
@@ -83,8 +92,41 @@ impl LiveWorkItemContextFetcher {
         Self {
             state_dir,
             ledger,
-            github,
+            github: Some(github),
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
         }
+    }
+
+    /// Construct a multi-provider [`LiveWorkItemContextFetcher`] serving any mix of GitHub,
+    /// Forgejo, and hybrid Projects independently (`P4H`, ADR-0020).
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Option<Arc<dyn HumanSurface>>,
+        git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
+            github,
+            git_hosts,
+            ticket_trackers,
+        }
+    }
+
+    pub fn with_git_hosts(mut self, git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>) -> Self {
+        self.git_hosts.extend(git_hosts);
+        self
+    }
+
+    pub fn with_ticket_trackers(
+        mut self,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        self.ticket_trackers.extend(ticket_trackers);
+        self
     }
 }
 
@@ -95,24 +137,103 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
     ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            // 1. Fetch issue details, comments, and native open `blocked_by` count from GitHub.
-            let issue = self
-                .github
-                .get_issue(&input.owner, &input.repo, input.issue_number)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_issue", err))?;
+            // 0. Resolve per-project Git host and Ticket tracker bindings from `projects.toml`.
+            let projects_path = self.state_dir.join("projects.toml");
+            let project_entry = std::fs::read_to_string(&projects_path)
+                .ok()
+                .and_then(|raw| ProjectsConfig::from_toml_str(&raw).ok())
+                .and_then(|cfg| {
+                    cfg.projects
+                        .into_iter()
+                        .find(|p| p.project_id == input.project_id)
+                });
+            let tracker_id = project_entry
+                .as_ref()
+                .map(|p| p.effective_ticket_tracker_id())
+                .unwrap_or_else(TicketTrackerId::github);
+            let primary_git_host = project_entry
+                .as_ref()
+                .and_then(|p| p.primary_repo())
+                .map(|r| r.effective_git_host_id())
+                .unwrap_or_else(GitHostId::github);
+            let tracker_repo_slug = project_entry
+                .as_ref()
+                .and_then(|p| p.ticket_tracker_repository.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{}/{}", input.owner, input.repo));
 
-            let open_blockers = self
-                .github
-                .count_open_blockers(&input.owner, &input.repo, input.issue_number)
-                .await
-                .map_err(|err| github_error_to_activity_error("count_open_blockers", err))?;
+            // 1. Fetch issue details, comments, and native open `blocked_by` count from the
+            //    authoritative Ticket tracker (never routing non-GitHub trackers to GitHub!).
+            let (issue_title, issue_body, open_blockers, issue_comments): (
+                String,
+                String,
+                u32,
+                Vec<PromptCommentInput>,
+            ) = if let Some(tracker) = self.ticket_trackers.get(&tracker_id) {
+                let ticket_ref = TicketRef {
+                    tracker: tracker_id.clone(),
+                    ticket_id: format!("{tracker_repo_slug}#{}", input.issue_number),
+                    display_key: format!("#{}", input.issue_number),
+                    web_url: None,
+                };
+                let snap = tracker.read(&ticket_ref).await.map_err(|err| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "ticket tracker '{}' read failed for {}: {err}",
+                        tracker_id, ticket_ref.ticket_id
+                    ))))
+                })?;
+                let comments = snap
+                    .comments
+                    .into_iter()
+                    .map(|c| PromptCommentInput {
+                        id: c.comment_id.parse::<u64>().unwrap_or(0),
+                        author: c.author,
+                        is_bot: c.is_bot,
+                        body: c.body,
+                    })
+                    .collect();
+                (
+                    snap.title,
+                    snap.body,
+                    snap.open_blocker_count.unwrap_or(0),
+                    comments,
+                )
+            } else if tracker_id == TicketTrackerId::github()
+                && let Some(gh) = &self.github
+            {
+                let issue = gh
+                    .get_issue(&input.owner, &input.repo, input.issue_number)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("get_issue", err))?;
 
-            let gh_comments = self
-                .github
-                .list_issue_comments(&input.owner, &input.repo, input.issue_number)
-                .await
-                .map_err(|err| github_error_to_activity_error("list_issue_comments", err))?;
+                let open_blockers = gh
+                    .count_open_blockers(&input.owner, &input.repo, input.issue_number)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("count_open_blockers", err))?;
+
+                let gh_comments = gh
+                    .list_issue_comments(&input.owner, &input.repo, input.issue_number)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("list_issue_comments", err))?;
+
+                let comments = gh_comments
+                    .into_iter()
+                    .map(|c| PromptCommentInput {
+                        id: c.id,
+                        author: c.author,
+                        is_bot: c.is_bot,
+                        body: c.body,
+                    })
+                    .collect();
+                (issue.title, issue.body, open_blockers, comments)
+            } else {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "ticket tracker '{}' is not configured on this worker for project '{}' (refusing cross-provider fallback)",
+                        tracker_id, input.project_id
+                    )),
+                )));
+            };
 
             // 2. Fetch active `<project>/discoveries` from `RunsLedger`.
             let now_ms = current_unix_ms();
@@ -140,16 +261,40 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     .collect()
             };
 
-            // 3. Resolve base branch tip SHA (GitHub API first, local bare mirror fallback) and
-            //    load `.tsf.toml` `[[checks]]` so the `Implement` prompt packet lists the full
-            //    checks clean-room `tsf/check` runs automatically (`#67`).
+            // 3. Resolve base branch tip SHA via the Project's authoritative Git host adapter
+            //    (or local bare mirror fallback) — never routing Forgejo Git hosts to GitHub!
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-            let base_sha = match self
-                .github
-                .get_branch_sha(&input.owner, &input.repo, &input.base_branch)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_branch_sha", err))?
+            let remote_base_sha: Option<String> = if let Some(host) =
+                self.git_hosts.get(&primary_git_host)
             {
+                let repo_ref = RepositoryRef {
+                    git_host: primary_git_host.clone(),
+                    repository: format!("{}/{}", input.owner, input.repo),
+                    web_url: None,
+                };
+                match host.inspect(&repo_ref).await {
+                    Ok(snap) => snap.default_branch_head_sha,
+                    Err(err) => {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(format!(
+                                "git host '{}' inspect failed for {}/{}: {err}",
+                                primary_git_host, input.owner, input.repo
+                            ))
+                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                            .build(),
+                        )));
+                    }
+                }
+            } else if primary_git_host == GitHostId::github()
+                && let Some(gh) = &self.github
+            {
+                gh.get_branch_sha(&input.owner, &input.repo, &input.base_branch)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("get_branch_sha", err))?
+            } else {
+                None
+            };
+            let base_sha = match remote_base_sha {
                 Some(sha) => sha,
                 None => mirrors
                     .resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
@@ -192,7 +337,7 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
             // 4. Build deterministic `<= 32 KiB` prompt packet (bot status stripped, `<= 8 KiB`
             //    discoveries, `[[checks]]`-aware time-budget guidance) and populate structured
             //    `BrokerContextSnapshot` for live `HostMcpBroker` queries.
-            let broker_issue_comments: Vec<BrokerContextItemDto> = gh_comments
+            let broker_issue_comments: Vec<BrokerContextItemDto> = issue_comments
                 .iter()
                 .filter(|c| !c.is_bot && !is_bot_status_comment(&c.body))
                 .map(|c| {
@@ -215,39 +360,37 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     owner: input.owner.clone(),
                     repo: input.repo.clone(),
                     issue_number: input.issue_number,
-                    title: issue.title.clone(),
-                    body: issue.body.clone(),
-                    comments: gh_comments
-                        .into_iter()
-                        .map(|c| PromptCommentInput {
-                            id: c.id,
-                            author: c.author,
-                            is_bot: c.is_bot,
-                            body: c.body,
-                        })
-                        .collect(),
+                    title: issue_title.clone(),
+                    body: issue_body.clone(),
+                    comments: issue_comments,
                     discoveries,
                 },
                 &repo_checks,
             );
 
-            // 5. Compute deterministic delivery branch name and check for any existing open PR.
+            // 5. Compute deterministic delivery branch name and check for any existing open PR
+            //    (strictly on GitHub when `primary_git_host == github`; never cross-routing Forgejo).
             let branch_name =
-                build_delivery_branch_name(input.issue_number, &issue.title, &input.branch_prefix);
-            let existing_pr = self
-                .github
-                .find_open_pr_for_branch(&input.owner, &input.repo, &branch_name)
-                .await
-                .map_err(|err| github_error_to_activity_error("find_open_pr_for_branch", err))?;
-            let existing_head_sha = match &existing_pr {
-                Some(pr) if !pr.head_sha.is_empty() => Some(pr.head_sha.clone()),
-                _ => self
-                    .github
-                    .get_branch_sha(&input.owner, &input.repo, &branch_name)
+                build_delivery_branch_name(input.issue_number, &issue_title, &input.branch_prefix);
+            let (existing_pr_number, existing_head_sha) = if primary_git_host == GitHostId::github()
+                && let Some(gh) = &self.github
+            {
+                let existing_pr = gh
+                    .find_open_pr_for_branch(&input.owner, &input.repo, &branch_name)
                     .await
-                    .map_err(|err| {
-                        github_error_to_activity_error("get_branch_sha(delivery)", err)
-                    })?,
+                    .map_err(|err| github_error_to_activity_error("find_open_pr_for_branch", err))?;
+                let existing_head_sha = match &existing_pr {
+                    Some(pr) if !pr.head_sha.is_empty() => Some(pr.head_sha.clone()),
+                    _ => gh
+                        .get_branch_sha(&input.owner, &input.repo, &branch_name)
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("get_branch_sha(delivery)", err)
+                        })?,
+                };
+                (existing_pr.map(|p| p.number), existing_head_sha)
+            } else {
+                (None, None)
             };
 
             let mut broker_commits = Vec::new();
@@ -261,13 +404,13 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
 
             Ok(FetchWorkItemContextOutput {
                 issue_number: input.issue_number,
-                issue_title: issue.title,
+                issue_title,
                 issue_body_sha256: packet.issue_body_sha256,
                 open_blockers,
                 base_branch: input.base_branch,
                 base_sha,
                 branch_name,
-                existing_pr_number: existing_pr.map(|p| p.number),
+                existing_pr_number,
                 existing_head_sha,
                 prompt_packet_md: packet.markdown,
                 included_discoveries: packet.included_discoveries,

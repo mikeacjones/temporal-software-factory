@@ -716,6 +716,39 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
     operator_login: &str,
     base_branch_override: Option<&str>,
 ) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    decode_and_route_forgejo_webhook_with_label_history(
+        git_host,
+        web_base_url,
+        event_type,
+        delivery_id,
+        received_at_ms,
+        payload,
+        projects,
+        tracker_bindings,
+        operator_login,
+        base_branch_override,
+        None,
+    )
+}
+
+/// Same as [`decode_and_route_forgejo_webhook_with_bindings`] with an optional `previous_labels`
+/// snapshot from `RunsLedger` so Forgejo `label_updated` deliveries detect ONLY genuine
+/// trigger-label transitions (preventing unrelated label additions while `tsf:ready` is already
+/// present from falsely re-triggering paused/halted/awaiting-clarification Work items).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_and_route_forgejo_webhook_with_label_history(
+    git_host: &GitHostId,
+    web_base_url: &str,
+    event_type: &str,
+    delivery_id: &str,
+    received_at_ms: i64,
+    payload: &Value,
+    projects: &ProjectsConfig,
+    tracker_bindings: &[ForgejoTrackerProjectBinding],
+    operator_login: &str,
+    base_branch_override: Option<&str>,
+    previous_labels: Option<&BTreeSet<String>>,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
     if event_type == "ping" {
         return Ok(WebhookRouteDecision::AcknowledgePing {
             zen: None,
@@ -742,9 +775,15 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
     // events in hybrid configurations (e.g. GitHub Git host + Forgejo Ticket tracker), via an
     // explicit `ForgejoTrackerProjectBinding`. Independent provider IDs are permitted per ADR-0020
     // (`tracker_id` does not have to equal `git_host`).
-    let (project, enrolled_repo, target_repo_override) =
+    let is_ticket_event = event_type == "issues"
+        || (event_type == "issue_comment"
+            && payload
+                .get("issue")
+                .and_then(|i| i.get("pull_request"))
+                .is_none());
+    let (project, enrolled_repo, target_repo_override, matched_via_tracker_binding) =
         if let Some((p, r)) = projects.find_enrolled_repo_ref(&forgejo_repo_ref) {
-            (p, r, None)
+            (p, r, None, false)
         } else if matches!(event_type, "issues" | "issue_comment") {
             let mut matching_bindings = tracker_bindings.iter().filter(|b| {
                 b.tracker_repository
@@ -779,12 +818,31 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
             let primary_ref = primary
                 .to_repository_ref(None)
                 .unwrap_or_else(|_| forgejo_repo_ref.clone());
-            (p, primary, Some(primary_ref))
+            (p, primary, Some(primary_ref), true)
         } else {
             return Ok(WebhookRouteDecision::Drop {
                 reason: WebhookDropReason::UnenrolledOrPausedRepo,
             });
         };
+
+    // Reciprocal authoritative Ticket tracker guard (ADR-0020):
+    // When a Forgejo Git repository matched directly (NOT via a tracker binding), reject Forgejo
+    // `issues` and non-PR `issue_comment` events if the Project's authoritative Ticket tracker is
+    // a different provider (e.g. `github`), while preserving legitimate PR / PR-comment routing.
+    if is_ticket_event
+        && !matched_via_tracker_binding
+        && project.effective_ticket_tracker_id().as_str() != git_host.as_str()
+    {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::IgnoredAction {
+                event_type: event_type.to_string(),
+                action: format!(
+                    "non_authoritative_ticket_tracker:{}",
+                    project.effective_ticket_tracker_id().as_str()
+                ),
+            },
+        });
+    }
 
     if enrolled_repo.role == RepoRole::PublicRelease {
         return Ok(WebhookRouteDecision::Drop {
@@ -935,32 +993,48 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
         ("issues", WebhookRouteDecision::Dispatch(dispatch)) => {
             let issue_number = u64_at(payload, &["issue", "number"]).unwrap_or(0);
             let raw_act = str_at(payload, &["action"]).unwrap_or("");
-            let normalized_act = match raw_act {
+            let mut normalized_act = match raw_act {
                 "label_updated" => "labeled",
                 "label_cleared" => "unlabeled",
                 other => other,
             };
-            let labels_vec: Vec<String> = extract_label_set(
+            let current_label_set = extract_label_set(
                 payload,
                 &["issue", "labels"],
                 (normalized_act == "unlabeled")
                     .then(|| str_at(payload, &["label", "name"]))
                     .flatten(),
-            )
-            .into_iter()
-            .collect();
+            );
+            let labels_vec: Vec<String> = current_label_set.iter().cloned().collect();
             // Forgejo's `label_updated` webhook carries the full `issue.labels` array rather than
-            // a single top-level `label.name` field. Populate `label` deterministically from the
-            // highest-priority factory trigger label present so `WorkItemWorkflow`'s `labeled`
-            // transition triggers Implement / Explore / Decompose / Climb / Wayfinder identically
-            // to GitHub's single-label webhook.
-            let label = str_at(payload, &["label", "name"])
-                .map(str::to_string)
-                .or_else(|| {
-                    (normalized_act == "labeled")
-                        .then(|| infer_forgejo_trigger_label(&labels_vec))
-                        .flatten()
-                });
+            // a single top-level `label.name` delta. When `previous_labels` is known, compute the
+            // exact added/removed delta so adding an unrelated label (e.g. `priority:low`) while
+            // `tsf:ready` is ALREADY present NEVER synthesizes a spurious `tsf:ready` trigger that
+            // could unpause or reset a paused/halted/awaiting-clarification Work item!
+            let label = if let Some(explicit) = str_at(payload, &["label", "name"]) {
+                Some(explicit.to_string())
+            } else if raw_act == "label_updated" {
+                if let Some(prev) = previous_labels {
+                    let added: Vec<String> = current_label_set.difference(prev).cloned().collect();
+                    let removed: Vec<String> =
+                        prev.difference(&current_label_set).cloned().collect();
+                    if let Some(added_trigger) = infer_forgejo_trigger_label(&added) {
+                        normalized_act = "labeled";
+                        Some(added_trigger)
+                    } else if let Some(removed_trigger) = infer_forgejo_trigger_label(&removed) {
+                        normalized_act = "unlabeled";
+                        Some(removed_trigger)
+                    } else {
+                        added.first().cloned().or_else(|| removed.first().cloned())
+                    }
+                } else {
+                    infer_forgejo_trigger_label(&labels_vec)
+                }
+            } else if normalized_act == "labeled" {
+                infer_forgejo_trigger_label(&labels_vec)
+            } else {
+                None
+            };
             let raw_issue_body = str_at(payload, &["issue", "body"]);
             let contract_sha256 = raw_issue_body
                 .and_then(|b| parse_verification_contract(b).ok().flatten())

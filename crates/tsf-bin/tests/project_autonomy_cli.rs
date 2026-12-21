@@ -189,10 +189,12 @@ fn run_set_autonomy_with_trusted_root(
             mode: mode.into(),
             dry_run,
             gh_bin: Some(gh_bin.to_path_buf()),
+            acknowledge_protection_limitations: false,
             json: true,
         },
         SetProjectAutonomyOptions {
             trusted_local_remotes_root: Some(trusted_remotes_root(state_dir)),
+            ..Default::default()
         },
     )
 }
@@ -2415,10 +2417,12 @@ probe = "always"
                 mode: "autonomous_squash".into(),
                 dry_run: false,
                 gh_bin: Some(fake_gh.clone()),
+                acknowledge_protection_limitations: false,
                 json: true,
             },
             SetProjectAutonomyOptions {
                 trusted_local_remotes_root: trusted_root.clone(),
+                ..Default::default()
             },
         )
         .expect_err("P1 #6: unrelated local backup named {owner}/{repo}.git MUST fail closed!");
@@ -2779,10 +2783,12 @@ probe = "always"
                 mode: "autonomous_squash".into(),
                 dry_run,
                 gh_bin: Some(fake_gh.clone()),
+                acknowledge_protection_limitations: false,
                 json: true,
             },
             SetProjectAutonomyOptions {
                 trusted_local_remotes_root: None,
+                ..Default::default()
             },
         )
         .expect_err("P1 #3: mirror-local url.*.insteadOf MUST fail closed!");

@@ -18,9 +18,9 @@ use tsf_policy::trigger::{
 };
 
 use crate::forgejo_client::{
-    ForgejoBranchProtectionPayload, ForgejoClient, ForgejoCreateCommitStatus,
-    ForgejoCreatePullRequest, ForgejoError, ForgejoMergeOutcome, ForgejoMergePullRequest,
-    ForgejoPullRequest, ForgejoUpdatePullRequest,
+    ForgejoBranchProtection, ForgejoBranchProtectionPayload, ForgejoClient,
+    ForgejoCreateCommitStatus, ForgejoCreatePullRequest, ForgejoError, ForgejoMergeOutcome,
+    ForgejoMergePullRequest, ForgejoPullRequest, ForgejoUpdatePullRequest,
 };
 use crate::git_host::{
     BoxGitHostFuture, BrakePublicationRequest, CheckoutSource, ConditionalMergeRequest, GitHost,
@@ -472,28 +472,58 @@ impl GitHost for ForgejoGitHost {
             let existing_rule = existing.iter().find(|bp| {
                 bp.effective_rule_name() == default_branch || bp.branch_name == default_branch
             });
-            // Fail closed against weakening or mutating existing human protections (ADR-0020):
-            // Forgejo cannot satisfy `autonomous_squash` (lacks GitHub-App `integration_id`
-            // provenance pinning and native immutable tag/release rulesets). If an existing
-            // protection rule already enforces stricter human review approvals than `intent`,
-            // preserve it untouched and return the honest `ProtectionReport`.
-            let reconciled = if let Some(found) = existing_rule
-                && intent.required_approving_review_count < found.required_approvals
-            {
-                found.clone()
+            // Fail closed against weakening or mutating existing protections (ADR-0020):
+            // 1. Forgejo can NEVER satisfy `autonomous_squash` (lacks GitHub-App `integration_id`
+            //    provenance pinning and native immutable tag/release rulesets). Any autonomous
+            //    intent (`required_approving_review_count == 0`) MUST remain strictly non-mutating
+            //    so existing rules (approvals, CI contexts, outdated-branch blocking, signed
+            //    commits) are NEVER weakened before `evaluate_protection_floor` rejects graduation.
+            // 2. For `human_merge` updates against an existing rule, preserve EVERY stronger
+            //    protection individually (union required status contexts, never weaken approvals,
+            //    signed commits, push protection, or outdated-branch blocking).
+            let reconciled = if intent.required_approving_review_count == 0 {
+                existing_rule.cloned().unwrap_or(ForgejoBranchProtection {
+                    branch_name: default_branch.clone(),
+                    rule_name: default_branch.clone(),
+                    enable_push: true,
+                    enable_status_check: false,
+                    status_check_contexts: Vec::new(),
+                    required_approvals: 0,
+                    dismiss_stale_approvals: false,
+                    block_on_rejected_reviews: false,
+                    block_on_official_review_requests: false,
+                    block_on_outdated_branch: false,
+                    require_signed_commits: false,
+                })
             } else {
+                let mut merged_contexts: std::collections::BTreeSet<String> =
+                    intent.required_check_contexts.iter().cloned().collect();
+                if let Some(found) = existing_rule {
+                    for ctx in &found.status_check_contexts {
+                        if !ctx.trim().is_empty() {
+                            merged_contexts.insert(ctx.clone());
+                        }
+                    }
+                }
                 let desired = ForgejoBranchProtectionPayload {
                     branch_name: default_branch.clone(),
                     rule_name: default_branch.clone(),
-                    enable_push: !intent.default_branch_pr_only,
-                    enable_status_check: !intent.required_check_contexts.is_empty(),
-                    status_check_contexts: intent.required_check_contexts.iter().cloned().collect(),
-                    required_approvals: intent.required_approving_review_count,
+                    enable_push: existing_rule
+                        .map(|f| f.enable_push && !intent.default_branch_pr_only)
+                        .unwrap_or(!intent.default_branch_pr_only),
+                    enable_status_check: !merged_contexts.is_empty(),
+                    status_check_contexts: merged_contexts.into_iter().collect(),
+                    required_approvals: existing_rule
+                        .map(|f| f.required_approvals.max(intent.required_approving_review_count))
+                        .unwrap_or(intent.required_approving_review_count),
                     dismiss_stale_approvals: true,
                     block_on_rejected_reviews: true,
                     block_on_official_review_requests: true,
-                    block_on_outdated_branch: false,
-                    require_signed_commits: intent.require_signed_commits,
+                    block_on_outdated_branch: existing_rule
+                        .is_some_and(|f| f.block_on_outdated_branch),
+                    require_signed_commits: existing_rule
+                        .is_some_and(|f| f.require_signed_commits)
+                        || intent.require_signed_commits,
                 };
                 if let Some(found) = existing_rule {
                     self.client

@@ -3336,6 +3336,7 @@ pub struct LiveCheckEffectsPublisher {
     ledger: Arc<Mutex<RunsLedger>>,
     github: Option<Arc<dyn CheckPublishSurface>>,
     git_host: Option<Arc<dyn GitHost>>,
+    git_hosts: std::collections::BTreeMap<GitHostId, Arc<dyn GitHost>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     state_dir: Option<PathBuf>,
     circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
@@ -3462,6 +3463,7 @@ impl LiveCheckEffectsPublisher {
             ledger,
             github,
             git_host: None,
+            git_hosts: std::collections::BTreeMap::new(),
             ops_sink,
             state_dir: None,
             circuit_breaker: None,
@@ -3469,7 +3471,21 @@ impl LiveCheckEffectsPublisher {
     }
 
     pub fn with_git_host(mut self, git_host: Arc<dyn GitHost>) -> Self {
+        self.git_hosts
+            .insert(git_host.host_id().clone(), Arc::clone(&git_host));
         self.git_host = Some(git_host);
+        self
+    }
+
+    /// Register a multi-provider `GitHost` registry so one production worker publishes Brakes
+    /// independently across GitHub, Forgejo, and any additional configured Git hosts (`P4H`).
+    pub fn with_git_hosts(
+        mut self,
+        git_hosts: std::collections::BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ) -> Self {
+        for (id, host) in git_hosts {
+            self.git_hosts.insert(id, host);
+        }
         self
     }
 
@@ -3627,7 +3643,9 @@ impl LiveCheckEffectsPublisher {
 
     fn build_repository_ref(&self, owner: &str, repo: &str, git_host: &GitHostId) -> RepositoryRef {
         let repo_slug = format!("{owner}/{repo}");
-        let web_url = if let Some(host) = &self.git_host
+        let web_url = if let Some(host) = self.git_hosts.get(git_host) {
+            Some(host.repository_web_url(&repo_slug))
+        } else if let Some(host) = &self.git_host
             && host.host_id() == git_host
         {
             Some(host.repository_web_url(&repo_slug))
@@ -3656,6 +3674,24 @@ impl LiveCheckEffectsPublisher {
             return Err(non_retryable(format!(
                 "refusing external Brake publication on public_release repository '{repo_slug}'"
             )));
+        }
+
+        if let Some(host) = self.git_hosts.get(&binding.git_host) {
+            if host.host_id() != &binding.git_host {
+                return Err(non_retryable(format!(
+                    "registered GitHost adapter '{}' does not match repository '{repo_slug}' configured git_host '{}'",
+                    host.host_id(),
+                    binding.git_host
+                )));
+            }
+            if binding.adapter_kind == Some(GitHostAdapterKind::Forgejo)
+                && host.host_id().as_str() == "github"
+            {
+                return Err(non_retryable(format!(
+                    "repository '{repo_slug}' resolves to Forgejo adapter in host.toml; refusing to route to GitHub adapter"
+                )));
+            }
+            return Ok(ExternalBrakePublisher::GitHost(host));
         }
 
         if let Some(host) = &self.git_host {

@@ -10,12 +10,17 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use clap::Args;
 use serde::Serialize;
+use tsf_adapters::forgejo_client::ForgejoClient;
+use tsf_adapters::forgejo_git_host::ForgejoGitHost;
 use tsf_adapters::gh_rulesets::{
-    GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+    GhCliRulesetClient, ImmutableReleasesOutcome, ReconcileRepoProtectionsRequest,
+    RepoProtectionReport, RulesetReconcileOutcome,
 };
+use tsf_adapters::git_host::GitHost;
 use tsf_adapters::git_mirror::{
     BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists,
     read_remote_blob_at_commit_ephemeral_with_file_protocol,
@@ -23,10 +28,14 @@ use tsf_adapters::git_mirror::{
 };
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::host_checks::HostConfigFlockGuard;
+use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_policy::config::{
-    AutonomyMode, ConfigError, ProjectEntry, ProjectRepoEntry, RepoConfig, RepoRole,
+    AutonomyMode, ConfigError, GitHostAdapterKind, HostConfig, ProjectEntry, ProjectRepoEntry,
+    RepoConfig, RepoRole,
 };
+use tsf_policy::identity::{GitHostId, RepositoryRef};
 use tsf_policy::protection::{ProtectionIntent, evaluate_protection_floor};
+use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::readiness::{ProjectReadinessReport, RungReadinessVerdict};
 
 use crate::project::{
@@ -51,12 +60,17 @@ pub struct ProjectSetAutonomyArgs {
     #[arg(long)]
     pub gh_bin: Option<PathBuf>,
 
+    /// Explicitly acknowledge degraded native protection guarantees required when enrolling or
+    /// updating non-GitHub (e.g. Forgejo) Projects in `human_merge` mode (ADR-0020, Spec §2.4, §2.7).
+    #[arg(long)]
+    pub acknowledge_protection_limitations: bool,
+
     /// Emit structured JSON instead of human-readable output.
     #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SetProjectAutonomyOptions {
     /// Test-only root directory under which local bare repository remotes
     /// (`{root}/{owner}/{repo}[.git]` or `file://{root}/{owner}/{repo}[.git]`)
@@ -65,6 +79,9 @@ pub struct SetProjectAutonomyOptions {
     /// Production CLI (`tsf ctl project set-autonomy`) ALWAYS leaves this `None`,
     /// rejecting all local filesystem paths and `file://` URLs fail-closed.
     pub trusted_local_remotes_root: Option<PathBuf>,
+    /// Optional pre-constructed [`GitHost`] adapters (e.g. live disposable `ForgejoGitHost`
+    /// in tests) overriding Keychain/host.toml adapter synthesis for non-GitHub Git hosts.
+    pub git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -617,6 +634,77 @@ pub fn set_project_autonomy_with_options(
     let mut pinned_revs: BTreeMap<String, String> = BTreeMap::new();
     let mut pinned_configs: BTreeMap<String, RepoConfig> = BTreeMap::new();
 
+    // Fail closed immediately for non-GitHub (e.g. Forgejo) Projects targeting `autonomous_squash`
+    // BEFORE running readiness mirrors or mutating any protections (`P4H` P1-7, ADR-0020).
+    let host_cfg_early: Option<HostConfig> = {
+        let host_path = state_dir.join("host.toml");
+        if host_path.exists() {
+            let raw = std::fs::read_to_string(&host_path).map_err(ProjectCliError::Io)?;
+            Some(HostConfig::from_toml_str(&raw)?)
+        } else {
+            None
+        }
+    };
+    if target_mode == AutonomyMode::AutonomousSquash {
+        for repo_entry in &cfg.projects[proj_idx].repos {
+            let repo_git_host_id = repo_entry.effective_git_host_id();
+            if repo_git_host_id == GitHostId::github() {
+                continue;
+            }
+            let slug = repo_entry.full_name();
+            let git_host = resolve_non_github_git_host(
+                &args.project_id,
+                &slug,
+                &repo_git_host_id,
+                host_cfg_early.as_ref(),
+                &options.git_hosts,
+            )?;
+            let intent = match repo_entry.role {
+                RepoRole::PublicRelease => ProtectionIntent::for_public_release(),
+                RepoRole::Primary | RepoRole::CompanionWorking => {
+                    ProtectionIntent::for_working_repository(target_mode)
+                }
+            };
+            let non_mutating_intent = ProtectionIntent {
+                required_approving_review_count: 0,
+                ..intent.clone()
+            };
+            let repo_ref = RepositoryRef {
+                git_host: repo_git_host_id.clone(),
+                repository: slug.clone(),
+                web_url: Some(git_host.repository_web_url(&slug)),
+            };
+            let preflight = block_on_git_host_future(git_host.reconcile_protections(
+                &repo_ref,
+                &non_mutating_intent,
+                AuthorityContext::Operator,
+            ))
+            .map_err(|e| ProjectCliError::ProtectionFloorFailed {
+                project_id: args.project_id.clone(),
+                repo: slug.clone(),
+                reasons: format!("non-GitHub protection preflight failed: {e}"),
+            })?;
+            let eval = evaluate_protection_floor(
+                &intent,
+                &preflight,
+                target_mode,
+                args.acknowledge_protection_limitations,
+            );
+            if !eval.eligible {
+                let reasons = if eval.blocking_reasons.is_empty() {
+                    preflight.diagnostics.join("; ")
+                } else {
+                    eval.blocking_reasons.join("; ")
+                };
+                return Err(ProjectCliError::ProtectionFloorFailed {
+                    project_id: args.project_id,
+                    repo: slug,
+                    reasons,
+                });
+            }
+        }
+    }
+
     let readiness = if target_mode == AutonomyMode::AutonomousSquash {
         let project = &cfg.projects[proj_idx];
         // P1 #2, P1 #3, P1 #4, P2 #2, P2 #3: Bind every working repo's remote URL to the enrolled
@@ -787,12 +875,36 @@ pub fn set_project_autonomy_with_options(
         (None, None, load_optional_host_app_ids(state_dir)?)
     };
 
-    // P1 #3: Fail closed BEFORE mutating GitHub protections or `projects.toml` when graduating
-    // to `autonomous_squash` without a verified GitHub App `integration_id` configured in
-    // `host.toml` for every working repository owner.
+    // Load optional `host.toml` for non-GitHub GitHost adapter resolution (e.g. Forgejo, P1-7).
+    let host_cfg_opt: Option<HostConfig> = {
+        let host_path = state_dir.join("host.toml");
+        if host_path.exists() {
+            let raw = std::fs::read_to_string(&host_path).map_err(ProjectCliError::Io)?;
+            Some(HostConfig::from_toml_str(&raw)?)
+        } else {
+            None
+        }
+    };
+
+    // P1 #3 & P4H P1-7: Fail closed BEFORE mutating protections or `projects.toml`:
+    // - GitHub `autonomous_squash` requires a verified GitHub App `integration_id`.
+    // - Non-GitHub (e.g. Forgejo) repos are evaluated through their `GitHost` adapter against
+    //   `evaluate_protection_floor` BEFORE any mutation or persistence: `autonomous_squash` is
+    //   ALWAYS refused fail-closed before mutation, and `human_merge` with degraded guarantees
+    //   requires recorded `acknowledge_protection_limitations = true`.
+    let mut non_github_degraded_acknowledged = false;
     if target_mode == AutonomyMode::AutonomousSquash {
         for repo_entry in &repos_snapshot {
             if repo_entry.role == RepoRole::PublicRelease {
+                continue;
+            }
+            let repo_git_host = repo_entry.effective_git_host_id();
+            let is_forgejo = host_cfg_opt
+                .as_ref()
+                .and_then(|hc| hc.git_hosts.get(repo_git_host.as_str()))
+                .is_some_and(|c| c.adapter == GitHostAdapterKind::Forgejo)
+                || options.git_hosts.contains_key(&repo_git_host);
+            if is_forgejo && repo_git_host != GitHostId::github() {
                 continue;
             }
             let verified_app_id = host_app_ids
@@ -822,6 +934,178 @@ pub fn set_project_autonomy_with_options(
 
     for repo_entry in &repos_snapshot {
         let slug = repo_entry.full_name();
+        let repo_git_host_id = repo_entry.effective_git_host_id();
+        let non_github_adapter: Option<Arc<dyn GitHost>> = if repo_git_host_id != GitHostId::github() {
+            if let Some(injected) = options.git_hosts.get(&repo_git_host_id) {
+                Some(Arc::clone(injected))
+            } else if let Some(hc) = host_cfg_opt.as_ref()
+                && let Some(gh_cfg) = hc.git_hosts.get(repo_git_host_id.as_str())
+                && gh_cfg.adapter == GitHostAdapterKind::Forgejo
+            {
+                let base_url = gh_cfg
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ProjectCliError::ProtectionFloorFailed {
+                        project_id: args.project_id.clone(),
+                        repo: slug.clone(),
+                        reasons: format!(
+                            "Forgejo git_host '{}' is missing base_url in host.toml",
+                            repo_git_host_id
+                        ),
+                    })?;
+                let mut fclient = ForgejoClient::new(base_url).map_err(|e| {
+                    ProjectCliError::ProtectionFloorFailed {
+                        project_id: args.project_id.clone(),
+                        repo: slug.clone(),
+                        reasons: format!("invalid Forgejo base_url '{base_url}': {e}"),
+                    }
+                })?;
+                if let Ok(kc) = FactoryKeychain::default_location() {
+                    let op_acct = format!("forgejo-operator-token-{}", repo_git_host_id.as_str());
+                    if let Ok(tok) = kc.read_secret(&op_acct)
+                        && let Ok(s) = std::str::from_utf8(&tok)
+                        && !s.trim().is_empty()
+                    {
+                        fclient = fclient.with_operator_token(s.trim());
+                    }
+                    let fac_acct = gh_cfg
+                        .credential_account
+                        .clone()
+                        .unwrap_or_else(|| format!("forgejo-factory-token-{}", repo_git_host_id.as_str()));
+                    if let Ok(tok) = kc.read_secret(&fac_acct)
+                        && let Ok(s) = std::str::from_utf8(&tok)
+                        && !s.trim().is_empty()
+                    {
+                        fclient = fclient.with_factory_token(s.trim());
+                    }
+                }
+                Some(Arc::new(ForgejoGitHost::new(
+                    repo_git_host_id.clone(),
+                    Arc::new(fclient),
+                )) as Arc<dyn GitHost>)
+            } else {
+                return Err(ProjectCliError::ProtectionFloorFailed {
+                    project_id: args.project_id.clone(),
+                    repo: slug.clone(),
+                    reasons: format!(
+                        "non-GitHub git_host '{}' is not configured in host.toml",
+                        repo_git_host_id
+                    ),
+                });
+            }
+        } else {
+            None
+        };
+
+        if let Some(git_host) = non_github_adapter {
+            let intent = match repo_entry.role {
+                RepoRole::PublicRelease => ProtectionIntent::for_public_release(),
+                RepoRole::Primary | RepoRole::CompanionWorking => {
+                    ProtectionIntent::for_working_repository(target_mode)
+                }
+            };
+            let repo_ref = RepositoryRef {
+                git_host: repo_git_host_id.clone(),
+                repository: slug.clone(),
+                web_url: Some(git_host.repository_web_url(&slug)),
+            };
+            // Fail closed BEFORE mutating live Forgejo protections when `dry_run` is set, when
+            // targeting `autonomous_squash`, or when `human_merge` lacks operator acknowledgment.
+            let non_mutating_intent = ProtectionIntent {
+                required_approving_review_count: 0,
+                ..intent.clone()
+            };
+            let preflight_report = block_on_git_host_future(git_host.reconcile_protections(
+                &repo_ref,
+                &non_mutating_intent,
+                AuthorityContext::Operator,
+            ))
+            .map_err(|e| ProjectCliError::ProtectionFloorFailed {
+                project_id: args.project_id.clone(),
+                repo: slug.clone(),
+                reasons: format!("non-GitHub protection preflight failed: {e}"),
+            })?;
+            let eval = evaluate_protection_floor(
+                &intent,
+                &preflight_report,
+                target_mode,
+                args.acknowledge_protection_limitations,
+            );
+            if !eval.eligible {
+                let reasons = if eval.blocking_reasons.is_empty() {
+                    preflight_report.diagnostics.join("; ")
+                } else {
+                    eval.blocking_reasons.join("; ")
+                };
+                return Err(ProjectCliError::ProtectionFloorFailed {
+                    project_id: args.project_id.clone(),
+                    repo: slug.clone(),
+                    reasons,
+                });
+            }
+            if !args.dry_run {
+                let live_report = block_on_git_host_future(git_host.reconcile_protections(
+                    &repo_ref,
+                    &intent,
+                    AuthorityContext::Operator,
+                ))
+                .map_err(|e| ProjectCliError::ProtectionFloorFailed {
+                    project_id: args.project_id.clone(),
+                    repo: slug.clone(),
+                    reasons: format!("non-GitHub protection reconciliation failed: {e}"),
+                })?;
+                let live_eval = evaluate_protection_floor(
+                    &intent,
+                    &live_report,
+                    target_mode,
+                    args.acknowledge_protection_limitations,
+                );
+                if !live_eval.eligible {
+                    let reasons = if live_eval.blocking_reasons.is_empty() {
+                        live_report.diagnostics.join("; ")
+                    } else {
+                        live_eval.blocking_reasons.join("; ")
+                    };
+                    return Err(ProjectCliError::ProtectionFloorFailed {
+                        project_id: args.project_id.clone(),
+                        repo: slug.clone(),
+                        reasons,
+                    });
+                }
+            }
+            if !eval.degraded_guarantees.is_empty() && args.acknowledge_protection_limitations {
+                non_github_degraded_acknowledged = true;
+            }
+            repo_reports.push(SetAutonomyRepoReport {
+                repo: slug.clone(),
+                role: repo_entry.role,
+                protections: RepoProtectionReport {
+                    repo: slug,
+                    role: repo_entry.role,
+                    dry_run: args.dry_run,
+                    default_branch: RulesetReconcileOutcome {
+                        name: "forgejo-default-branch".into(),
+                        action: if args.dry_run { "unchanged" } else { "update" }.into(),
+                        ruleset_id: None,
+                        applied: !args.dry_run,
+                    },
+                    immutable_tags: RulesetReconcileOutcome {
+                        name: "forgejo-immutable-tags".into(),
+                        action: "software_fallback_only".into(),
+                        ruleset_id: None,
+                        applied: false,
+                    },
+                    immutable_releases: ImmutableReleasesOutcome {
+                        action: "software_fallback_only".into(),
+                        applied: false,
+                    },
+                },
+            });
+            continue;
+        }
+
         let app_integration_id = host_app_ids
             .get(&repo_entry.owner.to_ascii_lowercase())
             .copied()
@@ -960,6 +1244,9 @@ pub fn set_project_autonomy_with_options(
                     ))
                 })?;
             live_cfg.projects[live_idx].autonomy_mode = target_mode;
+            if non_github_degraded_acknowledged {
+                live_cfg.projects[live_idx].operator_acknowledged_protection_limitations = true;
+            }
             live_cfg.validate()?;
             write_projects_toml_unlocked(state_dir, &live_cfg, lock)
                 .map_err(ProjectCliError::Serialize)?;
@@ -1028,6 +1315,92 @@ pub fn run_ctl_project_set_autonomy(
         }
     }
     Ok(())
+}
+
+fn resolve_non_github_git_host(
+    project_id: &str,
+    slug: &str,
+    repo_git_host_id: &GitHostId,
+    host_cfg_opt: Option<&HostConfig>,
+    injected: &BTreeMap<GitHostId, Arc<dyn GitHost>>,
+) -> Result<Arc<dyn GitHost>, ProjectCliError> {
+    if let Some(host) = injected.get(repo_git_host_id) {
+        return Ok(Arc::clone(host));
+    }
+    if let Some(hc) = host_cfg_opt
+        && let Some(gh_cfg) = hc.git_hosts.get(repo_git_host_id.as_str())
+        && gh_cfg.adapter == GitHostAdapterKind::Forgejo
+    {
+        let base_url = gh_cfg
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProjectCliError::ProtectionFloorFailed {
+                project_id: project_id.to_string(),
+                repo: slug.to_string(),
+                reasons: format!(
+                    "Forgejo git_host '{}' is missing base_url in host.toml",
+                    repo_git_host_id
+                ),
+            })?;
+        let mut fclient = ForgejoClient::new(base_url).map_err(|e| {
+            ProjectCliError::ProtectionFloorFailed {
+                project_id: project_id.to_string(),
+                repo: slug.to_string(),
+                reasons: format!("invalid Forgejo base_url '{base_url}': {e}"),
+            }
+        })?;
+        if let Ok(kc) = FactoryKeychain::default_location() {
+            let op_acct = format!("forgejo-operator-token-{}", repo_git_host_id.as_str());
+            if let Ok(tok) = kc.read_secret(&op_acct)
+                && let Ok(s) = std::str::from_utf8(&tok)
+                && !s.trim().is_empty()
+            {
+                fclient = fclient.with_operator_token(s.trim());
+            }
+            let fac_acct = gh_cfg
+                .credential_account
+                .clone()
+                .unwrap_or_else(|| format!("forgejo-factory-token-{}", repo_git_host_id.as_str()));
+            if let Ok(tok) = kc.read_secret(&fac_acct)
+                && let Ok(s) = std::str::from_utf8(&tok)
+                && !s.trim().is_empty()
+            {
+                fclient = fclient.with_factory_token(s.trim());
+            }
+        }
+        return Ok(Arc::new(ForgejoGitHost::new(
+            repo_git_host_id.clone(),
+            Arc::new(fclient),
+        )) as Arc<dyn GitHost>);
+    }
+    Err(ProjectCliError::ProtectionFloorFailed {
+        project_id: project_id.to_string(),
+        repo: slug.to_string(),
+        reasons: format!(
+            "non-GitHub git_host '{}' is not configured in host.toml",
+            repo_git_host_id
+        ),
+    })
+}
+
+fn block_on_git_host_future<F, T>(fut: F) -> T
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current-thread tokio runtime for GitHost reconciliation")
+                .block_on(fut)
+        })
+        .join()
+        .expect("GitHost reconciliation thread panicked")
+    })
 }
 
 #[cfg(test)]
@@ -1237,5 +1610,181 @@ mod tests {
             "x-access-token:ghs_SECRET123@github.com:other/repo.git",
         );
         assert_eq!(scp_secret, "<redacted>@github.com:other/repo.git");
+    }
+
+    #[test]
+    fn p4h_forgejo_autonomy_refuses_autonomous_squash_and_requires_explicit_acknowledgment_for_human_merge()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tsf_adapters::git_host::{
+            BoxGitHostFuture, BrakePublicationRequest, CheckoutSource, ConditionalMergeRequest,
+            GitHostError, MergeReceipt, PullRequestMutation, PullRequestSnapshot,
+            RepositorySnapshot, ResolvedVerificationRevision,
+        };
+        use tsf_policy::identity::{PullRequestRef, VerificationTarget};
+        use tsf_policy::protection::{NativeGuaranteeLevel, ProtectionReport};
+        use tsf_policy::trigger::{CheckoutTarget, PublicationReceipt};
+
+        struct StubForgejoHost {
+            id: GitHostId,
+            mutating_calls: Arc<AtomicUsize>,
+        }
+        impl GitHost for StubForgejoHost {
+            fn host_id(&self) -> &GitHostId {
+                &self.id
+            }
+            fn repository_web_url(&self, repo_slug: &str) -> String {
+                format!("http://127.0.0.1:3000/{repo_slug}")
+            }
+            fn pull_request_web_url(&self, repo_slug: &str, pull_request_id: &str) -> String {
+                format!("http://127.0.0.1:3000/{repo_slug}/pulls/{pull_request_id}")
+            }
+            fn commit_web_url(&self, repo_slug: &str, sha: &str) -> String {
+                format!("http://127.0.0.1:3000/{repo_slug}/commit/{sha}")
+            }
+            fn inspect<'a>(&'a self, _repo: &'a RepositoryRef) -> BoxGitHostFuture<'a, RepositorySnapshot> {
+                Box::pin(async { Err(GitHostError::Provider("unused".into())) })
+            }
+            fn prepare_checkout<'a>(&'a self, _target: &'a CheckoutTarget) -> BoxGitHostFuture<'a, CheckoutSource> {
+                Box::pin(async { Err(GitHostError::Provider("unused".into())) })
+            }
+            fn resolve_verification_target<'a>(
+                &'a self,
+                _target: &'a PullRequestRef,
+                _mode: VerificationTarget,
+            ) -> BoxGitHostFuture<'a, ResolvedVerificationRevision> {
+                Box::pin(async { Err(GitHostError::Provider("unused".into())) })
+            }
+            fn publish_brake<'a>(&'a self, _req: &'a BrakePublicationRequest) -> BoxGitHostFuture<'a, PublicationReceipt> {
+                Box::pin(async { Err(GitHostError::Provider("unused".into())) })
+            }
+            fn reconcile_protections<'a>(
+                &'a self,
+                _repo: &'a RepositoryRef,
+                intent: &'a ProtectionIntent,
+                _authority: AuthorityContext,
+            ) -> BoxGitHostFuture<'a, ProtectionReport> {
+                Box::pin(async move {
+                    if intent.required_approving_review_count > 0 {
+                        self.mutating_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(ProtectionReport {
+                        default_branch_protection: NativeGuaranteeLevel::VerifiedNative,
+                        required_checks: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                        conditional_expected_sha_merge: NativeGuaranteeLevel::VerifiedNative,
+                        immutable_tags: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                        immutable_releases: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                        signed_commits: NativeGuaranteeLevel::VerifiedNative,
+                        review_thread_resolution: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                        integration_id_verified: false,
+                        diagnostics: vec!["Forgejo lacks integration_id pinning".into()],
+                    })
+                })
+            }
+            fn open_or_update_pr<'a>(&'a self, _req: &'a PullRequestMutation, _authority: AuthorityContext) -> BoxGitHostFuture<'a, PullRequestSnapshot> {
+                Box::pin(async { Err(GitHostError::Provider("unused".into())) })
+            }
+            fn merge_pr<'a>(&'a self, _req: &'a ConditionalMergeRequest) -> BoxGitHostFuture<'a, MergeReceipt> {
+                Box::pin(async { Err(GitHostError::Provider("unused".into())) })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path();
+        std::fs::write(
+            state_dir.join("projects.toml"),
+            r#"
+version = 1
+
+[[projects]]
+project_id = "fj-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "operator"
+name = "demo"
+role = "primary"
+"#,
+        )
+        .unwrap();
+
+        let mutating_calls = Arc::new(AtomicUsize::new(0));
+        let host_id = GitHostId::new("forgejo_local").unwrap();
+        let mut opts = SetProjectAutonomyOptions::default();
+        opts.git_hosts.insert(
+            host_id.clone(),
+            Arc::new(StubForgejoHost {
+                id: host_id,
+                mutating_calls: Arc::clone(&mutating_calls),
+            }),
+        );
+
+        // 1. `autonomous_squash` MUST ALWAYS fail closed BEFORE any mutation, even when
+        //    `acknowledge_protection_limitations = true`!
+        let err_auto = set_project_autonomy_with_options(
+            state_dir,
+            ProjectSetAutonomyArgs {
+                project_id: "fj-proj".into(),
+                mode: "autonomous_squash".into(),
+                dry_run: false,
+                gh_bin: None,
+                acknowledge_protection_limitations: true,
+                json: true,
+            },
+            opts.clone(),
+        )
+        .expect_err("Forgejo autonomous_squash must ALWAYS fail closed");
+        assert!(matches!(err_auto, ProjectCliError::ProtectionFloorFailed { .. }));
+        assert_eq!(mutating_calls.load(Ordering::SeqCst), 0);
+
+        // 2. `human_merge` WITHOUT `acknowledge_protection_limitations` MUST fail closed BEFORE mutation!
+        let err_unacked = set_project_autonomy_with_options(
+            state_dir,
+            ProjectSetAutonomyArgs {
+                project_id: "fj-proj".into(),
+                mode: "human_merge".into(),
+                dry_run: false,
+                gh_bin: None,
+                acknowledge_protection_limitations: false,
+                json: true,
+            },
+            opts.clone(),
+        )
+        .expect_err("unacknowledged Forgejo human_merge must be rejected");
+        assert!(matches!(err_unacked, ProjectCliError::ProtectionFloorFailed { .. }));
+        assert_eq!(mutating_calls.load(Ordering::SeqCst), 0);
+
+        // 2. `human_merge` WITH `acknowledge_protection_limitations = true` succeeds and records
+        //    `operator_acknowledged_protection_limitations = true` in `projects.toml`!
+        let report = set_project_autonomy_with_options(
+            state_dir,
+            ProjectSetAutonomyArgs {
+                project_id: "fj-proj".into(),
+                mode: "human_merge".into(),
+                dry_run: false,
+                gh_bin: None,
+                acknowledge_protection_limitations: true,
+                json: true,
+            },
+            opts,
+        )
+        .expect("explicitly acknowledged Forgejo human_merge must succeed");
+        assert!(report.registry_applied);
+        assert_eq!(mutating_calls.load(Ordering::SeqCst), 1);
+
+        let persisted = tsf_policy::config::ProjectsConfig::from_toml_str(
+            &std::fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        )
+        .unwrap();
+        assert!(persisted.projects[0].operator_acknowledged_protection_limitations);
     }
 }

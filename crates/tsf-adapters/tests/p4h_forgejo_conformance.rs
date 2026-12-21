@@ -3043,6 +3043,75 @@ role = "primary"
         "failed autonomous_squash reconciliation MUST preserve existing required_approvals=1 on Forgejo: {live_bps_after_auto:?}"
     );
 
+    // P1-6 invariant: Even an existing branch protection with `required_approvals = 0`,
+    // extra mandatory CI context `"custom/security"`, and `block_on_outdated_branch = true`
+    // MUST remain 100% untouched when an ineligible `autonomous_squash` intent is reconciled!
+    let custom_repo_name = "protection-preserve";
+    forgejo.create_private_repo(custom_repo_name).await;
+    let custom_repo_ref = RepositoryRef::new(
+        host_id.clone(),
+        format!("{}/{custom_repo_name}", forgejo.operator_user),
+        Some(format!(
+            "{}/{}/{custom_repo_name}",
+            forgejo.base_url, forgejo.operator_user
+        )),
+    )
+    .unwrap();
+    client
+        .create_branch_protection(
+            &forgejo.operator_user,
+            custom_repo_name,
+            &tsf_adapters::forgejo_client::ForgejoBranchProtectionPayload {
+                branch_name: "main".into(),
+                rule_name: "main".into(),
+                enable_push: false,
+                enable_status_check: true,
+                status_check_contexts: vec!["custom/security".into()],
+                required_approvals: 0,
+                dismiss_stale_approvals: true,
+                block_on_rejected_reviews: true,
+                block_on_official_review_requests: true,
+                block_on_outdated_branch: true,
+                require_signed_commits: true,
+            },
+            AuthorityContext::Operator,
+        )
+        .await
+        .expect("seed stronger zero-approval protection");
+    let custom_auto_report = git_host
+        .reconcile_protections(&custom_repo_ref, &intent_auto, AuthorityContext::Operator)
+        .await
+        .expect("non-mutating autonomous reconcile");
+    assert!(!evaluate_protection_floor(
+        &intent_auto,
+        &custom_auto_report,
+        AutonomyMode::AutonomousSquash,
+        true
+    )
+    .eligible);
+    let preserved_bps = client
+        .list_branch_protections(
+            &forgejo.operator_user,
+            custom_repo_name,
+            AuthorityContext::Operator,
+        )
+        .await
+        .expect("list preserved branch protections");
+    let preserved = preserved_bps
+        .iter()
+        .find(|bp| bp.branch_name == "main")
+        .expect("main protection preserved");
+    assert!(preserved.block_on_outdated_branch);
+    assert!(preserved.require_signed_commits);
+    assert!(
+        preserved
+            .status_check_contexts
+            .iter()
+            .any(|c| c == "custom/security"),
+        "existing custom CI context must remain intact: {:?}",
+        preserved.status_check_contexts
+    );
+
     let eval_human_unacked =
         evaluate_protection_floor(&intent_human, &report, AutonomyMode::HumanMerge, false);
     assert!(!eval_human_unacked.eligible);

@@ -20,7 +20,7 @@ use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::forgejo_client::ForgejoClient;
 use tsf_adapters::forgejo_webhook::{
     FORGEJO_DELIVERY_HEADER, FORGEJO_EVENT_HEADER, ForgejoTrackerProjectBinding,
-    decode_and_route_forgejo_webhook_with_bindings, extract_forgejo_delivery_id,
+    decode_and_route_forgejo_webhook_with_label_history, extract_forgejo_delivery_id,
     extract_forgejo_event_type, extract_forgejo_signature, verify_forgejo_webhook_signature,
 };
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
@@ -848,8 +848,76 @@ impl WebhookProcessor {
             .load_projects()
             .map_err(WebhookProcessError::Projects)?;
 
+        // Derive hybrid Ticket tracker bindings dynamically from `projects.toml`
+        // (`ticket_tracker_repository`) and merge with any explicitly supplied bindings (P1-1).
+        let mut effective_bindings = delivery.tracker_bindings.clone();
+        for proj in &projects.projects {
+            if !proj.enabled {
+                continue;
+            }
+            if let Some(tracker_repo) = proj
+                .ticket_tracker_repository
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let tracker_id = proj.effective_ticket_tracker_id();
+                let already_present = effective_bindings.iter().any(|b| {
+                    b.project_id == proj.project_id
+                        && b.tracker_id == tracker_id
+                        && b.tracker_repository.eq_ignore_ascii_case(tracker_repo)
+                });
+                if !already_present {
+                    effective_bindings.push(ForgejoTrackerProjectBinding {
+                        tracker_id,
+                        tracker_repository: tracker_repo.to_string(),
+                        project_id: proj.project_id.clone(),
+                    });
+                }
+            }
+        }
+
+        let provider_id = delivery.git_host.as_str().to_string();
+        let issue_label_tracking = if delivery.event_type == "issues" {
+            extract_repo_owner_and_name(&delivery.payload).and_then(|(o, n)| {
+                let num = delivery
+                    .payload
+                    .get("issue")
+                    .and_then(|i| i.get("number"))
+                    .and_then(Value::as_u64)?;
+                let mut current = std::collections::BTreeSet::new();
+                if let Some(arr) = delivery
+                    .payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                {
+                    for item in arr {
+                        if let Some(name) = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            current.insert(name.to_string());
+                        }
+                    }
+                }
+                Some((format!("{o}/{n}"), num, current))
+            })
+        } else {
+            None
+        };
+
+        let previous_labels = if let Some((ref repo_slug, issue_num, _)) = issue_label_tracking {
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            guard.get_forgejo_issue_labels(&provider_id, repo_slug, issue_num)?
+        } else {
+            None
+        };
+
         let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
-        let decision = decode_and_route_forgejo_webhook_with_bindings(
+        let decision = decode_and_route_forgejo_webhook_with_label_history(
             &delivery.git_host,
             &delivery.web_base_url,
             &delivery.event_type,
@@ -857,12 +925,12 @@ impl WebhookProcessor {
             delivery.received_at_ms,
             &delivery.payload,
             &projects,
-            &delivery.tracker_bindings,
+            &effective_bindings,
             &self.operator_login,
             base_branch_override.as_deref(),
+            previous_labels.as_ref(),
         )?;
 
-        let provider_id = delivery.git_host.as_str().to_string();
         let shared_delivery = IncomingWebhookDelivery {
             delivery_guid: format!("{provider_id}:{}", delivery.delivery_id),
             owner_app: provider_id.clone(),
@@ -873,8 +941,26 @@ impl WebhookProcessor {
 
         // Do NOT run GitHub-only UI echo deduplication against Forgejo deliveries (prevents
         // cross-provider suppression when repositories/numbers overlap across providers).
-        self.process_routed_delivery(shared_delivery, projects, decision, false, Some(&provider_id))
-            .await
+        let outcome = self
+            .process_routed_delivery(shared_delivery, projects, decision, false, Some(&provider_id))
+            .await?;
+
+        // Persist the newly observed Forgejo issue label set after a non-duplicate delivery so
+        // subsequent `label_updated` webhooks detect exact added/removed trigger labels (P1-5).
+        if outcome != WebhookProcessOutcome::Duplicate
+            && let Some((repo_slug, issue_num, current_labels)) = issue_label_tracking
+        {
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            let _ = guard.upsert_forgejo_issue_labels(
+                &provider_id,
+                &repo_slug,
+                issue_num,
+                &current_labels,
+                delivery.received_at_ms,
+            );
+        }
+
+        Ok(outcome)
     }
 
     async fn process_routed_delivery(
@@ -1762,9 +1848,30 @@ impl WebhookProcessor {
                 // open `tsf:ready` dependents whose remaining open blockers reach `0` when `B`
                 // closed as `completed`, and escalating `needs-human` when `B` closed as
                 // `not_planned` or `duplicate`.
-                let active_dep_resolver = provider_resolver_id
-                    .and_then(|id| self.provider_dependency_resolvers.get(id))
-                    .or(self.dependency_resolver.as_ref());
+                // Fail closed on missing provider-specific dependency resolver for non-GitHub
+                // deliveries (P1-3): NEVER fall back to GitHub's default resolver for Forgejo!
+                let active_dep_resolver: Option<&Arc<dyn BlockerDependencyResolver>> =
+                    if let Some(pid) = provider_resolver_id {
+                        match self.provider_dependency_resolvers.get(pid) {
+                            Some(resolver) => Some(resolver),
+                            None => {
+                                if is_issue_closed && issue_number.is_some() {
+                                    let guard =
+                                        self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                    let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                                    return Err(WebhookProcessError::Dispatch {
+                                        workflow_id,
+                                        message: format!(
+                                            "reverse-dependency resolver not configured for provider '{pid}'"
+                                        ),
+                                    });
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        self.dependency_resolver.as_ref()
+                    };
                 if is_issue_closed
                     && let Some(resolver) = active_dep_resolver
                     && let Some(blocker_num) = issue_number
