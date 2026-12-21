@@ -875,7 +875,7 @@ shift
 case "$cmd" in
   image)
     if [ "$1" = "inspect" ]; then
-      echo 'sha256:curated-web-digest|["tsf-linux-web@sha256:curated-web-digest"]'
+      echo 'sha256:curated-web-digest|["tsf-linux-web@sha256:curated-web-digest"]|linux|arm64'
       exit 0
     fi
     ;;
@@ -1282,7 +1282,7 @@ shift
 case "$cmd" in
   image)
     if [ "$1" = "inspect" ]; then
-      echo 'sha256:agent-pinned-digest|["tsf-linux-base@sha256:agent-pinned-digest"]'
+      echo 'sha256:agent-pinned-digest|["tsf-linux-base@sha256:agent-pinned-digest"]|linux|arm64'
       exit 0
     fi
     ;;
@@ -1508,7 +1508,7 @@ shift
 case "$cmd" in
   image)
     if [ "$1" = "inspect" ]; then
-      echo 'sha256:spec-check-digest|["tsf-linux-base@sha256:spec-check-digest"]'
+      echo 'sha256:spec-check-digest|["tsf-linux-base@sha256:spec-check-digest"]|linux|arm64'
       exit 0
     fi
     ;;
@@ -2010,7 +2010,7 @@ shift
 case "$cmd" in
   image)
     if [ "$1" = "inspect" ]; then
-      echo 'sha256:sess-web-digest|["tsf-linux-web@sha256:sess-web-digest"]'
+      echo 'sha256:sess-web-digest|["tsf-linux-web@sha256:sess-web-digest"]|linux|arm64'
       exit 0
     fi
     ;;

@@ -5,6 +5,7 @@
 pub mod app_store_connect;
 pub mod archive_inspect;
 pub mod backup;
+pub mod ci_workflow_parser;
 pub mod codex_auth;
 pub mod console_auth;
 pub mod crypto;
@@ -38,6 +39,7 @@ pub mod ledger_sessions;
 pub mod ledger_ui;
 pub mod mcp_broker;
 pub mod mcp_session;
+pub mod onboarding_receipt;
 pub mod pr_inspect;
 pub mod process;
 pub mod prune;

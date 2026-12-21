@@ -49,21 +49,30 @@ pub use auth::{AuthenticatedCaller, DeviceStreamRegistry};
 pub use console_routes::{
     ApprovalExecutionContext, ApprovalExecutionFlockGuard, ApprovalExecutionOutcome,
     ApprovalOperationExecutor, ApprovalReconciliationContext, ApprovalReconciliationOutcome,
-    DefaultApprovalOperationExecutor, DispatchSessionTurnRequest,
-    HostOnboardingDryRunCheckVerifier, InteractiveTurnWorkflowClient,
+    ConfiguredHostOnboardingDryRunCheckVerifier, DefaultApprovalOperationExecutor,
+    DispatchSessionTurnRequest, HostOnboardingDryRunCheckVerifier, InteractiveTurnWorkflowClient,
     LiveGhOnboardingRepoHeadVerifier, LiveSessionTurnDispatcher, OnboardingDryRunCheckVerifier,
     OnboardingRepoHeadVerifier, SessionTurnDispatchError, SessionTurnDispatcher,
-    TemporalInteractiveTurnClient, VerifiedRepoHead, render_projects_toml_canonical_diff,
+    TemporalInteractiveTurnClient, VerifiedRepoHead,
+    publish_onboarding_dry_run_receipts_atomic_if_current,
+    read_onboarding_dry_run_check_receipt_v2, read_onboarding_dry_run_plan_v2,
+    render_projects_toml_canonical_diff, verify_onboarding_dry_run_check_receipt_v2_for_enrollment,
+    verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms,
+    verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms_and_workspace,
+    verify_onboarding_dry_run_receipt_shared,
 };
 pub use onboarding_routes::{
     GrantedOnboardingCapacityLease, InspectedRepoSnapshot, LiveDisposableOnboardingDryRunExecutor,
     LiveGhOnboardingPrOpener, LiveGhOnboardingPrStatusChecker, LiveOnboardingInspector,
     LocalCapacityAdmissionGuard, OnboardingCapacityAdmitter, OnboardingCapacityError,
     OnboardingCapacityLeaseRequest, OnboardingDryRunCheckResult, OnboardingDryRunExecutionInput,
-    OnboardingDryRunExecutionOutput, OnboardingDryRunExecutor, OnboardingInspector,
-    OnboardingPrOpener, OnboardingPrStatusChecker, OnboardingPrStatusResult,
+    OnboardingDryRunExecutionOutput, OnboardingDryRunExecutor, OnboardingDryRunV2Evidence,
+    OnboardingInspector, OnboardingPrOpener, OnboardingPrStatusChecker, OnboardingPrStatusResult,
     OpenConfigPrExecutionRequest, OpenConfigPrPayload, OpenedConfigPrResult,
-    TemporalOnboardingCapacityAdmitter, shared_local_capacity_admission_guard,
+    TemporalOnboardingCapacityAdmitter, compute_wizard_onboarding_ci_migration_plan,
+    compute_wizard_onboarding_ci_migration_plan_with_commit,
+    compute_wizard_onboarding_ci_migration_plan_with_state,
+    shared_local_capacity_admission_guard, verify_wizard_onboarding_enrollment_v2,
 };
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 

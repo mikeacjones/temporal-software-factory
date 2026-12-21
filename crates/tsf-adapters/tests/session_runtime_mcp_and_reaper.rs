@@ -1098,6 +1098,15 @@ cmd = "cargo test"
 tier = "hermetic"
 "#;
     fs::write(workspace.join(".tsf.toml"), demo_tsf_toml).unwrap();
+    let demo_pinned_ws = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "owner",
+        "demo",
+        demo_base_sha,
+    )
+    .unwrap();
+    fs::create_dir_all(&demo_pinned_ws).unwrap();
+    fs::write(demo_pinned_ws.join(".tsf.toml"), demo_tsf_toml).unwrap();
     let demo_tsf_sha = tsf_adapters::crypto::sha256_hex(demo_tsf_toml.as_bytes());
     let dry_run_dir = tmp.path().join("onboarding-dry-run");
     fs::create_dir_all(&dry_run_dir).unwrap();
@@ -8793,6 +8802,15 @@ name = "unit"
 cmd = "cargo test"
 tier = "hermetic"
 "#;
+    let pinned_ws = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "acme",
+        "demo",
+        base_sha,
+    )
+    .unwrap();
+    fs::create_dir_all(&pinned_ws).unwrap();
+    fs::write(pinned_ws.join(".tsf.toml"), valid_tsf_toml).unwrap();
     fs::write(workspace.join(".tsf.toml"), valid_tsf_toml).unwrap();
     let tsf_sha = tsf_adapters::crypto::sha256_hex(valid_tsf_toml.as_bytes());
 
@@ -9067,6 +9085,15 @@ name = "unit"
 cmd = "cargo test"
 tier = "hermetic"
 "#;
+    let pinned_ws = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "acme",
+        "demo",
+        base_sha,
+    )
+    .unwrap();
+    fs::create_dir_all(&pinned_ws).unwrap();
+    fs::write(pinned_ws.join(".tsf.toml"), tsf_toml).unwrap();
     fs::write(workspace.join(".tsf.toml"), tsf_toml).unwrap();
     let tsf_sha = tsf_adapters::crypto::sha256_hex(tsf_toml.as_bytes());
     let dry_run_dir = tmp.path().join("onboarding-dry-run");
@@ -9577,6 +9604,15 @@ cmd = "cargo test"
     let ws2 = tmp_host_bad.path().join("ws");
     fs::create_dir_all(&ws2).unwrap();
     fs::write(ws2.join(".tsf.toml"), valid_tsf_toml).unwrap();
+    let pinned_ws2 = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp_host_bad.path(),
+        "acme",
+        "demo-app",
+        base_sha,
+    )
+    .unwrap();
+    fs::create_dir_all(&pinned_ws2).unwrap();
+    fs::write(pinned_ws2.join(".tsf.toml"), valid_tsf_toml).unwrap();
     // Write a passing dry-run receipt so enroll reaches `load_live_app_ids_by_owner_mcp`!
     let receipt_dir = tmp_host_bad.path().join("onboarding-dry-run");
     fs::create_dir_all(&receipt_dir).unwrap();

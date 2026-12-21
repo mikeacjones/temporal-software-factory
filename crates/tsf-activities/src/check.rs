@@ -1618,16 +1618,9 @@ impl RunnerCheckRunExecutor {
                 }
             }
 
-            let repo_prefix = format!("{}/", input.repo.trim_end_matches('/'));
             let artifacts_on_failure: Vec<String> = group_artifacts_on_failure
                 .iter()
-                .map(|glob| {
-                    if glob.starts_with(&repo_prefix) {
-                        glob.clone()
-                    } else {
-                        format!("{repo_prefix}{}", glob.trim_start_matches("./"))
-                    }
-                })
+                .map(|glob| prefix_repo_relative_artifact_glob(&input.repo, glob))
                 .collect();
 
             let admitted_plan = AdmittedExecutionPlan {
@@ -1838,16 +1831,9 @@ impl RunnerCheckRunExecutor {
             started_at_ms,
         );
 
-        let repo_prefix = format!("{}/", input.repo.trim_end_matches('/'));
         let artifacts_on_failure: Vec<String> = group_artifacts_on_failure
             .iter()
-            .map(|glob| {
-                if glob.starts_with(&repo_prefix) {
-                    glob.clone()
-                } else {
-                    format!("{repo_prefix}{}", glob.trim_start_matches("./"))
-                }
-            })
+            .map(|glob| prefix_repo_relative_artifact_glob(&input.repo, glob))
             .collect();
 
         let primary_base_ref_sha_owned = primary_base_ref_sha.map(str::to_string);
@@ -5948,4 +5934,37 @@ fn collect_base_harness_files(
         }
     }
     files
+}
+
+/// Prefix a repository-relative `artifacts_on_failure` glob with `{repo_dir}/` unconditionally
+/// (Round-15 Spec P1-8).
+///
+/// The runner extracts the repo checkout into `/workspace/{repo_dir}/`, so a repo named `web`
+/// containing `web/results.xml` lives at `/workspace/web/web/results.xml` — we MUST NEVER skip
+/// the `{repo_dir}/` prefix when the glob happens to start with `{repo_dir}/`!
+pub fn prefix_repo_relative_artifact_glob(repo_dir: &str, glob: &str) -> String {
+    let repo_prefix = format!("{}/", repo_dir.trim_end_matches('/'));
+    let rel = glob.trim().trim_start_matches("./").trim_start_matches('/');
+    format!("{repo_prefix}{rel}")
+}
+
+#[cfg(test)]
+mod artifact_glob_prefix_tests {
+    use super::prefix_repo_relative_artifact_glob;
+
+    #[test]
+    fn round15_p1_8_prefix_never_skips_repo_dir_when_glob_starts_with_repo_name() {
+        assert_eq!(
+            prefix_repo_relative_artifact_glob("web", "web/results.xml"),
+            "web/web/results.xml"
+        );
+        assert_eq!(
+            prefix_repo_relative_artifact_glob("web", "./web/test-results/**"),
+            "web/web/test-results/**"
+        );
+        assert_eq!(
+            prefix_repo_relative_artifact_glob("shelfarr", "web/test-results/**"),
+            "shelfarr/web/test-results/**"
+        );
+    }
 }

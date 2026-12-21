@@ -110,6 +110,25 @@ impl OnboardingInspector for MockInspector {
     }
 }
 
+fn mock_studio_linux_base_descriptor() -> tsf_policy::execution_plan::RunnerPlatformDescriptor {
+    let mut caps = std::collections::BTreeSet::new();
+    for c in ["linux", "arm64", "rust", "python3", "node22"] {
+        caps.insert(tsf_policy::execution_plan::RunnerCapability(c.to_string()));
+    }
+    tsf_policy::execution_plan::RunnerPlatformDescriptor {
+        id: tsf_policy::execution_plan::PlatformId("studio-linux-base".to_string()),
+        adapter: "docker".to_string(),
+        capacity_group: tsf_policy::execution_plan::CapacityGroupId("studio-linux".to_string()),
+        os: "linux".to_string(),
+        arch: "arm64".to_string(),
+        isolation: tsf_policy::execution_plan::RunnerIsolationProfile::ContainerEgressGuarded,
+        capabilities: caps,
+        platform_revision: "mock-rev-1".to_string(),
+        image_revision: "sha256:mock-linux-base".to_string(),
+        verified: true,
+    }
+}
+
 struct MockDryRunExecutor {
     behavior: Mutex<MockDryRunBehavior>,
     invocations: Mutex<Vec<(String, String, RunnerPool)>>,
@@ -183,6 +202,67 @@ impl OnboardingDryRunExecutor for MockDryRunExecutor {
                 checks_passed: b.preflight_passed && b.checks_passed,
                 check_results,
             })
+        })
+    }
+
+    fn execute_dry_run_with_admitter_and_evidence<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+        admitter_override: Option<Arc<dyn tsf_bin::ui::onboarding_routes::OnboardingCapacityAdmitter>>,
+        extra_files: BTreeMap<String, String>,
+    ) -> tsf_bin::ui::onboarding_routes::BoxOnboardingDryRunEvidenceFuture<'a> {
+        Box::pin(async move {
+            let needs_v2 = !extra_files.is_empty() || input.repo_cfg.version >= 2;
+            let repo_cfg = input.repo_cfg.clone();
+            let out = self
+                .execute_dry_run_with_admitter(input, admitter_override)
+                .await?;
+            if !needs_v2 {
+                return Ok((
+                    out,
+                    tsf_bin::ui::onboarding_routes::OnboardingDryRunV2Evidence::default(),
+                ));
+            }
+            let platform_id = tsf_policy::execution_plan::PlatformId("studio-linux-base".to_string());
+            let mut group_executions = BTreeMap::new();
+            for group in repo_cfg.effective_check_groups() {
+                group_executions.insert(
+                    group.name.clone(),
+                    tsf_policy::ci_migration::DryRunGroupExecutionEvidence {
+                        group_name: group.name.clone(),
+                        platform_id: platform_id.clone(),
+                        platform_revision: "mock-rev-1".to_string(),
+                        image_revision: "sha256:mock-linux-base".to_string(),
+                        runner_isolation:
+                            tsf_policy::execution_plan::RunnerIsolationProfile::ContainerEgressGuarded,
+                        legacy_pool: Some(repo_cfg.runner.pool),
+                    },
+                );
+            }
+            let platform = mock_studio_linux_base_descriptor();
+            let mut cap_groups = BTreeMap::new();
+            cap_groups.insert(
+                "studio-linux".to_string(),
+                tsf_policy::capacity::CapacityGroupBudget {
+                    memory_mib: 48 * 1024,
+                    max_concurrent_runs: 6,
+                    is_macos_guest: false,
+                },
+            );
+            Ok((
+                out,
+                tsf_bin::ui::onboarding_routes::OnboardingDryRunV2Evidence {
+                    group_executions,
+                    host_context: Some(
+                        tsf_adapters::ci_workflow_parser::InspectedHostPlatformContext::new(
+                            vec![platform],
+                            cap_groups,
+                        ),
+                    ),
+                    pinned_workflows: Vec::new(),
+                    repo_default_branch: Some("main".to_string()),
+                },
+            ))
         })
     }
 }
@@ -432,6 +512,11 @@ fn build_test_harness() -> TestHarness {
             default_long_poll_timeout_ms: 500,
         })
         .with_state_dir(tmp.path().to_path_buf())
+        .with_dry_run_check_verifier(Arc::new(
+            HostOnboardingDryRunCheckVerifier::with_static_platforms(vec![
+                mock_studio_linux_base_descriptor(),
+            ]),
+        ))
         .with_ruleset_reconciler(reconciler.clone())
         .with_repo_head_verifier(head_verifier.clone())
         .with_onboarding_inspector(inspector.clone())
@@ -533,6 +618,9 @@ async fn p3f_all_onboarding_endpoints_enforce_local_uds_and_hide_from_remote_rou
                 base_sha: INITIAL_PINNED_SHA.into(),
                 tsf_toml: draft_toml.clone(),
                 pool: None,
+                extra_files: BTreeMap::new(),
+                project_entry: None,
+                ci_plan_options: None,
             }),
         )
         .await,
@@ -1174,6 +1262,16 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
     let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
     let watch_toml = "version = 1\nname = \"nightly-watch\"\n";
 
+    // Step 1: Inspect the repository so a pinned read-only snapshot exists for V2 workflow inventory verification.
+    let (st_insp, body_insp) = post_local_json(
+        &uds_router,
+        "/local/v1/onboarding/inspect",
+        &json!({ "repo": "mikeacjones/sample-rust" }),
+        None,
+    )
+    .await;
+    assert_eq!(st_insp, StatusCode::OK, "inspect failed: {body_insp}");
+
     // Produce a real disposable Runner dry-run receipt for the candidate `.tsf.toml`.
     let (st_dry, body_dry) = post_local_json(
         &uds_router,
@@ -1182,18 +1280,38 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
             "repo": "mikeacjones/sample-rust",
             "base_sha": INITIAL_PINNED_SHA,
             "tsf_toml": draft_toml,
+            "extra_files": {
+                ".tsf/watches/nightly.toml": watch_toml,
+            },
         }),
         None,
     )
     .await;
     assert_eq!(st_dry, StatusCode::OK, "dry-run failed: {body_dry}");
     let dry_res: OnboardingDryRunResponse = serde_json::from_value(body_dry).unwrap();
-    let dry_run_digest = dry_res.dry_run_checks_sha256.unwrap();
+    assert!(dry_res.dry_run_checks_sha256.is_some());
 
     // Create a `pipeline_authoring` session, a real turn, and a validated `config.open_pr` card.
     let now_ms = current_unix_ms();
     let mut extra_files = BTreeMap::new();
     extra_files.insert(".tsf/watches/nightly.toml".to_string(), watch_toml.to_string());
+    let draft_cfg = tsf_policy::config::RepoConfig::from_toml_str(&draft_toml).unwrap();
+    let extra_sha = tsf_bin::ui::onboarding_routes::compute_extra_files_sha256(&extra_files);
+    let dry_run_digest = state
+        .dry_run_check_verifier
+        .verify_dry_run_checks_with_repo_context(
+            tmp.path(),
+            "mikeacjones",
+            "sample-rust",
+            INITIAL_PINNED_SHA,
+            &sha256_hex(draft_toml.as_bytes()),
+            &draft_cfg,
+            Some(&extra_sha),
+            None,
+            None,
+            Some("main"),
+        )
+        .unwrap();
     let existing_files = BTreeMap::new();
     let canonical_diff =
         render_config_pr_canonical_diff(&existing_files, Some(&draft_toml), &extra_files);
@@ -2667,7 +2785,7 @@ mkdir -p "$CONTAINERS"
 {log_stmt}
 case "${{1:-}}" in
   image)
-    printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111|["tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111"]\n'
+    printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111|["tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111"]|linux|arm64\n'
     exit 0
     ;;
   run)
@@ -3380,6 +3498,7 @@ async fn p3f_round2_finding1_rejects_side_branch_base_sha_at_preview_and_executi
             passed_checks: repo_cfg.checks.iter().map(|c| c.name.clone()).collect(),
             completed_at_ms: current_unix_ms(),
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -3604,6 +3723,26 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
 
     seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
 
+    struct OfflineSampleRustHeadVerifier;
+    impl tsf_adapters::mcp_session::OnboardingCompanionRepoVerifier
+        for OfflineSampleRustHeadVerifier
+    {
+        fn verify_companion_repo(
+            &self,
+            owner: &str,
+            repo: &str,
+        ) -> Result<tsf_adapters::mcp_session::VerifiedCompanionRepo, String> {
+            Err(format!("unexpected companion lookup for {owner}/{repo}"))
+        }
+        fn resolve_live_default_branch_and_head(
+            &self,
+            _owner: &str,
+            _repo: &str,
+        ) -> Result<Option<(String, String)>, String> {
+            Ok(Some(("main".to_string(), INITIAL_PINNED_SHA.to_string())))
+        }
+    }
+
     let onb_server = McpSessionServer::new(
         McpSessionContext::new(&onb_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
             .with_turn_id(&onb_tid)
@@ -3611,7 +3750,9 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
             .with_workspace_root(&workspace)
             .with_state_dir(tmp.path()),
         Arc::clone(&state.ledger),
-    );
+    )
+    .with_static_platforms_override(vec![mock_studio_linux_base_descriptor()])
+    .with_companion_repo_verifier(Arc::new(OfflineSampleRustHeadVerifier));
     let pa_server = McpSessionServer::new(
         McpSessionContext::new(&pa_sid, SessionProfile::PipelineAuthoring, "device:dev_local_uds")
             .with_turn_id(&pa_tid)
@@ -3620,7 +3761,9 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
             .with_workspace_root(&workspace)
             .with_state_dir(tmp.path()),
         Arc::clone(&state.ledger),
-    );
+    )
+    .with_static_platforms_override(vec![mock_studio_linux_base_descriptor()])
+    .with_companion_repo_verifier(Arc::new(OfflineSampleRustHeadVerifier));
 
     // 1. Missing dry-run receipt MUST fail cleanly with actionable `dry_run_receipt_required`!
     let err_no_receipt = call_mcp_propose(
@@ -3742,6 +3885,23 @@ async fn p3f_round2_finding2_mcp_agent_config_pr_proposal_executes_end_to_end() 
     assert_eq!(dec_onb.status, ApprovalStatus::Executed);
 
     // 5. REAL MCP `pipeline.open_pr` proposal (with `.tsf.toml` + `.tsf/watches/nightly.toml`) -> executes cleanly!
+    //    Re-run dry-run with the candidate `.tsf/watches/nightly.toml` overlay so the receipt
+    //    cryptographically binds the exact `extra_files_sha256` (Round-6 P1-1)!
+    let (st_dry_pa, body_dry_pa) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "extra_files": {
+                ".tsf/watches/nightly.toml": watch_toml,
+            },
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry_pa, StatusCode::OK, "overlay dry-run failed: {body_dry_pa}");
     let resp_pa = call_mcp_propose(
         &pa_server,
         json!({
@@ -5975,6 +6135,7 @@ async fn p3f_round4_finding3_repo_role_verification_fails_closed_on_corrupt_or_u
             passed_checks: vec!["ci".into()],
             completed_at_ms: now_ms,
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -7449,6 +7610,15 @@ async fn p3f_round5_finding3_pr_reconciliation_rejects_trailing_whitespace_filen
     let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 30);
     let agents_content = "# TSF Agent Instructions\n";
 
+    let (st_insp, body_insp) = post_local_json(
+        &router,
+        "/local/v1/onboarding/inspect",
+        &json!({ "repo": "mikeacjones/sample-rust" }),
+        None,
+    )
+    .await;
+    assert_eq!(st_insp, StatusCode::OK, "inspect failed: {body_insp}");
+
     let (st_dry, _) = post_local_json(
         &router,
         "/local/v1/onboarding/dry-run",
@@ -7456,6 +7626,9 @@ async fn p3f_round5_finding3_pr_reconciliation_rejects_trailing_whitespace_filen
             "repo": "mikeacjones/sample-rust",
             "base_sha": INITIAL_PINNED_SHA,
             "tsf_toml": draft_toml,
+            "extra_files": {
+                "AGENTS.md": agents_content,
+            },
         }),
         None,
     )
@@ -7637,6 +7810,10 @@ async fn p3f_round5_finding4_extra_files_allowlist_restricted_to_watches_and_age
             "repo": "mikeacjones/sample-rust",
             "base_sha": INITIAL_PINNED_SHA,
             "tsf_toml": draft_toml,
+            "extra_files": {
+                ".tsf/watches/upstream.toml": "name = \"upstream\"\n",
+                "AGENTS.md": "# Agents\n",
+            },
         }),
         None,
     )
@@ -7947,6 +8124,23 @@ async fn p3f_round6_p2_1_2_session_pinned_sha_drift_and_case_sensitive_branch_ta
         (s.session_id, t.turn_id)
     };
     seed_onboarding_default_branch_meta(tmp.path(), "mikeacjones", "sample-rust", INITIAL_PINNED_SHA, "main");
+    struct R6RulesetsPreviewProvider {
+        reconciler: Arc<RecordingRulesetReconciler>,
+    }
+    impl tsf_adapters::mcp_session::OnboardingRulesetsPreviewProvider for R6RulesetsPreviewProvider {
+        fn preview_rulesets(
+            &self,
+            entry: &tsf_policy::config::ProjectEntry,
+            app_ids_by_owner: &std::collections::BTreeMap<String, u64>,
+        ) -> Result<Vec<tsf_adapters::gh_rulesets::RepoProtectionReport>, String> {
+            tsf_bin::ui::console_routes::preview_onboarding_rulesets(
+                entry,
+                self.reconciler.as_ref(),
+                app_ids_by_owner,
+            )
+            .map_err(|errs| errs.join("; "))
+        }
+    }
     let ok_mcp = McpSessionServer::new(
         McpSessionContext::new(&ok_sid, SessionProfile::RepoOnboarding, "device:dev_local_uds")
             .with_turn_id(&ok_tid)
@@ -7954,7 +8148,10 @@ async fn p3f_round6_p2_1_2_session_pinned_sha_drift_and_case_sensitive_branch_ta
             .with_workspace_root(&ws)
             .with_state_dir(tmp.path()),
         Arc::clone(&state.ledger),
-    );
+    )
+    .with_rulesets_preview_provider(Arc::new(R6RulesetsPreviewProvider {
+        reconciler: Arc::clone(&h.reconciler),
+    }));
     let wrong_case = call_mcp_tool(
         &ok_mcp,
         TOOL_SESSION_PROPOSE_ACTION,
@@ -8383,6 +8580,11 @@ fn seed_onboarding_default_branch_meta(
     )
     .expect("valid onboarding meta path");
     fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+    let pinned_dir = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        state_dir, owner, repo, base_sha,
+    )
+    .expect("valid onboarding pinned workspace dir");
+    fs::create_dir_all(&pinned_dir).unwrap();
     fs::write(
         &meta_path,
         json!({ "default_branch": default_branch }).to_string(),
@@ -8469,6 +8671,7 @@ async fn round9_p1_5_onboarding_enroll_rejects_bad_testflight_at_proposal_and_ex
             passed_checks: vec!["fmt".into(), "clippy".into(), "test".into()],
             completed_at_ms: 1_750_000_000_000,
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -8940,6 +9143,15 @@ async fn round9_p2_9_agent_mcp_onboarding_enroll_executes_cleanly_through_defaul
     fs::create_dir_all(&workspace).unwrap();
     let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
     fs::write(workspace.join(".tsf.toml"), &draft_toml).unwrap();
+    let pinned_ws = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        POST_MERGE_SHA,
+    )
+    .unwrap();
+    fs::create_dir_all(&pinned_ws).unwrap();
+    fs::write(pinned_ws.join(".tsf.toml"), &draft_toml).unwrap();
     let draft_sha = sha256_hex(draft_toml.as_bytes());
     let parsed_draft_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
     let passed_checks: Vec<String> = parsed_draft_cfg
@@ -8960,6 +9172,7 @@ async fn round9_p2_9_agent_mcp_onboarding_enroll_executes_cleanly_through_defaul
             passed_checks,
             completed_at_ms: 1_750_000_000_000,
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -9430,6 +9643,11 @@ async fn final_p1_1_changed_github_rulesets_between_mcp_enroll_and_execution_fai
             default_long_poll_timeout_ms: 500,
         })
         .with_state_dir(tmp.path().to_path_buf())
+        .with_dry_run_check_verifier(Arc::new(
+            HostOnboardingDryRunCheckVerifier::with_static_platforms(vec![
+                mock_studio_linux_base_descriptor(),
+            ]),
+        ))
         .with_ruleset_reconciler(reconciler.clone())
         .with_repo_head_verifier(head_verifier),
     );
@@ -9437,6 +9655,15 @@ async fn final_p1_1_changed_github_rulesets_between_mcp_enroll_and_execution_fai
     let workspace = tmp.path().join("mcp-p1-1-ws");
     fs::create_dir_all(&workspace).unwrap();
     fs::write(workspace.join(".tsf.toml"), &draft_toml).unwrap();
+    let pinned_ws = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        POST_MERGE_SHA,
+    )
+    .unwrap();
+    fs::create_dir_all(&pinned_ws).unwrap();
+    fs::write(pinned_ws.join(".tsf.toml"), &draft_toml).unwrap();
     let tsf_sha = sha256_hex(draft_toml.as_bytes());
     let parsed_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
     let passed_checks: Vec<String> = parsed_cfg.checks.iter().map(|c| c.name.clone()).collect();
@@ -9451,6 +9678,7 @@ async fn final_p1_1_changed_github_rulesets_between_mcp_enroll_and_execution_fai
         passed_checks,
         completed_at_ms: 1_750_000_000_000,
         attempt_generation: 0,
+        requires_v2_receipt: false,
     };
     write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
 
@@ -9669,6 +9897,7 @@ async fn final_p2_7_dry_run_invalidates_receipt_before_rerun_and_fails_closed_on
         passed_checks,
         completed_at_ms: 1_750_000_000_000,
         attempt_generation: 0,
+        requires_v2_receipt: false,
     };
     write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
     assert!(receipt_path.is_file());
@@ -10015,6 +10244,7 @@ async fn codex_p1_4_console_enrollment_validates_all_companion_working_repos() {
             .collect(),
         completed_at_ms: 1_750_000_000_000,
         attempt_generation: 0,
+        requires_v2_receipt: false,
     };
     write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
 
@@ -10457,6 +10687,15 @@ async fn codex_p1_5_companion_working_repo_digest_binding_fails_closed_on_sha_or
     fs::create_dir_all(&ws).unwrap();
     let primary_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
     fs::write(ws.join(".tsf.toml"), &primary_toml).unwrap();
+    let pinned_ws = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        INITIAL_PINNED_SHA,
+    )
+    .unwrap();
+    fs::create_dir_all(&pinned_ws).unwrap();
+    fs::write(pinned_ws.join(".tsf.toml"), &primary_toml).unwrap();
     let companion_toml_v1 = primary_toml.clone();
     let companion_toml_v2 = primary_toml.replace("timeout_minutes = 25", "timeout_minutes = 20");
     assert_ne!(companion_toml_v1, companion_toml_v2);
@@ -10473,6 +10712,7 @@ async fn codex_p1_5_companion_working_repo_digest_binding_fails_closed_on_sha_or
         passed_checks: primary_cfg.checks.iter().map(|c| c.name.clone()).collect(),
         completed_at_ms: 1_750_000_000_000,
         attempt_generation: 0,
+        requires_v2_receipt: false,
     };
     write_onboarding_dry_run_check_receipt(tmp.path(), &receipt).unwrap();
 
@@ -10847,6 +11087,15 @@ async fn codex_p1_6_crash_between_generation_bump_and_receipt_unlink_rejected_by
     fs::create_dir_all(&ws).unwrap();
     let draft_toml = synthesize_draft_tsf_toml("main", &["rust".into()]);
     fs::write(ws.join(".tsf.toml"), &draft_toml).unwrap();
+    let pinned_ws = tsf_adapters::mcp_session::onboarding_pinned_workspace_dir(
+        tmp.path(),
+        "mikeacjones",
+        "sample-rust",
+        INITIAL_PINNED_SHA,
+    )
+    .unwrap();
+    fs::create_dir_all(&pinned_ws).unwrap();
+    fs::write(pinned_ws.join(".tsf.toml"), &draft_toml).unwrap();
     let repo_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
     let tsf_sha = sha256_hex(draft_toml.as_bytes());
 
@@ -10872,6 +11121,7 @@ async fn codex_p1_6_crash_between_generation_bump_and_receipt_unlink_rejected_by
         passed_checks: repo_cfg.checks.iter().map(|c| c.name.clone()).collect(),
         completed_at_ms: 1_750_000_000_000,
         attempt_generation: 0, // publish_if_current must stamp `gen1`!
+        requires_v2_receipt: false,
     };
     let published = publish_onboarding_dry_run_check_receipt_if_current(tmp.path(), &receipt, gen1)
         .unwrap()
@@ -11360,6 +11610,7 @@ cmd = "cargo test"
         passed_checks: vec!["unit".into()],
         completed_at_ms: 1_750_000_000_000,
         attempt_generation: 0,
+        requires_v2_receipt: false,
     };
     publish_onboarding_dry_run_check_receipt_if_current(tmp.path(), &receipt, gen1)
         .unwrap()

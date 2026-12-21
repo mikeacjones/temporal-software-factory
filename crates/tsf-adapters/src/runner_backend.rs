@@ -427,6 +427,253 @@ pub struct DockerRunnerBackend {
     probe_timeout: Duration,
 }
 
+/// Classification of how a declared Docker Runner capability is verified during platform
+/// inspection (Round-14 Spec P1-5).
+///
+/// Unrecognized capabilities MUST return [`DockerCapabilityProbeKind::Unprobed`] and fail closed
+/// instead of being blindly auto-verified!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockerCapabilityProbeKind {
+    /// Static platform OS or architecture tag matching the platform's own declared `os` / `arch`.
+    StaticPlatformTag,
+    /// Explicit POSIX shell probe executed inside the curated Docker image.
+    ShellProbe(String),
+    /// Unknown or unprovable capability — MUST NOT be auto-verified.
+    Unprobed,
+}
+
+fn parse_dashed_version_segments(version_slug: &str) -> Option<Vec<&str>> {
+    if version_slug.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = version_slug.split(['-', '.']).collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Verified OCI image metadata parsed from
+/// `docker image inspect --format '{{.Id}}|{{json .RepoDigests}}|{{.Os}}|{{.Architecture}}'`
+/// (Round-15 Spec P1-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerImageMetadata {
+    pub image_revision: String,
+    pub os: String,
+    pub arch: String,
+}
+
+fn canonical_docker_arch(arch: &str) -> String {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => "arm64".to_string(),
+        "x86_64" | "amd64" => "x86_64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Check whether a Docker image's OCI OS & architecture match the platform's declared `os`/`arch`
+/// (Round-15 Spec P1-2).
+pub fn docker_image_matches_platform(
+    image_os: &str,
+    image_arch: &str,
+    declared_os: &str,
+    declared_arch: &str,
+) -> bool {
+    let img_os = image_os.trim().to_ascii_lowercase();
+    let decl_os = declared_os.trim().to_ascii_lowercase();
+    let img_arch = canonical_docker_arch(image_arch);
+    let decl_arch = canonical_docker_arch(declared_arch);
+    !img_os.is_empty() && !img_arch.is_empty() && img_os == decl_os && img_arch == decl_arch
+}
+
+/// Parse `docker image inspect --format '{{.Id}}|{{json .RepoDigests}}|{{.Os}}|{{.Architecture}}'`
+/// failing closed whenever the digest, OS, or architecture field is missing or empty
+/// (Round-15 Spec P1-2).
+pub fn parse_docker_image_inspect_output(raw: &str) -> Option<DockerImageMetadata> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.splitn(4, '|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let image_revision = extract_docker_image_revision(&format!("{}|{}", parts[0], parts[1]))?;
+    let os = parts[2].trim().to_ascii_lowercase();
+    let arch = canonical_docker_arch(parts[3]);
+    if os.is_empty() || arch.is_empty() {
+        return None;
+    }
+    Some(DockerImageMetadata {
+        image_revision,
+        os,
+        arch,
+    })
+}
+
+/// Determine how a declared capability slug is verified on a curated Docker Runner platform
+/// (Round-14 Spec P1-5 & P2-1, Round-15 Spec P1-1 & P1-3).
+///
+/// Supports static OS/arch tags (`linux`, `arm64`, `x86_64`/`amd64` ONLY when matching the
+/// platform's own verified OS/arch) and real version/channel-specific runtime probes (`rust`
+/// stable-only, `rust-nightly`, `rust-beta`, `rust-1-80-0`, `python3`, `python-3-13`, `node`,
+/// `node22`, `node-22-14-0`, `go`, `go-1-23`, `java`, `java-21`, `ruby`, `ruby-3-3`, `zig`,
+/// `playwright-chromium`). Any unfamiliar capability returns
+/// [`DockerCapabilityProbeKind::Unprobed`] and fails closed.
+pub fn docker_capability_probe_kind(
+    cap: &str,
+    platform_os: &str,
+    platform_arch: &str,
+) -> DockerCapabilityProbeKind {
+    if cap.eq_ignore_ascii_case(platform_os)
+        || cap.eq_ignore_ascii_case(platform_arch)
+        || (platform_arch.eq_ignore_ascii_case("x86_64") && cap.eq_ignore_ascii_case("amd64"))
+    {
+        return DockerCapabilityProbeKind::StaticPlatformTag;
+    }
+
+    match cap {
+        // Round-16 Spec P2-4: Separate generic `rust` (`rustc` + `cargo`, compatible with stable,
+        // beta, AND nightly) from `rust-stable` (strictly stable `rustc X.Y.Z`) so `rust` +
+        // `rust-nightly`/`rust-beta` coexist cleanly on the same host platform!
+        "rust" => DockerCapabilityProbeKind::ShellProbe(
+            "command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1".into(),
+        ),
+        "rust-stable" => DockerCapabilityProbeKind::ShellProbe(
+            "rustc --version 2>/dev/null | grep -Eq '^rustc [0-9]+\\.[0-9]+\\.[0-9]+( |$)' && command -v cargo >/dev/null 2>&1".into(),
+        ),
+        "rust-nightly" => DockerCapabilityProbeKind::ShellProbe(
+            "rustc --version 2>/dev/null | grep -Eq '^rustc [0-9]+\\.[0-9]+\\.[0-9]+-nightly( |$)'".into(),
+        ),
+        "rust-beta" => DockerCapabilityProbeKind::ShellProbe(
+            "rustc --version 2>/dev/null | grep -Eq '^rustc [0-9]+\\.[0-9]+\\.[0-9]+-beta(\\.[0-9]+)?( |$)'".into(),
+        ),
+        "zig" => DockerCapabilityProbeKind::ShellProbe("command -v zig >/dev/null 2>&1".into()),
+        "python3" => {
+            DockerCapabilityProbeKind::ShellProbe("command -v python3 >/dev/null 2>&1".into())
+        }
+        "node" => DockerCapabilityProbeKind::ShellProbe("command -v node >/dev/null 2>&1".into()),
+        "bun" => DockerCapabilityProbeKind::ShellProbe("command -v bun >/dev/null 2>&1".into()),
+        "go" => DockerCapabilityProbeKind::ShellProbe("command -v go >/dev/null 2>&1".into()),
+        "java" => DockerCapabilityProbeKind::ShellProbe("command -v java >/dev/null 2>&1".into()),
+        "ruby" => DockerCapabilityProbeKind::ShellProbe("command -v ruby >/dev/null 2>&1".into()),
+        // Round-15 Spec P1-1: Match the curated web runner's `${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}`
+        // directory AND `chrome-headless-shell` executable (in addition to `chrome`/`headless_shell`).
+        "playwright-chromium" => DockerCapabilityProbeKind::ShellProbe(
+            "((test -d \"${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}\" && find \"${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}\" -maxdepth 4 -type f \\( -name 'chrome' -o -name 'headless_shell' -o -name 'chrome-headless-shell' \\) 2>/dev/null | grep -q .) || command -v chromium >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 || find /ms-playwright /root/.cache/ms-playwright /home -maxdepth 4 -type f \\( -name 'chrome' -o -name 'headless_shell' -o -name 'chrome-headless-shell' \\) 2>/dev/null | grep -q .)".into(),
+        ),
+        _ => {
+            if let Some(ver_slug) = cap.strip_prefix("rust-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                let regex = if parts.len() >= 3 {
+                    format!("^rustc {escaped}( |$)")
+                } else {
+                    format!("^rustc {escaped}(\\.[0-9]+)*( |$)")
+                };
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "rustc --version 2>/dev/null | grep -Eq '{regex}'"
+                ));
+            }
+            if let Some(ver_slug) = cap.strip_prefix("python-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                let regex = if parts.len() >= 3 {
+                    format!("^Python {escaped}( |$)")
+                } else {
+                    format!("^Python {escaped}(\\.[0-9]+)*( |$)")
+                };
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "python3 --version 2>/dev/null | grep -Eq '{regex}'"
+                ));
+            }
+            if let Some(ver_slug) = cap.strip_prefix("node-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                let regex = if parts.len() >= 3 {
+                    format!("^v{escaped}( |$)")
+                } else {
+                    format!("^v{escaped}(\\.[0-9]+)*( |$)")
+                };
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "node -v 2>/dev/null | grep -Eq '{regex}'"
+                ));
+            }
+            if let Some(major) = cap.strip_prefix("node")
+                && !major.is_empty()
+                && major.bytes().all(|b| b.is_ascii_digit())
+            {
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "node -v 2>/dev/null | grep -Eq '^v{major}\\.[0-9]+\\.[0-9]+( |$)'"
+                ));
+            }
+            if let Some(ver_slug) = cap.strip_prefix("bun-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                let regex = if parts.len() >= 3 {
+                    format!("^{escaped}( |$)")
+                } else {
+                    format!("^{escaped}(\\.[0-9]+)*( |$)")
+                };
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "bun --version 2>/dev/null | grep -Eq '{regex}'"
+                ));
+            }
+            if let Some(major) = cap.strip_prefix("bun")
+                && !major.is_empty()
+                && major.bytes().all(|b| b.is_ascii_digit())
+            {
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "bun --version 2>/dev/null | grep -Eq '^{major}\\.[0-9]+\\.[0-9]+( |$)'"
+                ));
+            }
+            if let Some(ver_slug) = cap.strip_prefix("go-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                let regex = if parts.len() >= 3 {
+                    format!("go{escaped}( |$)")
+                } else {
+                    format!("go{escaped}(\\.[0-9]+)*( |$)")
+                };
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "go version 2>/dev/null | grep -Eq '{regex}'"
+                ));
+            }
+            if let Some(ver_slug) = cap.strip_prefix("java-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "java -version 2>&1 | grep -Eq '\"{escaped}([._+]|\")'"
+                ));
+            }
+            if let Some(ver_slug) = cap.strip_prefix("ruby-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                let regex = if parts.len() >= 3 {
+                    format!("^ruby {escaped}(p[0-9]+)?( |$)")
+                } else {
+                    format!("^ruby {escaped}(\\.[0-9]+)*(p[0-9]+)?( |$)")
+                };
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "ruby --version 2>/dev/null | grep -Eq '{regex}'"
+                ));
+            }
+            DockerCapabilityProbeKind::Unprobed
+        }
+    }
+}
+
 impl DockerRunnerBackend {
     /// Construct a new [`DockerRunnerBackend`] from a validated [`RunnerPlatformConfig`].
     pub fn new(platform: RunnerPlatformConfig, docker_bin: Option<PathBuf>) -> Self {
@@ -472,14 +719,16 @@ impl DockerRunnerBackend {
         &self.runner
     }
 
-    async fn inspect_image_revision(&self) -> Result<String, RunnerError> {
+    async fn inspect_image_metadata(&self) -> Result<DockerImageMetadata, RunnerError> {
         let image = self.runner.config().image.as_str();
+        // Round-15 Spec P1-2: Query OCI `.Os` and `.Architecture` alongside `.Id` and
+        // `.RepoDigests` and verify they match the platform's declared `os`/`arch` fail-closed!
         let output = TokioCommand::new(&self.runner.config().docker_bin)
             .args([
                 "image",
                 "inspect",
                 "--format",
-                "{{.Id}}|{{json .RepoDigests}}",
+                "{{.Id}}|{{json .RepoDigests}}|{{.Os}}|{{.Architecture}}",
                 image,
             ])
             .stdin(Stdio::null())
@@ -494,9 +743,37 @@ impl DockerRunnerBackend {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        extract_docker_image_revision(&stdout).ok_or_else(|| RunnerError::VerificationFailed {
-            reason: format!("docker image inspect returned empty digest for '{image}'"),
-        })
+        let meta = parse_docker_image_inspect_output(&stdout).ok_or_else(|| {
+            RunnerError::VerificationFailed {
+                reason: format!(
+                    "docker image inspect returned incomplete metadata (digest/os/arch) for '{image}'"
+                ),
+            }
+        })?;
+        if !docker_image_matches_platform(
+            &meta.os,
+            &meta.arch,
+            self.platform.os.as_str(),
+            self.platform.arch.as_str(),
+        ) {
+            return Err(RunnerError::VerificationFailed {
+                reason: format!(
+                    "docker image '{image}' OS/arch '{}/{}' does not match declared platform '{}' ({}/{})",
+                    meta.os,
+                    meta.arch,
+                    self.platform.id,
+                    self.platform.os.as_str(),
+                    self.platform.arch.as_str(),
+                ),
+            });
+        }
+        Ok(meta)
+    }
+
+    async fn inspect_image_revision(&self) -> Result<String, RunnerError> {
+        self.inspect_image_metadata()
+            .await
+            .map(|meta| meta.image_revision)
     }
 
     async fn probe_declared_capabilities(
@@ -506,44 +783,90 @@ impl DockerRunnerBackend {
         let mut verified = BTreeSet::new();
         let mut diagnostics = Vec::new();
 
-        // Always collect non-tool platform metadata tags first (checked against host/guest below).
-        let mut tool_probes: Vec<(&str, &str)> = Vec::new();
+        // Round-14 Spec P1-5: NEVER blindly auto-verify unfamiliar/unprobed capabilities!
+        // Only static OS/arch platform tags matching this platform's own OS/arch OR capabilities
+        // backed by an explicit runtime shell probe may enter `verified`!
+        let mut tool_probes: Vec<(String, String)> = Vec::new();
+        let platform_os = self.platform.os.as_str();
+        let platform_arch = self.platform.arch.as_str();
         for cap in &self.platform.capabilities {
-            match cap.as_str() {
-                "rust" => tool_probes.push((
-                    "rust",
-                    "command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1",
-                )),
-                "zig" => tool_probes.push(("zig", "command -v zig >/dev/null 2>&1")),
-                "python3" => tool_probes.push(("python3", "command -v python3 >/dev/null 2>&1")),
-                "node22" => {
-                    tool_probes.push(("node22", "node -v 2>/dev/null | grep -q '^v22\\.'"))
-                }
-                "playwright-chromium" => tool_probes.push((
-                    "playwright-chromium",
-                    "test -d \"${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}\" && find \"${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}\" -maxdepth 4 -type f \\( -name 'chrome' -o -name 'headless_shell' -o -name 'chrome-headless-shell' \\) 2>/dev/null | grep -q .",
-                )),
-                other => {
-                    if let Ok(parsed) = RunnerCapability::new(other) {
+            match docker_capability_probe_kind(cap.as_str(), platform_os, platform_arch) {
+                DockerCapabilityProbeKind::StaticPlatformTag => {
+                    if let Ok(parsed) = RunnerCapability::new(cap.as_str()) {
                         verified.insert(parsed);
                     }
+                }
+                DockerCapabilityProbeKind::ShellProbe(expr) => {
+                    tool_probes.push((cap.as_str().to_string(), expr));
+                }
+                DockerCapabilityProbeKind::Unprobed => {
+                    diagnostics.push(format!(
+                        "capability '{}' has no verified runtime probe on Docker runner platform '{}' and cannot be auto-verified",
+                        cap.as_str(),
+                        self.platform.id
+                    ));
                 }
             }
         }
 
-        if !self.probe_tools || tool_probes.is_empty() {
+        // Round-16 Spec P2-4: Whenever a platform declares generic `"rust"` without explicitly
+        // declaring `"rust-stable"`, also run an optional non-failing probe for `"rust-stable"` so
+        // stable Rust images automatically earn `"rust-stable"` while nightly/beta images earn
+        // `["rust", "rust-nightly"]` without any false probe failure!
+        let declared_rust = self.platform.capabilities.iter().any(|c| c == "rust");
+        let declared_rust_stable = self
+            .platform
+            .capabilities
+            .iter()
+            .any(|c| c == "rust-stable");
+        let declared_rust_prerelease = self
+            .platform
+            .capabilities
+            .iter()
+            .any(|c| c == "rust-nightly" || c == "rust-beta");
+        let probe_optional_rust_stable = declared_rust && !declared_rust_stable;
+
+        // Round-16 Spec P1-7: NEVER skip container runtime `uname -s`/`uname -m` verification when
+        // `tool_probes` is empty (e.g. a static-only platform declaring `["linux", "arm64"]`)!
+        if !self.probe_tools {
             for (cap, _) in tool_probes {
-                if let Ok(parsed) = RunnerCapability::new(cap) {
+                if let Ok(parsed) = RunnerCapability::new(&cap) {
                     verified.insert(parsed);
                 }
+            }
+            if probe_optional_rust_stable
+                && !declared_rust_prerelease
+                && let Ok(parsed) = RunnerCapability::new("rust-stable")
+            {
+                verified.insert(parsed);
             }
             return Ok((verified, diagnostics));
         }
 
-        let mut script_lines = Vec::with_capacity(tool_probes.len());
+        // Round-15 Spec P1-2 & Round-16 Spec P1-7: Always execute runtime `uname -s`/`uname -m`
+        // verification inside the container so any runtime OS/architecture mismatch fails closed!
+        let expected_os_lower = platform_os.trim().to_ascii_lowercase();
+        let expected_arch_canon = canonical_docker_arch(platform_arch);
+        let mut script_lines = Vec::with_capacity(tool_probes.len() + 2);
+        script_lines.push(format!(
+            "OS_NOW=$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]'); \
+             ARCH_NOW=$(uname -m 2>/dev/null | tr '[:upper:]' '[:lower:]'); \
+             case \"$ARCH_NOW\" in aarch64|arm64) ARCH_NOW=arm64 ;; x86_64|amd64) ARCH_NOW=x86_64 ;; esac; \
+             if [ \"$OS_NOW\" != '{expected_os_lower}' ] || [ \"$ARCH_NOW\" != '{expected_arch_canon}' ]; then \
+               echo \"PLATFORM_MISMATCH:$OS_NOW:$ARCH_NOW\"; \
+             fi"
+        ));
         for (cap, expr) in &tool_probes {
             script_lines.push(format!(
                 "if {expr}; then echo 'CAP_OK:{cap}'; else echo 'CAP_FAIL:{cap}'; fi"
+            ));
+        }
+        if probe_optional_rust_stable
+            && let DockerCapabilityProbeKind::ShellProbe(stable_expr) =
+                docker_capability_probe_kind("rust-stable", platform_os, platform_arch)
+        {
+            script_lines.push(format!(
+                "if {stable_expr}; then echo 'OPT_CAP_OK:rust-stable'; fi"
             ));
         }
         let script = script_lines.join("; ");
@@ -576,9 +899,18 @@ impl DockerRunnerBackend {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut passed_set = BTreeSet::new();
+        let mut optional_passed_set = BTreeSet::new();
+        let mut platform_mismatch_diag: Option<String> = None;
         for line in stdout.lines().map(str::trim) {
-            if let Some(cap) = line.strip_prefix("CAP_OK:") {
+            if let Some(actual) = line.strip_prefix("PLATFORM_MISMATCH:") {
+                platform_mismatch_diag = Some(format!(
+                    "container runtime OS/arch '{actual}' does not match declared platform '{}' ({}/{})",
+                    self.platform.id, platform_os, platform_arch
+                ));
+            } else if let Some(cap) = line.strip_prefix("CAP_OK:") {
                 passed_set.insert(cap.trim().to_string());
+            } else if let Some(cap) = line.strip_prefix("OPT_CAP_OK:") {
+                optional_passed_set.insert(cap.trim().to_string());
             } else if let Some(cap) = line.strip_prefix("CAP_FAIL:") {
                 diagnostics.push(format!(
                     "capability '{}' probe failed inside curated image '{}'",
@@ -587,10 +919,15 @@ impl DockerRunnerBackend {
                 ));
             }
         }
+        if let Some(mismatch) = platform_mismatch_diag {
+            verified.clear();
+            diagnostics.push(mismatch);
+            return Ok((verified, diagnostics));
+        }
 
         for (cap, _) in tool_probes {
-            if passed_set.contains(cap) {
-                if let Ok(parsed) = RunnerCapability::new(cap) {
+            if passed_set.contains(&cap) {
+                if let Ok(parsed) = RunnerCapability::new(&cap) {
                     verified.insert(parsed);
                 }
             } else if !diagnostics
@@ -601,6 +938,12 @@ impl DockerRunnerBackend {
                     "capability '{cap}' probe did not report OK inside curated image '{image_ref}'"
                 ));
             }
+        }
+        if probe_optional_rust_stable
+            && optional_passed_set.contains("rust-stable")
+            && let Ok(parsed) = RunnerCapability::new("rust-stable")
+        {
+            verified.insert(parsed);
         }
 
         Ok((verified, diagnostics))
@@ -2920,6 +3263,288 @@ pub(crate) fn append_bounded_output(dst: &mut String, chunk: &str, max_bytes: us
     }
 }
 
+/// Starvation-free bounded per-pattern failure-artifact collector with failed/oversized read
+/// backfill (Round-8 P1-8, Round-9 P2-4):
+///
+/// Pass 1 guarantees `base_quota = max_files / unique_globs.len()` SUCCESSFUL captures per
+/// configured pattern (skipping unreadable or oversized files and backfilling from the next
+/// matching candidate for that pattern!). Pass 2 redistributes remaining slots up to `max_files`
+/// across unattempted matching candidates in sorted order.
+pub fn collect_starvation_free_failure_artifacts_with_reader<F>(
+    sorted_candidate_paths: &[&str],
+    globs: &[String],
+    max_files: usize,
+    mut read_file: F,
+) -> Vec<CapturedArtifact>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    if max_files == 0 || globs.is_empty() {
+        return Vec::new();
+    }
+    let mut unique_globs: Vec<&str> = Vec::new();
+    for g in globs {
+        let trimmed = g.trim();
+        if !trimmed.is_empty() && !unique_globs.contains(&trimmed) {
+            unique_globs.push(trimmed);
+        }
+    }
+    if unique_globs.is_empty() {
+        return Vec::new();
+    }
+
+    let safe_candidates: Vec<&str> = sorted_candidate_paths
+        .iter()
+        .copied()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.contains(".."))
+        .collect();
+
+    let mut artifacts: Vec<CapturedArtifact> = Vec::new();
+    let mut attempted: BTreeSet<String> = BTreeSet::new();
+
+    // Pass 1: Guaranteed per-pattern quota counted by SUCCESSFUL captures (failed/oversized reads
+    // backfill from the next matching candidate instead of burning guaranteed quota!).
+    let base_quota = max_files / unique_globs.len();
+    if base_quota > 0 {
+        for glob in &unique_globs {
+            let mut captured_for_glob = 0usize;
+            for rel_path in &safe_candidates {
+                if captured_for_glob >= base_quota || artifacts.len() >= max_files {
+                    break;
+                }
+                if tsf_policy::mcp::glob_match(glob, rel_path)
+                    && attempted.insert((*rel_path).to_string())
+                    && let Some(bytes) = read_file(rel_path)
+                {
+                    artifacts.push(CapturedArtifact {
+                        path: (*rel_path).to_string(),
+                        bytes,
+                    });
+                    captured_for_glob += 1;
+                }
+            }
+        }
+    }
+
+    // Pass 2: Redistribute unused slots up to `max_files` across remaining unattempted candidates.
+    if artifacts.len() < max_files {
+        for rel_path in &safe_candidates {
+            if artifacts.len() >= max_files {
+                break;
+            }
+            if unique_globs
+                .iter()
+                .any(|g| tsf_policy::mcp::glob_match(g, rel_path))
+                && attempted.insert((*rel_path).to_string())
+                && let Some(bytes) = read_file(rel_path)
+            {
+                artifacts.push(CapturedArtifact {
+                    path: (*rel_path).to_string(),
+                    bytes,
+                });
+            }
+        }
+    }
+
+    artifacts
+}
+
+/// Starvation-free bounded per-pattern failure-artifact path selector assuming all matching
+/// candidates are readable (Round-8 P1-8).
+pub fn select_starvation_free_failure_artifact_paths(
+    sorted_candidate_paths: &[&str],
+    globs: &[String],
+    max_files: usize,
+) -> Vec<String> {
+    collect_starvation_free_failure_artifacts_with_reader(
+        sorted_candidate_paths,
+        globs,
+        max_files,
+        |_| Some(Vec::new()),
+    )
+    .into_iter()
+    .map(|a| a.path)
+    .collect()
+}
+
+/// Component-wise relative path safety check for failure artifact collection (Round-20 Spec P2-3):
+/// permits valid filenames containing `..` inside a path component (such as `reports/run..trace.zip`),
+/// while strictly rejecting absolute paths, empty segments, `.` segments, and `..` traversal segments!
+pub fn is_safe_artifact_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// Hard cap for `.tsf-omitted-artifacts.txt` diagnostic payload (32 KiB, well below the 512 KiB
+/// per-artifact ceiling) (Round-20 Spec P2-4).
+pub const MAX_OMITTED_ARTIFACTS_DIAGNOSTIC_BYTES: usize = 32 * 1024;
+
+/// Attach a strictly bounded `.tsf-omitted-artifacts.txt` diagnostics artifact when any failure
+/// artifacts were omitted, guaranteeing BOTH:
+/// 1. `artifacts.len() <= max_files` (reserving/evicting 1 slot within `max_files` when needed), AND
+/// 2. diagnostic payload byte length `<= max_artifact_bytes.min(MAX_OMITTED_ARTIFACTS_DIAGNOSTIC_BYTES)`.
+///
+/// (Round-20 Spec P2-4)
+pub fn attach_bounded_omitted_diagnostics_artifact(
+    artifacts: &mut Vec<CapturedArtifact>,
+    omitted: &[String],
+    max_files: usize,
+    max_artifact_bytes: usize,
+) {
+    if omitted.is_empty() || max_files == 0 || max_artifact_bytes == 0 {
+        return;
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(omitted.len() + 1);
+    let max_captured_with_diag = max_files.saturating_sub(1);
+    if artifacts.len() > max_captured_with_diag {
+        let evicted = artifacts.len() - max_captured_with_diag;
+        artifacts.truncate(max_captured_with_diag);
+        lines.push(format!(
+            "evicted {evicted} captured failure artifact(s) to preserve diagnostic summary within max_files={max_files}"
+        ));
+    }
+    lines.extend(omitted.iter().cloned());
+
+    let budget = max_artifact_bytes.min(MAX_OMITTED_ARTIFACTS_DIAGNOSTIC_BYTES);
+    let full = format!("{}\n", lines.join("\n"));
+    let payload_bytes = if full.len() <= budget {
+        full.into_bytes()
+    } else {
+        const SUFFIX: &str = "\n... (omitted-artifacts diagnostics truncated to budget)\n";
+        if budget <= SUFFIX.len() {
+            let mut end = budget;
+            while end > 0 && !full.is_char_boundary(end) {
+                end -= 1;
+            }
+            full.as_bytes()[..end].to_vec()
+        } else {
+            let mut end = budget - SUFFIX.len();
+            while end > 0 && !full.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut truncated = full[..end].to_string();
+            truncated.push_str(SUFFIX);
+            truncated.into_bytes()
+        }
+    };
+    artifacts.push(CapturedArtifact {
+        path: ".tsf-omitted-artifacts.txt".to_string(),
+        bytes: payload_bytes,
+    });
+}
+
+/// Starvation-free bounded failure-artifact selector with explicit diagnostics for skipped/oversized
+/// files so operators can always see when a matched artifact exceeded the per-file ceiling
+/// (Round-19 Spec P2-3, Round-20 Spec P2-3 & P2-4).
+pub async fn collect_starvation_free_failure_artifacts_with_diagnostics_async<F, Fut>(
+    sorted_candidate_paths: &[&str],
+    globs: &[String],
+    max_files: usize,
+    mut read_file: F,
+) -> (Vec<CapturedArtifact>, Vec<String>)
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, String>>,
+{
+    if globs.is_empty() || max_files == 0 || sorted_candidate_paths.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut unique_globs: Vec<&str> = Vec::new();
+    for raw in globs {
+        let g = raw.trim();
+        if !g.is_empty() && !unique_globs.contains(&g) {
+            unique_globs.push(g);
+        }
+    }
+    if unique_globs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut safe_candidates: Vec<&str> = Vec::new();
+    let mut omitted_diagnostics: Vec<String> = Vec::new();
+    for raw_path in sorted_candidate_paths {
+        let p = raw_path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if is_safe_artifact_rel_path(p) {
+            safe_candidates.push(p);
+        } else if unique_globs.iter().any(|g| tsf_policy::mcp::glob_match(g, p)) {
+            omitted_diagnostics.push(format!(
+                "omitted unsafe failure artifact path '{p}': rejected by component-wise path safety check"
+            ));
+        }
+    }
+
+    let mut artifacts: Vec<CapturedArtifact> = Vec::new();
+    let mut attempted: BTreeSet<String> = BTreeSet::new();
+
+    // Pass 1: Guaranteed per-pattern quota counted by SUCCESSFUL reads (Round-9 P2-4 backfill).
+    let base_quota = max_files / unique_globs.len();
+    if base_quota > 0 {
+        for glob in &unique_globs {
+            let mut captured_for_glob = 0usize;
+            for rel_path in &safe_candidates {
+                if captured_for_glob >= base_quota || artifacts.len() >= max_files {
+                    break;
+                }
+                if tsf_policy::mcp::glob_match(glob, rel_path)
+                    && attempted.insert((*rel_path).to_string())
+                {
+                    match read_file((*rel_path).to_string()).await {
+                        Ok(bytes) => {
+                            artifacts.push(CapturedArtifact {
+                                path: (*rel_path).to_string(),
+                                bytes,
+                            });
+                            captured_for_glob += 1;
+                        }
+                        Err(reason) => {
+                            omitted_diagnostics.push(format!(
+                                "omitted failure artifact '{rel_path}': {reason}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Redistribute unused slots up to `max_files` across remaining unattempted candidates.
+    if artifacts.len() < max_files {
+        for rel_path in &safe_candidates {
+            if artifacts.len() >= max_files {
+                break;
+            }
+            if unique_globs
+                .iter()
+                .any(|g| tsf_policy::mcp::glob_match(g, rel_path))
+                && attempted.insert((*rel_path).to_string())
+            {
+                match read_file((*rel_path).to_string()).await {
+                    Ok(bytes) => {
+                        artifacts.push(CapturedArtifact {
+                            path: (*rel_path).to_string(),
+                            bytes,
+                        });
+                    }
+                    Err(reason) => {
+                        omitted_diagnostics.push(format!(
+                            "omitted failure artifact '{rel_path}': {reason}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    (artifacts, omitted_diagnostics)
+}
+
 async fn collect_docker_failure_artifacts(
     runner: &DockerRunner,
     container_name: &str,
@@ -2941,30 +3566,30 @@ async fn collect_docker_failure_artifacts(
         return Vec::new();
     }
 
-    let mut artifacts = Vec::new();
-    for rel_path in list_out.combined_output.lines().map(str::trim) {
-        if rel_path.is_empty() || rel_path.contains("..") {
-            continue;
+    let candidates: Vec<&str> = list_out.combined_output.lines().collect();
+    let (mut artifacts, omitted) = collect_starvation_free_failure_artifacts_with_diagnostics_async(
+        &candidates,
+        globs,
+        MAX_FAILURE_ARTIFACT_FILES,
+        |rel_path| async move {
+            let guest_path = format!("{workspace_root}/{rel_path}");
+            runner
+                .read_file_from_guest(container_name, &guest_path, max_artifact_bytes)
+                .await
+                .map_err(|err| err.to_string())
+        },
+    )
+    .await;
+    if !omitted.is_empty() {
+        for diag in &omitted {
+            tracing::warn!(container = container_name, max_artifact_bytes, "{diag}");
         }
-        if !globs
-            .iter()
-            .any(|g| tsf_policy::mcp::glob_match(g, rel_path))
-        {
-            continue;
-        }
-        let guest_path = format!("{workspace_root}/{rel_path}");
-        if let Ok(bytes) = runner
-            .read_file_from_guest(container_name, &guest_path, max_artifact_bytes)
-            .await
-        {
-            artifacts.push(CapturedArtifact {
-                path: rel_path.to_string(),
-                bytes,
-            });
-            if artifacts.len() >= MAX_FAILURE_ARTIFACT_FILES {
-                break;
-            }
-        }
+        attach_bounded_omitted_diagnostics_artifact(
+            &mut artifacts,
+            &omitted,
+            MAX_FAILURE_ARTIFACT_FILES,
+            max_artifact_bytes,
+        );
     }
     artifacts
 }
@@ -2990,30 +3615,30 @@ async fn collect_tart_failure_artifacts(
         return Vec::new();
     }
 
-    let mut artifacts = Vec::new();
-    for rel_path in list_out.combined_output.lines().map(str::trim) {
-        if rel_path.is_empty() || rel_path.contains("..") {
-            continue;
+    let candidates: Vec<&str> = list_out.combined_output.lines().collect();
+    let (mut artifacts, omitted) = collect_starvation_free_failure_artifacts_with_diagnostics_async(
+        &candidates,
+        globs,
+        MAX_FAILURE_ARTIFACT_FILES,
+        |rel_path| async move {
+            let guest_path = format!("{workspace_root}/{rel_path}");
+            runner
+                .read_file_from_guest(vm_name, &guest_path, max_artifact_bytes)
+                .await
+                .map_err(|err| err.to_string())
+        },
+    )
+    .await;
+    if !omitted.is_empty() {
+        for diag in &omitted {
+            tracing::warn!(vm = vm_name, max_artifact_bytes, "{diag}");
         }
-        if !globs
-            .iter()
-            .any(|g| tsf_policy::mcp::glob_match(g, rel_path))
-        {
-            continue;
-        }
-        let guest_path = format!("{workspace_root}/{rel_path}");
-        if let Ok(bytes) = runner
-            .read_file_from_guest(vm_name, &guest_path, max_artifact_bytes)
-            .await
-        {
-            artifacts.push(CapturedArtifact {
-                path: rel_path.to_string(),
-                bytes,
-            });
-            if artifacts.len() >= MAX_FAILURE_ARTIFACT_FILES {
-                break;
-            }
-        }
+        attach_bounded_omitted_diagnostics_artifact(
+            &mut artifacts,
+            &omitted,
+            MAX_FAILURE_ARTIFACT_FILES,
+            max_artifact_bytes,
+        );
     }
     artifacts
 }

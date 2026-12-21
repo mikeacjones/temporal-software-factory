@@ -35,6 +35,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use temporalio_client::{Client as TemporalClient, WorkflowQueryOptions, WorkflowSignalOptions};
 use tsf_activities::automerge::RulesetProtectionReconciler;
+use tsf_adapters::ci_workflow_parser::{
+    InspectedHostPlatformContext, MAX_CI_WORKFLOW_BYTES, MAX_ONBOARDING_CONFIG_FILE_BYTES,
+    MAX_ONBOARDING_WORKFLOW_FILES, MAX_ONBOARDING_WORKFLOW_TOTAL_BYTES,
+    SharedOnboardingCiPlanOptions, dir_has_exact_case_entry,
+    inspect_ci_workflows_from_dir_for_base_branch,
+    inspect_ci_workflows_from_git_commit_for_base_branch, inspect_host_platforms_from_registry,
+    lookup_registered_project_fail_closed,
+    plan_onboarding_ci_migration_for_workspace_with_project_and_commit,
+    read_committed_ci_workflow_blobs_from_git_bounded, read_committed_git_blob_bounded_at_commit,
+    read_committed_git_text_bounded_at_commit, read_committed_git_tree_blobs_at_commit,
+    resolve_effective_publish_base_checks,
+    resolve_effective_publish_base_checks_with_registered, validate_live_pr_verification_target,
+};
+use tsf_adapters::onboarding_receipt::{
+    compute_canonical_config_pr_validation_evidence, compute_onboarding_extra_files_sha256,
+    validate_project_repos_github_only,
+};
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_operator::{GhCliOperatorClient, GhOperatorError};
 use tsf_adapters::git_mirror::GitAuth;
@@ -65,6 +82,11 @@ use tsf_policy::capacity::{
     CapacityAdmissionState, CapacityBudget, CapacityGroupBudget, LeasePriority, LeaseRequest,
     pool_ram_gib,
 };
+use tsf_policy::ci_migration::{
+    CiMigrationPlan, CiMigrationPlanInput, DryRunGroupExecutionEvidence,
+    OnboardingDryRunCheckReceiptV2, ParsedCiWorkflow, plan_ci_migration,
+};
+use tsf_policy::identity::{GitHostId, RepositoryRef};
 use tsf_policy::config::{
     AutonomyMode, CheckStepConfig, CheckTier, HostConfig, MAX_MACOS_SLOTS, ProjectEntry,
     ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole, RunnerAdapterKind, RunnerArch,
@@ -93,10 +115,12 @@ use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::console_routes::{
     OnboardingDryRunCheckReceipt, OnboardingEnrollProposalRequest,
     begin_onboarding_dry_run_attempt, build_onboarding_enroll_approval_params,
-    compute_enrollment_policy_revision, dry_run_onboarding_registry_merge, handle_resolve_approval,
+    compute_enrollment_policy_revision, dry_run_onboarding_registry_merge,
+    git_commit_exists_in_repo, handle_resolve_approval,
     invalidate_onboarding_dry_run_check_receipt_if_current, list_config_pr_evidences,
-    preview_onboarding_rulesets, publish_onboarding_dry_run_check_receipt_if_current,
-    read_config_pr_evidence, validate_onboarding_configs,
+    onboarding_dry_run_workflows_dir, preview_onboarding_rulesets, read_config_pr_evidence,
+    validate_onboarding_configs,
+    verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms_and_workspace,
 };
 
 /// Maximum captured output retained per preflight/check step (16 KiB after secret scrubbing).
@@ -271,7 +295,9 @@ pub(crate) fn find_registered_primary_project_fail_closed(
             .iter()
             .find(|p| {
                 p.repos.iter().any(|r| {
-                    r.full_name().eq_ignore_ascii_case(full_slug) && r.role == RepoRole::Primary
+                    r.effective_git_host_id() == tsf_policy::identity::GitHostId::github()
+                        && r.full_name().eq_ignore_ascii_case(full_slug)
+                        && r.role == RepoRole::Primary
                 })
             })
             .cloned()
@@ -306,7 +332,8 @@ pub(crate) fn find_registered_runnable_project_fail_closed(
             .iter()
             .find(|p| {
                 p.repos.iter().any(|r| {
-                    r.full_name().eq_ignore_ascii_case(full_slug)
+                    r.effective_git_host_id() == tsf_policy::identity::GitHostId::github()
+                        && r.full_name().eq_ignore_ascii_case(full_slug)
                         && r.role != RepoRole::PublicRelease
                 })
             })
@@ -437,14 +464,21 @@ pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String>
     Ok(rel.to_path_buf())
 }
 
-/// Validate every key in `extra_files`, rejecting unsafe/non-normalized paths AND duplicate or
-/// case-insensitive colliding paths (macOS/APFS protection, P1 #1).
+/// Validate every key and payload size in `extra_files`, rejecting unsafe/non-normalized paths,
+/// duplicate or case-insensitive colliding paths (macOS/APFS protection, P1 #1), AND payloads
+/// exceeding [`MAX_ONBOARDING_CONFIG_FILE_BYTES`] (1 MiB, Round-16 Standards P2-2).
 pub(crate) fn validate_config_pr_extra_files(
     extra_files: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let mut seen_folded = BTreeSet::new();
-    for rel_path in extra_files.keys() {
+    for (rel_path, content) in extra_files {
         validate_config_pr_rel_path(rel_path)?;
+        if (content.len() as u64) > MAX_ONBOARDING_CONFIG_FILE_BYTES {
+            return Err(format!(
+                "proposed config PR extra file '{rel_path}' ({} bytes) exceeds maximum allowed size ({MAX_ONBOARDING_CONFIG_FILE_BYTES} bytes)",
+                content.len()
+            ));
+        }
         let folded = rel_path.to_lowercase();
         if !seen_folded.insert(folded) {
             return Err(format!(
@@ -522,6 +556,7 @@ pub fn write_confined_file(
 
     let mut cur = canonical_root.clone();
     for dir_seg in parents {
+        let parent_dir = cur.clone();
         cur.push(dir_seg);
         match fs::symlink_metadata(&cur) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -539,6 +574,14 @@ pub fn write_confined_file(
                 ));
             }
             Ok(meta) => {
+                // Round-15 Standards P2-1: Enforce exact component casing on case-insensitive
+                // APFS so writing `.tsf/foo` NEVER writes through an existing `.TSF` directory!
+                if !dir_has_exact_case_entry(&parent_dir, dir_seg)? {
+                    return Err(format!(
+                        "refusing to write through case-mismatched directory ancestor '{dir_seg}' for '{}'",
+                        rel_path.display()
+                    ));
+                }
                 if meta.file_type().is_symlink() {
                     return Err(format!(
                         "refusing to write through repository symlink ancestor '{}'",
@@ -578,6 +621,15 @@ pub fn write_confined_file(
             ));
         }
         Ok(meta) => {
+            // Round-15 Standards P2-1: Enforce exact destination filename casing on
+            // case-insensitive APFS so overlaying `AGENTS.md` onto a checkout containing
+            // lowercase `agents.md` FAILS CLOSED instead of silently modifying `agents.md`!
+            if !dir_has_exact_case_entry(&cur, file_name)? {
+                return Err(format!(
+                    "refusing to overwrite case-mismatched file '{}' on case-insensitive filesystem",
+                    rel_path.display()
+                ));
+            }
             if meta.file_type().is_symlink() {
                 return Err(format!(
                     "refusing to overwrite repository symlink at '{}'",
@@ -649,6 +701,11 @@ pub fn read_confined_file(scratch_root: &Path, rel_path: &Path) -> Result<Option
 
     let mut cur = canonical_root.clone();
     for dir_seg in parents {
+        // Round-14 Standards P2-1: Enforce exact component casing on case-insensitive APFS so
+        // e.g. `.GitHub` or `.TSF` NEVER masquerades as `.github` or `.tsf`.
+        if !dir_has_exact_case_entry(&cur, dir_seg)? {
+            return Ok(None);
+        }
         cur.push(dir_seg);
         match fs::symlink_metadata(&cur) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -688,6 +745,9 @@ pub fn read_confined_file(scratch_root: &Path, rel_path: &Path) -> Result<Option
         }
     }
 
+    if !dir_has_exact_case_entry(&cur, file_name)? {
+        return Ok(None);
+    }
     let target = cur.join(file_name);
     match fs::symlink_metadata(&target) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -1092,11 +1152,7 @@ pub fn render_config_pr_canonical_diff(
 
 /// Deterministic SHA-256 commitment over sorted `extra_files` contents.
 pub fn compute_extra_files_sha256(extra_files: &BTreeMap<String, String>) -> String {
-    let mut material = String::from("tsf-extra-files-v1\n");
-    for (path, content) in extra_files {
-        material.push_str(&format!("{path}={}\n", sha256_hex(content.as_bytes())));
-    }
-    sha256_hex(material.as_bytes())
+    compute_onboarding_extra_files_sha256(extra_files)
 }
 
 /// Compute canonical `policy_revision` for `onboarding.open_config_pr`, `config.open_pr`, and
@@ -1142,7 +1198,6 @@ pub fn compute_config_pr_validation_evidence(
     extra_files: &BTreeMap<String, String>,
     dry_run_checks_sha256: Option<&str>,
 ) -> Result<String, String> {
-    let extra_sha = compute_extra_files_sha256(extra_files);
     if let Some(tsf_raw) = tsf_toml {
         let checks_sha = dry_run_checks_sha256
             .map(str::trim)
@@ -1170,7 +1225,7 @@ pub fn compute_config_pr_validation_evidence(
                     )
                 })?;
         }
-        let tsf_toml_sha256 = sha256_hex(tsf_raw.as_bytes());
+        let mut rulesets_and_registry_evidence: Option<String> = None;
         if let Some(entry) = project_entry {
             repo_cfg
                 .validate_against_project(entry)
@@ -1187,40 +1242,24 @@ pub fn compute_config_pr_validation_evidence(
                     Some(&reg_sha),
                 )
                 .map_err(|e| e.join("; "))?;
-                let material = format!(
-                    "tsf-open-config-pr-evidence-v2\nbase_evidence={base}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n"
-                );
-                Ok(sha256_hex(material.as_bytes()))
-            } else {
-                let canonical_project_toml = (ProjectsConfig {
-                    version: 1,
-                    projects: vec![entry.clone()],
-                })
-                .to_toml_string()
-                .map_err(|e| format!("project_entry validation error: {e}"))?;
-                let material = format!(
-                    "tsf-open-config-pr-evidence-v2\nrepo_toml_sha256={tsf_toml_sha256}\nproject_entry_sha256={}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
-                    sha256_hex(canonical_project_toml.as_bytes()),
-                );
-                Ok(sha256_hex(material.as_bytes()))
+                rulesets_and_registry_evidence = Some(base);
             }
         } else {
             validate_onboarding_configs(tsf_raw, None, None, None).map_err(|e| e.join("; "))?;
-            let material = format!(
-                "tsf-config-pr-evidence-v2\nbase_sha={}\nrepo_toml_sha256={tsf_toml_sha256}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
-                base_sha.trim().to_ascii_lowercase(),
-            );
-            Ok(sha256_hex(material.as_bytes()))
         }
+        // P2-1 & Round-4 P2-4: Emit the EXACT SAME canonical Approval-card proposal-evidence
+        // commitment (including rulesets preview + dry-run registry merge evidence when present)
+        // as MCP agent turns (`mcp_session.rs`)!
+        compute_canonical_config_pr_validation_evidence(
+            base_sha,
+            Some(tsf_raw),
+            project_entry,
+            extra_files,
+            Some(checks_sha),
+            rulesets_and_registry_evidence.as_deref(),
+        )
     } else {
-        if extra_files.is_empty() {
-            return Err("config PR has neither .tsf.toml nor extra_files".into());
-        }
-        let material = format!(
-            "tsf-config-pr-extra-only-v2\nbase_sha={}\nextra_files_sha256={extra_sha}\n",
-            base_sha.trim().to_ascii_lowercase(),
-        );
-        Ok(sha256_hex(material.as_bytes()))
+        compute_canonical_config_pr_validation_evidence(base_sha, None, None, extra_files, None, None)
     }
 }
 
@@ -1816,7 +1855,16 @@ impl OnboardingInspector for LiveOnboardingInspector {
                     ));
                 }
 
-                let existing_tsf_toml = read_confined_file(&checkout_dir, Path::new(".tsf.toml"))?;
+                // Round-12 P2-1 & Round-14 Standards P2-2: Read `.tsf.toml` from the exact
+                // committed Git blob at `pinned_sha` with bounded size enforcement BEFORE
+                // materializing bytes so `.gitattributes` filters and oversized blobs never
+                // diverge or exhaust memory!
+                let existing_tsf_toml = read_committed_git_text_bounded_at_commit(
+                    &checkout_dir,
+                    &pinned_sha,
+                    ".tsf.toml",
+                    Some(ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES),
+                )?;
 
                 let detected_stacks = detect_repo_stacks(&checkout_dir);
                 // P2 #4: Persist a bounded read-only pinned checkout snapshot (without `.git`)
@@ -1942,7 +1990,15 @@ impl OnboardingInspector for LiveOnboardingInspector {
 
                 let mut files = BTreeMap::new();
                 for rel in rel_paths_owned {
-                    let content = read_confined_file(&checkout_dir, Path::new(&rel))?;
+                    // Round-12 P2-1 & Round-14 Standards P2-2: Read exact committed Git blobs at
+                    // `base_sha_owned` with bounded size enforcement so `.gitattributes` EOL/smudge
+                    // filters and oversized blobs cannot alter pinned digests or exhaust memory!
+                    let content = read_committed_git_text_bounded_at_commit(
+                        &checkout_dir,
+                        &base_sha_owned,
+                        &rel,
+                        Some(ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES),
+                    )?;
                     files.insert(rel, content);
                 }
                 Ok(PinnedRepoFilesSnapshot {
@@ -2112,8 +2168,8 @@ pub async fn handle_onboarding_inspect(
 /// Bounds for persisted pre-enrollment read-only onboarding checkout snapshots (P2 #4).
 const ONBOARDING_SNAPSHOT_MAX_FILES: usize = 512;
 const ONBOARDING_SNAPSHOT_MAX_GENERAL_FILE_BYTES: u64 = 256 * 1024;
-const ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
-const ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+const ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES: u64 = MAX_ONBOARDING_CONFIG_FILE_BYTES;
+const ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES: u64 = MAX_ONBOARDING_WORKFLOW_TOTAL_BYTES;
 const ONBOARDING_SNAPSHOT_MAX_DEPTH: usize = 8;
 
 fn is_skipped_snapshot_dir(name: &str) -> bool {
@@ -2134,36 +2190,324 @@ fn is_skipped_snapshot_dir(name: &str) -> bool {
 
 fn copy_priority_snapshot_files(
     checkout_dir: &Path,
+    pinned_sha: &str,
     staging_dir: &Path,
     copied_files: &mut usize,
     total_bytes: &mut u64,
 ) -> Result<(), String> {
-    for rel in [Path::new(".tsf.toml"), Path::new("AGENTS.md")] {
-        if let Some(content) = read_confined_file(checkout_dir, rel)? {
-            let bytes = content.as_bytes();
-            if bytes.len() as u64 <= ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES {
+    // Round-12 P2-1 & Round-13 Standards P2-2: When `checkout_dir` is a Git repository, read
+    // `.tsf.toml`, `AGENTS.md`, and `.tsf/*` strictly from exact committed Git blobs at
+    // `pinned_sha` with size and aggregate budget enforcement DURING traversal — failing closed
+    // instead of silently omitting oversized or budget-exceeding configuration files!
+    if checkout_dir.join(".git").exists() {
+        for rel_str in [".tsf.toml", "AGENTS.md"] {
+            if let Some(bytes) = read_committed_git_blob_bounded_at_commit(
+                checkout_dir,
+                pinned_sha,
+                rel_str,
+                Some(ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES),
+            )? {
+                let len = bytes.len() as u64;
+                if *copied_files >= ONBOARDING_SNAPSHOT_MAX_FILES
+                    || total_bytes.saturating_add(len) > ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+                {
+                    return Err(format!(
+                        "onboarding snapshot budget exceeded before copying '{rel_str}'; refusing incomplete snapshot"
+                    ));
+                }
+                let rel = Path::new(rel_str);
+                write_confined_file(staging_dir, rel, &bytes)?;
+                let dst = staging_dir.join(rel);
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+                *copied_files += 1;
+                *total_bytes = total_bytes.saturating_add(len);
+            }
+        }
+        let remaining_files = ONBOARDING_SNAPSHOT_MAX_FILES.saturating_sub(*copied_files);
+        let remaining_bytes = ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES.saturating_sub(*total_bytes);
+        let tsf_blobs = read_committed_git_tree_blobs_at_commit(
+            checkout_dir,
+            pinned_sha,
+            ".tsf",
+            ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES,
+            remaining_files,
+            remaining_bytes,
+        )?;
+        for (rel_path_str, bytes) in tsf_blobs {
+            let len = bytes.len() as u64;
+            if *copied_files >= ONBOARDING_SNAPSHOT_MAX_FILES
+                || total_bytes.saturating_add(len) > ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+            {
+                return Err(format!(
+                    "onboarding snapshot budget exceeded before copying '{rel_path_str}'; refusing incomplete snapshot"
+                ));
+            }
+            let child_rel = Path::new(&rel_path_str);
+            write_confined_file(staging_dir, child_rel, &bytes)?;
+            let dst = staging_dir.join(child_rel);
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+            *copied_files += 1;
+            *total_bytes = total_bytes.saturating_add(len);
+        }
+    } else {
+        for rel in [Path::new(".tsf.toml"), Path::new("AGENTS.md")] {
+            if let Some(content) = read_confined_file(checkout_dir, rel)? {
+                let bytes = content.as_bytes();
+                let len = bytes.len() as u64;
+                if len > ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES {
+                    return Err(format!(
+                        "configuration file '{}' ({len} bytes) exceeds maximum allowed size ({ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES} bytes); refusing incomplete onboarding snapshot",
+                        rel.display()
+                    ));
+                }
+                if *copied_files >= ONBOARDING_SNAPSHOT_MAX_FILES
+                    || total_bytes.saturating_add(len) > ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+                {
+                    return Err(format!(
+                        "onboarding snapshot budget exceeded before copying '{}'; refusing incomplete snapshot",
+                        rel.display()
+                    ));
+                }
                 write_confined_file(staging_dir, rel, bytes)?;
                 let dst = staging_dir.join(rel);
                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
                 *copied_files += 1;
-                *total_bytes += bytes.len() as u64;
+                *total_bytes = total_bytes.saturating_add(len);
+            }
+        }
+        let tsf_dir = checkout_dir.join(".tsf");
+        if dir_has_exact_case_entry(checkout_dir, ".tsf")?
+            && let Ok(meta) = fs::symlink_metadata(&tsf_dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            copy_bounded_snapshot_tree(
+                checkout_dir,
+                Path::new(".tsf"),
+                staging_dir,
+                1,
+                ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES,
+                copied_files,
+                total_bytes,
+            )?;
+        }
+    }
+
+    // P2-3, Round-6 P2-2, & Round-10 P2-1: CI workflow files MUST be copied fail-closed from the
+    // exact committed Git blob bytes at the full 40-hex `pinned_sha` (NEVER mutable `"HEAD"`!)
+    // when `checkout_dir` is a Git repository (immune to `.gitattributes` EOL transforms like
+    // `text eol=crlf`!), falling back to direct disk reads only for synthetic non-Git directories.
+    if checkout_dir.join(".git").exists() {
+        let max_wf_bytes =
+            (MAX_CI_WORKFLOW_BYTES as u64).min(ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES);
+        let remaining_files = ONBOARDING_SNAPSHOT_MAX_FILES
+            .saturating_sub(*copied_files)
+            .min(MAX_ONBOARDING_WORKFLOW_FILES);
+        let remaining_bytes = ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+            .saturating_sub(*total_bytes)
+            .min(MAX_ONBOARDING_WORKFLOW_TOTAL_BYTES);
+        // Round-14 Standards P2-2 & Round-15 Standards P2-3: Enforce centralized per-file,
+        // file-count, and aggregate byte budgets via `git cat-file -s` BEFORE materializing bytes!
+        let blobs = read_committed_ci_workflow_blobs_from_git_bounded(
+            checkout_dir,
+            pinned_sha,
+            max_wf_bytes as usize,
+            Some(remaining_files),
+            Some(remaining_bytes),
+        )
+        .map_err(|e| {
+            format!("failed to read committed CI workflows from git commit '{pinned_sha}': {e}")
+        })?;
+        for (rel_path_str, bytes) in blobs {
+            let len = bytes.len() as u64;
+            if len > max_wf_bytes {
+                return Err(format!(
+                    "CI workflow file '{rel_path_str}' ({len} bytes) exceeds maximum allowed size ({max_wf_bytes} bytes); refusing incomplete onboarding snapshot"
+                ));
+            }
+            if *copied_files >= ONBOARDING_SNAPSHOT_MAX_FILES
+                || *total_bytes + len > ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+            {
+                return Err(format!(
+                    "onboarding snapshot budget exceeded before copying CI workflow '{rel_path_str}'; refusing incomplete snapshot"
+                ));
+            }
+            let child_rel = Path::new(&rel_path_str);
+            write_confined_file(staging_dir, child_rel, &bytes)?;
+            let dst = staging_dir.join(child_rel);
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+            *copied_files += 1;
+            *total_bytes += len;
+        }
+    } else {
+        for (parent_dir, wf_dir) in [
+            (Path::new(".github"), Path::new(".github/workflows")),
+            (Path::new(".forgejo"), Path::new(".forgejo/workflows")),
+        ] {
+            copy_ci_workflow_dir_fail_closed(
+                checkout_dir,
+                parent_dir,
+                wf_dir,
+                staging_dir,
+                copied_files,
+                total_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn is_ci_workflow_yaml_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".yml") || lower.ends_with(".yaml")
+}
+
+fn copy_ci_workflow_dir_fail_closed(
+    checkout_dir: &Path,
+    parent_rel: &Path,
+    wf_rel: &Path,
+    staging_dir: &Path,
+    copied_files: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let parent_name = parent_rel
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if !dir_has_exact_case_entry(checkout_dir, parent_name)? {
+        return Ok(());
+    }
+    let abs_parent = checkout_dir.join(parent_rel);
+    match fs::symlink_metadata(&abs_parent) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect CI directory '{}': {e}",
+                parent_rel.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked CI parent directory '{}' in onboarding snapshot",
+                    parent_rel.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Ok(());
             }
         }
     }
-    let tsf_dir = checkout_dir.join(".tsf");
-    if let Ok(meta) = fs::symlink_metadata(&tsf_dir)
-        && meta.is_dir()
-        && !meta.file_type().is_symlink()
-    {
-        copy_bounded_snapshot_tree(
-            checkout_dir,
-            Path::new(".tsf"),
-            staging_dir,
-            1,
-            ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES,
-            copied_files,
-            total_bytes,
-        )?;
+
+    let wf_name = wf_rel
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if !dir_has_exact_case_entry(&abs_parent, wf_name)? {
+        return Ok(());
+    }
+    let abs_wf = checkout_dir.join(wf_rel);
+    match fs::symlink_metadata(&abs_wf) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect CI workflows directory '{}': {e}",
+                wf_rel.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked CI workflows directory '{}' in onboarding snapshot",
+                    wf_rel.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "CI workflows path '{}' is not a regular directory",
+                    wf_rel.display()
+                ));
+            }
+        }
+    }
+
+    let entries = fs::read_dir(&abs_wf).map_err(|e| {
+        format!(
+            "failed to read CI workflows directory '{}': {e}",
+            wf_rel.display()
+        )
+    })?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "failed to enumerate entry in CI workflows directory '{}': {e}",
+                wf_rel.display()
+            )
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+
+    let max_wf_bytes = (MAX_CI_WORKFLOW_BYTES as u64).min(ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES);
+    for child_abs in children {
+        let meta = fs::symlink_metadata(&child_abs).map_err(|e| {
+            format!(
+                "failed to stat CI workflow entry '{}': {e}",
+                child_abs.display()
+            )
+        })?;
+        let name = child_abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                format!(
+                    "non-UTF-8 entry in CI workflows directory '{}'",
+                    wf_rel.display()
+                )
+            })?;
+        if !is_ci_workflow_yaml_name(name) {
+            continue;
+        }
+        let child_rel = wf_rel.join(name);
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked CI workflow file '{}' in onboarding snapshot",
+                child_rel.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "CI workflow path '{}' is not a regular file",
+                child_rel.display()
+            ));
+        }
+        let len = meta.len();
+        if len > max_wf_bytes {
+            return Err(format!(
+                "CI workflow file '{}' ({len} bytes) exceeds maximum allowed size ({max_wf_bytes} bytes); refusing incomplete onboarding snapshot",
+                child_rel.display()
+            ));
+        }
+        if *copied_files >= ONBOARDING_SNAPSHOT_MAX_FILES
+            || *total_bytes + len > ONBOARDING_SNAPSHOT_MAX_TOTAL_BYTES
+        {
+            return Err(format!(
+                "onboarding snapshot budget exceeded before copying CI workflow '{}'; refusing incomplete snapshot",
+                child_rel.display()
+            ));
+        }
+        let bytes = fs::read(&child_abs).map_err(|e| {
+            format!(
+                "failed to read CI workflow file '{}': {e}",
+                child_rel.display()
+            )
+        })?;
+        write_confined_file(staging_dir, &child_rel, &bytes)?;
+        let dst = staging_dir.join(&child_rel);
+        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o444));
+        *copied_files += 1;
+        *total_bytes += bytes.len() as u64;
     }
     Ok(())
 }
@@ -2224,8 +2568,20 @@ fn copy_bounded_snapshot_tree(
             if is_skipped_snapshot_dir(name) {
                 continue;
             }
-            if rel_dir.as_os_str().is_empty() && name == ".tsf" {
-                // Already copied in priority pass.
+            // Round-14 Standards P2-1: Exclude priority config/CI directories case-insensitively
+            // on case-insensitive APFS so `.GitHub/workflows/*` or `.TSF/*` NEVER collide with or
+            // masquerade as exact-case committed `.github/workflows/*` or `.tsf/*`!
+            let rel_str = rel_dir.to_str().unwrap_or_default();
+            if (rel_dir.as_os_str().is_empty()
+                && (name.eq_ignore_ascii_case(".tsf")
+                    || (name.eq_ignore_ascii_case(".github") && name != ".github")
+                    || (name.eq_ignore_ascii_case(".forgejo") && name != ".forgejo")))
+                || (rel_str.eq_ignore_ascii_case(".github")
+                    && name.eq_ignore_ascii_case("workflows"))
+                || (rel_str.eq_ignore_ascii_case(".forgejo")
+                    && name.eq_ignore_ascii_case("workflows"))
+            {
+                // Already copied in priority pass (or wrong-case shadow of a priority CI dir).
                 continue;
             }
             copy_bounded_snapshot_tree(
@@ -2238,7 +2594,10 @@ fn copy_bounded_snapshot_tree(
                 total_bytes,
             )?;
         } else if meta.is_file() {
-            if rel_dir.as_os_str().is_empty() && (name == ".tsf.toml" || name == "AGENTS.md") {
+            if rel_dir.as_os_str().is_empty()
+                && (name.eq_ignore_ascii_case(".tsf.toml")
+                    || name.eq_ignore_ascii_case("AGENTS.md"))
+            {
                 continue;
             }
             let len = meta.len();
@@ -2402,6 +2761,7 @@ pub(crate) fn persist_onboarding_pinned_workspace_from_checkout(
     if let Err(err) = (|| -> Result<(), String> {
         copy_priority_snapshot_files(
             checkout_dir,
+            pinned_sha,
             &staging_dir,
             &mut copied_files,
             &mut total_bytes,
@@ -2550,6 +2910,30 @@ pub struct OnboardingDryRunExecutionOutput {
     pub check_results: Vec<OnboardingDryRunCheckResult>,
 }
 
+/// Phase 4 execution & inspection evidence returned alongside v1
+/// [`OnboardingDryRunExecutionOutput`] from [`OnboardingDryRunExecutor`].
+#[derive(Debug, Clone, Default)]
+pub struct OnboardingDryRunV2Evidence {
+    pub group_executions: BTreeMap<String, DryRunGroupExecutionEvidence>,
+    pub host_context: Option<InspectedHostPlatformContext>,
+    pub pinned_workflows: Vec<ParsedCiWorkflow>,
+    /// Independently inspected repository default branch (from pinned snapshot metadata or live
+    /// remote HEAD) used for default-branch release cost advisories (Round-16 Standards P2-1).
+    pub repo_default_branch: Option<String>,
+}
+
+/// Output pair returned by [`OnboardingDryRunExecutor::execute_dry_run_with_admitter_and_evidence`],
+/// combining the v1 [`OnboardingDryRunExecutionOutput`] with Phase 4 [`OnboardingDryRunV2Evidence`]
+/// for [`OnboardingDryRunCheckReceiptV2`].
+pub type OnboardingDryRunEvidenceResult = (
+    OnboardingDryRunExecutionOutput,
+    OnboardingDryRunV2Evidence,
+);
+
+/// Boxed `Send` future returned by [`OnboardingDryRunExecutor::execute_dry_run_with_admitter_and_evidence`].
+pub type BoxOnboardingDryRunEvidenceFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<OnboardingDryRunEvidenceResult, String>> + Send + 'a>>;
+
 /// Injectable disposable isolated Runner executor for Step 3 (`POST /local/v1/onboarding/dry-run`).
 pub trait OnboardingDryRunExecutor: Send + Sync {
     fn execute_dry_run<'a>(
@@ -2565,6 +2949,25 @@ pub trait OnboardingDryRunExecutor: Send + Sync {
         _admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
         self.execute_dry_run(input)
+    }
+
+    /// Execute a dry-run and return both the v1 [`OnboardingDryRunExecutionOutput`] and Phase 4
+    /// evidence (group executions, live-inspected host platforms, pinned CI workflows) for
+    /// [`OnboardingDryRunCheckReceiptV2`] (Spec §4.2, ADR-0022), overlaying any reviewed
+    /// `extra_files` into the disposable scratch checkout (P1-1).
+    fn execute_dry_run_with_admitter_and_evidence<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+        admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+        extra_files: BTreeMap<String, String>,
+    ) -> BoxOnboardingDryRunEvidenceFuture<'a> {
+        let _ = extra_files;
+        Box::pin(async move {
+            let out = self
+                .execute_dry_run_with_admitter(input, admitter_override)
+                .await?;
+            Ok((out, OnboardingDryRunV2Evidence::default()))
+        })
     }
 }
 
@@ -3595,15 +3998,90 @@ async fn execute_admitted_with_deadline_and_reconcile(
     }
 }
 
+/// Persist ONLY the immutable committed CI workflow blobs (`.github/workflows/*`,
+/// `.forgejo/workflows/*`) at the exact verified `base_sha` into
+/// `<state_dir>/onboarding-dry-run-workflows/...` atomically (Round-32 Standards P2-2). Never
+/// writes `.tsf.toml`, overlays, or mutable `<sha>.meta.json` (which is promoted strictly under
+/// the generation-fenced receipt lock in `publish_onboarding_dry_run_receipts_atomic_if_current_with_default_branch`,
+/// Round-40 Standards P2-1), and never populates `onboarding-workspaces/` (which belongs exclusively
+/// to `/inspect`).
+fn persist_dry_run_pinned_workflows_from_git_checkout(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    checkout_dir: &Path,
+) -> Result<(), String> {
+    let Some(target_dir) = onboarding_dry_run_workflows_dir(state_dir, owner, repo, base_sha)
+    else {
+        return Err(format!(
+            "invalid dry-run workflow cache coordinates '{owner}/{repo}@{base_sha}'"
+        ));
+    };
+    if target_dir.is_dir() {
+        return Ok(());
+    }
+    let repo_dir = target_dir
+        .parent()
+        .ok_or_else(|| "invalid dry-run workflow cache parent".to_string())?;
+    let blobs = tsf_adapters::ci_workflow_parser::read_committed_ci_workflow_blobs_from_git(
+        checkout_dir,
+        base_sha,
+    )
+    .map_err(|e| {
+        format!(
+            "failed to read committed CI workflow blobs at '{owner}/{repo}@{base_sha}' for dry-run cache: {e}"
+        )
+    })?;
+    fs::create_dir_all(repo_dir).map_err(|e| {
+        format!(
+            "failed to create dry-run workflow cache root '{}': {e}",
+            repo_dir.display()
+        )
+    })?;
+    let _ = fs::set_permissions(repo_dir, fs::Permissions::from_mode(0o700));
+
+    let rand = random_hex(8).map_err(|e| {
+        format!("failed to generate staging suffix for dry-run workflow cache: {e}")
+    })?;
+    let staging_dir = repo_dir.join(format!(".staging-{base_sha}-{}", rand.as_str()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("failed to create dry-run workflow cache staging dir: {e}"))?;
+    let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700));
+
+    for (rel_path, bytes) in &blobs {
+        if let Err(err) = write_confined_file(&staging_dir, Path::new(rel_path), bytes) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!(
+                "failed to persist committed CI workflow '{rel_path}' into dry-run cache: {err}"
+            ));
+        }
+        let _ = fs::set_permissions(staging_dir.join(rel_path), fs::Permissions::from_mode(0o444));
+    }
+
+    if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        if !target_dir.is_dir() {
+            return Err(format!(
+                "failed to promote dry-run workflow cache '{}': {err}",
+                target_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_pinned_scratch_checkout(
     state_dir: &Path,
     owner: &str,
     repo: &str,
     base_sha: &str,
     tsf_toml: &str,
+    extra_files: &BTreeMap<String, String>,
     gh_bin: Option<&Path>,
     remote_url_override: Option<&str>,
-) -> Result<(ScratchTempDir, PathBuf), String> {
+) -> Result<(ScratchTempDir, PathBuf, Result<String, String>), String> {
     let scratch = ScratchTempDir::new("onboard-dry-run")?;
     let workspace = scratch.path().join("workspace");
     fs::create_dir_all(&workspace)
@@ -3671,6 +4149,33 @@ fn prepare_pinned_scratch_checkout(
         ));
     }
 
+    // Round-18 Standards P2-1 & Round-20 Standards P2-1: Resolve the remote repository's
+    // authoritative default branch via `git ls-remote --symref <remote_url> HEAD` during direct
+    // wizard dry-runs, propagating spawn/exit/parse errors fail-closed (NEVER swallowing them
+    // via `.ok()` or silently falling back to candidate `base_branch`!).
+    let remote_default_branch_res: Result<String, String> = (|| {
+        let out = build_safe_git_command_with_bin(Path::new("git"), &auth, Some(&remote_url))
+            .args(["ls-remote", "--symref", &remote_url, "HEAD"])
+            .output()
+            .map_err(|e| format!("failed to spawn git ls-remote --symref for default branch: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git ls-remote --symref failed with status {}: {}",
+                out.status,
+                scrub_git_output_with_auth(&String::from_utf8_lossy(&out.stderr), &auth, 1024)
+            ));
+        }
+        let stdout = String::from_utf8(out.stdout).map_err(|e| {
+            format!("git ls-remote --symref returned non-UTF-8 output: {e}")
+        })?;
+        parse_ls_remote_default_branch_and_head(&stdout)
+            .0
+            .ok_or_else(|| {
+                "git ls-remote --symref output did not include a valid HEAD symref default branch"
+                    .to_string()
+            })
+    })();
+
     let head_out = build_safe_git_command(&GitAuth::None)
         .arg("-C")
         .arg(&workspace)
@@ -3686,12 +4191,38 @@ fn prepare_pinned_scratch_checkout(
         ));
     }
 
-    // P1 #1: Overlay the candidate `.tsf.toml` strictly via symlink-rejecting confined write!
+    // Round-32 Standards P2-2: Persist the exact committed CI workflow blobs at `base_sha`
+    // (BEFORE overlaying candidate `.tsf.toml` / `extra_files`) into the dedicated dry-run
+    // workflow cache so first-time onboarding dry-run -> enrollment / config-PR approval
+    // verification ALWAYS has an authoritative committed workflow source even without a prior
+    // `/inspect` call or host bare mirror (without masquerading as a full `/inspect` snapshot!).
+    persist_dry_run_pinned_workflows_from_git_checkout(
+        state_dir, owner, repo, base_sha, &workspace,
+    )?;
+
+    if (tsf_toml.len() as u64) > MAX_ONBOARDING_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "proposed .tsf.toml ({} bytes) exceeds maximum allowed size ({MAX_ONBOARDING_CONFIG_FILE_BYTES} bytes)",
+            tsf_toml.len()
+        ));
+    }
+    // P1 #1: Overlay the candidate `.tsf.toml` AND any reviewed `extra_files` (`AGENTS.md`,
+    // `.tsf/watches/*`) strictly via symlink-rejecting confined writes so dry-run checks execute
+    // against the EXACT proposed tree (P1-1)!
     write_confined_file(&workspace, Path::new(".tsf.toml"), tsf_toml.as_bytes())
         .map_err(|e| format!("failed to overlay candidate .tsf.toml safely: {e}"))?;
+    if !extra_files.is_empty() {
+        validate_config_pr_extra_files(extra_files)
+            .map_err(|e| format!("invalid extra_files for dry-run scratch checkout: {e}"))?;
+        for (rel_path, content) in extra_files {
+            write_confined_file(&workspace, Path::new(rel_path), content.as_bytes()).map_err(
+                |e| format!("failed to overlay candidate extra file '{rel_path}' safely: {e}"),
+            )?;
+        }
+    }
     // Defense-in-depth: strip any `.git/hooks` directory before archiving into a Runner tar stream.
     let _ = fs::remove_dir_all(workspace.join(".git").join("hooks"));
-    Ok((scratch, workspace))
+    Ok((scratch, workspace, remote_default_branch_res))
 }
 
 /// Build independent `[preflight]` step invocations (`(step_name, shell_command)`).
@@ -4186,7 +4717,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
         &self,
         input: OnboardingDryRunExecutionInput,
         admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
-    ) -> Result<OnboardingDryRunExecutionOutput, String> {
+        extra_files: BTreeMap<String, String>,
+    ) -> Result<OnboardingDryRunEvidenceResult, String> {
         let gh_bin = self.gh_bin.clone();
         let remote_url_override = self.remote_url_override.clone();
         let state_dir_for_git = input.state_dir.clone();
@@ -4194,18 +4726,80 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let repo_for_git = input.repo.clone();
         let base_sha_for_git = input.base_sha.clone();
         let tsf_toml_for_git = input.tsf_toml.clone();
+        let base_branch_for_git = input.repo_cfg.git.base_branch.clone();
 
-        let workspace_tar = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            let (_scratch, workspace) = prepare_pinned_scratch_checkout(
+        struct PreparedDryRunWorkspace {
+            tar: Vec<u8>,
+            pinned_workflows: Vec<ParsedCiWorkflow>,
+            default_branch: Option<String>,
+        }
+        let PreparedDryRunWorkspace {
+            tar: workspace_tar,
+            pinned_workflows,
+            default_branch: scratch_default_branch,
+        } = tokio::task::spawn_blocking(move || -> Result<PreparedDryRunWorkspace, String> {
+            let (_scratch, workspace, remote_default_branch_res) = prepare_pinned_scratch_checkout(
                 &state_dir_for_git,
                 &owner_for_git,
                 &repo_for_git,
                 &base_sha_for_git,
                 &tsf_toml_for_git,
+                &extra_files,
                 gh_bin.as_deref(),
                 remote_url_override.as_deref(),
             )?;
-            create_workspace_tar_bytes(&workspace)
+            // Round-6 P2-2: Inspect CI workflows directly from committed Git blob bytes at
+            // `base_sha_for_git` (bypassing `.gitattributes` EOL transforms) so `blob_sha256`
+            // ALWAYS matches the exact committed Git blob hash!
+            let pinned_workflows =
+                if tsf_adapters::ci_workflow_parser::is_git_repo_or_bare_mirror(&workspace) {
+                inspect_ci_workflows_from_git_commit_for_base_branch(
+                    &workspace,
+                    &base_sha_for_git,
+                    Some(&base_branch_for_git),
+                )
+            } else {
+                inspect_ci_workflows_from_dir_for_base_branch(
+                    &workspace,
+                    Some(&base_branch_for_git),
+                )
+            }
+            .map_err(|e| {
+                format!(
+                    "fail-closed CI workflow inspection on pinned commit '{base_sha_for_git}' failed: {e}"
+                )
+            })?;
+            // Round-19 Standards P1-1 & Round-20 Standards P2-1: Freshly queried
+            // `remote_default_branch` MUST win over (and reject disagreement with) stale cached
+            // inspection metadata or bare mirror `HEAD`, AND probe failures fail closed whenever
+            // no verified authoritative default branch is available!
+            let cached_default_branch =
+                tsf_adapters::mcp_session::resolve_authoritative_default_branch(
+                    Some(&state_dir_for_git),
+                    Some(&workspace),
+                    &owner_for_git,
+                    &repo_for_git,
+                    &base_sha_for_git,
+                );
+            let default_branch = match (remote_default_branch_res, cached_default_branch) {
+                (Ok(remote), Some(cached)) if remote != cached => {
+                    return Err(format!(
+                        "stale cached repository default branch '{cached}' disagrees with freshly queried remote default branch '{remote}' — re-inspect repository before dry-run"
+                    ));
+                }
+                (Ok(remote), _) => Some(remote),
+                (Err(remote_err), _) => {
+                    return Err(format!(
+                        "failed to resolve authoritative remote repository default branch: {remote_err}"
+                    ));
+                }
+            };
+            let tar = create_workspace_tar_bytes(&workspace)?;
+            Ok(PreparedDryRunWorkspace {
+                tar,
+                pinned_workflows,
+                default_branch,
+            })
         })
         .await
         .map_err(|e| format!("disposable dry-run checkout task join failed: {e}"))??;
@@ -4223,10 +4817,11 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let preflight_steps = build_preflight_steps(&input.repo_cfg);
 
         let mut all_results: Vec<OnboardingDryRunCheckResult> = Vec::new();
+        let mut group_executions: BTreeMap<String, DryRunGroupExecutionEvidence> = BTreeMap::new();
         let mut preflight_passed = true;
         let mut checks_passed = true;
 
-        for (group_idx, group) in check_groups.iter().enumerate() {
+        for group in &check_groups {
             let group_req = group.effective_requirements(&input.repo_cfg.runner);
             let resolved = registry
                 .resolve_plan(
@@ -4256,7 +4851,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
 
             // Build independent prep commands:
             // 1. Gate-0 zero-Apple-certs check for macOS Tart VMs BEFORE any untrusted repo command.
-            // 2. Repository `[preflight]` steps (run once on the first group; each in its own shell).
+            // 2. Repository `[preflight]` steps executed independently inside EVERY Check group's
+            //    disposable container/VM (matching live `check.rs`, Round-7 P2-6!).
             // 3. `.tsf.toml` v2 group `prep_commands` (credential-free under verified egress blocking).
             let needs_macos_gate0 =
                 backend.platform_config().adapter == RunnerAdapterKind::TartMacos
@@ -4273,11 +4869,14 @@ impl LiveDisposableOnboardingDryRunExecutor {
                     true,
                 ));
             }
-            if group_idx == 0 {
-                for (step_name, step_cmd) in &preflight_steps {
-                    prep_commands.push(step_cmd.clone());
-                    prep_meta.push((step_name.clone(), "preflight".to_string(), false));
-                }
+            for (step_name, step_cmd) in &preflight_steps {
+                prep_commands.push(step_cmd.clone());
+                let display_name = if is_multi_group {
+                    format!("{}/{step_name}", group.name)
+                } else {
+                    step_name.clone()
+                };
+                prep_meta.push((display_name, "preflight".to_string(), false));
             }
             for (prep_idx, prep_cmd) in group.prep_commands.iter().enumerate() {
                 prep_commands.push(prep_cmd.clone());
@@ -4337,6 +4936,14 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 )
             })?;
 
+            let group_evidence = DryRunGroupExecutionEvidence {
+                group_name: group.name.clone(),
+                platform_id: resolved.platform_id.clone(),
+                platform_revision: resolved.platform_revision.clone(),
+                image_revision: resolved.image_revision.clone(),
+                runner_isolation: resolved.isolation,
+                legacy_pool: Some(lease_pool),
+            };
             let admitted = AdmittedExecutionPlan {
                 run_id: lease_guard.run_id(),
                 workitem_id: Some(workitem_id.clone()),
@@ -4486,14 +5093,67 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 checks_passed = false;
                 break;
             }
+            group_executions.insert(group.name.clone(), group_evidence);
         }
 
-        Ok(OnboardingDryRunExecutionOutput {
-            runner_isolation: "disposable_runner".to_string(),
-            preflight_passed,
-            checks_passed: preflight_passed && checks_passed,
-            check_results: all_results,
-        })
+        let all_checks_passed = preflight_passed && checks_passed;
+        // Inspect live platforms through `RunnerBackendRegistry` AFTER group execution succeeds so
+        // pre-execution `resolve_plan` -> `execute` image-drift checks are never perturbed (P1-1).
+        // P1-8: Verify that EVERY executed group's platform_id, platform_revision, and
+        // image_revision STILL match the post-run inspected descriptor (fail closed on drift!).
+        let host_context = if all_checks_passed && !group_executions.is_empty() {
+            let ctx = inspect_host_platforms_from_registry(&registry, capacity_groups).await;
+            for (gname, ev) in &group_executions {
+                let Some(desc) = ctx.platforms.iter().find(|p| p.id == ev.platform_id) else {
+                    return Err(format!(
+                        "StaleExecutionPlan: executed platform '{}' for check group '{gname}' disappeared before receipt publication",
+                        ev.platform_id.as_str()
+                    ));
+                };
+                if !desc.verified
+                    || desc.platform_revision != ev.platform_revision
+                    || desc.image_revision != ev.image_revision
+                {
+                    return Err(format!(
+                        "StaleExecutionPlan: executed platform '{}' for check group '{gname}' drifted before receipt publication (executed platform_rev='{}' image_rev='{}', live verified={} platform_rev='{}' image_rev='{}')",
+                        ev.platform_id.as_str(),
+                        ev.platform_revision,
+                        ev.image_revision,
+                        desc.verified,
+                        desc.platform_revision,
+                        desc.image_revision,
+                    ));
+                }
+            }
+            Some(ctx)
+        } else {
+            None
+        };
+
+        let inspected_default_branch = scratch_default_branch.or_else(|| {
+            tsf_adapters::mcp_session::resolve_authoritative_default_branch(
+                Some(&input.state_dir),
+                None,
+                &input.owner,
+                &input.repo,
+                &input.base_sha,
+            )
+        });
+
+        Ok((
+            OnboardingDryRunExecutionOutput {
+                runner_isolation: "disposable_runner".to_string(),
+                preflight_passed,
+                checks_passed: all_checks_passed,
+                check_results: all_results,
+            },
+            OnboardingDryRunV2Evidence {
+                group_executions,
+                host_context,
+                pinned_workflows,
+                repo_default_branch: inspected_default_branch,
+            },
+        ))
     }
 }
 
@@ -4503,7 +5163,12 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
         input: OnboardingDryRunExecutionInput,
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
         let executor = self.clone();
-        Box::pin(async move { executor.execute_dry_run_via_runner_backend(input, None).await })
+        Box::pin(async move {
+            let (out, _) = executor
+                .execute_dry_run_via_runner_backend(input, None, BTreeMap::new())
+                .await?;
+            Ok(out)
+        })
     }
 
     fn execute_dry_run_with_admitter<'a>(
@@ -4513,8 +5178,23 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
         let executor = self.clone();
         Box::pin(async move {
+            let (out, _) = executor
+                .execute_dry_run_via_runner_backend(input, admitter_override, BTreeMap::new())
+                .await?;
+            Ok(out)
+        })
+    }
+
+    fn execute_dry_run_with_admitter_and_evidence<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+        admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+        extra_files: BTreeMap<String, String>,
+    ) -> BoxOnboardingDryRunEvidenceFuture<'a> {
+        let executor = self.clone();
+        Box::pin(async move {
             executor
-                .execute_dry_run_via_runner_backend(input, admitter_override)
+                .execute_dry_run_via_runner_backend(input, admitter_override, extra_files)
                 .await
         })
     }
@@ -4524,37 +5204,11 @@ fn all_declared_dry_run_checks_passed(
     repo_cfg: &RepoConfig,
     passed_check_names: &[String],
 ) -> bool {
-    let groups = repo_cfg.effective_check_groups();
-    if groups.is_empty() {
-        return false;
-    }
-    let multi_group = !repo_cfg.check_groups.is_empty();
-    let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for group in &groups {
-        for check in &group.checks {
-            *name_counts.entry(check.name.as_str()).or_insert(0) += 1;
-        }
-    }
-    for group in &groups {
-        for check in &group.checks {
-            let qualified = format!("{}/{}", group.name, check.name);
-            let matched = if multi_group {
-                if name_counts.get(check.name.as_str()).copied().unwrap_or(0) > 1 {
-                    passed_check_names.iter().any(|n| n == &qualified)
-                } else {
-                    passed_check_names
-                        .iter()
-                        .any(|n| n == &qualified || n == &check.name)
-                }
-            } else {
-                passed_check_names.iter().any(|n| n == &check.name)
-            };
-            if !matched {
-                return false;
-            }
-        }
-    }
-    true
+    tsf_adapters::onboarding_receipt::verify_all_declared_checks_in_receipt(
+        repo_cfg,
+        passed_check_names,
+    )
+    .is_ok()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -4564,6 +5218,20 @@ pub struct OnboardingDryRunRequest {
     pub tsf_toml: String,
     #[serde(default)]
     pub pool: Option<String>,
+    /// Optional extra config-PR files (`AGENTS.md`, `.tsf/watches/*`) reviewed alongside `.tsf.toml`
+    /// so dry-run checks execute on the exact proposed tree and `OnboardingDryRunCheckReceiptV2`
+    /// binds to the actual reviewed `extra_files_sha256` (P1-1, P2-4).
+    #[serde(default)]
+    pub extra_files: BTreeMap<String, String>,
+    /// Optional reviewed host-owned `ProjectEntry` used to derive & reconcile `[projects.ci]
+    /// publish_base_checks` consistently across planning and dry-run evidence (P1-3).
+    #[serde(default)]
+    pub project_entry: Option<ProjectEntry>,
+    /// Optional CI migration planner options (operator acknowledgments, PR verification target,
+    /// `publish_base_checks`, `include_proposed_edits`) reviewed by the operator so the receipt's
+    /// `coverage_matrix_sha256` and persisted plan artifact match the actual reviewed plan (P2-4).
+    #[serde(default)]
+    pub ci_plan_options: Option<SharedOnboardingCiPlanOptions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4608,6 +5276,19 @@ pub async fn handle_onboarding_dry_run(
             &json!({
                 "error": format!("base_sha must be a strict 40-hex commit SHA (got '{}')", req.base_sha),
                 "code": "invalid_base_sha",
+            }),
+        );
+    }
+
+    if (req.tsf_toml.len() as u64) > MAX_ONBOARDING_CONFIG_FILE_BYTES {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": format!(
+                    "proposed .tsf.toml ({} bytes) exceeds maximum allowed size ({MAX_ONBOARDING_CONFIG_FILE_BYTES} bytes)",
+                    req.tsf_toml.len()
+                ),
+                "code": "config_file_too_large",
             }),
         );
     }
@@ -4660,6 +5341,20 @@ pub async fn handle_onboarding_dry_run(
             }),
         );
     };
+
+    if !req.extra_files.is_empty()
+        && let Err(err) = validate_config_pr_extra_files(&req.extra_files)
+    {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": format!("invalid extra_files for onboarding dry-run: {err}"),
+                "code": "invalid_extra_files",
+            }),
+        );
+    }
+    let extra_files_sha256 = compute_extra_files_sha256(&req.extra_files);
+    let ci_plan_options = req.ci_plan_options.clone().unwrap_or_default();
 
     let tsf_toml_sha256 = sha256_hex(req.tsf_toml.as_bytes());
     let full_slug = parsed_repo.full_name();
@@ -4729,11 +5424,124 @@ pub async fn handle_onboarding_dry_run(
             }),
         );
     }
-    let effective_max_timeout = registered_project
-        .as_ref()
-        .map(|p| p.max_timeout_minutes.min(MAX_DRY_RUN_TIMEOUT_MINUTES))
-        .unwrap_or(MAX_DRY_RUN_TIMEOUT_MINUTES)
-        .max(1);
+    // Round-4 P1-1: Live TSF PR Brakes always verify `PullRequestHead` — reject caller attempts
+    // to override `pr_verification_target` to `ProposedMerge` or `BaseBranch` fail-closed!
+    let live_pr_target =
+        match validate_live_pr_verification_target(ci_plan_options.pr_verification_target) {
+            Ok(val) => val,
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "error": err,
+                        "code": "unsupported_pr_verification_target",
+                    }),
+                );
+            }
+        };
+    // Round-17 Standards P2-1: Resolve the host-owned authoritative repository default branch and
+    // reject any caller-supplied `ci_plan_options.repo_default_branch` override fail-closed!
+    let preflight_inspected_default_branch =
+        tsf_adapters::mcp_session::resolve_authoritative_default_branch(
+            Some(&state_dir),
+            None,
+            &parsed_repo.owner,
+            &parsed_repo.name,
+            &base_sha,
+        );
+    let reconciled_preflight_default_branch =
+        match tsf_adapters::ci_workflow_parser::reconcile_authoritative_repo_default_branch(
+            preflight_inspected_default_branch.as_deref(),
+            ci_plan_options.repo_default_branch.as_deref(),
+        ) {
+            Ok(val) => val,
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "error": err,
+                        "code": "default_branch_mismatch",
+                    }),
+                );
+            }
+        };
+    // Round-12 P2-2: Validate any supplied draft `req.project_entry` fail-closed before executing
+    // a dry-run — enforce GitHub-only providers on primary + companions AND verify primary repo
+    // identity matches the requested `(owner, repo)`!
+    if let Some(ref draft_entry) = req.project_entry {
+        if let Err(err) = validate_project_repos_github_only(draft_entry) {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": err,
+                    "code": "unsupported_git_host",
+                }),
+            );
+        }
+        let primary_matches = draft_entry
+            .repos
+            .iter()
+            .find(|r| r.role == RepoRole::Primary)
+            .and_then(|r| r.effective_owner_and_name())
+            .is_some_and(|(po, pn)| {
+                po.eq_ignore_ascii_case(&parsed_repo.owner)
+                    && pn.eq_ignore_ascii_case(&parsed_repo.name)
+            });
+        if !primary_matches {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": format!(
+                        "draft project_entry primary repository does not match dry-run target '{full_slug}'"
+                    ),
+                    "code": "project_entry_repo_mismatch",
+                }),
+            );
+        }
+        // Round-18 Standards P2-3: Enforce draft `ProjectEntry` ceiling validation identically to
+        // registered projects before executing the dry-run!
+        if let Err(err) = repo_cfg.validate_against_project(draft_entry) {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": format!(
+                        "dry-run candidate .tsf.toml exceeds draft project '{}' ceiling: {err}",
+                        draft_entry.project_id
+                    ),
+                    "code": "project_ceiling_exceeded",
+                }),
+            );
+        }
+    }
+    // Round-5 P2-1: Reconcile `publish_base_checks` across requested options, draft `project_entry`,
+    // AND any registered `ProjectEntry` fail-closed so draft policy can NEVER override registered policy!
+    let effective_publish_base_checks = match resolve_effective_publish_base_checks_with_registered(
+        ci_plan_options.publish_base_checks,
+        req.project_entry.as_ref(),
+        registered_project.as_ref(),
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": err,
+                    "code": "publish_base_checks_mismatch",
+                }),
+            );
+        }
+    };
+
+    // Round-18 Standards P2-3: Cap `effective_max_timeout` with the strictest ceiling across
+    // host dry-run cap, any registered `ProjectEntry`, and any supplied draft `req.project_entry`!
+    let mut effective_max_timeout = MAX_DRY_RUN_TIMEOUT_MINUTES;
+    if let Some(ref p) = registered_project {
+        effective_max_timeout = effective_max_timeout.min(p.max_timeout_minutes);
+    }
+    if let Some(ref p) = req.project_entry {
+        effective_max_timeout = effective_max_timeout.min(p.max_timeout_minutes);
+    }
+    let effective_max_timeout = effective_max_timeout.max(1);
     let timeout_minutes = repo_cfg
         .runner
         .timeout_minutes
@@ -4782,9 +5590,9 @@ pub async fn handle_onboarding_dry_run(
         }
     };
 
-    let exec_out = match state
+    let (exec_out, v2_evidence) = match state
         .onboarding_dry_run_executor
-        .execute_dry_run_with_admitter(
+        .execute_dry_run_with_admitter_and_evidence(
             OnboardingDryRunExecutionInput {
                 owner: parsed_repo.owner.clone(),
                 repo: parsed_repo.name.clone(),
@@ -4796,6 +5604,7 @@ pub async fn handle_onboarding_dry_run(
                 state_dir: state_dir.clone(),
             },
             state.onboarding_capacity_admitter.clone(),
+            req.extra_files.clone(),
         )
         .await
     {
@@ -4887,6 +5696,7 @@ pub async fn handle_onboarding_dry_run(
     let passed = isolated && preflight_passed && checks_passed;
 
     let (receipt_written, dry_run_checks_sha256) = if passed {
+        let verified_at_ms = current_unix_ms();
         let receipt = OnboardingDryRunCheckReceipt {
             repo: full_slug.clone(),
             base_sha: base_sha.clone(),
@@ -4895,15 +5705,98 @@ pub async fn handle_onboarding_dry_run(
             runner_isolation: "disposable_runner".to_string(),
             preflight_passed: true,
             checks_passed: true,
-            passed_checks: passed_check_names,
-            completed_at_ms: current_unix_ms(),
+            passed_checks: passed_check_names.clone(),
+            completed_at_ms: verified_at_ms,
             attempt_generation: dry_run_attempt_id,
+            requires_v2_receipt: !v2_evidence.group_executions.is_empty(),
         };
         let state_dir_for_write = state_dir.clone();
-        match tokio::task::spawn_blocking(move || {
-            publish_onboarding_dry_run_check_receipt_if_current(
+        let full_slug_for_v2 = full_slug.clone();
+        let base_sha_for_v2 = base_sha.clone();
+        let tsf_toml_sha_for_v2 = tsf_toml_sha256.clone();
+        let extra_files_sha_for_v2 = extra_files_sha256.clone();
+        let repo_cfg_for_v2 = repo_cfg.clone();
+        let passed_checks_for_v2 = passed_check_names;
+        match tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+            // P1-8 & P2-3 & P2-4: Pre-compute the CI migration plan and v2 receipt BEFORE
+            // acquiring `DryRunReceiptFlockGuard`, then publish v1 + v2 + plan artifact ATOMICALLY
+            // under ONE lock and ONE generation check (propagating `Ok(None)` cleanly if superseded).
+            let v2_bundle = if !v2_evidence.group_executions.is_empty() {
+                let mut host_context = v2_evidence.host_context.ok_or_else(|| {
+                    "missing live-inspected host Execution platform context for v2 dry-run receipt"
+                        .to_string()
+                })?;
+                host_context.project_max_timeout_minutes = effective_max_timeout;
+                let effective_repo_default_branch =
+                    tsf_adapters::ci_workflow_parser::reconcile_authoritative_repo_default_branch(
+                        v2_evidence
+                            .repo_default_branch
+                            .as_deref()
+                            .or(reconciled_preflight_default_branch.as_deref()),
+                        ci_plan_options.repo_default_branch.as_deref(),
+                    )?;
+                let plan = plan_ci_migration(&CiMigrationPlanInput {
+                    workflows: v2_evidence.pinned_workflows,
+                    repo_config: repo_cfg_for_v2,
+                    host_platforms: host_context.platforms,
+                    capacity_groups: host_context.capacity_groups,
+                    project_max_timeout_minutes: host_context.project_max_timeout_minutes,
+                    pr_verification_target: live_pr_target,
+                    publish_base_checks: effective_publish_base_checks,
+                    acknowledgments: ci_plan_options.acknowledgments,
+                    include_proposed_edits: ci_plan_options.include_proposed_edits,
+                    observed_release_minutes: ci_plan_options.observed_release_minutes,
+                    repo_default_branch: effective_repo_default_branch.clone(),
+                })
+                .map_err(|e| {
+                    format!("shared CI migration planner failed during dry-run receipt v2: {e}")
+                })?;
+                let mut platform_revisions: BTreeMap<PlatformId, String> = BTreeMap::new();
+                let mut image_revisions: BTreeMap<PlatformId, String> = BTreeMap::new();
+                for ev in v2_evidence.group_executions.values() {
+                    platform_revisions
+                        .insert(ev.platform_id.clone(), ev.platform_revision.clone());
+                    image_revisions.insert(ev.platform_id.clone(), ev.image_revision.clone());
+                }
+                let repository = RepositoryRef::new(
+                    GitHostId::github(),
+                    full_slug_for_v2.clone(),
+                    Some(format!("{DEFAULT_GITHUB_WEB_BASE_URL}/{full_slug_for_v2}")),
+                )
+                .map_err(|e| format!("invalid repository ref for v2 receipt: {e}"))?;
+                let v1_digest = receipt.canonical_sha256()?;
+                let receipt_v2 = OnboardingDryRunCheckReceiptV2 {
+                    repository,
+                    attempt_generation: dry_run_attempt_id,
+                    base_sha: base_sha_for_v2,
+                    tsf_toml_sha256: tsf_toml_sha_for_v2,
+                    extra_files_sha256: extra_files_sha_for_v2,
+                    dry_run_checks_sha256: v1_digest,
+                    verified_at_ms,
+                    preflight_passed: true,
+                    checks_passed: true,
+                    passed_checks: passed_checks_for_v2,
+                    platform_revisions,
+                    image_revisions,
+                    group_executions: v2_evidence.group_executions,
+                    coverage_matrix_sha256: plan.coverage_matrix_sha256.clone(),
+                };
+                Some((receipt_v2, plan, effective_repo_default_branch))
+            } else {
+                None
+            };
+
+            let v2_ref = v2_bundle
+                .as_ref()
+                .map(|(r, p, _)| (r, p, effective_publish_base_checks));
+            let v2_default_branch = v2_bundle
+                .as_ref()
+                .and_then(|(_, _, b)| b.as_deref());
+            tsf_adapters::onboarding_receipt::publish_onboarding_dry_run_receipts_atomic_if_current_with_default_branch(
                 &state_dir_for_write,
                 &receipt,
+                v2_ref,
+                v2_default_branch,
                 dry_run_attempt_id,
             )
         })
@@ -6205,16 +7098,41 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                 let mut existing_files = BTreeMap::new();
                 let mut expected_files: BTreeMap<String, &str> = BTreeMap::new();
                 if let Some(ref tsf_toml) = req.tsf_toml {
-                    let existing = read_confined_file(&workdir, Path::new(".tsf.toml"))
-                        .map_err(OpenConfigPrError::PreMutation)?;
+                    if (tsf_toml.len() as u64) > MAX_ONBOARDING_CONFIG_FILE_BYTES {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "proposed .tsf.toml ({} bytes) exceeds maximum allowed size ({MAX_ONBOARDING_CONFIG_FILE_BYTES} bytes)",
+                            tsf_toml.len()
+                        )));
+                    }
+                    // Round-12 P2-1 & Round-14 Standards P2-2: Read bounded committed Git blobs at
+                    // `req.base_sha` so `.gitattributes` working-tree filters (`eol=crlf`) cannot
+                    // diverge the pre-write diff from the reviewed committed-blob diff!
+                    let existing = read_committed_git_text_bounded_at_commit(
+                        &workdir,
+                        &req.base_sha,
+                        ".tsf.toml",
+                        Some(ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES),
+                    )
+                    .map_err(OpenConfigPrError::PreMutation)?;
                     existing_files.insert(".tsf.toml".to_string(), existing);
                     expected_files.insert(".tsf.toml".to_string(), tsf_toml.as_str());
                 }
                 for (rel_path, content) in &req.extra_files {
-                    let validated = validate_config_pr_rel_path(rel_path)
+                    let _validated = validate_config_pr_rel_path(rel_path)
                         .map_err(OpenConfigPrError::PreMutation)?;
-                    let existing = read_confined_file(&workdir, &validated)
-                        .map_err(OpenConfigPrError::PreMutation)?;
+                    if (content.len() as u64) > MAX_ONBOARDING_CONFIG_FILE_BYTES {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "proposed config PR extra file '{rel_path}' ({} bytes) exceeds maximum allowed size ({MAX_ONBOARDING_CONFIG_FILE_BYTES} bytes)",
+                            content.len()
+                        )));
+                    }
+                    let existing = read_committed_git_text_bounded_at_commit(
+                        &workdir,
+                        &req.base_sha,
+                        rel_path,
+                        Some(ONBOARDING_SNAPSHOT_MAX_CONFIG_FILE_BYTES),
+                    )
+                    .map_err(OpenConfigPrError::PreMutation)?;
                     existing_files.insert(rel_path.clone(), existing);
                     expected_files.insert(rel_path.clone(), content.as_str());
                 }
@@ -6631,12 +7549,30 @@ pub async fn handle_onboarding_open_config_pr(
             ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
         );
     }
-    // P1 #1 & #3: Reject `.tsf.toml`, non-normalized paths (`.`, `..`, `//`), unsafe paths,
-    // and duplicate/case-colliding keys inside `extra_files` at proposal time.
-    if let Err(err) = validate_config_pr_extra_files(&req.extra_files) {
+    if (req.tsf_toml.len() as u64) > MAX_ONBOARDING_CONFIG_FILE_BYTES {
         return json_no_store(
             StatusCode::BAD_REQUEST,
-            &json!({ "error": err, "code": "forbidden_extra_file_path" }),
+            &json!({
+                "error": format!(
+                    "proposed .tsf.toml ({} bytes) exceeds maximum allowed size ({MAX_ONBOARDING_CONFIG_FILE_BYTES} bytes)",
+                    req.tsf_toml.len()
+                ),
+                "code": "config_file_too_large",
+            }),
+        );
+    }
+    // P1 #1 & #3 & Round-16 Standards P2-2: Reject `.tsf.toml`, non-normalized paths (`.`, `..`,
+    // `//`), unsafe paths, duplicate/case-colliding keys, AND > 1 MiB payloads inside `extra_files`
+    // at proposal time.
+    if let Err(err) = validate_config_pr_extra_files(&req.extra_files) {
+        let code = if err.contains("exceeds maximum allowed size") {
+            "config_file_too_large"
+        } else {
+            "forbidden_extra_file_path"
+        };
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": err, "code": code }),
         );
     }
     let full_slug = parsed_repo.full_name();
@@ -6721,8 +7657,29 @@ pub async fn handle_onboarding_open_config_pr(
             }),
         );
     }
+    // Round-23 Standards P2-1: Validate ALL repository providers (`git_host`) BEFORE touching
+    // `onboarding_inspector.read_pinned_files` or any GitHub-specific endpoints!
+    if let Err(err) = validate_project_repos_github_only(&req.project_entry) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": err, "code": "invalid_project_entry" }),
+        );
+    }
 
     // Step 2 verification: `.tsf.toml` + `ProjectEntry` + cross-config validation.
+    if (req.tsf_toml.len() as u64) > MAX_ONBOARDING_CONFIG_FILE_BYTES {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": format!(
+                    "proposed .tsf.toml ({} bytes) exceeds maximum allowed size ({MAX_ONBOARDING_CONFIG_FILE_BYTES} bytes)",
+                    req.tsf_toml.len()
+                ),
+                "code": "config_file_too_large",
+            }),
+        );
+    }
+
     let repo_cfg = match RepoConfig::from_toml_str(&req.tsf_toml) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -6749,9 +7706,10 @@ pub async fn handle_onboarding_open_config_pr(
             &json!({ "error": format!("cross-config validation error: {err}") }),
         );
     }
-    // Round-5 P1 #1: Whenever `<owner>/<repo>` is already registered in `<state_dir>/projects.toml`
-    // (or live registry), ALWAYS enforce the registered host `ProjectEntry` ceilings as well!
-    match find_registered_primary_project_fail_closed(
+    // Round-5 P1 #1 & P2-1: Whenever `<owner>/<repo>` is already registered in `<state_dir>/projects.toml`
+    // (or live registry), ALWAYS enforce the registered host `ProjectEntry` ceilings AND reconcile
+    // `[projects.ci] publish_base_checks` fail-closed against the draft `req.project_entry`!
+    let registered_project = match find_registered_primary_project_fail_closed(
         state.state_dir.as_deref(),
         Some(&fallback_projects),
         &full_slug,
@@ -6768,8 +7726,9 @@ pub async fn handle_onboarding_open_config_pr(
                     }),
                 );
             }
+            Some(registered_entry)
         }
-        Ok(None) => {}
+        Ok(None) => None,
         Err(ProjectsRegistryLoadError::SymlinkConflict(err)) => {
             return conflict_response(err, "registry_conflict");
         }
@@ -6779,7 +7738,23 @@ pub async fn handle_onboarding_open_config_pr(
                 &json!({ "error": err, "code": "projects_registry_unavailable" }),
             );
         }
-    }
+    };
+    let publish_base_checks_v = match resolve_effective_publish_base_checks_with_registered(
+        None,
+        Some(&req.project_entry),
+        registered_project.as_ref(),
+    ) {
+        Ok(val) => val,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": err,
+                    "code": "publish_base_checks_mismatch",
+                }),
+            );
+        }
+    };
     if let Err(errs) = validate_onboarding_configs(&req.tsf_toml, None, None, None) {
         return json_no_store(
             StatusCode::BAD_REQUEST,
@@ -6844,8 +7819,9 @@ pub async fn handle_onboarding_open_config_pr(
     }
 
     // Step 3 verification: confirm passing disposable Runner dry-run receipt exists for
-    // exact `(repo, base_sha, tsf_toml_sha256)`.
+    // exact `(repo, base_sha, tsf_toml_sha256, extra_files_sha256, publish_base_checks)` (P1-1, P1-3).
     let tsf_toml_sha256 = sha256_hex(req.tsf_toml.as_bytes());
+    let extra_files_sha256_v = compute_extra_files_sha256(&req.extra_files);
     let dry_run_verifier = Arc::clone(&state.dry_run_check_verifier);
     let owner_cl = parsed_repo.owner.clone();
     let repo_cl = parsed_repo.name.clone();
@@ -6853,14 +7829,29 @@ pub async fn handle_onboarding_open_config_pr(
     let tsf_sha_cl = tsf_toml_sha256.clone();
     let state_dir_cl = state_dir.clone();
     let repo_cfg_cl = repo_cfg.clone();
+    let expected_git_host_cl =
+        match tsf_adapters::onboarding_receipt::resolve_project_primary_git_host(&req.project_entry) {
+            Ok(h) => h,
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": err, "code": "invalid_project_entry" }),
+                );
+            }
+        };
+    let default_branch_cl = req.default_branch.clone();
     let dry_run_checks_sha256 = match tokio::task::spawn_blocking(move || {
-        dry_run_verifier.verify_dry_run_checks(
+        dry_run_verifier.verify_dry_run_checks_with_repo_context(
             &state_dir_cl,
             &owner_cl,
             &repo_cl,
             &base_sha_cl,
             &tsf_sha_cl,
             &repo_cfg_cl,
+            Some(&extra_files_sha256_v),
+            Some(publish_base_checks_v),
+            Some(&expected_git_host_cl),
+            Some(&default_branch_cl),
         )
     })
     .await
@@ -7753,6 +8744,14 @@ pub async fn handle_onboarding_enroll(
             }),
         );
     }
+    // Round-23 Standards P2-1: Validate ALL repository providers (`git_host`) BEFORE touching
+    // `onboarding_inspector.read_pinned_files` or any GitHub-specific endpoints!
+    if let Err(err) = validate_project_repos_github_only(&req.project_entry) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": err, "code": "invalid_project_entry" }),
+        );
+    }
 
     // P1 #5: Enforce ADR-0015 signing-account/Keychain & reverse-DNS TestFlight validation
     // at proposal creation time whenever `project_entry.testflight` is present!
@@ -8001,6 +9000,259 @@ pub(crate) fn manifest_target_matches_config_pr(
         return repo_part.eq_ignore_ascii_case(slug) && rhs == branch;
     }
     false
+}
+
+/// Deterministic Operator console onboarding wizard entry point invoking the EXACT SAME shared
+/// CI workflow inspector + pure CI migration planner (`plan_onboarding_ci_migration_for_workspace_with_project`)
+/// used by `repo_onboarding` Interactive Agent Session turns, consuming live-probed
+/// [`InspectedHostPlatformContext`] from `RunnerBackendRegistry` (P1-1, P1-2, Round-4 P2-1).
+pub fn compute_wizard_onboarding_ci_migration_plan(
+    workspace_root: &Path,
+    repo_toml: &str,
+    host_context: &InspectedHostPlatformContext,
+    options: &SharedOnboardingCiPlanOptions,
+) -> Result<CiMigrationPlan, String> {
+    compute_wizard_onboarding_ci_migration_plan_with_state(
+        None,
+        None,
+        workspace_root,
+        repo_toml,
+        host_context,
+        options,
+    )
+}
+
+/// State-aware wizard onboarding CI migration planner resolving any registered `ProjectEntry`
+/// from `<state_dir>/projects.toml` via provider-qualified fail-closed lookup identically to
+/// `mcp_session.rs` (Round-4 P2-1, Round-5 P2-2). For Git-backed workspaces, prefer
+/// [`compute_wizard_onboarding_ci_migration_plan_with_commit`] with the explicit pinned commit SHA.
+pub fn compute_wizard_onboarding_ci_migration_plan_with_state(
+    state_dir: Option<&Path>,
+    repo_slug: Option<&str>,
+    workspace_root: &Path,
+    repo_toml: &str,
+    host_context: &InspectedHostPlatformContext,
+    options: &SharedOnboardingCiPlanOptions,
+) -> Result<CiMigrationPlan, String> {
+    compute_wizard_onboarding_ci_migration_plan_with_commit(
+        state_dir,
+        repo_slug,
+        workspace_root,
+        None,
+        repo_toml,
+        host_context,
+        options,
+    )
+}
+
+/// Resolve the authoritative pinned workspace for commit-aware wizard planning (Round-35 Standards
+/// P2-2):
+/// - When `workspace_root` is a real Git checkout or bare Git mirror (`is_git_repo_or_bare_mirror`),
+///   use it directly (the shared planner validates `pinned_commit` as a 40-hex SHA and reads
+///   committed Git blobs at that commit).
+/// - When `pinned_commit` is `Some(sha)` and `workspace_root` is NOT a Git repo / bare mirror,
+///   NEVER fall through to inspecting an arbitrary unpinned directory — resolve the SHA-specific
+///   pinned workspace from `(state_dir, repo_slug, sha)` via `resolve_console_pinned_workspace`
+///   and fail closed if absent!
+fn resolve_wizard_pinned_workspace_for_commit(
+    state_dir: Option<&Path>,
+    repo_slug: Option<&str>,
+    workspace_root: &Path,
+    pinned_commit: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(raw_sha) = pinned_commit else {
+        return Ok(workspace_root.to_path_buf());
+    };
+    let sha = raw_sha.trim();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "pinned_commit must be a full 40-hex Git commit SHA (refusing mutable/ambiguous ref '{raw_sha}')"
+        ));
+    }
+    // Round-36 Standards P2-1 & Round-38 Standards P2-1: Resolve strictly via the single shared
+    // pinned-workspace resolver (`resolve_shared_pinned_onboarding_workspace`) so MCP, Console,
+    // and Wizard follow 100% identical precedence:
+    //   1. `workspace_root` (if Git checkout / bare mirror containing `sha`)
+    //   2. Host `BareMirrorStore` containing `sha`
+    //   3. `<state_dir>/onboarding-workspaces/.../<sha>`
+    //   4. `<state_dir>/onboarding-dry-run-workflows/.../<sha>`
+    if let Some((sd, slug)) = state_dir.zip(repo_slug) {
+        let Some((owner, name)) = slug.split_once('/') else {
+            return Err(format!("invalid repo_slug '{slug}' for commit-pinned wizard planning"));
+        };
+        return tsf_adapters::mcp_session::resolve_shared_pinned_onboarding_workspace(
+            Some(workspace_root),
+            Some(sd),
+            owner,
+            name,
+            sha,
+            true,
+        )
+        .ok_or_else(|| {
+            format!(
+                "no authoritative pinned workspace snapshot or bare mirror found for '{owner}/{name}@{sha}' (refusing unpinned or missing-commit workspace '{}')",
+                workspace_root.display()
+            )
+        });
+    }
+    if tsf_adapters::ci_workflow_parser::is_git_repo_or_bare_mirror(workspace_root)
+        && git_commit_exists_in_repo(workspace_root, sha)
+    {
+        return Ok(workspace_root.to_path_buf());
+    }
+    Err(format!(
+        "commit-pinned wizard planning for workspace '{}' at '{sha}' requires state_dir and repo_slug to resolve an authoritative pinned snapshot",
+        workspace_root.display()
+    ))
+}
+
+/// Commit-pinned, state-aware wizard onboarding CI migration planner (Round-9 P2-1, Round-35
+/// Standards P2-2). Threads an explicit `pinned_commit` SHA into the shared planner so Git-backed
+/// workspaces read committed Git workflow blobs identically to MCP and non-Git callers never fall
+/// through to an arbitrary unpinned directory when `pinned_commit` is specified.
+pub fn compute_wizard_onboarding_ci_migration_plan_with_commit(
+    state_dir: Option<&Path>,
+    repo_slug: Option<&str>,
+    workspace_root: &Path,
+    pinned_commit: Option<&str>,
+    repo_toml: &str,
+    host_context: &InspectedHostPlatformContext,
+    options: &SharedOnboardingCiPlanOptions,
+) -> Result<CiMigrationPlan, String> {
+    let repo_cfg = RepoConfig::from_toml_str(repo_toml)
+        .map_err(|e| format!("invalid candidate .tsf.toml: {e}"))?;
+    let registered_project = match state_dir.zip(repo_slug) {
+        Some((sd, slug)) => {
+            lookup_registered_project_fail_closed(sd, &tsf_policy::identity::GitHostId::github(), slug)?
+        }
+        None => None,
+    };
+    let effective_workspace = resolve_wizard_pinned_workspace_for_commit(
+        state_dir,
+        repo_slug,
+        workspace_root,
+        pinned_commit,
+    )?;
+    let mut effective_options = options.clone();
+    let inspected_default_branch = repo_slug
+        .zip(pinned_commit)
+        .and_then(|(slug, sha)| {
+            let (owner, name) = slug.split_once('/')?;
+            tsf_adapters::mcp_session::resolve_authoritative_default_branch(
+                state_dir,
+                Some(&effective_workspace),
+                owner,
+                name,
+                sha,
+            )
+        });
+    effective_options.repo_default_branch =
+        tsf_adapters::ci_workflow_parser::reconcile_authoritative_repo_default_branch(
+            inspected_default_branch.as_deref(),
+            effective_options.repo_default_branch.as_deref(),
+        )?;
+    plan_onboarding_ci_migration_for_workspace_with_project_and_commit(
+        &effective_workspace,
+        pinned_commit,
+        &repo_cfg,
+        host_context,
+        &effective_options,
+        registered_project.as_ref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Fail-closed v2 onboarding enrollment verification combining the shared CI migration planner
+/// with the single shared verifier via [`verify_onboarding_dry_run_check_receipt_v2_for_enrollment`],
+/// reconciling reviewed `[projects.ci] publish_base_checks` from `<state_dir>/projects.toml`
+/// via provider-qualified fail-closed lookup identically to `mcp_session.rs` (P1-7, Round-4 P2-1,
+/// Round-5 P2-2, Round-9 P2-1, Spec §4.2, ADR-0022).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_wizard_onboarding_enrollment_v2(
+    state_dir: &Path,
+    workspace_root: &Path,
+    owner: &str,
+    repo: &str,
+    expected_base_sha: &str,
+    repo_toml: &str,
+    expected_extra_files_sha256: Option<&str>,
+    host_context: &InspectedHostPlatformContext,
+    options: &SharedOnboardingCiPlanOptions,
+) -> Result<(CiMigrationPlan, OnboardingDryRunCheckReceiptV2), String> {
+    let repo_cfg = RepoConfig::from_toml_str(repo_toml)
+        .map_err(|e| format!("invalid candidate .tsf.toml: {e}"))?;
+    let full_slug = format!("{owner}/{repo}");
+    let registered_project = lookup_registered_project_fail_closed(
+        state_dir,
+        &tsf_policy::identity::GitHostId::github(),
+        &full_slug,
+    )?;
+    let effective_workspace = resolve_wizard_pinned_workspace_for_commit(
+        Some(state_dir),
+        Some(&full_slug),
+        workspace_root,
+        Some(expected_base_sha),
+    )?;
+    let mut effective_options = options.clone();
+    let inspected_default_branch =
+        tsf_adapters::mcp_session::resolve_authoritative_default_branch(
+            Some(state_dir),
+            Some(&effective_workspace),
+            owner,
+            repo,
+            expected_base_sha,
+        );
+    effective_options.repo_default_branch =
+        tsf_adapters::ci_workflow_parser::reconcile_authoritative_repo_default_branch(
+            inspected_default_branch.as_deref(),
+            effective_options.repo_default_branch.as_deref(),
+        )?;
+    // Round-9 P2-1 & Round-35 Standards P2-2: Use the resolved pinned workspace so Git-backed
+    // wizard workspaces inspect committed Git workflow blobs at `expected_base_sha` and non-Git
+    // callers never fall through to an arbitrary unpinned directory!
+    let plan = plan_onboarding_ci_migration_for_workspace_with_project_and_commit(
+        &effective_workspace,
+        Some(expected_base_sha),
+        &repo_cfg,
+        host_context,
+        &effective_options,
+        registered_project.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let tsf_toml_sha256 = sha256_hex(repo_toml.as_bytes());
+    let effective_pbc =
+        resolve_effective_publish_base_checks(options.publish_base_checks, registered_project.as_ref())?;
+    let expected_git_host = match registered_project.as_ref() {
+        Some(entry) => {
+            tsf_adapters::onboarding_receipt::resolve_project_primary_git_host(entry)?
+        }
+        None => tsf_policy::identity::GitHostId::github(),
+    };
+    // Round-22 Standards P2-3: Pass ONLY caller-supplied verified live `options.repo_default_branch`
+    // into V2 receipt verification — NEVER promote local snapshot/mirror `inspected_default_branch`
+    // into live default-branch verification evidence!
+    let verified_live_default_branch = options
+        .repo_default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let receipt = verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms_and_workspace(
+        state_dir,
+        owner,
+        repo,
+        expected_base_sha,
+        &tsf_toml_sha256,
+        &repo_cfg,
+        expected_extra_files_sha256,
+        Some(effective_pbc),
+        &plan,
+        &host_context.platforms,
+        Some(&host_context.capacity_groups),
+        Some(&expected_git_host),
+        verified_live_default_branch,
+        Some(&effective_workspace),
+    )?;
+    Ok((plan, receipt))
 }
 
 #[cfg(test)]

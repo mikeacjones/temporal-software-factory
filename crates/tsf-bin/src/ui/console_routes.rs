@@ -28,6 +28,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use tokio::sync::oneshot;
+use tsf_adapters::ci_workflow_parser::{
+    inspect_host_platforms_for_onboarding_blocking, inspect_host_platforms_from_registry_blocking,
+};
 use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::{projects_registry_revision, sha256_hex};
 use tsf_adapters::gh_operator::GhCliOperatorClient;
@@ -48,6 +51,19 @@ use tsf_adapters::mcp_session::{
     extract_exact_github_default_branch, github_git_ref_head_endpoint,
     parse_and_verify_github_git_ref_head,
 };
+pub use tsf_adapters::onboarding_receipt::{
+    DryRunReceiptFlockGuard, OnboardingDryRunCheckReceipt, PersistedOnboardingCiPlanArtifact,
+    VerifiedOnboardingDryRunReceipt, VerifyOnboardingDryRunReceiptParams,
+    begin_onboarding_dry_run_attempt, compute_canonical_config_pr_validation_evidence,
+    compute_onboarding_extra_files_sha256, compute_v2_dry_run_evidence_commitment,
+    empty_onboarding_extra_files_sha256, invalidate_onboarding_dry_run_check_receipt,
+    invalidate_onboarding_dry_run_check_receipt_if_current, LiveHostPlatformsAndBudgets,
+    publish_onboarding_dry_run_check_receipt_if_current,
+    publish_onboarding_dry_run_receipts_atomic_if_current,
+    read_onboarding_dry_run_check_receipt_v2, read_onboarding_dry_run_plan_v2,
+    resolve_project_primary_git_host, validate_project_repos_github_only,
+    verify_onboarding_dry_run_receipt_shared, write_onboarding_dry_run_check_receipt,
+};
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
     CreateProposalAndApprovalParams, SessionLedgerError, SessionListFilter, SubmitTurnParams,
@@ -56,8 +72,12 @@ use tsf_adapters::session_runtime::{
     InteractiveSessionRuntime, RunInteractiveTurnRequest, SessionRuntimeError,
     default_harness_for_profile, validate_session_harness,
 };
+use tsf_adapters::runner_backend::RunnerBackendRegistry;
 use tsf_adapters::skills_pack::{embedded_skills_pack, load_override_skills_from_dir};
-use tsf_policy::capacity::CliSlotKind;
+use tsf_policy::capacity::{CapacityGroupBudget, CliSlotKind};
+use tsf_policy::ci_migration::{CiMigrationPlan, OnboardingDryRunCheckReceiptV2};
+use tsf_policy::execution_plan::RunnerPlatformDescriptor;
+use tsf_policy::identity::GitHostId;
 use tsf_policy::config::{
     AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
     ScheduledTicketPolicy,
@@ -953,7 +973,8 @@ pub async fn handle_create_feature(
         .iter()
         .find(|r| r.role == RepoRole::Primary)
         .or_else(|| project.repos.first())
-        .map(|r| (r.owner.clone(), r.name.clone()))
+        .and_then(|r| r.effective_owner_and_name())
+        .map(|(o, n)| (o.to_string(), n.to_string()))
         .unwrap_or_else(|| (String::new(), project_id.clone()));
     let repo = if primary_owner.is_empty() {
         primary_repo.clone()
@@ -2453,407 +2474,192 @@ fn parse_project_entry_toml(raw: &str) -> Result<ProjectEntry, String> {
     }
 }
 
-/// Durable receipt written by an isolated disposable Runner dry-run of `[preflight]` + `[[checks]]`
-/// against a pinned candidate commit before `onboarding.enroll` authorizes GitHub Rulesets mutation
-/// and `projects.toml` enrollment (Spec §6.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnboardingDryRunCheckReceipt {
-    pub repo: String,
-    pub base_sha: String,
-    pub repo_toml_sha256: String,
-    pub pool: String,
-    /// Must equal `"disposable_runner"` to prove checks ran in an isolated disposable Runner.
-    pub runner_isolation: String,
-    pub preflight_passed: bool,
-    pub checks_passed: bool,
-    pub passed_checks: Vec<String>,
-    pub completed_at_ms: i64,
-    /// Monotonic generation token minted by [`begin_onboarding_dry_run_attempt`] and verified
-    /// under [`DryRunReceiptFlockGuard`] against the `.gen` sidecar so a crash between bumping
-    /// `.gen` and unlinking a prior receipt can never leave a stale receipt accepted (P1 #6).
-    #[serde(default)]
-    pub attempt_generation: u64,
-}
-
-impl OnboardingDryRunCheckReceipt {
-    /// Deterministic canonical SHA-256 digest of this disposable Runner check receipt.
-    pub fn canonical_sha256(&self) -> Result<String, String> {
-        let mut normalized = self.clone();
-        normalized.repo = normalized.repo.trim().to_ascii_lowercase();
-        normalized.base_sha = normalized.base_sha.trim().to_ascii_lowercase();
-        normalized.repo_toml_sha256 = normalized.repo_toml_sha256.trim().to_ascii_lowercase();
-        normalized.passed_checks.sort();
-        normalized.passed_checks.dedup();
-        let bytes = serde_json::to_vec(&normalized)
-            .map_err(|e| format!("failed to serialize dry-run check receipt: {e}"))?;
-        Ok(sha256_hex(&bytes))
-    }
-}
-
-fn onboarding_dry_run_receipt_path(
+/// Fail-closed v2 enrollment gate delegating to the single shared verifier
+/// [`verify_onboarding_dry_run_receipt_shared`] and enforcing
+/// [`OnboardingDryRunCheckReceiptV2::validate_for_enrollment`] against `expected_plan` PLUS
+/// Fail-closed v2 enrollment verification against live host Execution platforms and authoritative
+/// repository `default_branch` (P1-7, P2-1, Round-7 P2-2, Round-22 Standards P2-3).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_onboarding_dry_run_check_receipt_v2_for_enrollment(
     state_dir: &Path,
     owner: &str,
     repo: &str,
-    base_sha: &str,
-) -> Result<PathBuf, String> {
-    let o = owner.trim();
-    let r = repo.trim();
-    let sha = base_sha.trim().to_ascii_lowercase();
-    if o.is_empty()
-        || r.is_empty()
-        || !is_valid_40_hex_sha(&sha)
-        || o.contains('/')
-        || o.contains('\\')
-        || o.contains("..")
-        || r.contains('/')
-        || r.contains('\\')
-        || r.contains("..")
-    {
-        return Err(format!(
-            "unsafe onboarding dry-run receipt key '{owner}/{repo}@{base_sha}'"
-        ));
-    }
-    Ok(state_dir
-        .join("onboarding-dry-run")
-        .join(format!("{o}__{r}__{sha}.json")))
-}
-
-fn onboarding_dry_run_lock_path(
-    state_dir: &Path,
-    owner: &str,
-    repo: &str,
-    base_sha: &str,
-) -> Result<PathBuf, String> {
-    let receipt_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
-    let dir = receipt_path
-        .parent()
-        .ok_or_else(|| "invalid onboarding dry-run receipt path".to_string())?;
-    let stem = receipt_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "invalid onboarding dry-run receipt stem".to_string())?;
-    Ok(dir.join(format!(".{stem}.lock")))
-}
-
-fn onboarding_dry_run_generation_path(
-    state_dir: &Path,
-    owner: &str,
-    repo: &str,
-    base_sha: &str,
-    tsf_toml_sha256: &str,
-) -> Result<PathBuf, String> {
-    let receipt_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
-    let dir = receipt_path
-        .parent()
-        .ok_or_else(|| "invalid onboarding dry-run receipt path".to_string())?;
-    let stem = receipt_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "invalid onboarding dry-run receipt stem".to_string())?;
-    let toml_sha = tsf_toml_sha256.trim().to_ascii_lowercase();
-    if toml_sha.len() != 64 || !toml_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "unsafe onboarding dry-run tsf_toml_sha256 '{tsf_toml_sha256}'"
-        ));
-    }
-    Ok(dir.join(format!(".{stem}__{toml_sha}.gen")))
-}
-
-/// Exclusive OS `flock` guard serializing dry-run attempt generation, invalidation, and receipt
-/// publication for a `(owner/repo, base_sha)` tuple (P2 #7).
-struct DryRunReceiptFlockGuard {
-    file: fs::File,
-}
-
-impl DryRunReceiptFlockGuard {
-    fn acquire_mode(
-        state_dir: &Path,
-        owner: &str,
-        repo: &str,
-        base_sha: &str,
-        flock_op: libc::c_int,
-    ) -> Result<Self, String> {
-        let lock_path = onboarding_dry_run_lock_path(state_dir, owner, repo, base_sha)?;
-        let dir = lock_path
-            .parent()
-            .ok_or_else(|| "invalid onboarding dry-run lock path".to_string())?;
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), flock_op) };
-        if rc != 0 {
-            return Err(format!(
-                "failed to acquire dry-run receipt flock '{}': {}",
-                lock_path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Self { file })
-    }
-
-    fn acquire(state_dir: &Path, owner: &str, repo: &str, base_sha: &str) -> Result<Self, String> {
-        Self::acquire_mode(state_dir, owner, repo, base_sha, libc::LOCK_EX)
-    }
-
-    fn acquire_shared(
-        state_dir: &Path,
-        owner: &str,
-        repo: &str,
-        base_sha: &str,
-    ) -> Result<Self, String> {
-        Self::acquire_mode(state_dir, owner, repo, base_sha, libc::LOCK_SH)
-    }
-}
-
-impl Drop for DryRunReceiptFlockGuard {
-    fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-static DRY_RUN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn read_dry_run_generation_if_exists_locked(gen_path: &Path) -> Result<Option<u64>, String> {
-    match fs::read_to_string(gen_path) {
-        Ok(raw) => raw
-            .trim()
-            .parse::<u64>()
-            .map(Some)
-            .map_err(|e| {
-                format!(
-                    "corrupt dry-run generation token '{}': {e}",
-                    gen_path.display()
-                )
-            }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!(
-            "failed to read dry-run generation token '{}': {err}",
-            gen_path.display()
-        )),
-    }
-}
-
-fn read_dry_run_generation_locked(gen_path: &Path) -> Result<u64, String> {
-    Ok(read_dry_run_generation_if_exists_locked(gen_path)?.unwrap_or(0))
-}
-
-fn write_dry_run_generation_locked(gen_path: &Path, attempt_id: u64) -> Result<(), String> {
-    let seq = DRY_RUN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = gen_path.with_extension(format!("gen.tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-        f.write_all(format!("{attempt_id}\n").as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, gen_path)
-        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), gen_path.display()))
-}
-
-fn invalidate_receipt_unlocked(
-    path: &Path,
-    owner: &str,
-    repo: &str,
-    base_sha: &str,
+    expected_base_sha: &str,
     expected_tsf_toml_sha256: &str,
-) -> Result<bool, String> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(format!(
-                "failed to inspect existing dry-run receipt '{}': {err}",
-                path.display()
-            ));
-        }
-    };
-    let expected_repo = format!("{owner}/{repo}");
-    let should_remove = match serde_json::from_str::<OnboardingDryRunCheckReceipt>(&raw) {
-        Ok(receipt) => {
-            receipt.repo.eq_ignore_ascii_case(&expected_repo)
-                && receipt.base_sha.eq_ignore_ascii_case(base_sha)
-                && receipt
-                    .repo_toml_sha256
-                    .eq_ignore_ascii_case(expected_tsf_toml_sha256)
-        }
-        // Corrupt receipt JSON should never survive either.
-        Err(_) => true,
-    };
-    if !should_remove {
-        return Ok(false);
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!(
-            "failed to remove stale dry-run receipt '{}': {err}",
-            path.display()
-        )),
-    }
-}
-
-fn write_receipt_unlocked(
-    path: &Path,
-    receipt: &OnboardingDryRunCheckReceipt,
-) -> Result<String, String> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| "invalid onboarding dry-run receipt path".to_string())?;
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    let digest = receipt.canonical_sha256()?;
-    let body = serde_json::to_vec_pretty(receipt)
-        .map_err(|e| format!("failed to serialize onboarding dry-run receipt: {e}"))?;
-    let seq = DRY_RUN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-        f.write_all(&body)
-            .and_then(|_| f.sync_all())
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))?;
-    Ok(digest)
-}
-
-/// Atomically mint a new monotonic `attempt_id` generation token for `(owner/repo, base_sha, tsf_toml_sha256)`
-/// AND invalidate any prior passing receipt under the shared per-tuple `flock` (P2 #7).
-///
-/// Any earlier concurrent dry-run holding an older `attempt_id` will see a generation mismatch
-/// when attempting to publish and will refuse to overwrite or resurrect a stale receipt.
-pub fn begin_onboarding_dry_run_attempt(
-    state_dir: &Path,
-    owner: &str,
-    repo: &str,
-    base_sha: &str,
-    tsf_toml_sha256: &str,
-) -> Result<u64, String> {
-    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, base_sha)?;
-    let gen_path =
-        onboarding_dry_run_generation_path(state_dir, owner, repo, base_sha, tsf_toml_sha256)?;
-    let receipt_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
-    let current = read_dry_run_generation_locked(&gen_path)?;
-    let next = current.saturating_add(1);
-    write_dry_run_generation_locked(&gen_path, next)?;
-    invalidate_receipt_unlocked(&receipt_path, owner, repo, base_sha, tsf_toml_sha256)?;
-    Ok(next)
-}
-
-/// Publish a passing disposable Runner dry-run receipt ONLY if `attempt_id` still matches the
-/// latest generation token for `(repo, base_sha, repo_toml_sha256)` under `flock` (P2 #7).
-///
-/// Returns `Ok(Some(digest))` if published, or `Ok(None)` if superseded by a newer concurrent rerun.
-pub fn publish_onboarding_dry_run_check_receipt_if_current(
-    state_dir: &Path,
-    receipt: &OnboardingDryRunCheckReceipt,
-    attempt_id: u64,
-) -> Result<Option<String>, String> {
-    let (owner, repo) = receipt
-        .repo
-        .split_once('/')
-        .ok_or_else(|| format!("invalid repo '{}' in dry-run check receipt", receipt.repo))?;
-    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, &receipt.base_sha)?;
-    let gen_path = onboarding_dry_run_generation_path(
+    repo_cfg: &RepoConfig,
+    expected_extra_files_sha256: Option<&str>,
+    expected_publish_base_checks: Option<bool>,
+    expected_plan: &CiMigrationPlan,
+    expected_git_host: Option<&GitHostId>,
+    expected_repo_default_branch: Option<&str>,
+) -> Result<OnboardingDryRunCheckReceiptV2, String> {
+    let live_ctx = inspect_host_platforms_for_onboarding_blocking(Some(state_dir), None, None, None)?;
+    verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms(
         state_dir,
         owner,
         repo,
-        &receipt.base_sha,
-        &receipt.repo_toml_sha256,
-    )?;
-    let current = read_dry_run_generation_locked(&gen_path)?;
-    if current != attempt_id {
-        return Ok(None);
-    }
-    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, &receipt.base_sha)?;
-    let mut stamped = receipt.clone();
-    stamped.attempt_generation = attempt_id;
-    let digest = write_receipt_unlocked(&path, &stamped)?;
-    Ok(Some(digest))
-}
-
-/// Invalidate a dry-run receipt on failure ONLY if `attempt_id` is still the latest generation
-/// for `(owner/repo, base_sha, expected_tsf_toml_sha256)` under `flock` (P2 #7), so an older
-/// failing run cannot clobber a newer passing run's receipt.
-pub fn invalidate_onboarding_dry_run_check_receipt_if_current(
-    state_dir: &Path,
-    owner: &str,
-    repo: &str,
-    base_sha: &str,
-    expected_tsf_toml_sha256: &str,
-    attempt_id: u64,
-) -> Result<bool, String> {
-    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, base_sha)?;
-    let gen_path = onboarding_dry_run_generation_path(
-        state_dir,
-        owner,
-        repo,
-        base_sha,
+        expected_base_sha,
         expected_tsf_toml_sha256,
-    )?;
-    let current = read_dry_run_generation_locked(&gen_path)?;
-    if current != attempt_id {
-        return Ok(false);
-    }
-    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
-    invalidate_receipt_unlocked(&path, owner, repo, base_sha, expected_tsf_toml_sha256)
+        repo_cfg,
+        expected_extra_files_sha256,
+        expected_publish_base_checks,
+        expected_plan,
+        &live_ctx.platforms,
+        Some(&live_ctx.capacity_groups),
+        expected_git_host,
+        expected_repo_default_branch,
+    )
 }
 
-/// Atomically persist a disposable Runner dry-run check receipt (`0600`) in `<state_dir>/onboarding-dry-run/`
-/// and return its canonical SHA-256 digest (Spec §6.2).
-pub fn write_onboarding_dry_run_check_receipt(
-    state_dir: &Path,
-    receipt: &OnboardingDryRunCheckReceipt,
-) -> Result<String, String> {
-    let (owner, repo) = receipt
-        .repo
-        .split_once('/')
-        .ok_or_else(|| format!("invalid repo '{}' in dry-run check receipt", receipt.repo))?;
-    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, &receipt.base_sha)?;
-    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, &receipt.base_sha)?;
-    write_receipt_unlocked(&path, receipt)
-}
-
-/// Remove any previously persisted passing disposable Runner dry-run receipt for the exact
-/// `(owner/repo, base_sha, expected_tsf_toml_sha256)` tuple (or corrupt receipt file at that
-/// path) when a subsequent dry-run rerun fails, preventing stale passing evidence from surviving
-/// a failed rerun (P2 #8).
-pub fn invalidate_onboarding_dry_run_check_receipt(
+/// Path for committed CI workflows persisted during a disposable onboarding dry-run at an exact
+/// verified `base_sha` (Round-32 Standards P2-2). Stored separately from
+/// `onboarding_pinned_workspace_dir` so dry-run never masquerades as a full `/inspect` workspace
+/// snapshot for MCP while guaranteeing Console enrollment / config-PR verification always has an
+/// authoritative committed workflow source on first-time onboarding.
+pub(crate) fn onboarding_dry_run_workflows_dir(
     state_dir: &Path,
     owner: &str,
     repo: &str,
-    base_sha: &str,
+    pinned_sha: &str,
+) -> Option<PathBuf> {
+    tsf_adapters::mcp_session::onboarding_dry_run_workflows_dir(state_dir, owner, repo, pinned_sha)
+}
+
+pub(crate) fn git_commit_exists_in_repo(repo_dir: &Path, commit_sha: &str) -> bool {
+    let sha = commit_sha.trim();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Resolve the authoritative pinned workspace or Git repository used to re-inspect committed CI
+/// workflows during Console/wizard V2 dry-run receipt verification (Round-31 Standards P2-1,
+/// Round-32 Standards P2-2, Round-33 Standards P2-1, Round-38 Standards P2-1).
+///
+/// Delegates to the single shared [`tsf_adapters::mcp_session::resolve_shared_pinned_onboarding_workspace`]
+/// resolver so MCP, Console, and Wizard ALWAYS observe identical precedence:
+/// 1. `explicit_workspace` (if Git checkout / bare mirror containing `expected_base_sha`).
+/// 2. Host bare Git mirror (`BareMirrorStore`) containing `expected_base_sha`.
+/// 3. Persisted SHA-specific `/inspect` snapshot under `<state_dir>/onboarding-workspaces/...`.
+/// 4. Persisted SHA-specific dry-run workflow cache under `<state_dir>/onboarding-dry-run-workflows/...`.
+pub(crate) fn resolve_console_pinned_workspace(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    expected_base_sha: &str,
+    explicit_workspace: Option<&Path>,
+) -> Option<PathBuf> {
+    tsf_adapters::mcp_session::resolve_shared_pinned_onboarding_workspace(
+        explicit_workspace,
+        Some(state_dir),
+        owner,
+        repo,
+        expected_base_sha,
+        true,
+    )
+}
+
+/// Fail-closed v2 enrollment verification against explicit live-probed host
+/// [`RunnerPlatformDescriptor`]s, live capacity group budgets, provider-qualified
+/// [`GitHostId`], and authoritative repository `default_branch` (Round-7 P2-2, Round-8 P2-4/P2-5,
+/// Round-21 Standards P2-3).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    expected_base_sha: &str,
     expected_tsf_toml_sha256: &str,
-) -> Result<bool, String> {
-    let _lock = DryRunReceiptFlockGuard::acquire(state_dir, owner, repo, base_sha)?;
-    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
-    invalidate_receipt_unlocked(&path, owner, repo, base_sha, expected_tsf_toml_sha256)
+    repo_cfg: &RepoConfig,
+    expected_extra_files_sha256: Option<&str>,
+    expected_publish_base_checks: Option<bool>,
+    expected_plan: &CiMigrationPlan,
+    live_host_platforms: &[RunnerPlatformDescriptor],
+    live_capacity_groups: Option<&BTreeMap<String, CapacityGroupBudget>>,
+    expected_git_host: Option<&GitHostId>,
+    expected_repo_default_branch: Option<&str>,
+) -> Result<OnboardingDryRunCheckReceiptV2, String> {
+    verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms_and_workspace(
+        state_dir,
+        owner,
+        repo,
+        expected_base_sha,
+        expected_tsf_toml_sha256,
+        repo_cfg,
+        expected_extra_files_sha256,
+        expected_publish_base_checks,
+        expected_plan,
+        live_host_platforms,
+        live_capacity_groups,
+        expected_git_host,
+        expected_repo_default_branch,
+        None,
+    )
+}
+
+/// Workspace-aware variant of
+/// [`verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms`] (Round-31 Standards
+/// P2-1), forwarding an explicit checked-out Git workspace or snapshot when available so wizard
+/// verification never fails solely because the optional snapshot cache directory is absent.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_onboarding_dry_run_check_receipt_v2_for_enrollment_with_platforms_and_workspace(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    expected_base_sha: &str,
+    expected_tsf_toml_sha256: &str,
+    repo_cfg: &RepoConfig,
+    expected_extra_files_sha256: Option<&str>,
+    expected_publish_base_checks: Option<bool>,
+    expected_plan: &CiMigrationPlan,
+    live_host_platforms: &[RunnerPlatformDescriptor],
+    live_capacity_groups: Option<&BTreeMap<String, CapacityGroupBudget>>,
+    expected_git_host: Option<&GitHostId>,
+    expected_repo_default_branch: Option<&str>,
+    pinned_workspace_override: Option<&Path>,
+) -> Result<OnboardingDryRunCheckReceiptV2, String> {
+    let pinned_ws = resolve_console_pinned_workspace(
+        state_dir,
+        owner,
+        repo,
+        expected_base_sha,
+        pinned_workspace_override,
+    );
+    let verified = verify_onboarding_dry_run_receipt_shared(&VerifyOnboardingDryRunReceiptParams {
+        state_dir,
+        owner,
+        repo,
+        expected_base_sha,
+        expected_tsf_toml_sha256,
+        repo_cfg,
+        expected_extra_files_sha256,
+        expected_publish_base_checks,
+        expected_plan: Some(expected_plan),
+        pinned_workspace_root: pinned_ws.as_deref(),
+        live_host_platforms: Some(live_host_platforms),
+        live_capacity_groups,
+        live_host_probe: None,
+        expected_git_host,
+        expected_repo_default_branch,
+        live_default_branch_probe: None,
+    })?;
+    verified.v2_receipt.ok_or_else(|| {
+        format!(
+            "missing disposable Runner dry-run v2 receipt for '{owner}/{repo}@{expected_base_sha}'"
+        )
+    })
 }
 
 /// Injectable verifier confirming isolated disposable Runner `[preflight]` + `[[checks]]` passed
 /// on the exact pinned commit SHA and `.tsf.toml` before `onboarding.enroll` touches GitHub or
-/// `projects.toml` (Spec §6.2).
+/// `projects.toml` (Spec §6.2, §4.2).
 pub trait OnboardingDryRunCheckVerifier: Send + Sync {
     fn verify_dry_run_checks(
         &self,
@@ -2864,12 +2670,209 @@ pub trait OnboardingDryRunCheckVerifier: Send + Sync {
         expected_repo_toml_sha256: &str,
         repo_cfg: &RepoConfig,
     ) -> Result<String, String>;
+
+    /// Context-aware dry-run verification enforcing `expected_extra_files_sha256` (P1-1) and
+    /// reviewed Project `publish_base_checks` policy (P1-3), returning the canonical versioned
+    /// evidence commitment (P1-2). Defaults to [`Self::verify_dry_run_checks`] for legacy mocks.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_dry_run_checks_with_context(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+    ) -> Result<String, String> {
+        let _ = (expected_extra_files_sha256, expected_publish_base_checks);
+        self.verify_dry_run_checks(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+        )
+    }
+    /// Full-context dry-run verification additionally binding the reviewed primary [`GitHostId`]
+    /// (Round-8 P2-5). Defaults to [`Self::verify_dry_run_checks_with_context`] for legacy mocks.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_dry_run_checks_with_git_host(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+        expected_git_host: Option<&GitHostId>,
+    ) -> Result<String, String> {
+        let _ = expected_git_host;
+        self.verify_dry_run_checks_with_context(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+        )
+    }
+
+    /// Full-context dry-run verification additionally binding the freshly verified live remote
+    /// repository `default_branch` (Round-20 Standards P1-1). Defaults to
+    /// [`Self::verify_dry_run_checks_with_git_host`] for legacy mocks.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_dry_run_checks_with_repo_context(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+        expected_git_host: Option<&GitHostId>,
+        expected_repo_default_branch: Option<&str>,
+    ) -> Result<String, String> {
+        let _ = expected_repo_default_branch;
+        self.verify_dry_run_checks_with_git_host(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+            expected_git_host,
+        )
+    }
 }
 
-/// Production fail-closed verifier reading `<state_dir>/onboarding-dry-run/<owner>__<repo>__<sha>.json`
-/// and verifying every field against the pinned commit and `.tsf.toml` (Spec §6.2).
-#[derive(Debug, Default)]
+/// Production fail-closed verifier delegating to the single shared receipt verifier
+/// [`verify_onboarding_dry_run_receipt_shared`] AND revalidating live host Execution platform
+/// descriptors + capacity budgets whenever a Phase 4 v2 receipt is required/present (P1-1, P1-2,
+/// P1-3, P1-7, P2-1, Round-7 P2-2, Round-8 P2-4/P2-5).
+#[derive(Debug, Default, Clone, Copy)]
 pub struct HostOnboardingDryRunCheckVerifier;
+
+impl HostOnboardingDryRunCheckVerifier {
+    /// Build a configured verifier overriding the `docker` executable used for live host platform
+    /// inspection (e.g. integration tests with a fake docker binary, Round-7 P2-2).
+    pub fn with_docker_bin_override(
+        docker_bin: PathBuf,
+    ) -> ConfiguredHostOnboardingDryRunCheckVerifier {
+        ConfiguredHostOnboardingDryRunCheckVerifier {
+            docker_bin_override: Some(docker_bin),
+            runner_registry: None,
+            static_platforms: None,
+            static_capacity_groups: None,
+        }
+    }
+
+    /// Build a configured verifier inspecting live host platforms from an explicit
+    /// [`RunnerBackendRegistry`] (Round-7 P2-2).
+    pub fn with_runner_registry(
+        registry: Arc<RunnerBackendRegistry>,
+        capacity_groups: BTreeMap<String, CapacityGroupBudget>,
+    ) -> ConfiguredHostOnboardingDryRunCheckVerifier {
+        ConfiguredHostOnboardingDryRunCheckVerifier {
+            docker_bin_override: None,
+            runner_registry: Some((registry, capacity_groups)),
+            static_platforms: None,
+            static_capacity_groups: None,
+        }
+    }
+
+    /// Build a configured verifier validating v2 receipts against explicit inspected platform
+    /// descriptors (Round-7 P2-2).
+    pub fn with_static_platforms(
+        platforms: Vec<RunnerPlatformDescriptor>,
+    ) -> ConfiguredHostOnboardingDryRunCheckVerifier {
+        ConfiguredHostOnboardingDryRunCheckVerifier {
+            docker_bin_override: None,
+            runner_registry: None,
+            static_platforms: Some(platforms),
+            static_capacity_groups: None,
+        }
+    }
+}
+
+/// Configured variant of [`HostOnboardingDryRunCheckVerifier`] allowing explicit live platform
+/// probing sources (`RunnerBackendRegistry`, `docker_bin_override`, or pre-inspected descriptors).
+pub struct ConfiguredHostOnboardingDryRunCheckVerifier {
+    docker_bin_override: Option<PathBuf>,
+    runner_registry: Option<(Arc<RunnerBackendRegistry>, BTreeMap<String, CapacityGroupBudget>)>,
+    static_platforms: Option<Vec<RunnerPlatformDescriptor>>,
+    static_capacity_groups: Option<BTreeMap<String, CapacityGroupBudget>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_host_dry_run_checks_impl(
+    docker_bin_override: Option<&Path>,
+    runner_registry: Option<&(Arc<RunnerBackendRegistry>, BTreeMap<String, CapacityGroupBudget>)>,
+    static_platforms: Option<&[RunnerPlatformDescriptor]>,
+    static_capacity_groups: Option<&BTreeMap<String, CapacityGroupBudget>>,
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    expected_base_sha: &str,
+    expected_repo_toml_sha256: &str,
+    repo_cfg: &RepoConfig,
+    expected_extra_files_sha256: Option<&str>,
+    expected_publish_base_checks: Option<bool>,
+    expected_git_host: Option<&GitHostId>,
+    expected_repo_default_branch: Option<&str>,
+) -> Result<String, String> {
+    let pinned_ws =
+        resolve_console_pinned_workspace(state_dir, owner, repo, expected_base_sha, None);
+    // Round-9 P2-3: Probe live host Execution platforms lazily AFTER the receipt lock is held
+    // inside `verify_onboarding_dry_run_receipt_shared` so concurrent v2 bundle publication can
+    // never race past live platform & capacity revalidation!
+    let probe_live_host = || -> Result<LiveHostPlatformsAndBudgets, String> {
+        if let Some(static_p) = static_platforms {
+            Ok((static_p.to_vec(), static_capacity_groups.cloned()))
+        } else if let Some((registry, capacity_groups)) = runner_registry {
+            let ctx =
+                inspect_host_platforms_from_registry_blocking(registry, capacity_groups.clone())?;
+            Ok((ctx.platforms, Some(ctx.capacity_groups)))
+        } else {
+            let ctx = inspect_host_platforms_for_onboarding_blocking(
+                Some(state_dir),
+                docker_bin_override.map(Path::to_path_buf),
+                None,
+                None,
+            )?;
+            Ok((ctx.platforms, Some(ctx.capacity_groups)))
+        }
+    };
+    let verified = verify_onboarding_dry_run_receipt_shared(&VerifyOnboardingDryRunReceiptParams {
+        state_dir,
+        owner,
+        repo,
+        expected_base_sha,
+        expected_tsf_toml_sha256: expected_repo_toml_sha256,
+        repo_cfg,
+        expected_extra_files_sha256,
+        expected_publish_base_checks,
+        expected_plan: None,
+        pinned_workspace_root: pinned_ws.as_deref(),
+        live_host_platforms: None,
+        live_capacity_groups: None,
+        live_host_probe: Some(&probe_live_host),
+        expected_git_host,
+        expected_repo_default_branch,
+        live_default_branch_probe: None,
+    })?;
+    Ok(verified.evidence_commitment_sha256)
+}
 
 impl OnboardingDryRunCheckVerifier for HostOnboardingDryRunCheckVerifier {
     fn verify_dry_run_checks(
@@ -2881,119 +2884,203 @@ impl OnboardingDryRunCheckVerifier for HostOnboardingDryRunCheckVerifier {
         expected_repo_toml_sha256: &str,
         repo_cfg: &RepoConfig,
     ) -> Result<String, String> {
-        let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, expected_base_sha)?;
-        let gen_path = onboarding_dry_run_generation_path(
+        self.verify_dry_run_checks_with_git_host(
             state_dir,
             owner,
             repo,
             expected_base_sha,
             expected_repo_toml_sha256,
-        )?;
-        if !state_dir.join("onboarding-dry-run").exists() {
-            return Err(format!(
-                "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{expected_base_sha}'",
-                path.display()
-            ));
-        }
-        // P1 #6: Acquire shared `DryRunReceiptFlockGuard` and compare `receipt.attempt_generation`
-        // against `.gen` when present so a crash between bumping `.gen` and unlinking an older
-        // receipt can never accept a stale/invalidated receipt.
-        let _lock = DryRunReceiptFlockGuard::acquire_shared(
+            repo_cfg,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn verify_dry_run_checks_with_context(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+    ) -> Result<String, String> {
+        self.verify_dry_run_checks_with_git_host(
             state_dir,
             owner,
             repo,
             expected_base_sha,
-        )?;
-        let raw = fs::read_to_string(&path).map_err(|e| {
-            format!(
-                "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{expected_base_sha}': {e}",
-                path.display()
-            )
-        })?;
-        let receipt: OnboardingDryRunCheckReceipt = serde_json::from_str(&raw).map_err(|e| {
-            format!(
-                "corrupt disposable Runner dry-run receipt at {}: {e}",
-                path.display()
-            )
-        })?;
-        match read_dry_run_generation_if_exists_locked(&gen_path)? {
-            Some(current_generation) => {
-                if receipt.attempt_generation != current_generation {
-                    return Err(format!(
-                        "stale or invalidated disposable Runner dry-run receipt at {}: attempt_generation {} does not match current generation {current_generation}",
-                        path.display(),
-                        receipt.attempt_generation
-                    ));
-                }
-            }
-            None => {
-                // P2 #7: Only allow a missing `.gen` sidecar for legacy unstamped receipts
-                // (`attempt_generation == 0`). Stamped receipts (`attempt_generation > 0`) MUST
-                // fail closed if their `.gen` token is missing.
-                if receipt.attempt_generation > 0 {
-                    return Err(format!(
-                        "disposable Runner dry-run receipt at {} has attempt_generation {} but generation token '{}' is missing",
-                        path.display(),
-                        receipt.attempt_generation,
-                        gen_path.display()
-                    ));
-                }
-            }
-        }
-        let expected_repo = format!("{owner}/{repo}");
-        if !receipt.repo.eq_ignore_ascii_case(&expected_repo) {
-            return Err(format!(
-                "disposable Runner receipt repo '{}' does not match '{expected_repo}'",
-                receipt.repo
-            ));
-        }
-        if !receipt.base_sha.eq_ignore_ascii_case(expected_base_sha) {
-            return Err(format!(
-                "disposable Runner receipt base_sha '{}' does not match '{expected_base_sha}'",
-                receipt.base_sha
-            ));
-        }
-        if !receipt
-            .repo_toml_sha256
-            .eq_ignore_ascii_case(expected_repo_toml_sha256)
-        {
-            return Err(format!(
-                "disposable Runner receipt .tsf.toml sha256 '{}' does not match pinned '{expected_repo_toml_sha256}'",
-                receipt.repo_toml_sha256
-            ));
-        }
-        if receipt.runner_isolation != "disposable_runner" {
-            return Err(format!(
-                "disposable Runner receipt isolation '{}' must be 'disposable_runner'",
-                receipt.runner_isolation
-            ));
-        }
-        if receipt.pool != repo_cfg.runner.pool.as_str() {
-            return Err(format!(
-                "disposable Runner receipt pool '{}' does not match .tsf.toml runner.pool '{}'",
-                receipt.pool,
-                repo_cfg.runner.pool.as_str()
-            ));
-        }
-        if !receipt.preflight_passed {
-            return Err(format!(
-                "disposable Runner dry-run [preflight] did not pass for '{expected_repo}@{expected_base_sha}'"
-            ));
-        }
-        if !receipt.checks_passed {
-            return Err(format!(
-                "disposable Runner dry-run [[checks]] did not pass for '{expected_repo}@{expected_base_sha}'"
-            ));
-        }
-        for check in &repo_cfg.checks {
-            if !receipt.passed_checks.iter().any(|name| name == &check.name) {
-                return Err(format!(
-                    "disposable Runner dry-run receipt is missing passing check '{}' required by .tsf.toml",
-                    check.name
-                ));
-            }
-        }
-        receipt.canonical_sha256()
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+            None,
+        )
+    }
+
+    fn verify_dry_run_checks_with_git_host(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+        expected_git_host: Option<&GitHostId>,
+    ) -> Result<String, String> {
+        self.verify_dry_run_checks_with_repo_context(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+            expected_git_host,
+            None,
+        )
+    }
+
+    fn verify_dry_run_checks_with_repo_context(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+        expected_git_host: Option<&GitHostId>,
+        expected_repo_default_branch: Option<&str>,
+    ) -> Result<String, String> {
+        verify_host_dry_run_checks_impl(
+            None,
+            None,
+            None,
+            None,
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+            expected_git_host,
+            expected_repo_default_branch,
+        )
+    }
+}
+
+impl OnboardingDryRunCheckVerifier for ConfiguredHostOnboardingDryRunCheckVerifier {
+    fn verify_dry_run_checks(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+    ) -> Result<String, String> {
+        self.verify_dry_run_checks_with_git_host(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn verify_dry_run_checks_with_context(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+    ) -> Result<String, String> {
+        self.verify_dry_run_checks_with_git_host(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+            None,
+        )
+    }
+
+    fn verify_dry_run_checks_with_git_host(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+        expected_git_host: Option<&GitHostId>,
+    ) -> Result<String, String> {
+        self.verify_dry_run_checks_with_repo_context(
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+            expected_git_host,
+            None,
+        )
+    }
+
+    fn verify_dry_run_checks_with_repo_context(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+        expected_extra_files_sha256: Option<&str>,
+        expected_publish_base_checks: Option<bool>,
+        expected_git_host: Option<&GitHostId>,
+        expected_repo_default_branch: Option<&str>,
+    ) -> Result<String, String> {
+        verify_host_dry_run_checks_impl(
+            self.docker_bin_override.as_deref(),
+            self.runner_registry.as_ref(),
+            self.static_platforms.as_deref(),
+            self.static_capacity_groups.as_ref(),
+            state_dir,
+            owner,
+            repo,
+            expected_base_sha,
+            expected_repo_toml_sha256,
+            repo_cfg,
+            expected_extra_files_sha256,
+            expected_publish_base_checks,
+            expected_git_host,
+            expected_repo_default_branch,
+        )
     }
 }
 
@@ -3082,9 +3169,9 @@ pub fn compute_enrollment_policy_revision(
         .repos
         .iter()
         .map(|r| {
-            let app_id = app_ids_by_owner
-                .get(&r.owner.to_ascii_lowercase())
-                .copied();
+            let app_id = r
+                .effective_owner_and_name()
+                .and_then(|(owner, _)| app_ids_by_owner.get(&owner.to_ascii_lowercase()).copied());
             json!({
                 "repo": r.full_name().to_ascii_lowercase(),
                 "role": r.role,
@@ -3147,16 +3234,25 @@ pub async fn build_onboarding_enroll_approval_params(
         let Some(primary_repo) = entry.repos.iter().find(|r| r.role == RepoRole::Primary) else {
             return Err("onboarding.enroll requires a primary repository".into());
         };
+        let Some((primary_owner_str, primary_name_str)) = primary_repo.effective_owner_and_name()
+        else {
+            return Err(format!(
+                "onboarding.enroll primary repository '{}' is missing valid owner/name",
+                primary_repo.full_name()
+            ));
+        };
         if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
             return Err("graduation into autonomous_squash is CLI-only".into());
         }
-        // P1 #5: Enforce ADR-0015 signing-account/Keychain & reverse-DNS TestFlight validation
-        // at proposal creation time whenever `project_entry.testflight` is present.
+        // P1 #5 & Round-11 P1-1: Enforce ADR-0015 TestFlight validation AND validate every
+        // repository's `git_host` (primary + all companions) BEFORE calling GitHub HEAD/companion
+        // verifiers or GitHub rulesets preview APIs!
         validate_project_entry_testflight(entry)?;
+        validate_project_repos_github_only(entry)?;
 
         let verified_head = state
             .repo_head_verifier
-            .verify_live_head_and_tsf_toml(&primary_repo.owner, &primary_repo.name, base_sha)
+            .verify_live_head_and_tsf_toml(primary_owner_str, primary_name_str, base_sha)
             .await?;
         if !verified_head.head_sha.eq_ignore_ascii_case(base_sha) {
             return Err(format!(
@@ -3180,9 +3276,14 @@ pub async fn build_onboarding_enroll_approval_params(
             .filter(|r| r.role == RepoRole::CompanionWorking)
         {
             let companion_slug = companion_repo.full_name();
+            let Some((comp_owner, comp_name)) = companion_repo.effective_owner_and_name() else {
+                return Err(format!(
+                    "companion_working repository '{companion_slug}' is missing valid owner/name"
+                ));
+            };
             let companion_head = state
                 .repo_head_verifier
-                .verify_companion_repo_tsf_toml(&companion_repo.owner, &companion_repo.name)
+                .verify_companion_repo_tsf_toml(comp_owner, comp_name)
                 .await
                 .map_err(|reason| {
                     format!(
@@ -3226,21 +3327,31 @@ pub async fn build_onboarding_enroll_approval_params(
             resolve_live_app_ids_by_owner(Some(&state_dir), &state.app_ids_by_owner)?;
         let app_ids_for_policy = app_ids_by_owner.clone();
         let entry_clone = entry.clone();
-        let owner_clone = primary_repo.owner.clone();
-        let repo_clone = primary_repo.name.clone();
+        let owner_clone = primary_owner_str.to_string();
+        let repo_clone = primary_name_str.to_string();
         let base_sha_owned = base_sha.to_string();
         let tsf_toml_raw = verified_head.tsf_toml_raw.clone();
         let tsf_toml_sha = verified_head.tsf_toml_sha256.clone();
+        let live_default_branch_owned = verified_head.default_branch.clone();
 
         let (current_rev, canonical_diff, validation_evidence_sha) = tokio::task::spawn_blocking(
             move || -> Result<(String, String, String), String> {
-                let dry_run_checks_sha = dry_run_check_verifier.verify_dry_run_checks(
+                // P1-1: Post-merge enrollment MUST enforce the canonical empty extra-file overlay
+                // digest so an unmerged draft overlay (e.g. draft `AGENTS.md`) cannot authorize
+                // enrollment of a HEAD missing that file!
+                let empty_extra_sha = empty_onboarding_extra_files_sha256();
+                let expected_git_host = resolve_project_primary_git_host(&entry_clone)?;
+                let dry_run_checks_sha = dry_run_check_verifier.verify_dry_run_checks_with_repo_context(
                     &state_dir,
                     &owner_clone,
                     &repo_clone,
                     &base_sha_owned,
                     &tsf_toml_sha,
                     &parsed_repo_cfg,
+                    Some(&empty_extra_sha),
+                    Some(entry_clone.ci.publish_base_checks),
+                    Some(&expected_git_host),
+                    Some(&live_default_branch_owned),
                 )?;
                 let preview_reports = preview_onboarding_rulesets(
                     &entry_clone,
@@ -3299,7 +3410,7 @@ pub async fn build_onboarding_enroll_approval_params(
 
         let canonical_payload = serde_json::to_string(entry)
             .map_err(|e| format!("failed to serialize ProjectEntry payload: {e}"))?;
-        let target = format!("{}:{}/{}", entry.project_id, primary_repo.owner, primary_repo.name);
+        let target = format!("{}:{primary_owner_str}/{primary_name_str}", entry.project_id);
         let policy_revision = compute_enrollment_policy_revision(entry, &app_ids_for_policy);
         Ok(CreateProposalAndApprovalParams {
             session_id: session_id.into(),
@@ -3315,8 +3426,8 @@ pub async fn build_onboarding_enroll_approval_params(
             registry_revision: Some(current_rev),
             policy_revision: Some(policy_revision),
             summary: format!(
-                "Enroll project '{}' ({}/{}) at pinned commit {}",
-                entry.project_id, primary_repo.owner, primary_repo.name, base_sha
+                "Enroll project '{}' ({primary_owner_str}/{primary_name_str}) at pinned commit {}",
+                entry.project_id, base_sha
             ),
             authorized_principal: authorized_principal.into(),
             required_authority: tsf_policy::console_contracts::RequiredAuthority::LocalUds,
@@ -3331,15 +3442,25 @@ pub fn preview_onboarding_rulesets(
     reconciler: &dyn tsf_activities::automerge::RulesetProtectionReconciler,
     app_ids_by_owner: &BTreeMap<String, u64>,
 ) -> Result<Vec<RepoProtectionReport>, Vec<String>> {
+    // Round-11 P1-1: Validate every repository's `git_host` (primary + all companions) BEFORE
+    // routing any repository through GitHub-specific rulesets preview APIs!
+    validate_project_repos_github_only(entry).map_err(|e| vec![e])?;
     let mut reports = Vec::with_capacity(entry.repos.len());
     let mut errors = Vec::new();
     for repo_entry in &entry.repos {
+        let Some((owner, name)) = repo_entry.effective_owner_and_name() else {
+            errors.push(format!(
+                "repository '{}' is missing valid owner/name for rulesets preview",
+                repo_entry.full_name()
+            ));
+            continue;
+        };
         let app_integration_id = app_ids_by_owner
-            .get(&repo_entry.owner.to_ascii_lowercase())
+            .get(&owner.to_ascii_lowercase())
             .copied();
         match reconciler.reconcile_protections(&ReconcileRepoProtectionsRequest {
-            owner: repo_entry.owner.clone(),
-            repo: repo_entry.name.clone(),
+            owner: owner.to_string(),
+            repo: name.to_string(),
             role: repo_entry.role,
             autonomy_mode: entry.autonomy_mode,
             app_integration_id,
@@ -3434,6 +3555,18 @@ pub async fn handle_onboarding_validate(
     let res = match parsed_entry {
         Ok(None) => validate_onboarding_configs(&req.repo_toml, None, None, None),
         Ok(Some(entry)) => {
+            // Round-22 Standards P2-2: Validate ALL repository providers (`git_host`) BEFORE
+            // making ANY GitHub rulesets preview, GitHub HEAD check, or companion lookup!
+            if let Err(host_err) = validate_project_repos_github_only(&entry) {
+                return json_no_store(
+                    StatusCode::OK,
+                    &OnboardingValidateResponse {
+                        valid: false,
+                        errors: vec![host_err],
+                        validation_evidence_sha256: None,
+                    },
+                );
+            }
             let mut errors = Vec::new();
             let preview_reports = match state.ruleset_reconciler.clone() {
                 Some(reconciler) => {
@@ -3515,34 +3648,88 @@ pub async fn handle_onboarding_validate(
                         RepoConfig::from_toml_str(&req.repo_toml),
                     ) {
                         (Some(state_dir), Some(primary), Ok(repo_cfg)) => {
-                            let verifier = Arc::clone(&state.dry_run_check_verifier);
-                            let owner = primary.owner.clone();
-                            let repo = primary.name.clone();
-                            let sha_owned = base_sha.clone();
-                            let repo_toml_sha = sha256_hex(req.repo_toml.as_bytes());
-                            match tokio::task::spawn_blocking(move || {
-                                verifier.verify_dry_run_checks(
-                                    &state_dir,
-                                    &owner,
-                                    &repo,
-                                    &sha_owned,
-                                    &repo_toml_sha,
-                                    &repo_cfg,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(digest)) => Some(digest),
-                                Ok(Err(reason)) => {
-                                    errors.push(reason);
-                                    None
+                            if let Some((p_owner, p_name)) = primary.effective_owner_and_name() {
+                                let verifier = Arc::clone(&state.dry_run_check_verifier);
+                                let owner = p_owner.to_string();
+                                let repo = p_name.to_string();
+                                let sha_owned = base_sha.clone();
+                                let repo_toml_sha = sha256_hex(req.repo_toml.as_bytes());
+                                let publish_base_checks = entry.ci.publish_base_checks;
+                                let entry_for_git_host = entry.clone();
+                                // Round-21 Standards P2-3 & Round-22 Standards P2-1: Verify live
+                                // default-branch HEAD AND committed `.tsf.toml` digest at `base_sha`
+                                // BEFORE certifying enrollment readiness on `/onboarding/validate`,
+                                // propagating HEAD verification errors and rejecting unmerged
+                                // `.tsf.toml` overlays that `onboarding.enroll` would reject!
+                                let live_default_branch = match state
+                                    .repo_head_verifier
+                                    .verify_live_head_and_tsf_toml(&owner, &repo, &sha_owned)
+                                    .await
+                                {
+                                    Ok(head) => {
+                                        if !head.head_sha.eq_ignore_ascii_case(&sha_owned) {
+                                            errors.push(format!(
+                                                "live default-branch '{}' HEAD '{}' does not match base_sha '{sha_owned}'",
+                                                head.default_branch, head.head_sha
+                                            ));
+                                        }
+                                        let committed_toml_sha =
+                                            sha256_hex(head.tsf_toml_raw.as_bytes());
+                                        if committed_toml_sha != repo_toml_sha
+                                            || !head
+                                                .tsf_toml_sha256
+                                                .eq_ignore_ascii_case(&repo_toml_sha)
+                                        {
+                                            errors.push(format!(
+                                                "candidate repo_toml digest '{repo_toml_sha}' does not match committed '.tsf.toml' at '{owner}/{repo}@{sha_owned}' ('{committed_toml_sha}'); merge the config PR before enrollment validation"
+                                            ));
+                                        }
+                                        Some(head.default_branch)
+                                    }
+                                    Err(reason) => {
+                                        errors.push(format!(
+                                            "live repo HEAD / .tsf.toml verification failed for '{owner}/{repo}@{sha_owned}': {reason}"
+                                        ));
+                                        None
+                                    }
+                                };
+                                match tokio::task::spawn_blocking(move || {
+                                    let empty_extra_sha = empty_onboarding_extra_files_sha256();
+                                    let expected_git_host =
+                                        resolve_project_primary_git_host(&entry_for_git_host)?;
+                                    verifier.verify_dry_run_checks_with_repo_context(
+                                        &state_dir,
+                                        &owner,
+                                        &repo,
+                                        &sha_owned,
+                                        &repo_toml_sha,
+                                        &repo_cfg,
+                                        Some(&empty_extra_sha),
+                                        Some(publish_base_checks),
+                                        Some(&expected_git_host),
+                                        live_default_branch.as_deref(),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(digest)) => Some(digest),
+                                    Ok(Err(reason)) => {
+                                        errors.push(reason);
+                                        None
+                                    }
+                                    Err(err) => {
+                                        errors.push(format!(
+                                            "disposable Runner dry-run receipt check failed: {err}"
+                                        ));
+                                        None
+                                    }
                                 }
-                                Err(err) => {
-                                    errors.push(format!(
-                                        "disposable Runner dry-run receipt check failed: {err}"
-                                    ));
-                                    None
-                                }
+                            } else {
+                                errors.push(format!(
+                                    "primary repository '{}' is missing valid owner/name",
+                                    primary.full_name()
+                                ));
+                                None
                             }
                         }
                         (None, _, _) => {
@@ -3574,9 +3761,22 @@ pub async fn handle_onboarding_validate(
                     .filter(|r| r.role == RepoRole::CompanionWorking)
                 {
                     let companion_slug = companion_repo.full_name();
+                    if let Err(host_err) = validate_project_repos_github_only(&entry) {
+                        errors.push(host_err);
+                        comp_ok = false;
+                        break;
+                    }
+                    let Some((comp_owner, comp_name)) = companion_repo.effective_owner_and_name()
+                    else {
+                        errors.push(format!(
+                            "companion_working repository '{companion_slug}' is missing valid owner/name"
+                        ));
+                        comp_ok = false;
+                        continue;
+                    };
                     match state
                         .repo_head_verifier
-                        .verify_companion_repo_tsf_toml(&companion_repo.owner, &companion_repo.name)
+                        .verify_companion_repo_tsf_toml(comp_owner, comp_name)
                         .await
                     {
                         Ok(head) => {
@@ -5504,20 +5704,29 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         };
                     };
+                    let Some((primary_owner_str, primary_name_str)) =
+                        primary_repo.effective_owner_and_name()
+                    else {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: onboarding.enroll primary repository '{}' is missing valid owner/name",
+                                ctx.operation_id,
+                                primary_repo.full_name()
+                            ),
+                        };
+                    };
                     if !manifest_target_matches_enrollment(
                         &ctx.manifest.target,
                         &entry.project_id,
-                        &primary_repo.owner,
-                        &primary_repo.name,
+                        primary_owner_str,
+                        primary_name_str,
                     ) {
                         return ApprovalExecutionOutcome::Failed {
                             reason: format!(
-                                "op={}: manifest target '{}' must bind both project_id '{}' and primary repo '{}/{}'",
+                                "op={}: manifest target '{}' must bind both project_id '{}' and primary repo '{primary_owner_str}/{primary_name_str}'",
                                 ctx.operation_id,
                                 ctx.manifest.target,
                                 entry.project_id,
-                                primary_repo.owner,
-                                primary_repo.name
                             ),
                         };
                     }
@@ -5529,12 +5738,22 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         };
                     }
-                    // P1 #5: Enforce ADR-0015 signing-account/Keychain & reverse-DNS TestFlight
-                    // validation fail-closed at execution time as well as proposal creation.
+                    // P1 #5 & Round-11 P1-1: Enforce ADR-0015 TestFlight validation AND validate
+                    // EVERY repository's `git_host` (primary + all companions) fail-closed BEFORE
+                    // live GitHub HEAD verification, companion verification, or live rulesets
+                    // reconciliation!
                     if let Err(reason) = validate_project_entry_testflight(&entry) {
                         return ApprovalExecutionOutcome::Failed {
                             reason: format!(
                                 "op={}: onboarding.enroll testflight validation failed: {reason}",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
+                    if let Err(reason) = validate_project_repos_github_only(&entry) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: onboarding.enroll git_host validation failed: {reason}",
                                 ctx.operation_id
                             ),
                         };
@@ -5569,8 +5788,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     let repo_head_verifier = Arc::clone(&ctx.state.repo_head_verifier);
                     let dry_run_check_verifier = Arc::clone(&ctx.state.dry_run_check_verifier);
                     let cached_app_ids_by_owner = ctx.state.app_ids_by_owner.clone();
-                    let primary_owner = primary_repo.owner.clone();
-                    let primary_name = primary_repo.name.clone();
+                    let primary_owner = primary_owner_str.to_string();
+                    let primary_name = primary_name_str.to_string();
 
                     let op_id = ctx.operation_id.to_string();
                     let approval_id = ctx.manifest.approval_id.clone();
@@ -5770,10 +5989,21 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 .filter(|r| r.role == RepoRole::CompanionWorking)
                             {
                                 let companion_slug = companion_repo.full_name();
+                                let Some((comp_owner, comp_name)) =
+                                    companion_repo.effective_owner_and_name()
+                                else {
+                                    return Err(ProjectsMutationError::PreCommit {
+                                        status: StatusCode::CONFLICT,
+                                        message: format!(
+                                            "companion_working repository '{companion_slug}' is missing valid owner/name for '{}'",
+                                            entry.project_id
+                                        ),
+                                    });
+                                };
                                 let companion_head = runtime_handle
                                     .block_on(repo_head_verifier.verify_companion_repo_tsf_toml(
-                                        &companion_repo.owner,
-                                        &companion_repo.name,
+                                        comp_owner,
+                                        comp_name,
                                     ))
                                     .map_err(|reason| ProjectsMutationError::PreCommit {
                                         status: StatusCode::CONFLICT,
@@ -5828,8 +6058,8 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     companion_sha.clone(),
                                 ));
                                 verified_companions.push((
-                                    companion_repo.owner.clone(),
-                                    companion_repo.name.clone(),
+                                    comp_owner.to_string(),
+                                    comp_name.to_string(),
                                     companion_head_sha,
                                     companion_sha,
                                 ));
@@ -5862,14 +6092,27 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 } else {
                                     None
                                 };
+                            let empty_extra_sha = empty_onboarding_extra_files_sha256();
+                            let expected_git_host = resolve_project_primary_git_host(&entry)
+                                .map_err(|reason| ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "invalid primary git_host for '{}': {reason}",
+                                        entry.project_id
+                                    ),
+                                })?;
                             let dry_run_checks_sha = dry_run_check_verifier
-                                .verify_dry_run_checks(
+                                .verify_dry_run_checks_with_repo_context(
                                     &state_dir,
                                     &primary_owner,
                                     &primary_name,
                                     &expected_base_sha,
                                     &verified_head.tsf_toml_sha256,
                                     &parsed_repo_cfg,
+                                    Some(&empty_extra_sha),
+                                    Some(entry.ci.publish_base_checks),
+                                    Some(&expected_git_host),
+                                    Some(verified_head.default_branch.as_str()),
                                 )
                                 .map_err(|reason| ProjectsMutationError::PreCommit {
                                     status: StatusCode::CONFLICT,
@@ -5955,16 +6198,36 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             // reconciliation, or registry write error) MUST classify as
                             // `PostCommitUncertain` (never terminal `Failed`) because external
                             // GitHub protections may already have been mutated.
+                            // Round-11 P1-1: Re-assert every repository (primary + all companions)
+                            // targets GitHub right before live GitHub Rulesets reconciliation!
+                            if let Err(reason) = validate_project_repos_github_only(&entry) {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "live rulesets reconciliation rejected unsupported git_host for '{}': {reason}",
+                                        entry.project_id
+                                    ),
+                                });
+                            }
                             let mut reconciled_repos = Vec::with_capacity(entry.repos.len());
                             for repo_entry in &entry.repos {
-                                let app_integration_id = app_ids_by_owner
-                                    .get(&repo_entry.owner.to_ascii_lowercase())
-                                    .copied();
                                 let full_repo = repo_entry.full_name();
+                                let Some((owner, name)) = repo_entry.effective_owner_and_name()
+                                else {
+                                    return Err(ProjectsMutationError::PreCommit {
+                                        status: StatusCode::CONFLICT,
+                                        message: format!(
+                                            "repository '{full_repo}' is missing valid owner/name for live rulesets reconciliation"
+                                        ),
+                                    });
+                                };
+                                let app_integration_id = app_ids_by_owner
+                                    .get(&owner.to_ascii_lowercase())
+                                    .copied();
                                 ruleset_reconciler
                                     .reconcile_protections(&ReconcileRepoProtectionsRequest {
-                                        owner: repo_entry.owner.clone(),
-                                        repo: repo_entry.name.clone(),
+                                        owner: owner.to_string(),
+                                        repo: name.to_string(),
                                         role: repo_entry.role,
                                         autonomy_mode: entry.autonomy_mode,
                                         app_integration_id,
@@ -6105,13 +6368,17 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             // `HostConfigFlockGuard`, `RegistryFlockGuard`, and shared
                             // `DryRunReceiptFlockGuard`.
                             let rechecked_dry_run_checks_sha = dry_run_check_verifier
-                                .verify_dry_run_checks(
+                                .verify_dry_run_checks_with_repo_context(
                                     &state_dir,
                                     &primary_owner,
                                     &primary_name,
                                     &expected_base_sha,
                                     &verified_head.tsf_toml_sha256,
                                     &parsed_repo_cfg,
+                                    Some(&empty_extra_sha),
+                                    Some(entry.ci.publish_base_checks),
+                                    Some(&expected_git_host),
+                                    Some(rechecked_head.default_branch.as_str()),
                                 )
                                 .map_err(|reason| ProjectsMutationError::PostCommitUncertain {
                                     message: format!(
@@ -6656,6 +6923,20 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     let allow_pipeline_schema_only =
                         is_pipeline_open_pr && session_is_pipeline_authoring;
 
+                    // Round-24 Standards P1-1: Validate ALL repository providers (`git_host`) on
+                    // `payload.project_entry` BEFORE selecting receipt vs schema-only evidence so
+                    // a same-slug non-GitHub `project_entry` can NEVER bypass provider validation!
+                    if let Some(ref entry) = payload.project_entry
+                        && let Err(reason) = validate_project_repos_github_only(entry)
+                    {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: invalid_project_git_host: {reason}",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
+
                     let compute_verified_pipeline_schema_digest =
                         |repo_cfg: &RepoConfig, computed_sha: &str| -> Result<String, String> {
                             let registered_entry = crate::ui::onboarding_routes::find_registered_primary_project_fail_closed(
@@ -6669,6 +6950,10 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     "repository '{full_slug}' is not enrolled as a primary project in projects.toml; schema-only pipeline.open_pr requires an already-enrolled primary project"
                                 )
                             })?;
+                            validate_project_repos_github_only(&registered_entry)?;
+                            if let Some(ref entry) = payload.project_entry {
+                                validate_project_repos_github_only(entry)?;
+                            }
                             repo_cfg.validate_against_project(&registered_entry).map_err(|e| {
                                 format!(
                                     "candidate .tsf.toml failed cross-config validation against registered project '{}': {e}",
@@ -6695,6 +6980,14 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
 
                     let mut verified_schema_only_evidence = false;
                     let mut validated_tsf_for_schema: Option<(RepoConfig, String)> = None;
+                    let mut open_pr_receipt_reverify_ctx: Option<(
+                        RepoConfig,
+                        String,
+                        String,
+                        Option<bool>,
+                        GitHostId,
+                        String,
+                    )> = None;
                     let dry_run_checks_sha256 = if let Some(ref tsf_toml_raw) = payload.tsf_toml {
                         let repo_cfg = match RepoConfig::from_toml_str(tsf_toml_raw) {
                             Ok(cfg) => cfg,
@@ -6707,17 +7000,26 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 };
                             }
                         };
-                        // Round-5 P1 #1: Whenever `<owner>/<repo>` is registered in
+                        // Round-5 P1 #1 & P2-1: Whenever `<owner>/<repo>` is registered in
                         // `<state_dir>/projects.toml` (or live registry), ALWAYS enforce
-                        // `repo_cfg.validate_against_project(&registered_project)` regardless of
-                        // whether a passing dry-run receipt exists or whether `project_entry` was
-                        // supplied!
-                        match crate::ui::onboarding_routes::find_registered_primary_project_fail_closed(
+                        // `repo_cfg.validate_against_project(&registered_project)` AND reconcile
+                        // `[projects.ci] publish_base_checks` fail-closed against `payload.project_entry`!
+                        let registered_project = match crate::ui::onboarding_routes::find_registered_primary_project_fail_closed(
                             Some(&state_dir),
                             Some(&fallback_projects),
                             &full_slug,
                         ) {
                             Ok(Some(registered_entry)) => {
+                                if let Err(reason) =
+                                    validate_project_repos_github_only(&registered_entry)
+                                {
+                                    return ApprovalExecutionOutcome::Failed {
+                                        reason: format!(
+                                            "op={}: invalid_project_git_host: {reason}",
+                                            ctx.operation_id
+                                        ),
+                                    };
+                                }
                                 if let Err(err) =
                                     repo_cfg.validate_against_project(&registered_entry)
                                 {
@@ -6728,8 +7030,9 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                         ),
                                     };
                                 }
+                                Some(registered_entry)
                             }
-                            Ok(None) => {}
+                            Ok(None) => None,
                             Err(crate::ui::onboarding_routes::ProjectsRegistryLoadError::SymlinkConflict(err)) => {
                                 return ApprovalExecutionOutcome::FailedConflict {
                                     code: "registry_conflict".to_string(),
@@ -6747,7 +7050,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                     ),
                                 };
                             }
-                        }
+                        };
                         if let Some(ref entry) = payload.project_entry
                             && let Err(err) = repo_cfg.validate_against_project(entry)
                         {
@@ -6776,19 +7079,93 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         let repo_v = parsed_repo.name.clone();
                         let sha_v = expected_base_sha.clone();
                         let toml_sha_v = computed_sha.clone();
+                        let extra_sha_v = crate::ui::onboarding_routes::compute_extra_files_sha256(
+                            &payload.extra_files,
+                        );
+                        // Round-6 P2-1: For Phase 4 `onboarding.open_config_pr` (`version >= 2`),
+                        // REQUIRE a reviewed `project_entry` so publication policy, rulesets preview,
+                        // and registry merge evidence are bound identically across wizard and MCP!
+                        if ctx.manifest.operation == "onboarding.open_config_pr"
+                            && repo_cfg.version >= 2
+                            && payload.project_entry.is_none()
+                        {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: missing_project_entry: onboarding.open_config_pr with .tsf.toml version >= 2 requires a reviewed project_entry",
+                                    ctx.operation_id
+                                ),
+                            };
+                        }
+                        let publish_base_v = if payload.project_entry.is_some()
+                            || registered_project.is_some()
+                        {
+                            match tsf_adapters::ci_workflow_parser::resolve_effective_publish_base_checks_with_registered(
+                                None,
+                                payload.project_entry.as_ref(),
+                                registered_project.as_ref(),
+                            ) {
+                                Ok(val) => Some(val),
+                                Err(err) => {
+                                    return ApprovalExecutionOutcome::Failed {
+                                        reason: format!(
+                                            "op={}: publish_base_checks_mismatch: {err}",
+                                            ctx.operation_id
+                                        ),
+                                    };
+                                }
+                            }
+                        } else if ctx.manifest.operation == "onboarding.open_config_pr" {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        let expected_git_host_v = match payload
+                            .project_entry
+                            .as_ref()
+                            .or(registered_project.as_ref())
+                        {
+                            Some(entry) => match resolve_project_primary_git_host(entry) {
+                                Ok(h) => h,
+                                Err(err) => {
+                                    return ApprovalExecutionOutcome::Failed {
+                                        reason: format!(
+                                            "op={}: invalid_project_git_host: {err}",
+                                            ctx.operation_id
+                                        ),
+                                    };
+                                }
+                            },
+                            None => GitHostId::github(),
+                        };
+                        let default_branch_v = payload.default_branch.clone();
+                        let reverify_tuple = (
+                            repo_cfg.clone(),
+                            toml_sha_v.clone(),
+                            extra_sha_v.clone(),
+                            publish_base_v,
+                            expected_git_host_v.clone(),
+                            default_branch_v.clone(),
+                        );
                         let verify_res = tokio::task::spawn_blocking(move || {
-                            verifier.verify_dry_run_checks(
+                            verifier.verify_dry_run_checks_with_repo_context(
                                 &state_dir_v,
                                 &owner_v,
                                 &repo_v,
                                 &sha_v,
                                 &toml_sha_v,
                                 &repo_cfg,
+                                Some(&extra_sha_v),
+                                publish_base_v,
+                                Some(&expected_git_host_v),
+                                Some(&default_branch_v),
                             )
                         })
                         .await;
                         match verify_res {
-                            Ok(Ok(digest)) => Some(digest),
+                            Ok(Ok(digest)) => {
+                                open_pr_receipt_reverify_ctx = Some(reverify_tuple);
+                                Some(digest)
+                            }
                             Ok(Err(reason)) => {
                                 if allow_pipeline_schema_only {
                                     let (rcfg, csha) =
@@ -6883,71 +7260,13 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             }
                         };
                         if recomputed_evidence != expected_validation_sha {
-                            // P1 #2: Agent-turn MCP proposals (`tsf-mcp-session`) do not have live
-                            // `RulesetProtectionReconciler` access when computing the proposal digest
-                            // for `project_entry: Some(...)`. Because `recomputed_evidence` above
-                            // ALREADY verified live rulesets & registry dry-run succeeded, allow an
-                            // `AgentTurn` proposal whose `expected_validation_sha` matches the exact
-                            // reconciler-free canonical evidence digest.
-                            let agent_turn_reconciler_free_match = if ctx
-                                .state
-                                .ruleset_reconciler
-                                .is_some()
-                                && payload.project_entry.is_some()
-                            {
-                                let is_agent_turn = ctx
-                                    .state
-                                    .ledger
-                                    .lock()
-                                    .ok()
-                                    .and_then(|guard| {
-                                        guard
-                                            .list_session_proposals(&ctx.manifest.session_id)
-                                            .ok()
-                                    })
-                                    .and_then(|props| {
-                                        props
-                                            .into_iter()
-                                            .find(|p| p.proposal_id == ctx.manifest.proposal_id)
-                                    })
-                                    .is_some_and(|p| {
-                                        p.origin
-                                            == tsf_policy::console_contracts::ProposalOrigin::AgentTurn
-                                    });
-                                if is_agent_turn {
-                                    let state_dir_alt = state_dir.clone();
-                                    let app_ids_alt = live_app_ids.clone();
-                                    let repo_slug_alt = full_slug.clone();
-                                    let base_sha_alt = expected_base_sha.clone();
-                                    let tsf_raw_alt = payload.tsf_toml.clone();
-                                    let entry_alt = payload.project_entry.clone();
-                                    let extra_alt = payload.extra_files.clone();
-                                    let checks_alt = dry_run_checks_sha256.clone();
-                                    matches!(
-                                        tokio::task::spawn_blocking(move || {
-                                            crate::ui::onboarding_routes::compute_config_pr_validation_evidence(
-                                                &state_dir_alt,
-                                                None,
-                                                &app_ids_alt,
-                                                &repo_slug_alt,
-                                                &base_sha_alt,
-                                                tsf_raw_alt.as_deref(),
-                                                entry_alt.as_ref(),
-                                                &extra_alt,
-                                                checks_alt.as_deref(),
-                                            )
-                                        })
-                                        .await,
-                                        Ok(Ok(alt)) if alt == expected_validation_sha
-                                    )
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                            let schema_only_match = if !agent_turn_reconciler_free_match
-                                && allow_pipeline_schema_only
+                            // P2-1: Both wizard (`onboarding_routes.rs`) and MCP agent turns
+                            // (`mcp_session.rs`) compute the EXACT SAME canonical Approval-card
+                            // evidence commitment via `compute_canonical_config_pr_validation_evidence`,
+                            // so no agent-specific fallback branch is needed! Only optional
+                            // schema-only `pipeline.open_pr` for already-enrolled primary repos
+                            // remains separate.
+                            let schema_only_match = if allow_pipeline_schema_only
                                 && let Some((rcfg, csha)) = validated_tsf_for_schema.as_ref()
                             {
                                 matches!(
@@ -6957,7 +7276,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             } else {
                                 false
                             };
-                            if !agent_turn_reconciler_free_match && !schema_only_match {
+                            if !schema_only_match {
                                 return ApprovalExecutionOutcome::Failed {
                                     reason: format!(
                                         "op={}: validation_evidence_sha256 mismatch: manifest expects '{expected_validation_sha}', recomputed '{recomputed_evidence}'",
@@ -7059,6 +7378,78 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ctx.manifest.approval_id, ctx.manifest.operation
                         )
                     });
+                    // Round-23 Standards P2-2: Re-verify the approved dry-run check receipt under
+                    // shared `DryRunReceiptFlockGuard` immediately BEFORE external `open_config_pr`
+                    // publication and hold the shared lock across the call so a concurrent dry-run
+                    // cannot supersede or invalidate the approved receipt between initial check
+                    // and external PR creation!
+                    let _open_pr_receipt_flock_guard = if !verified_schema_only_evidence
+                        && let Some(ref initial_checks_sha) = dry_run_checks_sha256
+                        && let Some((
+                            re_repo_cfg,
+                            re_toml_sha,
+                            re_extra_sha,
+                            re_publish_base,
+                            re_git_host,
+                            re_default_branch,
+                        )) = open_pr_receipt_reverify_ctx.take()
+                    {
+                        let state_dir_re = state_dir.clone();
+                        let owner_re = parsed_repo.owner.clone();
+                        let repo_re = parsed_repo.name.clone();
+                        let sha_re = expected_base_sha.clone();
+                        let verifier_re = Arc::clone(&ctx.state.dry_run_check_verifier);
+                        let expected_checks_re = initial_checks_sha.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let guard = DryRunReceiptFlockGuard::acquire_shared(
+                                &state_dir_re,
+                                &owner_re,
+                                &repo_re,
+                                &sha_re,
+                            )?;
+                            let reverified = verifier_re.verify_dry_run_checks_with_repo_context(
+                                &state_dir_re,
+                                &owner_re,
+                                &repo_re,
+                                &sha_re,
+                                &re_toml_sha,
+                                &re_repo_cfg,
+                                Some(&re_extra_sha),
+                                re_publish_base,
+                                Some(&re_git_host),
+                                Some(&re_default_branch),
+                            )?;
+                            if reverified != expected_checks_re {
+                                return Err(format!(
+                                    "dry-run receipt commitment drifted before PR publication: expected '{expected_checks_re}', re-verified '{reverified}'"
+                                ));
+                            }
+                            Ok::<DryRunReceiptFlockGuard, String>(guard)
+                        })
+                        .await
+                        {
+                            Ok(Ok(guard)) => Some(guard),
+                            Ok(Err(reason)) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: dry-run receipt re-verification under flock failed immediately before opening config PR: {reason}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: dry-run receipt re-verification task failed: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     let open_req = crate::ui::onboarding_routes::OpenConfigPrExecutionRequest {
                         operation_id: ctx.operation_id.to_string(),
                         owner: parsed_repo.owner.clone(),
@@ -9753,6 +10144,7 @@ cmd = "true"
             passed_checks: vec!["unit".into()],
             completed_at_ms: 1_750_000_000_000,
             attempt_generation: 2,
+            requires_v2_receipt: false,
         };
         write_onboarding_dry_run_check_receipt(tmp.path(), &stamped).unwrap();
 

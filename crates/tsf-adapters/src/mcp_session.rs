@@ -16,8 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::os::unix::io::AsRawFd as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -31,6 +30,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
+use tsf_policy::capacity::CapacityGroupBudget;
+use tsf_policy::ci_migration::CiMigrationPlan;
 use tsf_policy::config::{
     AutonomyMode, HostConfig, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole,
 };
@@ -38,7 +39,22 @@ use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ProposalKind, ProposalOrigin, RequiredAuthority,
     SessionEventKind, SessionProfile,
 };
+use tsf_policy::execution_plan::RunnerPlatformDescriptor;
+use tsf_policy::identity::GitHostId;
 
+use crate::ci_workflow_parser::{
+    SharedOnboardingCiPlanOptions, inspect_host_platforms_for_onboarding_blocking,
+    inspect_host_platforms_from_registry_blocking, lookup_registered_project_fail_closed,
+    plan_onboarding_ci_migration_for_workspace_with_project_and_commit,
+    resolve_effective_publish_base_checks_with_registered,
+};
+use crate::onboarding_receipt::{
+    LiveHostPlatformsAndBudgets, VerifyOnboardingDryRunReceiptParams,
+    compute_canonical_config_pr_validation_evidence, compute_onboarding_extra_files_sha256,
+    empty_onboarding_extra_files_sha256, resolve_project_primary_git_host,
+    validate_project_repos_github_only, verify_onboarding_dry_run_receipt_shared,
+};
+use crate::runner_backend::RunnerBackendRegistry;
 use crate::crypto::sha256_hex;
 use crate::gh_operator::GhCliOperatorClient;
 use crate::github_inception::{
@@ -49,7 +65,8 @@ use crate::gh_rulesets::{
 };
 use crate::host_checks::{
     compute_enrollment_validation_evidence_with_companions, render_toml_unified_diff,
-    sanitize_host_check_summary_code, validate_project_entry_testflight,
+    sanitize_host_check_summary_code, validate_onboarding_configs_evidence,
+    validate_project_entry_testflight,
 };
 use crate::keychain::random_hex;
 use crate::ledger::RunsLedger;
@@ -437,6 +454,9 @@ impl OnboardingRulesetsPreviewProvider for DefaultOnboardingRulesetsPreviewProvi
         entry: &ProjectEntry,
         app_ids_by_owner: &BTreeMap<String, u64>,
     ) -> Result<Vec<RepoProtectionReport>, String> {
+        // Round-11 P1-1: Validate EVERY repository (primary + all companions) targets GitHub
+        // before invoking GitHub-specific rulesets preview APIs!
+        validate_project_repos_github_only(entry)?;
         let client = match self.gh_bin.as_deref() {
             Some(bin) => GhCliRulesetClient::new(bin),
             None => GhCliRulesetClient::resolve_default(),
@@ -444,12 +464,19 @@ impl OnboardingRulesetsPreviewProvider for DefaultOnboardingRulesetsPreviewProvi
         let mut reports = Vec::with_capacity(entry.repos.len());
         let mut errors = Vec::new();
         for repo_entry in &entry.repos {
+            let Some((owner, name)) = repo_entry.effective_owner_and_name() else {
+                errors.push(format!(
+                    "repository '{}' is missing valid owner/name for rulesets preview",
+                    repo_entry.full_name()
+                ));
+                continue;
+            };
             let app_integration_id = app_ids_by_owner
-                .get(&repo_entry.owner.to_ascii_lowercase())
+                .get(&owner.to_ascii_lowercase())
                 .copied();
             match client.reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
-                owner: repo_entry.owner.clone(),
-                repo: repo_entry.name.clone(),
+                owner: owner.to_string(),
+                repo: name.to_string(),
                 role: repo_entry.role,
                 autonomy_mode: entry.autonomy_mode,
                 app_integration_id,
@@ -488,6 +515,34 @@ pub trait OnboardingCompanionRepoVerifier: Send + Sync {
         owner: &str,
         repo: &str,
     ) -> Result<VerifiedCompanionRepo, String>;
+
+    /// Optionally query the live remote repository's authoritative default branch (e.g. from
+    /// GitHub API `repos/{owner}/{repo}` `default_branch`) so `onboarding.enroll_project` can
+    /// verify persisted V2 CI migration plans against live remote default-branch state even if
+    /// local inspection metadata is stale (Round-20 Standards P1-1).
+    fn resolve_live_default_branch(
+        &self,
+        _owner: &str,
+        _repo: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Query BOTH the live remote repository's authoritative `default_branch` AND its current
+    /// default-branch 40-hex `HEAD` commit SHA so MCP `onboarding.open_config_pr` AND
+    /// `onboarding.enroll` both reject drifted default branches OR superseded HEAD commits BEFORE
+    /// creating an Approval card (Round-21 Standards P2-1 & P2-2, Round-22 Standards P2-4).
+    ///
+    /// Returns `Ok(None)` when the verifier does not implement complete `(branch, head_sha)` live
+    /// verification; V2 authorization paths fail closed on `Ok(None)` instead of accepting an
+    /// unverified branch or partial `(branch, None)` result!
+    fn resolve_live_default_branch_and_head(
+        &self,
+        _owner: &str,
+        _repo: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
 }
 
 /// Production [`OnboardingCompanionRepoVerifier`] backed by the authenticated host `gh` CLI.
@@ -648,6 +703,40 @@ impl OnboardingCompanionRepoVerifier for DefaultOnboardingCompanionRepoVerifier 
             tsf_toml_sha256,
         })
     }
+
+    fn resolve_live_default_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Option<String>, String> {
+        let client = self.operator_client();
+        let repo_json = client
+            .fetch_repo_metadata_json(owner, repo)
+            .map_err(|e| format!("failed to inspect live repo '{owner}/{repo}': {e}"))?;
+        let default_branch = extract_exact_github_default_branch(owner, repo, &repo_json)?;
+        Ok(Some(default_branch))
+    }
+
+    fn resolve_live_default_branch_and_head(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let client = self.operator_client();
+        let repo_json = client
+            .fetch_repo_metadata_json(owner, repo)
+            .map_err(|e| format!("failed to inspect live repo '{owner}/{repo}': {e}"))?;
+        let default_branch = extract_exact_github_default_branch(owner, repo, &repo_json)?;
+        let ref_endpoint = github_git_ref_head_endpoint(owner, repo, &default_branch);
+        let ref_json = client
+            .fetch_git_ref_head_json(owner, repo, &ref_endpoint)
+            .map_err(|e| {
+                format!("failed to fetch live ref '{owner}/{repo}@{default_branch}': {e}")
+            })?;
+        let live_head_sha =
+            parse_and_verify_github_git_ref_head(owner, repo, &default_branch, &ref_json)?;
+        Ok(Some((default_branch, live_head_sha)))
+    }
 }
 
 /// Dedicated `tsf-mcp-session` stdio JSON-RPC 2.0 MCP server.
@@ -657,6 +746,9 @@ pub struct McpSessionServer {
     yield_signal: Option<TurnYieldSignal>,
     rulesets_preview_provider: Arc<dyn OnboardingRulesetsPreviewProvider>,
     companion_repo_verifier: Arc<dyn OnboardingCompanionRepoVerifier>,
+    runner_registry: Option<(Arc<RunnerBackendRegistry>, BTreeMap<String, CapacityGroupBudget>)>,
+    docker_bin_override: Option<PathBuf>,
+    static_platforms_override: Option<Vec<RunnerPlatformDescriptor>>,
 }
 
 impl McpSessionServer {
@@ -667,7 +759,37 @@ impl McpSessionServer {
             yield_signal: None,
             rulesets_preview_provider: Arc::new(DefaultOnboardingRulesetsPreviewProvider::new()),
             companion_repo_verifier: Arc::new(DefaultOnboardingCompanionRepoVerifier::new()),
+            runner_registry: None,
+            docker_bin_override: None,
+            static_platforms_override: None,
         }
+    }
+
+    /// Attach a live [`RunnerBackendRegistry`] + capacity group budgets so CI migration planning
+    /// inspects live Execution platforms via `RunnerBackend::inspect()` (P1-1, P1-2).
+    pub fn with_runner_registry(
+        mut self,
+        registry: Arc<RunnerBackendRegistry>,
+        capacity_groups: BTreeMap<String, CapacityGroupBudget>,
+    ) -> Self {
+        self.runner_registry = Some((registry, capacity_groups));
+        self
+    }
+
+    /// Override the `docker` binary path used when probing live host Execution platforms (tests).
+    pub fn with_docker_bin_override(mut self, docker_bin: impl Into<PathBuf>) -> Self {
+        self.docker_bin_override = Some(docker_bin.into());
+        self
+    }
+
+    /// Override live host Execution platform descriptors for verification in unit/mock tests
+    /// (Round-7 P2-2).
+    pub fn with_static_platforms_override(
+        mut self,
+        platforms: Vec<RunnerPlatformDescriptor>,
+    ) -> Self {
+        self.static_platforms_override = Some(platforms);
+        self
     }
 
     /// Attach a cooperative [`TurnYieldSignal`] fired immediately after persisting
@@ -1646,11 +1768,185 @@ impl McpSessionServer {
         Ok(json!({ "features": features }))
     }
 
+    /// Compute the deterministic [`CiMigrationPlan`] for this `repo_onboarding` session's pinned
+    /// workspace using the EXACT SAME shared planner (`plan_onboarding_ci_migration_for_workspace`)
+    /// invoked by the deterministic Operator console wizard (Spec §4.1, ADR-0022).
+    pub fn plan_onboarding_ci_migration(
+        &self,
+        repo_toml: &str,
+        options: &SharedOnboardingCiPlanOptions,
+    ) -> Result<CiMigrationPlan, ToolCallFailure> {
+        // Round-7 P2-1, Round-8 P2-2, & Round-10 P2-2/P2-4: Read `(repo, pinned_sha)` from
+        // `RunsLedger` fail-closed (NEVER `.ok()`) and resolve the workspace through the single
+        // shared `resolve_pinned_onboarding_workspace` helper for `RepoOnboarding` sessions so
+        // unpinned non-Git workspaces can NEVER be inspected!
+        let (session_repo, session_pinned_sha) = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned while reading session pinned_sha",
+                )
+            })?;
+            let session = guard
+                .get_interactive_session(&self.ctx.session_id)
+                .map_err(|err| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "ledger_error",
+                        scrub_secrets(&format!(
+                            "failed to read interactive session '{}' from runs-ledger: {err}",
+                            self.ctx.session_id
+                        )),
+                    )
+                })?;
+            match session {
+                Some(s) => (s.repo, s.pinned_sha),
+                None => (None, None),
+            }
+        };
+        // Round-11 P2-2: Resolve effective repository slug ONCE (`self.ctx.repo` falling back to
+        // `session_repo`) and reuse it identically for BOTH workspace resolution AND registered
+        // project lookup!
+        let resolved_repo_slug = self.ctx.repo.as_deref().or(session_repo.as_deref());
+        let canonical_root = if self.ctx.profile == SessionProfile::RepoOnboarding {
+            let pinned_sha = session_pinned_sha.as_deref().ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_PATH_CONFINEMENT,
+                    "workspace_not_pinned",
+                    "repo_onboarding ci_migration_plan requires a session pinned_sha (40-hex commit SHA)",
+                )
+            })?;
+            let repo_slug = resolved_repo_slug.ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_PATH_CONFINEMENT,
+                    "workspace_not_pinned",
+                    "repo_onboarding ci_migration_plan requires a bound repository slug",
+                )
+            })?;
+            let parsed = ProjectRepoEntry::parse_slug(repo_slug, RepoRole::Primary).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_repo_slug",
+                    format!("invalid repo slug '{repo_slug}': {e}"),
+                )
+            })?;
+            let (owner, name) = parsed.effective_owner_and_name().ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_repo_slug",
+                    format!("invalid repo slug '{repo_slug}'"),
+                )
+            })?;
+            resolve_pinned_onboarding_workspace_for_ci_plan(
+                self.ctx.workspace_root.as_deref(),
+                self.ctx.state_dir.as_deref(),
+                owner,
+                name,
+                pinned_sha,
+            )?
+        } else {
+            self.require_workspace_root()?
+        };
+        let repo_cfg = RepoConfig::from_toml_str(repo_toml).map_err(|err| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_tsf_toml",
+                scrub_secrets(&format!("invalid .tsf.toml: {err}")),
+            )
+        })?;
+        let host_context = if let Some((ref registry, ref capacity_groups)) = self.runner_registry {
+            inspect_host_platforms_from_registry_blocking(registry, capacity_groups.clone())
+                .map_err(|err| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "host_platforms_unavailable",
+                        scrub_secrets(&err),
+                    )
+                })?
+        } else {
+            inspect_host_platforms_for_onboarding_blocking(
+                self.ctx.state_dir.as_deref(),
+                self.docker_bin_override.clone(),
+                None,
+                None,
+            )
+            .map_err(|err| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "host_platforms_unavailable",
+                    scrub_secrets(&err),
+                )
+            })?
+        };
+        // Round-5 P2-2 & Round-11 P2-2: Provider-qualified, fail-closed registered project lookup
+        // using the exact same `resolved_repo_slug` used for workspace resolution!
+        let registered_project = match self.ctx.state_dir.as_deref().zip(resolved_repo_slug) {
+            Some((sd, repo_slug)) => {
+                lookup_registered_project_fail_closed(sd, &GitHostId::github(), repo_slug)
+                    .map_err(|err| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INTERNAL,
+                            "projects_registry_error",
+                            scrub_secrets(&err),
+                        )
+                    })?
+            }
+            None => None,
+        };
+        let mut effective_options = options.clone();
+        // Round-16 Standards P2-1 & Round-17 Standards P2-1: ALWAYS resolve the host-owned
+        // authoritative repository default branch and reconcile fail-closed against any
+        // caller-supplied `options.repo_default_branch` so callers can NEVER override `"main"`
+        // with `"develop"`!
+        let inspected_default_branch = resolved_repo_slug
+            .zip(session_pinned_sha.as_deref())
+            .and_then(|(repo_slug, pinned_sha)| {
+                let (owner, name) = repo_slug.split_once('/')?;
+                resolve_authoritative_default_branch(
+                    self.ctx.state_dir.as_deref(),
+                    Some(&canonical_root),
+                    owner,
+                    name,
+                    pinned_sha,
+                )
+            });
+        effective_options.repo_default_branch =
+            crate::ci_workflow_parser::reconcile_authoritative_repo_default_branch(
+                inspected_default_branch.as_deref(),
+                effective_options.repo_default_branch.as_deref(),
+            )
+            .map_err(|err| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "default_branch_mismatch",
+                    scrub_secrets(&err),
+                )
+            })?;
+        plan_onboarding_ci_migration_for_workspace_with_project_and_commit(
+            &canonical_root,
+            session_pinned_sha.as_deref(),
+            &repo_cfg,
+            &host_context,
+            &effective_options,
+            registered_project.as_ref(),
+        )
+        .map_err(|err| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "ci_migration_plan_failed",
+                scrub_secrets(&err.to_string()),
+            )
+        })
+    }
+
     fn tool_run_validation(&self, args: &Value) -> Result<Value, ToolCallFailure> {
         #[derive(Deserialize)]
         struct ValidationArgs {
             target_kind: String,
             content: String,
+            #[serde(default)]
+            options: Option<SharedOnboardingCiPlanOptions>,
         }
         let parsed: ValidationArgs = serde_json::from_value(args.clone()).map_err(|e| {
             ToolCallFailure::new(
@@ -1677,12 +1973,37 @@ impl McpSessionServer {
                     errors.push(scrub_secrets(&err.to_string()));
                 }
             }
+            "ci_migration_plan" => {
+                if self.ctx.profile == SessionProfile::HostOnboarding {
+                    return Err(ToolCallFailure::new(
+                        JSONRPC_ERR_PROFILE_DENIED,
+                        "profile_denied",
+                        "target_kind 'ci_migration_plan' is not allowed for host_onboarding",
+                    ));
+                }
+                let opts = parsed.options.unwrap_or_default();
+                match self.plan_onboarding_ci_migration(&parsed.content, &opts) {
+                    Ok(plan) => {
+                        return Ok(json!({
+                            "valid": true,
+                            "target_kind": kind,
+                            "validation_evidence_sha256": plan.coverage_matrix_sha256,
+                            "coverage_matrix_sha256": plan.coverage_matrix_sha256,
+                            "ci_migration_plan": plan,
+                            "errors": [],
+                        }));
+                    }
+                    Err(err) => {
+                        errors.push(scrub_secrets(&err.message));
+                    }
+                }
+            }
             other => {
                 return Err(ToolCallFailure::new(
                     JSONRPC_ERR_INVALID_PARAMS,
                     "unsupported_validation_target",
                     format!(
-                        "unsupported target_kind '{other}'; expected repo_config, projects_config, or host_config"
+                        "unsupported target_kind '{other}'; expected repo_config, projects_config, host_config, or ci_migration_plan"
                     ),
                 ));
             }
@@ -1872,7 +2193,34 @@ impl McpSessionServer {
                     })?
                     .and_then(|s| s.pinned_sha)
             };
+            // Round-7 P2-2 & Round-8 P2-4: Build a lazy live host-platform + capacity-budget prober
+            // from the server's configured `RunnerBackendRegistry` or `host.toml` + `docker_bin_override`
+            // so v2 dry-run receipt verification revalidates `platform_id`, `platform_revision`,
+            // `image_revision`, AND full `resolve_execution_plan` against live capacity budgets!
+            let probe_live_platforms = || -> Result<LiveHostPlatformsAndBudgets, String> {
+                if let Some(ref static_p) = self.static_platforms_override {
+                    Ok((static_p.clone(), None))
+                } else if let Some((ref registry, ref capacity_groups)) = self.runner_registry {
+                    let ctx = inspect_host_platforms_from_registry_blocking(
+                        registry,
+                        capacity_groups.clone(),
+                    )?;
+                    Ok((ctx.platforms, Some(ctx.capacity_groups)))
+                } else {
+                    let ctx = inspect_host_platforms_for_onboarding_blocking(
+                        self.ctx.state_dir.as_deref(),
+                        self.docker_bin_override.clone(),
+                        None,
+                        None,
+                    )?;
+                    Ok((ctx.platforms, Some(ctx.capacity_groups)))
+                }
+            };
             if is_config_pr_op {
+                // Round-5 P1-1: ALWAYS pass the live `rulesets_preview_provider` (matching the
+                // production console's live `RulesetProtectionReconciler` and `synthesize_enroll_proposal_metadata`)
+                // so production `McpSessionServer::new(...)` computes identical rulesets preview &
+                // registry merge evidence to the Operator console!
                 let synthesized = synthesize_config_pr_proposal_metadata(
                     self.ctx.profile,
                     &operation,
@@ -1882,6 +2230,9 @@ impl McpSessionServer {
                     session_pinned_sha.as_deref(),
                     self.ctx.state_dir.as_deref(),
                     self.ctx.workspace_root.as_deref(),
+                    Some(self.rulesets_preview_provider.as_ref()),
+                    Some(self.companion_repo_verifier.as_ref()),
+                    Some(&probe_live_platforms),
                 )?;
                 effective_target = synthesized.canonical_target;
                 effective_base_sha = Some(synthesized.base_sha);
@@ -1905,6 +2256,7 @@ impl McpSessionServer {
                     self.ctx.workspace_root.as_deref(),
                     self.rulesets_preview_provider.as_ref(),
                     self.companion_repo_verifier.as_ref(),
+                    Some(&probe_live_platforms),
                 )?;
                 effective_target = synthesized.canonical_target;
                 effective_base_sha = Some(synthesized.base_sha);
@@ -2253,6 +2605,10 @@ fn sanitize_propose_action_error(session_id: &str, err: ToolCallFailure) -> Tool
             "missing_tsf_toml",
             "missing_tsf_toml: required .tsf.toml was not found at pinned workspace",
         ),
+        "workspace_not_pinned" => (
+            "workspace_not_pinned",
+            "workspace_not_pinned: repository checkout or pinned snapshot at base_sha is required",
+        ),
         "invalid_tsf_toml" => (
             "invalid_tsf_toml",
             "invalid_tsf_toml: candidate .tsf.toml failed schema validation",
@@ -2332,6 +2688,18 @@ fn sanitize_propose_action_error(session_id: &str, err: ToolCallFailure) -> Tool
         "enroll_payload_serialize_failed" => (
             "enroll_payload_serialize_failed",
             "enroll_payload_serialize_failed: validated enrollment payload could not be serialized",
+        ),
+        "publish_base_checks_mismatch" => (
+            "publish_base_checks_mismatch",
+            "publish_base_checks_mismatch: candidate project_entry publish_base_checks conflicts with registered project policy",
+        ),
+        "missing_project_entry" => (
+            "missing_project_entry",
+            "missing_project_entry: onboarding.open_config_pr requires a reviewed project_entry",
+        ),
+        "config_file_too_large" => (
+            "config_file_too_large",
+            "config_file_too_large: configuration file exceeds maximum allowed size (1 MiB)",
         ),
         _ => (
             "proposal_validation_failed",
@@ -2616,21 +2984,6 @@ struct McpConfigPrPayload {
     extra_files: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct McpDryRunReceipt {
-    repo: String,
-    base_sha: String,
-    repo_toml_sha256: String,
-    pool: String,
-    runner_isolation: String,
-    preflight_passed: bool,
-    checks_passed: bool,
-    passed_checks: Vec<String>,
-    completed_at_ms: i64,
-    #[serde(default)]
-    attempt_generation: u64,
-}
-
 fn is_valid_40_hex_sha_mcp(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
@@ -2677,12 +3030,30 @@ pub fn onboarding_pinned_workspace_meta_path(
     Some(parent.join(format!("{sha}.meta.json")))
 }
 
-/// Resolve the authoritative repository `default_branch` for MCP config-PR proposal validation
-/// (Round-7 P2 #10, Round-8 P2 #10) from host-owned sources in strict freshness order:
+/// Companion metadata path (`<sha>.meta.json`) persisted alongside `<state_dir>/onboarding-dry-run-workflows/.../<sha>`
+/// capturing the host-inspected `default_branch` at dry-run time (Round-39 Standards P2-1).
+/// Used for cache-only planning/reconciliation while enrollment STILL independently requires live
+/// default-branch verification.
+pub fn onboarding_dry_run_workflows_meta_path(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Option<PathBuf> {
+    let dir = onboarding_dry_run_workflows_dir(state_dir, owner, repo, pinned_sha)?;
+    let parent = dir.parent()?;
+    let sha = dir.file_name()?.to_str()?;
+    Some(parent.join(format!("{sha}.meta.json")))
+}
+
+/// Shared host-owned repository default branch resolver used identically across MCP and wizard
+/// onboarding flows (Round-7 P2 #10, Round-8 P2 #10, Round-17 Standards P2-1, Round-39 Standards P2-1),
+/// in strict freshness order:
 /// 1. Fresh pinned onboarding snapshot metadata (`<sha>.meta.json`) captured during `onboarding/inspect`
-/// 2. Host bare mirror (`<state_dir>/mirrors/<owner>/<repo>.git` `HEAD` symref)
-/// 3. Checked-out `workspace_root` git `refs/remotes/origin/HEAD` (or attached `HEAD`) symref
-fn resolve_authoritative_default_branch_for_mcp(
+/// 2. Fresh dry-run workflow cache metadata (`<sha>.meta.json`) captured during `onboarding/dry-run`
+/// 3. Host bare mirror (`<state_dir>/mirrors/<owner>/<repo>.git` `HEAD` symref)
+/// 4. Checked-out `workspace_root` git `refs/remotes/origin/HEAD` (or attached `HEAD`) symref
+pub fn resolve_authoritative_default_branch(
     state_dir: Option<&Path>,
     workspace_root: Option<&Path>,
     owner: &str,
@@ -2691,16 +3062,22 @@ fn resolve_authoritative_default_branch_for_mcp(
 ) -> Option<String> {
     if let Some(sd) = state_dir {
         // 1. Prefer FRESH pinned onboarding inspection metadata over potentially stale bare mirror HEAD.
-        if let Some(meta_path) =
-            onboarding_pinned_workspace_meta_path(sd, owner, repo, base_sha)
-            && let Ok(raw) = fs::read_to_string(&meta_path)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(branch) = val
-                .get("default_branch")
-                .and_then(Value::as_str)
-                .filter(|s| *s == s.trim() && !s.is_empty() && is_safe_git_branch_name(s))
+        for meta_path in [
+            onboarding_pinned_workspace_meta_path(sd, owner, repo, base_sha),
+            onboarding_dry_run_workflows_meta_path(sd, owner, repo, base_sha),
+        ]
+        .into_iter()
+        .flatten()
         {
-            return Some(branch.to_string());
+            if let Ok(raw) = fs::read_to_string(&meta_path)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(branch) = val
+                    .get("default_branch")
+                    .and_then(Value::as_str)
+                    .filter(|s| *s == s.trim() && !s.is_empty() && is_safe_git_branch_name(s))
+            {
+                return Some(branch.to_string());
+            }
         }
 
         // 2. Host bare mirror HEAD symref.
@@ -2723,7 +3100,7 @@ fn resolve_authoritative_default_branch_for_mcp(
     }
 
     if let Some(ws) = workspace_root
-        && ws.join(".git").exists()
+        && crate::ci_workflow_parser::is_git_repo_or_bare_mirror(ws)
     {
         if let Ok(out) = Command::new("git")
             .arg("-C")
@@ -2758,11 +3135,200 @@ fn resolve_authoritative_default_branch_for_mcp(
 }
 
 fn workspace_has_checked_out_repo(root: &Path) -> bool {
-    root.is_dir()
-        && fs::read_dir(root)
-            .ok()
-            .and_then(|mut it| it.next())
-            .is_some()
+    // Round-9 P2-2 & Round-34 Standards P2-2: Require a real Git checkout OR bare Git mirror
+    // (`is_git_repo_or_bare_mirror`) so arbitrary non-Git directories never shadow pinned snapshots
+    // while bare mirrors work identically across MCP and Console!
+    root.is_dir() && crate::ci_workflow_parser::is_git_repo_or_bare_mirror(root)
+}
+
+fn git_repo_contains_commit(repo_root: &Path, sha: &str) -> bool {
+    Command::new("git")
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "core.hooksPath=/dev/null", "cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Single canonical pinned workspace resolver shared across `plan_onboarding_ci_migration`,
+/// `onboarding.open_config_pr`, and `onboarding.enroll` (Round-10 P2-2/P2-4, Round-11 P2-1).
+///
+/// Requires a full 40-hex `pinned_sha` and resolves strictly to:
+/// 1. A real Git checkout (`workspace_root` containing `.git`) that actually contains commit
+///    `pinned_sha` (`git cat-file -e <sha>^{commit}`), OR
+/// 2. The pinned read-only inspection snapshot at
+///    `<state_dir>/onboarding-workspaces/<repo_hash>/<pinned_sha>/`.
+///
+/// NEVER falls back to an unpinned non-Git `workspace_root` directory or an unrelated Git checkout!
+/// Deterministic path for persisted SHA-specific dry-run committed CI workflows under
+/// `<state_dir>/onboarding-dry-run-workflows/<repo_hash>/<sha>` (Round-32 Standards P2-2,
+/// Round-37 Standards P2-2: shared between `tsf-adapters` MCP and `tsf-bin` Console/wizard).
+pub fn onboarding_dry_run_workflows_dir(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Option<PathBuf> {
+    let sha = pinned_sha.trim().to_ascii_lowercase();
+    if !is_valid_40_hex_sha_mcp(&sha) {
+        return None;
+    }
+    let owner_clean = owner.trim().to_ascii_lowercase();
+    let repo_clean = repo.trim().to_ascii_lowercase();
+    if owner_clean.is_empty()
+        || repo_clean.is_empty()
+        || owner_clean.contains('/')
+        || repo_clean.contains('/')
+        || owner_clean.contains("..")
+        || repo_clean.contains("..")
+    {
+        return None;
+    }
+    let repo_slug = format!("{owner_clean}/{repo_clean}");
+    let repo_hash = sha256_hex(repo_slug.as_bytes());
+    Some(
+        state_dir
+            .join("onboarding-dry-run-workflows")
+            .join(&repo_hash[..16])
+            .join(&sha),
+    )
+}
+
+/// Unified authoritative pinned-workspace resolver shared identically by MCP, Console, and Wizard
+/// (Round-38 Standards P2-1):
+/// 1. `workspace_root`, ONLY if it is a Git checkout or bare mirror containing `pinned_sha`.
+/// 2. Host bare Git mirror (`BareMirrorStore`), ONLY if present AND containing `pinned_sha`
+///    (committed Git blobs take priority over cached copies; stale mirrors lacking `pinned_sha`
+///    cleanly fall through!).
+/// 3. Persisted SHA-specific `/inspect` snapshot under `<state_dir>/onboarding-workspaces/...`.
+/// 4. If `allow_dry_run_workflow_cache` is `true`: persisted SHA-specific dry-run workflow cache
+///    under `<state_dir>/onboarding-dry-run-workflows/...` (for CI planning & receipt workflow
+///    re-inspection; repo config/enrollment file reads pass `false`).
+pub fn resolve_shared_pinned_onboarding_workspace(
+    workspace_root: Option<&Path>,
+    state_dir: Option<&Path>,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+    allow_dry_run_workflow_cache: bool,
+) -> Option<PathBuf> {
+    let sha = pinned_sha.trim();
+    if !is_valid_40_hex_sha_mcp(sha) {
+        return None;
+    }
+    if let Some(ws) = workspace_root
+        && crate::ci_workflow_parser::is_git_repo_or_bare_mirror(ws)
+        && git_repo_contains_commit(ws, sha)
+    {
+        return Some(ws.to_path_buf());
+    }
+    if let Some(sd) = state_dir
+        && let Ok(mirror) =
+            crate::git_mirror::BareMirrorStore::in_state_dir(sd).repo_mirror_path(owner, repo)
+        && mirror.is_dir()
+        && crate::ci_workflow_parser::is_git_repo_or_bare_mirror(&mirror)
+        && git_repo_contains_commit(&mirror, sha)
+    {
+        return Some(mirror);
+    }
+    if let Some(sd) = state_dir
+        && let Some(pinned) = onboarding_pinned_workspace_dir(sd, owner, repo, sha)
+        && pinned.is_dir()
+    {
+        touch_onboarding_snapshot_access(&pinned);
+        return Some(pinned);
+    }
+    if allow_dry_run_workflow_cache
+        && let Some(sd) = state_dir
+        && let Some(wf_cache) = onboarding_dry_run_workflows_dir(sd, owner, repo, sha)
+        && wf_cache.is_dir()
+    {
+        return Some(wf_cache);
+    }
+    None
+}
+
+fn resolve_pinned_onboarding_workspace(
+    workspace_root: Option<&Path>,
+    state_dir: Option<&Path>,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Result<PathBuf, ToolCallFailure> {
+    let sha = pinned_sha.trim();
+    if !is_valid_40_hex_sha_mcp(sha) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "workspace_not_pinned",
+            format!("repo_onboarding requires a full 40-hex pinned_sha (got '{pinned_sha}')"),
+        ));
+    }
+    if let Some(resolved) = resolve_shared_pinned_onboarding_workspace(
+        workspace_root,
+        state_dir,
+        owner,
+        repo,
+        sha,
+        false,
+    ) {
+        return fs::canonicalize(&resolved).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_PATH_CONFINEMENT,
+                "workspace_root_invalid",
+                format!("failed to canonicalize pinned onboarding workspace: {e}"),
+            )
+        });
+    }
+    Err(ToolCallFailure::new(
+        JSONRPC_ERR_PATH_CONFINEMENT,
+        "workspace_not_pinned",
+        format!(
+            "pinned repo_onboarding session for '{owner}/{repo}@{sha}' requires a Git checkout containing '{sha}', host bare mirror containing '{sha}', or the session's pinned inspection snapshot"
+        ),
+    ))
+}
+
+/// Resolve an authoritative pinned workspace for CI workflow inspection / migration planning
+/// (Round-37 Standards P2-2 & Round-38 Standards P2-1), sharing the exact same precedence as
+/// Console & Wizard via [`resolve_shared_pinned_onboarding_workspace`].
+fn resolve_pinned_onboarding_workspace_for_ci_plan(
+    workspace_root: Option<&Path>,
+    state_dir: Option<&Path>,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Result<PathBuf, ToolCallFailure> {
+    let sha = pinned_sha.trim();
+    if !is_valid_40_hex_sha_mcp(sha) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "workspace_not_pinned",
+            format!("repo_onboarding requires a full 40-hex pinned_sha (got '{pinned_sha}')"),
+        ));
+    }
+    if let Some(resolved) = resolve_shared_pinned_onboarding_workspace(
+        workspace_root,
+        state_dir,
+        owner,
+        repo,
+        sha,
+        true,
+    ) {
+        return fs::canonicalize(&resolved).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_PATH_CONFINEMENT,
+                "workspace_root_invalid",
+                format!("failed to canonicalize pinned onboarding CI workspace: {e}"),
+            )
+        });
+    }
+    Err(ToolCallFailure::new(
+        JSONRPC_ERR_PATH_CONFINEMENT,
+        "workspace_not_pinned",
+        format!(
+            "pinned repo_onboarding session for '{owner}/{repo}@{sha}' requires a Git checkout containing '{sha}', host bare mirror containing '{sha}', pinned inspection snapshot, or dry-run workflow cache"
+        ),
+    ))
 }
 
 fn extract_repo_slug_from_config_pr_target(target: &str) -> Option<&str> {
@@ -2975,7 +3541,9 @@ fn find_registered_primary_project_in_projects_toml(
         .into_iter()
         .find(|p| {
             p.repos.iter().any(|r| {
-                r.full_name().eq_ignore_ascii_case(full_slug) && r.role == RepoRole::Primary
+                r.effective_git_host_id() == GitHostId::github()
+                    && r.full_name().eq_ignore_ascii_case(full_slug)
+                    && r.role == RepoRole::Primary
             })
         }))
 }
@@ -3105,6 +3673,14 @@ fn read_confined_workspace_file(
     for comp in Path::new(rel_path).components() {
         match comp {
             Component::Normal(seg) => {
+                let seg_str = seg.to_str().ok_or_else(|| {
+                    format!("non-UTF-8 path component in '{rel_path}' while reading workspace file")
+                })?;
+                // Round-14 Standards P2-1: Verify exact on-disk component casing via `fs::read_dir`
+                // so `agents.md` NEVER masquerades as `AGENTS.md` on case-insensitive APFS!
+                if !crate::ci_workflow_parser::dir_has_exact_case_entry(&cur, seg_str)? {
+                    return Ok(None);
+                }
                 cur.push(seg);
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
@@ -3132,9 +3708,61 @@ fn read_confined_workspace_file(
     if !canonical_file.starts_with(&canonical_root) {
         return Err(format!("path '{rel_path}' escapes workspace_root"));
     }
+    // Round-15 Standards P2-2: Enforce the shared 1 MiB config file size limit identically across
+    // snapshot-backed MCP reads and wizard reads!
+    let meta = fs::metadata(&canonical_file)
+        .map_err(|e| format!("failed to stat '{rel_path}' in workspace: {e}"))?;
+    if meta.len() > crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "configuration file '{rel_path}' ({} bytes) exceeds maximum allowed size ({} bytes)",
+            meta.len(),
+            crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES
+        ));
+    }
     let raw = fs::read_to_string(&canonical_file)
         .map_err(|e| format!("failed to read '{rel_path}' in workspace: {e}"))?;
     Ok(Some(raw))
+}
+
+/// Read a confined file at the exact pinned commit `pinned_sha` (Round-11 P2-1):
+/// - When `workspace_root` is a Git repository (`.git` exists), reads the exact committed Git blob
+///   at `<pinned_sha>:<rel_path>` via `git ls-tree` + `git cat-file blob`, rejecting symlinks
+///   (`120000`) and non-blob entries and ignoring dirty working-tree modifications or a moved `HEAD`!
+/// - When `workspace_root` is an immutable pinned onboarding snapshot directory, delegates to
+///   [`read_confined_workspace_file`].
+fn read_pinned_workspace_file(
+    workspace_root: &Path,
+    pinned_sha: &str,
+    rel_path: &str,
+) -> Result<Option<String>, String> {
+    if !crate::ci_workflow_parser::is_git_repo_or_bare_mirror(workspace_root) {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty()
+            || trimmed != rel_path
+            || trimmed.starts_with('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+        {
+            return Err(format!("unsafe path '{rel_path}' while reading pinned workspace file"));
+        }
+        for comp in Path::new(rel_path).components() {
+            if !matches!(comp, Component::Normal(_)) {
+                return Err(format!(
+                    "unsafe path '{rel_path}' while reading pinned workspace file"
+                ));
+            }
+        }
+        return read_confined_workspace_file(workspace_root, rel_path);
+    }
+    // Round-12 P2-1 & Round-15 Standards P2-2: Reuse the single shared bounded committed Git blob
+    // reader with the shared 1 MiB configuration file limit so MCP, wizard, and snapshot creation
+    // read byte-identical blobs and enforce identical size bounds!
+    crate::ci_workflow_parser::read_committed_git_text_bounded_at_commit(
+        workspace_root,
+        pinned_sha,
+        rel_path,
+        Some(crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES),
+    )
 }
 
 fn render_mcp_file_canonical_diff(rel_path: &str, before: Option<&str>, after: &str) -> String {
@@ -3202,45 +3830,10 @@ fn render_mcp_config_pr_canonical_diff(
 }
 
 fn compute_mcp_extra_files_sha256(extra_files: &BTreeMap<String, String>) -> String {
-    let mut material = String::from("tsf-extra-files-v1\n");
-    for (path, content) in extra_files {
-        material.push_str(&format!("{path}={}\n", sha256_hex(content.as_bytes())));
-    }
-    sha256_hex(material.as_bytes())
+    compute_onboarding_extra_files_sha256(extra_files)
 }
 
-struct McpDryRunFlockGuard {
-    file: fs::File,
-}
-
-impl McpDryRunFlockGuard {
-    fn acquire_shared(lock_path: &Path) -> Result<Self, String> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(lock_path)
-            .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
-        if rc != 0 {
-            return Err(format!(
-                "failed to acquire dry-run receipt shared flock '{}': {}",
-                lock_path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Self { file })
-    }
-}
-
-impl Drop for McpDryRunFlockGuard {
-    fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn verify_mcp_dry_run_receipt(
     state_dir: &Path,
     owner: &str,
@@ -3248,154 +3841,46 @@ fn verify_mcp_dry_run_receipt(
     expected_base_sha: &str,
     expected_tsf_toml_sha256: &str,
     repo_cfg: &RepoConfig,
+    expected_extra_files_sha256: Option<&str>,
+    expected_publish_base_checks: Option<bool>,
+    expected_git_host: Option<&GitHostId>,
+    expected_repo_default_branch: Option<&str>,
+    pinned_workspace_override: Option<&Path>,
+    probe_live_default_branch: Option<&dyn Fn() -> Result<Option<String>, String>>,
+    probe_live_platforms: Option<&dyn Fn() -> Result<LiveHostPlatformsAndBudgets, String>>,
 ) -> Result<String, String> {
-    let o = owner.trim();
-    let r = repo.trim();
-    let sha = expected_base_sha.trim().to_ascii_lowercase();
-    if o.is_empty()
-        || r.is_empty()
-        || !is_valid_40_hex_sha_mcp(&sha)
-        || o.contains('/')
-        || o.contains('\\')
-        || o.contains("..")
-        || r.contains('/')
-        || r.contains('\\')
-        || r.contains("..")
-    {
-        return Err(format!(
-            "unsafe onboarding dry-run receipt key '{owner}/{repo}@{expected_base_sha}'"
-        ));
-    }
-    let toml_sha = expected_tsf_toml_sha256.trim().to_ascii_lowercase();
-    if toml_sha.len() != 64 || !toml_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "unsafe onboarding dry-run tsf_toml_sha256 '{expected_tsf_toml_sha256}'"
-        ));
-    }
-    let dry_run_dir = state_dir.join("onboarding-dry-run");
-    let stem = format!("{o}__{r}__{sha}");
-    let path = dry_run_dir.join(format!("{stem}.json"));
-    if !dry_run_dir.exists() {
-        return Err(format!(
-            "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{sha}'; run disposable dry-run validation first",
-            path.display()
-        ));
-    }
-    // P1 #6: Acquire shared flock on `.{stem}.lock` and compare `receipt.attempt_generation`
-    // against `.{stem}__{toml_sha}.gen` when present so a crash between bumping `.gen` and
-    // unlinking the prior receipt can never leave a stale receipt accepted.
-    let lock_path = dry_run_dir.join(format!(".{stem}.lock"));
-    let _flock_guard = McpDryRunFlockGuard::acquire_shared(&lock_path)?;
-    let raw = fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{sha}'; run disposable dry-run validation first ({e})",
-            path.display()
-        )
+    // Round-30 Standards P1-2: Prefer the caller's already-resolved pinned workspace/Git checkout
+    // (falling back to the cached onboarding snapshot only when not explicitly supplied)!
+    let pinned_ws = pinned_workspace_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            onboarding_pinned_workspace_dir(state_dir, owner, repo, expected_base_sha)
+                .filter(|p| p.is_dir())
+        });
+    // Round-9 P2-3: Pass the deferred live platform prober directly into
+    // `verify_onboarding_dry_run_receipt_shared` so v2 requirement detection AND live platform
+    // revalidation occur atomically under the receipt lock with zero TOCTOU race!
+    let verified = verify_onboarding_dry_run_receipt_shared(&VerifyOnboardingDryRunReceiptParams {
+        state_dir,
+        owner,
+        repo,
+        expected_base_sha,
+        expected_tsf_toml_sha256,
+        repo_cfg,
+        expected_extra_files_sha256,
+        expected_publish_base_checks,
+        expected_plan: None,
+        pinned_workspace_root: pinned_ws.as_deref(),
+        live_host_platforms: None,
+        live_capacity_groups: None,
+        live_host_probe: probe_live_platforms,
+        expected_git_host,
+        expected_repo_default_branch,
+        live_default_branch_probe: probe_live_default_branch,
     })?;
-    let mut receipt: McpDryRunReceipt = serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "corrupt disposable Runner dry-run receipt at {}: {e}",
-            path.display()
-        )
-    })?;
-    let gen_path = dry_run_dir.join(format!(".{stem}__{toml_sha}.gen"));
-    match fs::read_to_string(&gen_path) {
-        Ok(gen_raw) => {
-            let current_generation = gen_raw.trim().parse::<u64>().map_err(|e| {
-                format!(
-                    "corrupt dry-run generation token '{}': {e}",
-                    gen_path.display()
-                )
-            })?;
-            if receipt.attempt_generation != current_generation {
-                return Err(format!(
-                    "stale or invalidated disposable Runner dry-run receipt at {}: attempt_generation {} does not match current generation {current_generation}",
-                    path.display(),
-                    receipt.attempt_generation
-                ));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // P2 #7: Only allow a missing `.gen` sidecar for legacy unstamped receipts
-            // (`attempt_generation == 0`). Stamped receipts (`attempt_generation > 0`) MUST fail
-            // closed if their `.gen` token is missing.
-            if receipt.attempt_generation > 0 {
-                return Err(format!(
-                    "disposable Runner dry-run receipt at {} has attempt_generation {} but generation token '{}' is missing",
-                    path.display(),
-                    receipt.attempt_generation,
-                    gen_path.display()
-                ));
-            }
-        }
-        Err(err) => {
-            return Err(format!(
-                "failed to read dry-run generation token '{}': {err}",
-                gen_path.display()
-            ));
-        }
-    }
-    let expected_repo = format!("{owner}/{repo}");
-    if !receipt.repo.eq_ignore_ascii_case(&expected_repo) {
-        return Err(format!(
-            "disposable Runner receipt repo '{}' does not match '{expected_repo}'",
-            receipt.repo
-        ));
-    }
-    if !receipt.base_sha.eq_ignore_ascii_case(&sha) {
-        return Err(format!(
-            "disposable Runner receipt base_sha '{}' does not match '{sha}'",
-            receipt.base_sha
-        ));
-    }
-    if !receipt
-        .repo_toml_sha256
-        .eq_ignore_ascii_case(expected_tsf_toml_sha256)
-    {
-        return Err(format!(
-            "disposable Runner receipt .tsf.toml sha256 '{}' does not match candidate '{expected_tsf_toml_sha256}'; run disposable dry-run validation on the updated .tsf.toml first",
-            receipt.repo_toml_sha256
-        ));
-    }
-    if receipt.runner_isolation != "disposable_runner" {
-        return Err(format!(
-            "disposable Runner receipt isolation '{}' must be 'disposable_runner'",
-            receipt.runner_isolation
-        ));
-    }
-    if receipt.pool != repo_cfg.runner.pool.as_str() {
-        return Err(format!(
-            "disposable Runner receipt pool '{}' does not match .tsf.toml runner.pool '{}'",
-            receipt.pool,
-            repo_cfg.runner.pool.as_str()
-        ));
-    }
-    if !receipt.preflight_passed {
-        return Err(format!(
-            "disposable Runner dry-run [preflight] did not pass for '{expected_repo}@{sha}'"
-        ));
-    }
-    if !receipt.checks_passed {
-        return Err(format!(
-            "disposable Runner dry-run [[checks]] did not pass for '{expected_repo}@{sha}'"
-        ));
-    }
-    for check in &repo_cfg.checks {
-        if !receipt.passed_checks.iter().any(|name| name == &check.name) {
-            return Err(format!(
-                "disposable Runner dry-run receipt is missing passing check '{}' required by .tsf.toml",
-                check.name
-            ));
-        }
-    }
-    receipt.repo = receipt.repo.trim().to_ascii_lowercase();
-    receipt.base_sha = receipt.base_sha.trim().to_ascii_lowercase();
-    receipt.repo_toml_sha256 = receipt.repo_toml_sha256.trim().to_ascii_lowercase();
-    receipt.passed_checks.sort();
-    receipt.passed_checks.dedup();
-    let bytes = serde_json::to_vec(&receipt)
-        .map_err(|e| format!("failed to serialize dry-run check receipt: {e}"))?;
-    Ok(sha256_hex(&bytes))
+    // P1-2: Return canonical versioned evidence commitment (equals v1_digest for v1, and
+    // commits v1+v2+coverage_matrix+plan under `tsf-dry-run-evidence-v2` for Phase 4 v2!).
+    Ok(verified.evidence_commitment_sha256)
 }
 
 fn compute_mcp_config_pr_policy_revision(
@@ -3424,7 +3909,9 @@ fn compute_mcp_config_pr_policy_revision(
             .repos
             .iter()
             .map(|r| {
-                let app_id = app_ids.get(&r.owner.to_ascii_lowercase()).copied();
+                let app_id = r
+                    .effective_owner_and_name()
+                    .and_then(|(owner, _)| app_ids.get(&owner.to_ascii_lowercase()).copied());
                 json!({
                     "repo": r.full_name().to_ascii_lowercase(),
                     "role": r.role,
@@ -3459,6 +3946,43 @@ fn compute_mcp_config_pr_policy_revision(
     }
 }
 
+/// Shared live remote default-branch + HEAD SHA verifier invoked during V2 receipt verification
+/// for BOTH `onboarding.open_config_pr` and `onboarding.enroll` (Round-21 Standards P2-1 & P2-2,
+/// Round-22 Standards P2-4). Requires BOTH a non-empty live `default_branch` AND a valid 40-hex
+/// live `HEAD` matching `expected_base_sha`, failing closed when unavailable!
+fn verify_live_default_branch_and_head_for_base_sha(
+    verifier: &dyn OnboardingCompanionRepoVerifier,
+    owner: &str,
+    repo: &str,
+    expected_base_sha: &str,
+) -> Result<Option<String>, String> {
+    let Some((live_branch, live_head_sha)) =
+        verifier.resolve_live_default_branch_and_head(owner, repo)?
+    else {
+        return Err(format!(
+            "live remote default-branch & HEAD verifier returned unavailable for '{owner}/{repo}'"
+        ));
+    };
+    let branch_trimmed = live_branch.trim();
+    if branch_trimmed.is_empty() || !is_safe_git_branch_name(branch_trimmed) {
+        return Err(format!(
+            "live remote verifier returned invalid default_branch '{live_branch}' for '{owner}/{repo}'"
+        ));
+    }
+    let sha_trimmed = live_head_sha.trim();
+    if !is_valid_40_hex_sha_mcp(sha_trimmed) {
+        return Err(format!(
+            "live remote verifier returned invalid 40-hex HEAD sha '{live_head_sha}' for '{owner}/{repo}@{branch_trimmed}'"
+        ));
+    }
+    if !sha_trimmed.eq_ignore_ascii_case(expected_base_sha) {
+        return Err(format!(
+            "live default-branch '{branch_trimmed}' HEAD '{sha_trimmed}' superseded expected base_sha '{expected_base_sha}'"
+        ));
+    }
+    Ok(Some(branch_trimmed.to_string()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_config_pr_proposal_metadata(
     profile: SessionProfile,
@@ -3469,6 +3993,9 @@ fn synthesize_config_pr_proposal_metadata(
     session_pinned_sha: Option<&str>,
     state_dir: Option<&Path>,
     workspace_root: Option<&Path>,
+    rulesets_preview_provider: Option<&dyn OnboardingRulesetsPreviewProvider>,
+    companion_repo_verifier: Option<&dyn OnboardingCompanionRepoVerifier>,
+    probe_live_platforms: Option<&dyn Fn() -> Result<LiveHostPlatformsAndBudgets, String>>,
 ) -> Result<SynthesizedConfigPrMetadata, ToolCallFailure> {
     let parsed: McpConfigPrPayload = serde_json::from_value(payload_val.clone()).map_err(|e| {
         ToolCallFailure::new(
@@ -3546,7 +4073,7 @@ fn synthesize_config_pr_proposal_metadata(
     // repository default branch (fresh pinned onboarding snapshot metadata > host bare mirror
     // HEAD > workspace git origin/HEAD / HEAD) strictly CASE-SENSITIVELY, and FAIL CLOSED when
     // no authoritative metadata exists (NEVER trust an unverified caller-supplied branch!).
-    let Some(authoritative_branch) = resolve_authoritative_default_branch_for_mcp(
+    let Some(authoritative_branch) = resolve_authoritative_default_branch(
         state_dir,
         workspace_root,
         &parsed_repo.owner,
@@ -3662,6 +4189,35 @@ fn synthesize_config_pr_proposal_metadata(
         }
     }
 
+    // Round-16 Standards P2-2: Enforce the shared 1 MiB limit on proposed `.tsf.toml` AND every
+    // proposed `extra_files` payload before creating an approval proposal!
+    if let Some(ref tsf_raw) = parsed.tsf_toml
+        && (tsf_raw.len() as u64) > crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES
+    {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "config_file_too_large",
+            format!(
+                "proposed .tsf.toml ({} bytes) exceeds maximum allowed size ({} bytes)",
+                tsf_raw.len(),
+                crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES
+            ),
+        ));
+    }
+    for (rel_path, content) in &parsed.extra_files {
+        if (content.len() as u64) > crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "config_file_too_large",
+                format!(
+                    "proposed extra file '{rel_path}' ({} bytes) exceeds maximum allowed size ({} bytes)",
+                    content.len(),
+                    crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES
+                ),
+            ));
+        }
+    }
+
     let extra_sha = compute_mcp_extra_files_sha256(&parsed.extra_files);
     let validation_evidence_sha256 = if let Some(ref tsf_raw) = parsed.tsf_toml {
         let repo_cfg = RepoConfig::from_toml_str(tsf_raw).map_err(|e| {
@@ -3713,6 +4269,95 @@ fn synthesize_config_pr_proposal_metadata(
         if let Some(obj) = payload_val.as_object_mut() {
             obj.insert("tsf_toml_sha256".to_string(), json!(tsf_toml_sha256));
         }
+        // Round-6 P2-1: For Phase 4 `onboarding.open_config_pr` (`version >= 2`), REQUIRE a
+        // reviewed `project_entry` (matching `POST /local/v1/onboarding/open-config-pr`) so
+        // publication policy, rulesets preview, and dry-run registry merge evidence are ALWAYS
+        // cryptographically bound!
+        if operation == "onboarding.open_config_pr"
+            && repo_cfg.version >= 2
+            && parsed.project_entry.is_none()
+        {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "missing_project_entry",
+                "onboarding.open_config_pr with .tsf.toml version >= 2 requires a reviewed project_entry so publication policy, rulesets preview, and registry merge evidence are bound",
+            ));
+        }
+        // Round-5 P2-1 & Round-6 P2-1: Reconcile `publish_base_checks` across BOTH draft
+        // `project_entry` AND any registered `ProjectEntry` fail-closed; on `onboarding.open_config_pr`
+        // without either entry (legacy v1), default to `Some(false)` so base-branch coverage is
+        // NEVER silently credited without a reviewed Project!
+        let expected_publish_base_checks = if parsed.project_entry.is_some()
+            || registered_project.is_some()
+        {
+            let resolved = resolve_effective_publish_base_checks_with_registered(
+                None,
+                parsed.project_entry.as_ref(),
+                registered_project.as_ref(),
+            )
+            .map_err(|err| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "publish_base_checks_mismatch",
+                    err,
+                )
+            })?;
+            Some(resolved)
+        } else if operation == "onboarding.open_config_pr" {
+            Some(false)
+        } else {
+            None
+        };
+        // Round-24 Standards P1-1: Validate ALL repository providers (`git_host`) on BOTH
+        // `parsed.project_entry` AND `registered_project` BEFORE choosing between dry-run receipt
+        // evidence and schema-only `pipeline.open_pr` evidence!
+        if let Some(entry) = parsed.project_entry.as_ref() {
+            validate_project_repos_github_only(entry).map_err(|err| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    err,
+                )
+            })?;
+        }
+        if let Some(entry) = registered_project.as_ref() {
+            validate_project_repos_github_only(entry).map_err(|err| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    err,
+                )
+            })?;
+        }
+        let expected_git_host = match parsed
+            .project_entry
+            .as_ref()
+            .or(registered_project.as_ref())
+        {
+            Some(entry) => resolve_project_primary_git_host(entry).map_err(|err| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "invalid_project_entry", err)
+            })?,
+            None => GitHostId::github(),
+        };
+        let probe_live_default_branch = || -> Result<Option<String>, String> {
+            match companion_repo_verifier {
+                Some(verifier) => verify_live_default_branch_and_head_for_base_sha(
+                    verifier,
+                    &parsed_repo.owner,
+                    &parsed_repo.name,
+                    &base_sha,
+                ),
+                None => Ok(None),
+            }
+        };
+        let resolved_pinned_ws = resolve_pinned_onboarding_workspace_for_ci_plan(
+            workspace_root,
+            state_dir,
+            &parsed_repo.owner,
+            &parsed_repo.name,
+            &base_sha,
+        )
+        .ok();
         let dry_run_result = match state_dir {
             Some(sd) => verify_mcp_dry_run_receipt(
                 sd,
@@ -3721,6 +4366,13 @@ fn synthesize_config_pr_proposal_metadata(
                 &base_sha,
                 &tsf_toml_sha256,
                 &repo_cfg,
+                Some(&extra_sha),
+                expected_publish_base_checks,
+                Some(&expected_git_host),
+                Some(verified_default_branch),
+                resolved_pinned_ws.as_deref(),
+                Some(&probe_live_default_branch),
+                probe_live_platforms,
             ),
             None => Err(format!(
                 "cannot verify disposable Runner dry-run receipt for '{full_slug}@{base_sha}' (state_dir not configured); run disposable dry-run validation first"
@@ -3729,30 +4381,123 @@ fn synthesize_config_pr_proposal_metadata(
 
         match dry_run_result {
             Ok(checks_sha) => {
-                if let Some(ref entry) = parsed.project_entry {
-                    let canonical_project_toml = (ProjectsConfig {
-                        version: 1,
-                        projects: vec![entry.clone()],
-                    })
-                    .to_toml_string()
-                    .map_err(|e| {
+                // P2-1 & Round-4 P2-4: Compute live rulesets preview + dry-run registry merge
+                // evidence when a preview provider + state_dir are configured, then bind through
+                // the EXACT SAME `compute_canonical_config_pr_validation_evidence` as the
+                // deterministic Operator console wizard (`onboarding_routes.rs`) and approval
+                // execution (`console_routes.rs`)!
+                let rulesets_and_registry_evidence = if let (
+                    Some(entry),
+                    Some(provider),
+                    Some(sd),
+                ) = (
+                    parsed.project_entry.as_ref(),
+                    rulesets_preview_provider,
+                    state_dir,
+                ) {
+                    // Round-11 P1-1: Reject any non-GitHub primary or companion repo BEFORE
+                    // routing through GitHub rulesets preview!
+                    validate_project_repos_github_only(entry).map_err(|err| {
                         ToolCallFailure::new(
                             JSONRPC_ERR_INVALID_PARAMS,
                             "invalid_project_entry",
-                            format!("project_entry validation error: {e}"),
+                            err,
                         )
                     })?;
-                    let material = format!(
-                        "tsf-open-config-pr-evidence-v2\nrepo_toml_sha256={tsf_toml_sha256}\nproject_entry_sha256={}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
-                        sha256_hex(canonical_project_toml.as_bytes()),
-                    );
-                    sha256_hex(material.as_bytes())
+                    let app_ids = load_live_app_ids_by_owner_mcp(Some(sd)).map_err(|err| {
+                        ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "policy_revision_error", err)
+                    })?;
+                    let mut previews = provider.preview_rulesets(entry, &app_ids).map_err(|err| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "rulesets_preview_failed",
+                            format!("rulesets preview failed for {operation}: {err}"),
+                        )
+                    })?;
+                    previews.sort_by(|a, b| a.repo.cmp(&b.repo));
+                    let mut cfg = match read_projects_registry_raw_and_revision(sd) {
+                        Ok(snap) => match snap.bytes.as_deref() {
+                            Some(raw) => {
+                                let text = std::str::from_utf8(raw).map_err(|e| {
+                                    ToolCallFailure::new(
+                                        JSONRPC_ERR_INTERNAL,
+                                        "registry_conflict",
+                                        format!("invalid UTF-8 in projects.toml: {e}"),
+                                    )
+                                })?;
+                                ProjectsConfig::from_toml_str(text).map_err(|e| {
+                                    ToolCallFailure::new(
+                                        JSONRPC_ERR_INTERNAL,
+                                        "registry_conflict",
+                                        format!("invalid projects.toml: {e}"),
+                                    )
+                                })?
+                            }
+                            None => ProjectsConfig {
+                                version: 1,
+                                projects: Vec::new(),
+                            },
+                        },
+                        Err(err) => {
+                            return Err(ToolCallFailure::new(
+                                JSONRPC_ERR_INVALID_PARAMS,
+                                "registry_conflict",
+                                err.to_string(),
+                            ));
+                        }
+                    };
+                    if cfg.projects.iter().any(|p| p.project_id == entry.project_id) {
+                        return Err(ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "registry_conflict",
+                            format!(
+                                "project '{}' is already enrolled in projects.toml",
+                                entry.project_id
+                            ),
+                        ));
+                    }
+                    cfg.projects.push(entry.clone());
+                    let merged_toml = cfg.to_toml_string().map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "invalid_project_entry",
+                            format!("dry-run projects.toml merge validation error: {e}"),
+                        )
+                    })?;
+                    let reg_sha = sha256_hex(merged_toml.as_bytes());
+                    let base = validate_onboarding_configs_evidence(
+                        tsf_raw,
+                        Some(entry),
+                        Some(&previews),
+                        Some(&reg_sha),
+                    )
+                    .map_err(|errs| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "invalid_project_entry",
+                            errs.join("; "),
+                        )
+                    })?;
+                    Some(base)
                 } else {
-                    let material = format!(
-                        "tsf-config-pr-evidence-v2\nbase_sha={base_sha}\nrepo_toml_sha256={tsf_toml_sha256}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
-                    );
-                    sha256_hex(material.as_bytes())
-                }
+                    None
+                };
+
+                compute_canonical_config_pr_validation_evidence(
+                    &base_sha,
+                    Some(tsf_raw),
+                    parsed.project_entry.as_ref(),
+                    &parsed.extra_files,
+                    Some(&checks_sha),
+                    rulesets_and_registry_evidence.as_deref(),
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "invalid_project_entry",
+                        e,
+                    )
+                })?
             }
             Err(dry_run_err) => {
                 // Spec §6.3 (P2 #5): For `pipeline.open_pr` in a `pipeline_authoring` session on an
@@ -3795,10 +4540,25 @@ fn synthesize_config_pr_proposal_metadata(
             }
         }
     } else {
-        let material = format!(
-            "tsf-config-pr-extra-only-v2\nbase_sha={base_sha}\nextra_files_sha256={extra_sha}\n",
-        );
-        sha256_hex(material.as_bytes())
+        // Round-24 Standards P1-1: Also validate `git_host` when `tsf_toml` is omitted!
+        if let Some(entry) = parsed.project_entry.as_ref() {
+            validate_project_repos_github_only(entry).map_err(|err| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    err,
+                )
+            })?;
+        }
+        compute_canonical_config_pr_validation_evidence(
+            &base_sha,
+            None,
+            None,
+            &parsed.extra_files,
+            None,
+            None,
+        )
+        .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "invalid_params", e))?
     };
 
     let policy_revision = compute_mcp_config_pr_policy_revision(
@@ -3811,45 +4571,34 @@ fn synthesize_config_pr_proposal_metadata(
         ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "policy_revision_error", err)
     })?;
 
-    // P2 #4: If `workspace_root` does not have a checked-out repository yet (e.g., pre-enrollment
-    // `repo_onboarding` session), resolve the pinned read-only checkout snapshot persisted by
-    // `POST /local/v1/onboarding/inspect` at `<state_dir>/onboarding-workspaces/<repo_hash>/<base_sha>/`
-    // so diffs accurately reflect existing `.tsf.toml` / `extra_files` at `base_sha`.
-    let effective_workspace: Option<PathBuf> = workspace_root
-        .filter(|ws| workspace_has_checked_out_repo(ws))
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            state_dir.and_then(|sd| {
-                let pinned = onboarding_pinned_workspace_dir(
-                    sd,
-                    &parsed_repo.owner,
-                    &parsed_repo.name,
-                    &base_sha,
-                )?;
-                if pinned.is_dir() {
-                    touch_onboarding_snapshot_access(&pinned);
-                    Some(pinned)
-                } else {
-                    None
-                }
-            })
-        })
-        .or_else(|| workspace_root.map(Path::to_path_buf));
+    // Round-10 P2-4 & Round-11 P2-1: Resolve diff workspace strictly via the single shared
+    // `resolve_pinned_onboarding_workspace` helper, propagating workspace resolution errors
+    // fail-closed (NEVER `.ok()`!) and reading exact committed blobs at `base_sha` when Git-backed!
+    let effective_workspace = resolve_pinned_onboarding_workspace(
+        workspace_root,
+        state_dir,
+        &parsed_repo.owner,
+        &parsed_repo.name,
+        &base_sha,
+    )?;
 
+    let map_pinned_read_err = |err: String| {
+        if err.contains("exceeds maximum allowed size") {
+            ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "config_file_too_large", err)
+        } else {
+            ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
+        }
+    };
     let mut existing_files: BTreeMap<String, Option<String>> = BTreeMap::new();
-    if let Some(ref ws) = effective_workspace {
-        if parsed.tsf_toml.is_some() {
-            let existing = read_confined_workspace_file(ws, ".tsf.toml").map_err(|err| {
-                ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
-            })?;
-            existing_files.insert(".tsf.toml".to_string(), existing);
-        }
-        for rel_path in parsed.extra_files.keys() {
-            let existing = read_confined_workspace_file(ws, rel_path).map_err(|err| {
-                ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
-            })?;
-            existing_files.insert(rel_path.clone(), existing);
-        }
+    if parsed.tsf_toml.is_some() {
+        let existing = read_pinned_workspace_file(&effective_workspace, &base_sha, ".tsf.toml")
+            .map_err(map_pinned_read_err)?;
+        existing_files.insert(".tsf.toml".to_string(), existing);
+    }
+    for rel_path in parsed.extra_files.keys() {
+        let existing = read_pinned_workspace_file(&effective_workspace, &base_sha, rel_path)
+            .map_err(map_pinned_read_err)?;
+        existing_files.insert(rel_path.clone(), existing);
     }
     let canonical_diff = render_mcp_config_pr_canonical_diff(
         &existing_files,
@@ -3913,6 +4662,7 @@ fn synthesize_enroll_proposal_metadata(
     workspace_root: Option<&Path>,
     rulesets_preview_provider: &dyn OnboardingRulesetsPreviewProvider,
     companion_repo_verifier: &dyn OnboardingCompanionRepoVerifier,
+    probe_live_platforms: Option<&dyn Fn() -> Result<LiveHostPlatformsAndBudgets, String>>,
 ) -> Result<SynthesizedEnrollMetadata, ToolCallFailure> {
     let entry: ProjectEntry = serde_json::from_value(payload_val.clone()).map_err(|e| {
         ToolCallFailure::new(
@@ -4106,50 +4856,46 @@ fn synthesize_enroll_proposal_metadata(
     }
     let dry_run_registry_sha = sha256_hex(after_toml.as_bytes());
 
-    // Read pinned `.tsf.toml` from checked-out workspace or pinned onboarding snapshot at `base_sha`.
-    let effective_workspace: Option<PathBuf> = workspace_root
-        .filter(|ws| workspace_has_checked_out_repo(ws))
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            let pinned = onboarding_pinned_workspace_dir(
-                sd,
-                &primary_repo.owner,
-                &primary_repo.name,
-                &base_sha,
-            )?;
-            if pinned.is_dir() {
-                touch_onboarding_snapshot_access(&pinned);
-                Some(pinned)
-            } else {
-                None
-            }
-        })
-        .or_else(|| workspace_root.map(Path::to_path_buf));
+    // Round-11 P1-1: Validate EVERY repository in `entry.repos` (primary + all companions)
+    // targets GitHub BEFORE companion verification, dry-run receipt check, or rulesets preview!
+    validate_project_repos_github_only(&entry).map_err(|err| {
+        ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "invalid_project_entry", err)
+    })?;
 
-    let tsf_toml_raw = match effective_workspace.as_deref() {
-        Some(ws) => read_confined_workspace_file(ws, ".tsf.toml")
-            .map_err(|err| {
-                ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
-            })?
-            .ok_or_else(|| {
-                ToolCallFailure::new(
-                    JSONRPC_ERR_INVALID_PARAMS,
-                    "missing_tsf_toml",
-                    format!(
-                        "{operation} requires pinned '.tsf.toml' in workspace for '{full_slug}@{base_sha}'"
-                    ),
-                )
-            })?,
-        None => {
-            return Err(ToolCallFailure::new(
+    // Round-10 P2-3/P2-4 & Round-11 P2-1: Use canonical `effective_owner_and_name()`, resolve
+    // pinned workspace strictly via `resolve_pinned_onboarding_workspace` (propagating errors
+    // fail-closed, NEVER `.ok()`!), and read committed `.tsf.toml` at `base_sha`!
+    let (primary_owner, primary_name) = primary_repo.effective_owner_and_name().ok_or_else(|| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_project_entry",
+            format!(
+                "primary repository '{}' is missing valid owner/name",
+                primary_repo.full_name()
+            ),
+        )
+    })?;
+    let effective_workspace = resolve_pinned_onboarding_workspace(
+        workspace_root,
+        Some(sd),
+        primary_owner,
+        primary_name,
+        &base_sha,
+    )?;
+
+    let tsf_toml_raw = read_pinned_workspace_file(&effective_workspace, &base_sha, ".tsf.toml")
+        .map_err(|err| {
+            ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
+        })?
+        .ok_or_else(|| {
+            ToolCallFailure::new(
                 JSONRPC_ERR_INVALID_PARAMS,
                 "missing_tsf_toml",
                 format!(
-                    "{operation} requires a pinned workspace containing '.tsf.toml' for '{full_slug}@{base_sha}'"
+                    "{operation} requires pinned '.tsf.toml' in workspace for '{full_slug}@{base_sha}'"
                 ),
-            ));
-        }
-    };
+            )
+        })?;
     let repo_cfg = RepoConfig::from_toml_str(&tsf_toml_raw).map_err(|e| {
         ToolCallFailure::new(
             JSONRPC_ERR_INVALID_PARAMS,
@@ -4175,8 +4921,16 @@ fn synthesize_enroll_proposal_metadata(
         .filter(|r| r.role == RepoRole::CompanionWorking)
     {
         let companion_slug = companion_repo.full_name();
+        let (comp_owner, comp_name) =
+            companion_repo.effective_owner_and_name().ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    format!("companion_working repository '{companion_slug}' is missing valid owner/name"),
+                )
+            })?;
         let verified_companion = companion_repo_verifier
-            .verify_companion_repo(&companion_repo.owner, &companion_repo.name)
+            .verify_companion_repo(comp_owner, comp_name)
             .map_err(|err| {
                 ToolCallFailure::new(
                     JSONRPC_ERR_INVALID_PARAMS,
@@ -4234,13 +4988,39 @@ fn synthesize_enroll_proposal_metadata(
     }
     companion_evidence.sort();
 
+    // P1-1: Post-merge enrollment MUST enforce the canonical empty extra-file overlay digest so a
+    // dry-run that passed only with an unmerged draft overlay (e.g. draft `AGENTS.md`) can NEVER
+    // authorize enrollment of a HEAD missing that file!
+    let expected_git_host = resolve_project_primary_git_host(&entry).map_err(|err| {
+        ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "invalid_project_entry", err)
+    })?;
+    // Round-20 Standards P1-1 & Round-21 Standards P2-1/P2-2: Defer live remote default-branch
+    // AND HEAD SHA verification into the V2 receipt verification path so missing or legacy-v1
+    // receipts do not make unnecessary remote calls, while EVERY Phase 4 V2 enrollment strictly
+    // verifies against live remote `default_branch` AND live default-branch `HEAD == base_sha`!
+    let probe_live_default_branch = || {
+        verify_live_default_branch_and_head_for_base_sha(
+            companion_repo_verifier,
+            primary_owner,
+            primary_name,
+            &base_sha,
+        )
+    };
+    let empty_extra_sha = empty_onboarding_extra_files_sha256();
     let dry_run_checks_sha = verify_mcp_dry_run_receipt(
         sd,
-        &primary_repo.owner,
-        &primary_repo.name,
+        primary_owner,
+        primary_name,
         &base_sha,
         &tsf_toml_sha256,
         &repo_cfg,
+        Some(&empty_extra_sha),
+        Some(entry.ci.publish_base_checks),
+        Some(&expected_git_host),
+        None,
+        Some(&effective_workspace),
+        Some(&probe_live_default_branch),
+        probe_live_platforms,
     )
     .map_err(|err| ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "dry_run_receipt_required", err))?;
 
@@ -4674,12 +5454,63 @@ fn tool_descriptor_json(name: &str) -> Value {
             }),
         ),
         TOOL_SESSION_RUN_VALIDATION => (
-            "Validate candidate repo_config (.tsf.toml), projects_config (projects.toml), or host_config (host.toml) in-memory without writing disk.",
+            "Validate candidate repo_config (.tsf.toml), projects_config (projects.toml), host_config (host.toml), or compute a deterministic ci_migration_plan against pinned CI workflows in-memory without writing disk.",
             json!({
                 "type": "object",
                 "properties": {
-                    "target_kind": { "type": "string", "enum": ["repo_config", "projects_config", "host_config"] },
-                    "content": { "type": "string" }
+                    "target_kind": {
+                        "type": "string",
+                        "enum": ["repo_config", "projects_config", "host_config", "ci_migration_plan"]
+                    },
+                    "content": { "type": "string" },
+                    "options": {
+                        "type": "object",
+                        "description": "Optional planner options (SharedOnboardingCiPlanOptions) when target_kind is 'ci_migration_plan'.",
+                        "properties": {
+                            "pr_verification_target": {
+                                "type": "string",
+                                "enum": ["pull_request_head"]
+                            },
+                            "publish_base_checks": { "type": ["boolean", "null"] },
+                            "include_proposed_edits": { "type": "boolean" },
+                            "observed_release_minutes": {
+                                "type": "object",
+                                "additionalProperties": { "type": "integer", "minimum": 0 }
+                            },
+                            "acknowledgments": {
+                                "type": "object",
+                                "properties": {
+                                    "acknowledge_architecture_change": { "type": "boolean" },
+                                    "acknowledged_architecture_jobs": {
+                                        "type": "array",
+                                        "items": { "type": "string" }
+                                    },
+                                    "acknowledge_verification_target_change": { "type": "boolean" },
+                                    "acknowledged_verification_target_jobs": {
+                                        "type": "array",
+                                        "items": { "type": "string" }
+                                    },
+                                    "acknowledge_pr_base_branch_scope": { "type": "boolean" },
+                                    "acknowledge_artifact_condition_change": { "type": "boolean" },
+                                    "acknowledged_artifact_condition_jobs": {
+                                        "type": "array",
+                                        "items": { "type": "string" }
+                                    },
+                                    "workflow_dispatch_dispositions": {
+                                        "type": "object",
+                                        "additionalProperties": {
+                                            "type": "string",
+                                            "enum": [
+                                                "not_present",
+                                                "retain_separate_entry_point",
+                                                "explicitly_retired_by_operator"
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 "required": ["target_kind", "content"]
             }),
@@ -5285,6 +6116,13 @@ cmd = "true"
             sha,
             &toml_sha,
             &repo_cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .expect_err("P2 #7: receipt with attempt_generation=2 and missing .gen MUST be rejected");
         assert!(
@@ -5317,6 +6155,13 @@ cmd = "true"
             sha,
             &toml_sha,
             &repo_cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .expect("legacy unstamped receipt (attempt_generation=0) without .gen must remain valid");
     }

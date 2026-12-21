@@ -3214,6 +3214,7 @@ cmd = \"cargo test\"
             passed_checks: vec!["unit".into()],
             completed_at_ms: now_ms,
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -7988,6 +7989,7 @@ role = "primary"
             passed_checks: vec!["unit".into()],
             completed_at_ms: current_unix_ms(),
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -8741,6 +8743,7 @@ role = "primary"
             passed_checks: vec!["unit".into()],
             completed_at_ms: current_unix_ms(),
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -9087,6 +9090,7 @@ role = "primary"
             passed_checks: vec!["unit".into()],
             completed_at_ms: current_unix_ms(),
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -9253,6 +9257,7 @@ role = "primary"
             passed_checks: vec!["unit".into()],
             completed_at_ms: current_unix_ms(),
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
@@ -9599,6 +9604,7 @@ role = "primary"
             passed_checks: vec!["unit".into()],
             completed_at_ms: current_unix_ms(),
             attempt_generation: 0,
+            requires_v2_receipt: false,
         },
     )
     .unwrap();
