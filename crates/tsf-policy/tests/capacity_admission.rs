@@ -562,3 +562,134 @@ fn unified_128_gib_resource_group_admission_decouples_linux_vm_from_macos_eula_c
     let next2 = state.admit_ready(false);
     assert!(next2.iter().any(|g| g.run_id == run_id(9) && g.trusted_macos_release));
 }
+
+#[test]
+fn maintenance_barriers_are_strictly_exclusive_and_wait_for_custom_linux_capacity_groups() {
+    use std::collections::BTreeMap;
+    use tsf_policy::capacity::CapacityGroupBudget;
+
+    let mut groups = BTreeMap::new();
+    groups.insert(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 6,
+            is_macos_guest: false,
+        },
+    );
+    groups.insert(
+        "studio-linux-vm".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 12 * 1024,
+            max_concurrent_runs: 2,
+            is_macos_guest: false,
+        },
+    );
+    groups.insert(
+        "my-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 16 * 1024,
+            max_concurrent_runs: 2,
+            is_macos_guest: false,
+        },
+    );
+    groups.insert(
+        "studio-macos".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 24 * 1024,
+            max_concurrent_runs: 1,
+            is_macos_guest: true,
+        },
+    );
+
+    let budget = CapacityBudget {
+        capacity_groups: groups,
+        ..CapacityBudget::default()
+    };
+    let mut state = CapacityAdmissionState::new(budget);
+
+    // 1. Active `studio-linux-vm` and custom `my-linux` leases MUST both block a maintenance barrier.
+    let mut vm_req = req(
+        1,
+        RunnerPool::LinuxHeavy,
+        None,
+        "p-vm",
+        Some("wi-vm"),
+        LeasePriority::P1,
+    );
+    vm_req.capacity_group = Some("studio-linux-vm".into());
+    vm_req.memory_mib = Some(8 * 1024);
+    state.enqueue(vm_req);
+
+    let mut custom_req = req(
+        2,
+        RunnerPool::LinuxStandard,
+        None,
+        "p-custom",
+        Some("wi-custom"),
+        LeasePriority::P1,
+    );
+    custom_req.capacity_group = Some("my-linux".into());
+    custom_req.memory_mib = Some(8 * 1024);
+    state.enqueue(custom_req);
+
+    assert_eq!(state.admit_ready(false).len(), 2);
+    assert_eq!(state.active_linux_count(), 2);
+
+    // Enqueue TWO maintenance barriers. Neither can admit while custom Linux groups are active.
+    let mut barrier_1 = req(10, RunnerPool::LinuxStandard, None, "_factory", None, LeasePriority::P4);
+    barrier_1.maintenance_barrier = true;
+    let mut barrier_2 = req(11, RunnerPool::LinuxStandard, None, "_factory", None, LeasePriority::P4);
+    barrier_2.maintenance_barrier = true;
+    state.enqueue(barrier_1);
+    state.enqueue(barrier_2);
+    assert!(
+        state.admit_ready(false).is_empty(),
+        "maintenance barrier must wait while studio-linux-vm and my-linux are active"
+    );
+
+    // Releasing only studio-linux-vm leaves custom my-linux active -> barrier STILL waits!
+    assert!(state.release(run_id(1)));
+    assert_eq!(state.active_linux_count(), 1);
+    assert!(
+        state.admit_ready(false).is_empty(),
+        "maintenance barrier must wait while custom my-linux group is active"
+    );
+
+    // Releasing custom my-linux -> ONLY barrier_1 admits! barrier_2 MUST NOT overlap barrier_1!
+    assert!(state.release(run_id(2)));
+    assert_eq!(state.active_linux_count(), 0);
+    let g_barrier = state.admit_ready(false);
+    assert_eq!(g_barrier.len(), 1, "two maintenance barriers must NEVER overlap");
+    assert_eq!(g_barrier[0].run_id, run_id(10));
+    assert!(g_barrier[0].maintenance_barrier);
+
+    // 2. While barrier_1 is active, NO normal workload (studio-linux, studio-linux-vm, my-linux,
+    //    or studio-macos) nor barrier_2 may admit!
+    let mut next_vm = req(12, RunnerPool::LinuxHeavy, None, "p-vm2", Some("wi-vm2"), LeasePriority::P1);
+    next_vm.capacity_group = Some("studio-linux-vm".into());
+    next_vm.memory_mib = Some(8 * 1024);
+    state.enqueue(next_vm);
+
+    let mut next_mac = req(13, RunnerPool::MacosXcode, None, "p-mac", Some("wi-mac"), LeasePriority::P1);
+    next_mac.capacity_group = Some("studio-macos".into());
+    next_mac.memory_mib = Some(24 * 1024);
+    state.enqueue(next_mac);
+
+    assert!(
+        state.admit_ready(false).is_empty(),
+        "no workload or second barrier may admit while a maintenance barrier is active"
+    );
+
+    // Releasing barrier_1 allows P1 workloads (12, 13) to admit ahead of P4 barrier_2.
+    assert!(state.release(run_id(10)));
+    let after_release = state.admit_ready(false);
+    let after_ids: Vec<RunId> = after_release.iter().map(|g| g.run_id).collect();
+    assert_eq!(after_ids, vec![run_id(12), run_id(13)]);
+
+    // Once active Linux lease 12 finishes, barrier_2 can admit (macOS lease 13 is not Linux).
+    assert!(state.release(run_id(12)));
+    let g_barrier_2 = state.admit_ready(false);
+    assert_eq!(g_barrier_2.len(), 1);
+    assert_eq!(g_barrier_2[0].run_id, run_id(11));
+}

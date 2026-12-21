@@ -13,6 +13,7 @@ pub use host::{
     HOST_MAX_TIMEOUT_MINUTES, HostConfig, IngressHostConfig, MAX_MACOS_SLOTS,
     ObservabilityHostConfig, RunnerAdapterKind, RunnerPlatformConfig, SigningHostConfig,
     TemporalHostConfig, TicketTrackerAdapterKind, TicketTrackerConfig,
+    is_digest_pinned_docker_image,
 };
 pub use crate::execution_plan::{
     ResourceTier, RunnerArch, RunnerOs, RunnerRequirements,

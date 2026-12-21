@@ -208,6 +208,19 @@ impl TartRunner {
     /// `tart run --no-graphics --net-softnet --root-disk-opts=caching=cached,sync=none`, and wait
     /// up to `60s` for `tart exec <vm> true` over `vsock`.
     pub async fn start_container(&self, spec: &RunnerContainerSpec) -> Result<String, RunnerError> {
+        self.start_container_with_resources(spec, self.config.cpus, self.config.memory_mib)
+            .await
+    }
+
+    /// Clone `<base_image>` -> `tsf-run-<ulid>` with explicit admitted `cpus` and `memory_mib`
+    /// (`tart set --cpu <cpus> --memory <memory_mib>`), launch `tart run`, and await `vsock` exec
+    /// readiness (Spec §3.3, ADR-0021).
+    pub async fn start_container_with_resources(
+        &self,
+        spec: &RunnerContainerSpec,
+        cpus: u32,
+        memory_mib: u32,
+    ) -> Result<String, RunnerError> {
         if spec.pool != RunnerPool::MacosXcode {
             return Err(RunnerError::UnsupportedPool(spec.pool));
         }
@@ -234,9 +247,9 @@ impl TartRunner {
             });
         }
 
-        // 2. Pin `6 vCPU` and `24576 MiB` (`24 GiB`) Unified Memory (`tart set --cpu` singular).
-        let cpu_str = self.config.cpus.to_string();
-        let mem_str = self.config.memory_mib.to_string();
+        // 2. Pin admitted vCPU count and Unified Memory (`tart set --cpu` singular).
+        let cpu_str = cpus.max(1).to_string();
+        let mem_str = memory_mib.max(1024).to_string();
         let set_out = TokioCommand::new(&self.config.tart_bin)
             .args(["set", &vm_name, "--cpu", &cpu_str, "--memory", &mem_str])
             .stdin(Stdio::null())

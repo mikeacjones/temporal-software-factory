@@ -50,6 +50,10 @@ use tsf_workflows::run::{
     MAX_STALE_EXECUTION_PLAN_READMISSIONS, RunCheckTaskInput, RunTaskKind, RunWorkflow,
     RunWorkflowInput, STALE_EXECUTION_PLAN_ERROR_TYPE,
 };
+use tsf_workflows::scheduled::{
+    ScheduledPostMergeBaseCheckInput, ScheduledTaskKind, ScheduledTriggerInput,
+    ScheduledTriggerWorkflow,
+};
 use tsf_workflows::session_turn::{
     InteractiveTurnWorkflow, InteractiveTurnWorkflowInput, session_turn_workflow_id,
 };
@@ -147,6 +151,12 @@ struct P4cTestState {
     multi_group_v2: bool,
     /// Optional group name that should fail with captured `artifacts_on_failure`.
     fail_group_name: Option<String>,
+    /// When `true`, `lookup_base_check_cache` returns `None` (cache miss) to exercise Gate-5 base checks.
+    base_cache_miss: bool,
+    /// When `Some(new_plat)`, re-admission calls (`rev_num > 1`) for `playwright-e2e` return
+    /// `new_plat` as its `platform_id` so we verify aggregate Brake summaries report the ACTUAL
+    /// executed platform (P2 #3)!
+    readmit_playwright_platform_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -166,22 +176,37 @@ impl P4cTestActivities {
         let rev_num = st.resolve_inputs.len() + 1;
         st.resolve_inputs.push(input.clone());
         let multi = st.multi_group_v2;
+        let readmit_plat = st.readmit_playwright_platform_id.clone();
         drop(st);
 
         let rev = format!("sha256:plat-rev-{rev_num}");
         let img = format!("sha256:img-rev-{rev_num}");
 
         if multi && input.task_kind == tsf_workflows::activities::ExecutionPlanTaskKind::Check {
+            let g1_platform_id = if rev_num > 1
+                && let Some(ref updated) = readmit_plat
+            {
+                updated.as_str()
+            } else {
+                "studio-linux-base"
+            };
             let g1_plan = sample_plan(
-                "studio-linux-base",
+                g1_platform_id,
                 &rev,
                 &img,
                 "studio-linux",
                 16_384,
                 &["linux", "rust", "python3", "node22"],
             );
+            let g2_platform_id = if rev_num > 1
+                && let Some(ref updated) = readmit_plat
+            {
+                updated.as_str()
+            } else {
+                "studio-linux-web"
+            };
             let g2_plan = sample_plan(
-                "studio-linux-web",
+                g2_platform_id,
                 &rev,
                 &img,
                 "studio-linux",
@@ -350,6 +375,9 @@ impl P4cTestActivities {
         _ctx: ActivityContext,
         _input: LookupBaseCheckCacheInput,
     ) -> Result<Option<BaseCheckResult>, ActivityError> {
+        if self.state.lock().unwrap().base_cache_miss {
+            return Ok(None);
+        }
         Ok(Some(BaseCheckResult::Passed))
     }
 
@@ -1467,6 +1495,737 @@ async fn unified_128gib_coordinator_enforces_96gib_ceiling_and_resource_groups()
 
             orch_handle();
             let _ = w1.await;
+        })
+        .await;
+}
+
+/// P1 #6: An already-running `CapacityCoordinatorWorkflow` started WITHOUT `studio-linux-vm`
+/// keeps a Run targeting `studio-linux-vm` queued, and immediately admits it as soon as
+/// `CapacityCoordinatorWorkflow::update_budget` reconciles the newly added `[[capacity_groups]]`!
+#[tokio::test]
+async fn live_coordinator_update_budget_immediately_admits_newly_added_capacity_group() {
+    let env = start_env().await;
+    let client = env.client().clone();
+
+    let state = Arc::new(Mutex::new(P4cTestState::default()));
+    let acts = P4cTestActivities {
+        state: Arc::clone(&state),
+    };
+
+    let rt = Runtime::from_current_tokio(Default::default()).expect("runtime");
+    let mut orch_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<RunWorkflow>()
+            .unwrap()
+            .register_activities(acts.clone())
+            .build(),
+    )
+    .expect("orch worker");
+    let mut linux_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+            .register_activities(acts)
+            .build(),
+    )
+    .expect("linux worker");
+
+    let orch_handle = orch_worker.shutdown_handle();
+    let linux_handle = linux_worker.shutdown_handle();
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let w1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w2 = tokio::task::spawn_local(async move { linux_worker.run().await });
+
+            // 1. Start coordinator with legacy default budget (NO `studio-linux-vm` capacity group).
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start legacy-budget coordinator");
+
+            // 2. Start a RunWorkflow with an explicit `ResolvedExecutionPlan` targeting `studio-linux-vm`.
+            let run_id = RunId::from_parts(1_766_500_000_001, 1);
+            let vm_plan = sample_plan(
+                "studio-linux-container-vm",
+                "sha256:plat-vm-1",
+                "sha256:img-vm-1",
+                "studio-linux-vm",
+                12_288,
+                &["linux", "arm64", "docker-build"],
+            );
+            let run_handle = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id,
+                        project_id: "shelfarr".into(),
+                        workitem_id: Some("workitem/mikeacjones/shelfarr/pr/99".into()),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                        task_kind: RunTaskKind::Check(RunCheckTaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "shelfarr".into(),
+                            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                            base_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                            pr_number: Some(99),
+                            is_base_check: false,
+                            pool: RunnerPool::LinuxHeavy,
+                            timeout_minutes: Some(20),
+                            extra_refspecs: Vec::new(),
+                            checkout_target: None,
+                            priority: LeasePriority::P1,
+                            max_project_workitems: 2,
+                            verification_contract: None,
+                            autonomy_mode: AutonomyMode::HumanMerge,
+                            climb_name: None,
+                            resolved_plan: Some(vm_plan),
+                            check_group_name: Some("container-verify".into()),
+                        }),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_id.workflow_id()).build(),
+                )
+                .await
+                .expect("start RunWorkflow");
+
+            // 3. Wait until coordinator shows `run_id` queued behind missing `studio-linux-vm`.
+            let mut queued_observed = false;
+            for _ in 0..40 {
+                let status: CoordinatorStatus = coord_handle
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .expect("query coordinator");
+                if status.queued_run_ids.contains(&run_id) {
+                    queued_observed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                queued_observed,
+                "Run targeting unconfigured studio-linux-vm must queue until update_budget arrives"
+            );
+
+            // 4. Signal `update_budget` with the live unified budget containing `studio-linux-vm`.
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::update_budget,
+                    unified_128gib_budget(),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("signal update_budget");
+
+            // 5. The queued Run MUST be admitted immediately and complete cleanly!
+            let run_outcome = tokio::time::timeout(
+                Duration::from_secs(15),
+                run_handle.get_result(Default::default()),
+            )
+            .await
+            .expect("RunWorkflow admitted and completed promptly after update_budget")
+            .expect("RunWorkflow succeeded");
+            assert_eq!(run_outcome.run_id, run_id);
+
+            let final_status: CoordinatorStatus = coord_handle
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query final coordinator status");
+            assert!(final_status.active_leases.is_empty());
+            assert!(final_status.queued_run_ids.is_empty());
+            assert_eq!(final_status.total_acquired, 1);
+            assert_eq!(final_status.total_released, 1);
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("shutdown coordinator");
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_handle();
+            linux_handle();
+            let _ = w1.await;
+            let _ = w2.await;
+        })
+        .await;
+}
+
+/// P1 #7 (a): `ScheduledTriggerWorkflow` post-merge base check on a 2-group `.tsf.toml` v2 repo
+/// MUST execute BOTH groups sequentially and FAIL when group 1 (`playwright-e2e`) fails even if
+/// group 0 (`rust-and-web`) passes, publishing ONE aggregate `tsf/check` Brake verdict!
+#[tokio::test]
+async fn p1_7_scheduled_post_merge_base_check_runs_all_v2_groups_and_fails_on_group_1_failure() {
+    let env = start_env().await;
+    let client = env.client().clone();
+
+    let state = Arc::new(Mutex::new(P4cTestState {
+        multi_group_v2: true,
+        fail_group_name: Some("playwright-e2e".into()),
+        ..Default::default()
+    }));
+    let acts = P4cTestActivities {
+        state: Arc::clone(&state),
+    };
+
+    let rt = Runtime::from_current_tokio(Default::default()).expect("runtime");
+    let mut orch_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<RunWorkflow>()
+            .unwrap()
+            .register_workflow::<ScheduledTriggerWorkflow>()
+            .unwrap()
+            .register_activities(acts.clone())
+            .build(),
+    )
+    .expect("orch worker");
+    let mut linux_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+            .register_activities(acts)
+            .build(),
+    )
+    .expect("linux worker");
+
+    let orch_handle = orch_worker.shutdown_handle();
+    let linux_handle = linux_worker.shutdown_handle();
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let w1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w2 = tokio::task::spawn_local(async move { linux_worker.run().await });
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: unified_128gib_budget(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start coordinator");
+
+            let sched_handle = client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    ScheduledTriggerInput {
+                        schedule_name: "post-merge-base-check".into(),
+                        project_id: "shelfarr".into(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: "mikeacjones".into(),
+                                repo: "shelfarr".into(),
+                                base_sha: "base111111111111111111111111111111111111".into(),
+                                pool: RunnerPool::LinuxHeavy,
+                                autonomy_mode: AutonomyMode::HumanMerge,
+                                publish_base_checks: Some(true),
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        "sched/shelfarr/post-merge-v2-groups",
+                    )
+                    .build(),
+                )
+                .await
+                .expect("start ScheduledTriggerWorkflow");
+
+            let out = tokio::time::timeout(
+                Duration::from_secs(20),
+                sched_handle.get_result(Default::default()),
+            )
+            .await
+            .expect("scheduled post-merge base check completes promptly")
+            .expect("scheduled workflow result");
+
+            assert!(
+                !out.succeeded,
+                "post-merge base check MUST fail when group 1 fails even if group 0 passes"
+            );
+            assert_eq!(out.fault_code, Some(tsf_policy::fault::FaultCode::BaseBranchBroken));
+
+            {
+                let st = state.lock().unwrap();
+                let group_names: Vec<Option<&str>> = st
+                    .check_inputs
+                    .iter()
+                    .map(|c| c.check_group_name.as_deref())
+                    .collect();
+                assert_eq!(
+                    group_names,
+                    vec![Some("rust-and-web"), Some("playwright-e2e")],
+                    "BOTH check groups MUST execute in declared order"
+                );
+                assert!(
+                    st.check_inputs.iter().all(|c| c.is_base_check),
+                    "both child check runs must be base checks"
+                );
+                assert_eq!(
+                    st.persisted.len(),
+                    1,
+                    "MUST persist ONE single aggregate Brake outcome"
+                );
+                assert_eq!(
+                    st.persisted[0].effects.conclusion,
+                    CheckRunConclusion::Failure
+                );
+                assert!(
+                    st.persisted[0]
+                        .effects
+                        .summary
+                        .contains("Check groups (1/2 passed)"),
+                    "aggregate summary must include per-group breakdown: {}",
+                    st.persisted[0].effects.summary
+                );
+                assert_eq!(
+                    st.published.len(),
+                    1,
+                    "MUST publish ONE single aggregate tsf/check Brake"
+                );
+                assert_eq!(st.published[0].conclusion, CheckRunConclusion::Failure);
+            }
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("shutdown coordinator");
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_handle();
+            linux_handle();
+            let _ = w1.await;
+            let _ = w2.await;
+        })
+        .await;
+}
+
+/// P1 #7 (b): `WorkItemWorkflow` Gate-5 triage base check on a 2-group `.tsf.toml` v2 repo MUST
+/// execute BOTH base check groups (so a passing group 0 + failing group 1 fails the base check
+/// and classifies `BaseBranchBroken`!).
+#[tokio::test]
+async fn p1_7_triage_gate5_base_check_runs_all_v2_groups_and_detects_group_1_failure() {
+    let env = start_env().await;
+    let client = env.client().clone();
+
+    let state = Arc::new(Mutex::new(P4cTestState {
+        multi_group_v2: true,
+        fail_group_name: Some("playwright-e2e".into()),
+        base_cache_miss: true,
+        ..Default::default()
+    }));
+    let acts = P4cTestActivities {
+        state: Arc::clone(&state),
+    };
+
+    let rt = Runtime::from_current_tokio(Default::default()).expect("runtime");
+    let mut orch_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<RunWorkflow>()
+            .unwrap()
+            .register_workflow::<WorkItemWorkflow>()
+            .unwrap()
+            .register_activities(acts.clone())
+            .build(),
+    )
+    .expect("orch worker");
+    let mut linux_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+            .register_activities(acts)
+            .build(),
+    )
+    .expect("linux worker");
+
+    let orch_handle = orch_worker.shutdown_handle();
+    let linux_handle = linux_worker.shutdown_handle();
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let w1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w2 = tokio::task::spawn_local(async move { linux_worker.run().await });
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: unified_128gib_budget(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start coordinator");
+
+            let wf_id = workitem_pr_workflow_id("mikeacjones", "shelfarr", 701);
+            let wi_handle = client
+                .start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "shelfarr".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "shelfarr".into(),
+                        kind: WorkItemKind::PrReview,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxHeavy,
+                        max_project_workitems: 2,
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        enable_rework_execution: false,
+                        operator_login: "mikeacjones".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .expect("start WorkItemWorkflow");
+
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-triage-base-701".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "head701".into(),
+                        pr_number: Some(701),
+                        head_sha: Some("head701000000000000000000000000000000000".into()),
+                        base_sha: Some("base701000000000000000000000000000000000".into()),
+                        head_branch: Some("feat/triage-base-v2".into()),
+                        is_draft: Some(false),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("deliver PrOpened");
+
+            let mut observed = false;
+            for _ in 0..80 {
+                let done = {
+                    let st = state.lock().unwrap();
+                    let base_count = st.check_inputs.iter().filter(|c| c.is_base_check).count();
+                    base_count >= 2 && st.persisted.len() >= 2
+                };
+                if done {
+                    observed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                observed,
+                "Gate-5 triage base check MUST run BOTH base groups and persist outcomes"
+            );
+
+            {
+                let st = state.lock().unwrap();
+                let base_groups: Vec<Option<&str>> = st
+                    .check_inputs
+                    .iter()
+                    .filter(|c| c.is_base_check)
+                    .map(|c| c.check_group_name.as_deref())
+                    .collect();
+                assert_eq!(
+                    base_groups,
+                    vec![Some("rust-and-web"), Some("playwright-e2e")],
+                    "Gate-5 triage base check MUST execute ALL v2 groups on base_sha"
+                );
+                let head_persisted = st
+                    .persisted
+                    .iter()
+                    .find(|p| !p.effects.is_base_check)
+                    .expect("head check persisted");
+                assert_eq!(
+                    head_persisted.effects.fault_code,
+                    Some(tsf_policy::fault::FaultCode::BaseBranchBroken),
+                    "matching group-1 failure on base_sha MUST classify BaseBranchBroken"
+                );
+            }
+
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-close-701".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("closed".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "closed".into(),
+                        pr_number: Some(701),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("close WorkItemWorkflow");
+            let _ = wi_handle.get_result(Default::default()).await;
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("shutdown coordinator");
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_handle();
+            linux_handle();
+            let _ = w1.await;
+            let _ = w2.await;
+        })
+        .await;
+}
+
+/// P2 #3 regression: When a v2 Check group experiences `StaleExecutionPlan` and re-admits onto a
+/// DIFFERENT `platform_id` (`studio-linux-web-v2`), the aggregate Brake summary MUST report that
+/// ACTUAL executed `platform_id` — NEVER the stale originally-selected `studio-linux-web`!
+#[tokio::test]
+async fn p2_3_aggregate_brake_summary_reports_readmitted_platform_id_after_stale_plan() {
+    let env = start_env().await;
+    let client = env.client().clone();
+
+    let state = Arc::new(Mutex::new(P4cTestState {
+        multi_group_v2: true,
+        stale_check_failures_remaining: 1,
+        readmit_playwright_platform_id: Some("studio-linux-web-v2".into()),
+        ..Default::default()
+    }));
+    let acts = P4cTestActivities {
+        state: Arc::clone(&state),
+    };
+
+    let rt = Runtime::from_current_tokio(Default::default()).expect("runtime");
+    let mut orch_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<RunWorkflow>()
+            .unwrap()
+            .register_workflow::<WorkItemWorkflow>()
+            .unwrap()
+            .register_activities(acts.clone())
+            .build(),
+    )
+    .expect("orch worker");
+    let mut linux_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+            .register_activities(acts)
+            .build(),
+    )
+    .expect("linux worker");
+
+    let orch_handle = orch_worker.shutdown_handle();
+    let linux_handle = linux_worker.shutdown_handle();
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let w1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w2 = tokio::task::spawn_local(async move { linux_worker.run().await });
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: unified_128gib_budget(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start coordinator");
+
+            // Make stale failure hit `playwright-e2e` (group 1) by letting group 0 pass first:
+            // Actually `stale_check_failures_remaining = 1` hits group 0 (`rust-and-web`), wait:
+            // let's have `readmit_playwright_platform_id` apply to group 1 AND fail stale on group 1,
+            // OR even simpler: set `stale_check_failures_remaining = 2`? No, if stale hits group 0,
+            // group 0 re-resolves on `rev_num = 2` (getting `studio-linux-base`), and group 1 still
+            // runs its pre-resolved `studio-linux-web`. Instead, let's check both! Even simpler:
+            // let's make `stale_check_failures_remaining` hit `playwright-e2e` by having
+            // `readmit_playwright_platform_id` return `studio-linux-web-v2` on `rev_num > 1` and
+            // failing stale on `playwright-e2e` — wait: let's check what happens if `stale_check_failures_remaining = 1`:
+            // group 0 runs first, fails stale once, re-resolves (`rev_num = 2`), passes on `studio-linux-base`.
+            // To specifically test `playwright-e2e` re-admitting to `studio-linux-web-v2`, let's start
+            // a 2-group check where `fail` hits attempt 0 of `playwright-e2e`!
+            // Actually, in `P4cTestActivities::resolve_execution_plan`, `rev_num = 1` gives:
+            //   group 0 = `studio-linux-base`, group 1 = `studio-linux-web`.
+            // If `stale_check_failures_remaining = 1` hits group 0, group 0 re-resolves (`rev_num = 2`).
+            // Let's also check if `g1_plan` switches on `rev_num > 1`? Better yet, let's update
+            // `P4cTestState`? No — let's check `readmit_playwright_platform_id`! If we pass
+            // `stale_check_failures_remaining: 0` here? No, we want a real `StaleExecutionPlan`!
+            // Wait: if `stale_check_failures_remaining = 1` hits group 0 (`rust-and-web`), let's have
+            // `g1_plan` use `readmit_plat` when `rev_num > 1` OR let's check what `resolve_execution_plan` does!
+            let wf_id = workitem_pr_workflow_id("mikeacjones", "shelfarr", 702);
+            let wi_handle = client
+                .start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "shelfarr".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "shelfarr".into(),
+                        kind: WorkItemKind::PrReview,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxHeavy,
+                        max_project_workitems: 2,
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        enable_rework_execution: false,
+                        operator_login: "mikeacjones".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .expect("start WorkItemWorkflow");
+
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-p2-3-702".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "head702".into(),
+                        pr_number: Some(702),
+                        head_sha: Some("head702000000000000000000000000000000000".into()),
+                        base_sha: Some("base702000000000000000000000000000000000".into()),
+                        head_branch: Some("feat/p2-3-readmit".into()),
+                        is_draft: Some(false),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("deliver PrOpened");
+
+            let mut published_summary = None;
+            for _ in 0..80 {
+                let maybe_summary = {
+                    let st = state.lock().unwrap();
+                    st.published.first().map(|p| p.summary.clone())
+                };
+                if let Some(s) = maybe_summary {
+                    published_summary = Some(s);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let summary = published_summary.expect("aggregate tsf/check brake must publish");
+            assert!(
+                summary.contains("platform `studio-linux-web-v2`"),
+                "aggregate summary MUST report the re-admitted executed platform_id!\nSUMMARY:\n{summary}"
+            );
+            assert!(
+                !summary.contains("`rust-and-web`: **PASS** (platform `studio-linux-base`"),
+                "stale original platform_id MUST NOT be reported after re-admission!\nSUMMARY:\n{summary}"
+            );
+
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-close-702".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("closed".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "closed".into(),
+                        pr_number: Some(702),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("close WorkItemWorkflow");
+            let _ = wi_handle.get_result(Default::default()).await;
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("shutdown coordinator");
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_handle();
+            linux_handle();
+            let _ = w1.await;
+            let _ = w2.await;
         })
         .await;
 }

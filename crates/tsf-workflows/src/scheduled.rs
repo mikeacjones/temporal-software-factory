@@ -6,22 +6,28 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_workflow::{ActivityOptions, ChildWorkflowOptions, WorkflowContext, WorkflowResult};
+use temporalio_workflow::{
+    ActivityOptions, ChildWorkflowOptions, RetryPolicy, WorkflowContext, WorkflowResult,
+};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy, UpstreamWatchConfig};
+use tsf_policy::execution_plan::{PlatformId, ResolvedExecutionPlan};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
 use tsf_policy::trigger::BrakePublicationPolicy;
 
 use crate::activities::{
-    CiHealthKind, OrchestratorActivities, PersistBrakeOutcomeInput, PruneCachesAndArchivesInput,
-    PublishBrakeInput, PublishCheckEffectsInput, ReconcileOrphanResourcesInput,
-    RecordBrakePublicationExhaustedInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+    CiHealthKind, ExecuteCheckRunOutput, ExecutionPlanTaskKind, OrchestratorActivities,
+    PersistBrakeOutcomeInput, PruneCachesAndArchivesInput, PublishBrakeInput,
+    PublishCheckEffectsInput, ReconcileOrphanResourcesInput, RecordBrakePublicationExhaustedInput,
+    ReplayMissedWebhooksInput, ResolveExecutionPlanInput, ResolvedCheckGroupPlan,
+    RunHotBackupsInput,
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::workitem::{
     check::{
-        P4B_DURABLE_BRAKE_PUBLICATION_PATCH, exhaust_brake_alert_retry_policy,
+        P4B_DURABLE_BRAKE_PUBLICATION_PATCH, P4C_CHECK_GROUPS_PATCH,
+        aggregate_check_group_outcomes, exhaust_brake_alert_retry_policy,
         publish_brake_retry_policy,
     },
     climb::execute_scheduled_ratchet, explore::execute_scheduled_explore,
@@ -272,25 +278,59 @@ impl ScheduledTriggerWorkflow {
     }
 }
 
-async fn execute_post_merge_base_check(
-    ctx: &mut WorkflowContext<ScheduledTriggerWorkflow>,
-    run_id: RunId,
-    now_ms: u64,
-    trigger_input: &ScheduledTriggerInput,
-    base_chk: ScheduledPostMergeBaseCheckInput,
-) -> WorkflowResult<ScheduledTriggerOutput> {
-    let child_workflow_id = run_id.workflow_id();
-    // Canonical maintenance workitem ID recognized by `CapacityAdmissionState`:
-    // exempt from the per-Project `max_concurrent_workitems` delivery cap and serialized to
-    // at most 1 concurrent `post-merge-base-check` per `project_id` (`#65`).
-    let workitem_id = format!(
-        "sched/{}/post-merge-base-check/{}",
-        trigger_input.project_id,
-        &base_chk.base_sha[..base_chk.base_sha.len().min(12)]
-    );
-    let child_input = RunWorkflowInput {
+fn allocate_scheduled_run_id(ctx: &mut WorkflowContext<ScheduledTriggerWorkflow>) -> RunId {
+    let now_ms = deterministic_workflow_time_ms(ctx);
+    let entropy_hi = u128::from(ctx.random::<u64>());
+    let entropy_lo = u128::from(ctx.random::<u64>());
+    let random_80 = ((entropy_hi << 16) | (entropy_lo & 0xFFFF)) & ((1u128 << 80) - 1);
+    RunId::from_parts(now_ms, random_80)
+}
+
+fn synthetic_scheduled_check_failure(run_id: RunId, reason: String) -> ExecuteCheckRunOutput {
+    ExecuteCheckRunOutput {
         run_id,
-        workitem_id: Some(workitem_id.clone()),
+        passed: false,
+        check_config_sha: String::new(),
+        flaky_reruns_allowed: 0,
+        failing_step: Some("check".into()),
+        exit_code: None,
+        raw_excerpt: reason,
+        preflight_failure: None,
+        runner_failure: Some(tsf_policy::triage::RunnerFailureKind::StartFailed),
+        disk_floor_refused: None,
+        duration_ms: 0,
+        step_results: Vec::new(),
+        archive_path: None,
+        started_at_ms: 0,
+        finished_at_ms: 0,
+        adversarial_enabled: false,
+        force_human_merge: false,
+        policy_floor_relaxations: Vec::new(),
+        forbidden_path_failure: None,
+        climb_measurement: None,
+        executed_tests: None,
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
+        verified_companions: Vec::new(),
+        check_group_name: None,
+        failure_artifact_paths: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_post_merge_check_child(
+    ctx: &mut WorkflowContext<ScheduledTriggerWorkflow>,
+    child_run_id: RunId,
+    workitem_id: &str,
+    trigger_input: &ScheduledTriggerInput,
+    base_chk: &ScheduledPostMergeBaseCheckInput,
+    resolved_plan: Option<ResolvedExecutionPlan>,
+    check_group_name: Option<String>,
+) -> WorkflowResult<crate::run::RunWorkflowOutput> {
+    let child_workflow_id = child_run_id.workflow_id();
+    let child_input = RunWorkflowInput {
+        run_id: child_run_id,
+        workitem_id: Some(workitem_id.to_string()),
         project_id: trigger_input.project_id.clone(),
         task_kind: RunTaskKind::Check(RunCheckTaskInput {
             owner: base_chk.owner.clone(),
@@ -308,8 +348,8 @@ async fn execute_post_merge_base_check(
             verification_contract: None,
             autonomy_mode: base_chk.autonomy_mode,
             climb_name: None,
-            resolved_plan: None,
-            check_group_name: None,
+            resolved_plan,
+            check_group_name,
         }),
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
         timing: trigger_input.timing,
@@ -320,21 +360,161 @@ async fn execute_post_merge_base_check(
             RunWorkflow::run,
             child_input,
             ChildWorkflowOptions::builder()
-                .workflow_id(child_workflow_id.clone())
+                .workflow_id(child_workflow_id)
                 .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
                 .build(),
         )
         .await?;
-    let outcome = started.result().await?;
+    Ok(started.result().await?)
+}
 
-    let check_out = outcome.check_outcome;
-    let passed = outcome.succeeded && check_out.as_ref().is_some_and(|c| c.passed);
+async fn execute_post_merge_base_check(
+    ctx: &mut WorkflowContext<ScheduledTriggerWorkflow>,
+    run_id: RunId,
+    now_ms: u64,
+    trigger_input: &ScheduledTriggerInput,
+    base_chk: ScheduledPostMergeBaseCheckInput,
+) -> WorkflowResult<ScheduledTriggerOutput> {
+    let child_workflow_id = run_id.workflow_id();
+    // Canonical maintenance workitem ID recognized by `CapacityAdmissionState`:
+    // exempt from the per-Project `max_concurrent_workitems` delivery cap and serialized to
+    // at most 1 concurrent `post-merge-base-check` per `project_id` (`#65`).
+    let workitem_id = format!(
+        "sched/{}/post-merge-base-check/{}",
+        trigger_input.project_id,
+        &base_chk.base_sha[..base_chk.base_sha.len().min(12)]
+    );
+
+    let (passed, check_out, error_summary, group_summary_md) =
+        if ctx.patched(P4C_CHECK_GROUPS_PATCH) {
+            let plan_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+                .build();
+            let plan_req = ResolveExecutionPlanInput {
+                run_id,
+                workitem_id: Some(workitem_id.clone()),
+                project_id: trigger_input.project_id.clone(),
+                owner: Some(base_chk.owner.clone()),
+                repo: Some(base_chk.repo.clone()),
+                commit_sha: Some(base_chk.base_sha.clone()),
+                task_kind: ExecutionPlanTaskKind::Check,
+                task_name: None,
+                check_group_name: None,
+                fallback_pool: base_chk.pool,
+                requested_timeout_minutes: None,
+                explicit_requirements: None,
+            };
+            match ctx
+                .execute_activity(
+                    OrchestratorActivities::resolve_execution_plan,
+                    plan_req,
+                    plan_opts,
+                )
+                .await
+            {
+                Ok(plan_out) if plan_out.check_groups.len() > 1 => {
+                    let mut group_outcomes: Vec<(ResolvedCheckGroupPlan, ExecuteCheckRunOutput)> =
+                        Vec::with_capacity(plan_out.check_groups.len());
+                    for (idx, group) in plan_out.check_groups.iter().enumerate() {
+                        let group_run_id = if idx == 0 {
+                            run_id
+                        } else {
+                            allocate_scheduled_run_id(ctx)
+                        };
+                        let outcome = run_post_merge_check_child(
+                            ctx,
+                            group_run_id,
+                            &workitem_id,
+                            trigger_input,
+                            &base_chk,
+                            Some(group.plan.clone()),
+                            Some(group.name.clone()),
+                        )
+                        .await?;
+                        let mut actual_group = group.clone();
+                        if let Some(actual_plat) = outcome.executed_platform_id {
+                            actual_group.plan.platform_id = PlatformId(actual_plat);
+                        }
+                        let mut out = outcome.check_outcome.unwrap_or_else(|| {
+                            synthetic_scheduled_check_failure(
+                                group_run_id,
+                                outcome
+                                    .error_summary
+                                    .unwrap_or_else(|| "check group run produced no outcome".into()),
+                            )
+                        });
+                        if !outcome.succeeded {
+                            out.passed = false;
+                        }
+                        let hard_stop = out.forbidden_path_failure.is_some()
+                            || out.disk_floor_refused.is_some();
+                        group_outcomes.push((actual_group, out));
+                        if hard_stop {
+                            break;
+                        }
+                    }
+                    let (agg, md) = aggregate_check_group_outcomes(&group_outcomes);
+                    let agg_passed = agg.passed;
+                    let agg_err = (!agg_passed).then(|| {
+                        agg.failing_step
+                            .as_ref()
+                            .map(|s| format!("failing step `{s}`"))
+                            .unwrap_or_else(|| "check group failed".into())
+                    });
+                    (agg_passed, Some(agg), agg_err, Some(md))
+                }
+                Ok(plan_out) => {
+                    let (resolved_plan, check_group_name) =
+                        if let Some(only) = plan_out.check_groups.first() {
+                            (Some(only.plan.clone()), Some(only.name.clone()))
+                        } else {
+                            (Some(plan_out.plan), None)
+                        };
+                    let outcome = run_post_merge_check_child(
+                        ctx,
+                        run_id,
+                        &workitem_id,
+                        trigger_input,
+                        &base_chk,
+                        resolved_plan,
+                        check_group_name,
+                    )
+                    .await?;
+                    let check_out = outcome.check_outcome;
+                    let passed =
+                        outcome.succeeded && check_out.as_ref().is_some_and(|c| c.passed);
+                    (passed, check_out, outcome.error_summary, None)
+                }
+                Err(err) => {
+                    let msg = format!("ResolveExecutionPlan failed for post-merge base check: {err}");
+                    let mut synth = synthetic_scheduled_check_failure(run_id, msg.clone());
+                    synth.failing_step = Some("resolve-execution-plan".into());
+                    (false, Some(synth), Some(msg), None)
+                }
+            }
+        } else {
+            let outcome = run_post_merge_check_child(
+                ctx,
+                run_id,
+                &workitem_id,
+                trigger_input,
+                &base_chk,
+                None,
+                None,
+            )
+            .await?;
+            let check_out = outcome.check_outcome;
+            let passed = outcome.succeeded && check_out.as_ref().is_some_and(|c| c.passed);
+            (passed, check_out, outcome.error_summary, None)
+        };
+
     let conclusion = if passed {
         CheckRunConclusion::Success
     } else {
         CheckRunConclusion::Failure
     };
-    let summary = if passed {
+    let base_summary = if passed {
         format!(
             "Post-merge base_branch Check green on `{}`",
             base_chk.base_sha
@@ -343,11 +523,12 @@ async fn execute_post_merge_base_check(
         format!(
             "Post-merge base_branch Check FAILED on `{}`: {}",
             base_chk.base_sha,
-            outcome
-                .error_summary
-                .as_deref()
-                .unwrap_or("check step failed")
+            error_summary.as_deref().unwrap_or("check step failed")
         )
+    };
+    let summary = match group_summary_md {
+        Some(ref md) if !md.trim().is_empty() => format!("{base_summary}\n\n{md}"),
+        _ => base_summary,
     };
 
     let effects = PublishCheckEffectsInput {

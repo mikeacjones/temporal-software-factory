@@ -37,7 +37,11 @@ use tsf_adapters::runner::{
     AgentArchiveInput, RunArchiveManifest, Runner, RunnerCliExecRequest, RunnerContainerSpec,
     RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
 };
-use tsf_adapters::runner_backend::RunnerBackendRegistry;
+use tsf_adapters::runner_backend::{
+    AdmittedExecutionPlan, AgentWorkload, CancellationToken as BackendCancellationToken,
+    DEFAULT_MAX_OUTPUT_BYTES, HookExecutionResult, RunnerBackend, RunnerBackendRegistry,
+    RunnerExecutionHook, RunnerWorkload, WorkloadExecutionOptions,
+};
 use tsf_adapters::stage_home::{
     AgyUsageRunner, BasePinnedInstructions, COLD_CHECKOUT_QUARANTINE_SHELL_CMD, HostAgyUsageRunner,
     StageRunnerHomeOptions, StageRunnerHomeRequest, StagedRunnerHome,
@@ -51,7 +55,9 @@ use tsf_adapters::stage_home::{
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::adversarial::Stage2UiRuntimeToolGrant;
-use tsf_policy::config::{HostConfig, RepoConfig, RunnerPool, SimulatorDeviceConfig};
+use tsf_policy::config::{
+    HostConfig, RepoConfig, RunnerAdapterKind, RunnerPool, SimulatorDeviceConfig,
+};
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, validate_code_change_against_contract,
 };
@@ -370,10 +376,8 @@ impl RunnerAgentRunExecutor {
 
     async fn resolve_relay_binary_bytes(
         &self,
-        pool: RunnerPool,
+        use_macos_relay: bool,
     ) -> Result<Result<Vec<u8>, String>, ActivityError> {
-        let use_macos_relay =
-            self.cfg.runner.runner_kind() == "tart" || pool == RunnerPool::MacosXcode;
         if use_macos_relay {
             if let Some(embedded) = &self.cfg.embedded_macos_darwin_relay
                 && !embedded.is_empty()
@@ -454,7 +458,7 @@ impl RunnerAgentRunExecutor {
         }
 
         // 1b. Phase 4C fail-closed live revision verification BEFORE quota preflight or Runner launch (Spec §3.3).
-        let admitted_platform_image: Option<String> = if let (Some(plan), Some(registry)) = (
+        let admitted_backend: Option<Arc<dyn RunnerBackend>> = if let (Some(plan), Some(registry)) = (
             input.resolved_plan.as_ref(),
             self.cfg.runner_backend_registry.as_ref(),
         ) {
@@ -473,8 +477,7 @@ impl RunnerAgentRunExecutor {
             if let Err(drift_err) = plan.verify_matches_live(&live_caps) {
                 return Err(stale_execution_plan_activity_error(drift_err.to_string()));
             }
-            let pcfg = backend.platform_config();
-            pcfg.image.clone().or_else(|| pcfg.base_image.clone())
+            Some(Arc::clone(backend))
         } else {
             None
         };
@@ -604,7 +607,9 @@ impl RunnerAgentRunExecutor {
 
         // 3. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet`
         //    SUID, reconciling volatile rules once if missing (`#77`).
-        if self.cfg.verify_egress_guard {
+        //    When an admitted Phase 4C `RunnerBackend` was verified above, `backend.inspect()`
+        //    already verified egress guard isolation for that platform.
+        if self.cfg.verify_egress_guard && admitted_backend.is_none() {
             match ensure_egress_guard(self.cfg.runner.as_ref()).await {
                 Ok(()) => {}
                 Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail)) => {
@@ -998,7 +1003,13 @@ impl RunnerAgentRunExecutor {
         };
 
         // 5. Resolve embedded or built `tsf-mcp-relay` (`aarch64-unknown-linux-musl` or `aarch64-apple-darwin`).
-        let relay_bin_bytes = match self.resolve_relay_binary_bytes(input.pool).await? {
+        let is_macos_platform = admitted_backend
+            .as_ref()
+            .is_some_and(|b| b.platform_config().adapter == RunnerAdapterKind::TartMacos)
+            || (admitted_backend.is_none()
+                && (self.cfg.runner.runner_kind() == "tart"
+                    || input.pool == RunnerPool::MacosXcode));
+        let relay_bin_bytes = match self.resolve_relay_binary_bytes(is_macos_platform).await? {
             Ok(b) => b,
             Err(err) => {
                 return Ok(start_failed_output(
@@ -1076,26 +1087,219 @@ impl RunnerAgentRunExecutor {
 
         // 7. Write initial `active-runs/<ulid>/lease.json` (`pgid: 0`, NEVER worker PID!) and start Runner.
         let container_name = input.run_id.runner_name();
+        let lease_runner_kind = if admitted_backend.is_some() {
+            if is_macos_platform { "tart" } else { "docker" }
+        } else {
+            self.cfg.runner.runner_kind()
+        };
         let active_lease = write_initial_active_run_lease(
             &self.cfg.cache_dir,
             input.run_id,
-            self.cfg.runner.runner_kind(),
+            lease_runner_kind,
             &container_name,
             started_at_ms,
         );
 
         let mut container_env = Vec::new();
-        if input.pool == RunnerPool::MacosXcode {
+        if is_macos_platform {
             for (k, v) in simulator_adhoc_signing_env() {
                 container_env.push((k.to_string(), v.to_string()));
             }
         }
 
+        // 7a. Phase 4C unified `RunnerBackend::execute` path (Spec §3.3, ADR-0021):
+        //     Launches container/VM with exact admitted `plan.allocation` (`memory_mib`, `vcpus`)
+        //     and immutable `plan.image_revision`, invokes full agent execution hook inside the
+        //     admitted Runner, and unconditionally tears down the container/VM before returning.
+        if let (Some(plan), Some(backend)) =
+            (input.resolved_plan.as_ref(), admitted_backend.as_ref())
+        {
+            let staged_home = Arc::new(staged_home);
+            let result_slot: Arc<Mutex<Option<Result<ExecuteAgentRunOutput, ActivityError>>>> =
+                Arc::new(Mutex::new(None));
+            let result_slot_hook = Arc::clone(&result_slot);
+            let hook_cfg_template = self.cfg.clone();
+            let hook_input = input.clone();
+            let hook_selected = selected.clone();
+            let hook_staged_home = Arc::clone(&staged_home);
+            let hook_active_lease = active_lease.clone();
+            let hook_tar_bytes = Arc::new(tar_bytes);
+            let hook_companions = Arc::new(companion_checkouts);
+            let hook_simulators = Arc::new(simulator_devices);
+            let hook_screenshot_globs = Arc::new(require_pr_screenshots_on_globs);
+            let hook_base_repo_cfg = Arc::new(base_repo_cfg);
+            let hook_base_instructions = Arc::new(base_instructions);
+            let hook_home_tar = Arc::new(home_tar_bytes);
+            let hook_relay_bin = Arc::new(relay_bin_bytes);
+            let hook_ctx_and_drain = ctx_and_drain.clone();
+
+            let hook = RunnerExecutionHook::new(move |hook_ctx, _hook_cancel| {
+                let mut cfg_for_hook = hook_cfg_template.clone();
+                cfg_for_hook.runner = Arc::clone(&hook_ctx.runner);
+                let exec = RunnerAgentRunExecutor::new(cfg_for_hook);
+                let input_c = hook_input.clone();
+                let selected_c = hook_selected.clone();
+                let staged_home_c = Arc::clone(&hook_staged_home);
+                let active_lease_c = hook_active_lease.clone();
+                let tar_bytes_c = Arc::clone(&hook_tar_bytes);
+                let companions_c = Arc::clone(&hook_companions);
+                let simulators_c = Arc::clone(&hook_simulators);
+                let screenshot_globs_c = Arc::clone(&hook_screenshot_globs);
+                let base_repo_cfg_c = Arc::clone(&hook_base_repo_cfg);
+                let base_instructions_c = Arc::clone(&hook_base_instructions);
+                let home_tar_c = Arc::clone(&hook_home_tar);
+                let relay_bin_c = Arc::clone(&hook_relay_bin);
+                let hb_tx_c = hb_tx.clone();
+                let ctx_and_drain_c = hook_ctx_and_drain.clone();
+                let result_slot_c = Arc::clone(&result_slot_hook);
+                let container_name_c = hook_ctx.container_name.clone();
+                let workdir_c = if input_c.role == AgentTaskRole::Inception {
+                    hook_ctx.workspace_root.clone()
+                } else {
+                    format!("{}/{}", hook_ctx.workspace_root, input_c.repo)
+                };
+
+                Box::pin(async move {
+                    let res = exec
+                        .execute_inside_container(ContainerRunContext {
+                            input: &input_c,
+                            selected: &selected_c,
+                            staged_home: staged_home_c.as_ref(),
+                            active_lease: &active_lease_c,
+                            container_name: &container_name_c,
+                            workdir: &workdir_c,
+                            workspace_tar: tar_bytes_c.as_slice(),
+                            companion_checkouts: companions_c.as_slice(),
+                            simulator_devices: simulators_c.as_slice(),
+                            require_pr_screenshots_on_globs: screenshot_globs_c.as_slice(),
+                            base_repo_cfg: base_repo_cfg_c.as_ref().as_ref(),
+                            base_instructions: base_instructions_c.as_ref(),
+                            home_tar: home_tar_c.as_slice(),
+                            relay_bin_bytes: relay_bin_c.as_slice(),
+                            max_screenshots,
+                            started_at_ms,
+                            hb_tx: hb_tx_c,
+                            ctx_and_drain: ctx_and_drain_c.as_ref(),
+                        })
+                        .await;
+                    let passed = res.as_ref().is_ok_and(|o| o.succeeded);
+                    if let Ok(mut slot) = result_slot_c.lock() {
+                        *slot = Some(res);
+                    }
+                    Ok(HookExecutionResult {
+                        passed,
+                        exit_code: Some(if passed { 0 } else { 1 }),
+                        ..Default::default()
+                    })
+                })
+            });
+
+            let admitted_plan = AdmittedExecutionPlan {
+                run_id: input.run_id,
+                workitem_id: input.workitem_id.clone(),
+                owner_workflow_id: input.workitem_id.clone(),
+                plan: plan.clone(),
+            };
+            let workload = RunnerWorkload::Agent(AgentWorkload {
+                workspace_tar: None,
+                caches,
+                env: container_env,
+                command: String::new(),
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                options: WorkloadExecutionOptions {
+                    custom_hook: Some(hook),
+                    ..Default::default()
+                },
+            });
+
+            let backend_cancel = BackendCancellationToken::new();
+            let cancel_watcher = ctx_and_drain.as_ref().map(|(ctx, _)| {
+                let c_ctx = ctx.clone();
+                let c_tok = backend_cancel.clone();
+                tokio::spawn(async move {
+                    c_ctx.cancelled().await;
+                    c_tok.cancel();
+                })
+            });
+
+            let exec_res = backend
+                .execute(&admitted_plan, workload, backend_cancel)
+                .await;
+            if let Some(handle) = cancel_watcher {
+                handle.abort();
+            }
+            hb_guard.stop();
+
+            // Container/VM is already destroyed by `RunnerBackend::execute`; immediately wipe
+            // staged credentials & `active-runs/<ulid>/`!
+            drop(staged_home);
+            let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
+
+            return match exec_res {
+                Err(RunnerError::StaleExecutionPlan {
+                    expected_platform_rev,
+                    live_platform_rev,
+                    expected_image_rev,
+                    live_image_rev,
+                }) => Err(stale_execution_plan_activity_error(format!(
+                    "platform/image revision drift (platform {expected_platform_rev} != {live_platform_rev}, image {expected_image_rev} != {live_image_rev})"
+                ))),
+                Err(RunnerError::Cancelled { .. }) => {
+                    if ctx_and_drain
+                        .as_ref()
+                        .is_some_and(|(_, drain)| drain.load(Ordering::SeqCst))
+                    {
+                        Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(
+                                "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
+                            )
+                            .type_name(FaultCode::RunnerReaped.as_str().to_string())
+                            .non_retryable(true)
+                            .build(),
+                        )))
+                    } else {
+                        Err(ActivityError::Cancelled { details: None })
+                    }
+                }
+                Err(err) => {
+                    let runner_failure = match err {
+                        RunnerError::ExecReadinessTimeout { .. } => {
+                            RunnerFailureKind::ExecReadinessTimeout
+                        }
+                        _ => RunnerFailureKind::StartFailed,
+                    };
+                    Ok(failed_agent_output(FailedAgentOutputSpec {
+                        run_id: input.run_id,
+                        harness: Some(selected.harness),
+                        model: Some(selected.model),
+                        failure_bucket: FailureBucket::RunnerFault,
+                        fault_code: FaultCode::StartFailed,
+                        detail: format!("failed to execute Agent via RunnerBackend: {err}"),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: Some(runner_failure),
+                        disk_floor_refused: None,
+                        started_at_ms,
+                        finished_at_ms: current_unix_ms(),
+                    }))
+                }
+                Ok(_) => match result_slot.lock().ok().and_then(|mut s| s.take()) {
+                    Some(res) => res,
+                    None => Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        "RunnerBackend returned without invoking Agent execution hook".into(),
+                        started_at_ms,
+                    )),
+                },
+            };
+        }
+
+        // 7b. Legacy path when no `RunnerBackendRegistry` / `ResolvedExecutionPlan` is configured.
         let container_spec = RunnerContainerSpec {
             run_id: input.run_id,
             workitem_id: input.workitem_id.clone(),
             pool: input.pool,
-            image: admitted_platform_image.unwrap_or_else(|| self.cfg.runner.image().to_string()),
+            image: self.cfg.runner.image().to_string(),
             caches,
             env: container_env,
         };

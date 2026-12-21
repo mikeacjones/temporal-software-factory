@@ -279,7 +279,7 @@ max_concurrent_runs = 2
 id = "studio-linux-base"
 adapter = "docker"
 runtime = "orbstack"
-image = "tsf-linux-runner@sha256:1111"
+image = "tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 capacity_group = "studio-linux"
 os = "linux"
 arch = "arm64"
@@ -290,7 +290,7 @@ capabilities = ["linux", "arm64", "rust", "zig", "python3"]
 id = "studio-linux-web"
 adapter = "docker"
 runtime = "orbstack"
-image = "tsf-linux-web-runner@sha256:2222"
+image = "tsf-linux-web-runner@sha256:2222222222222222222222222222222222222222222222222222222222222222"
 capacity_group = "studio-linux"
 os = "linux"
 arch = "arm64"
@@ -300,7 +300,7 @@ capabilities = ["linux", "arm64", "rust", "zig", "python3", "node22", "playwrigh
 [[runner_platforms]]
 id = "studio-linux-container-vm"
 adapter = "tart_linux"
-base_image = "tsf-linux-docker-arm64@sha256:3333"
+base_image = "tsf-linux-docker-arm64@sha256:3333333333333333333333333333333333333333333333333333333333333333"
 capacity_group = "studio-linux-vm"
 os = "linux"
 arch = "arm64"
@@ -323,6 +323,7 @@ capabilities = ["macos", "arm64", "xcode", "ios-simulator"]
     assert_eq!(parsed.effective_runner_platforms().len(), 4);
     assert_eq!(parsed.runner_platforms[1].os, RunnerOs::Linux);
     assert_eq!(parsed.runner_platforms[1].arch, RunnerArch::Arm64);
+    assert!(!parsed.runner_platforms[0].allow_mutable_tag);
     assert_eq!(
         parsed.runner_platforms[2].isolation,
         RunnerIsolationProfile::DisposableVmSoftnet
@@ -338,7 +339,8 @@ capabilities = ["macos", "arm64", "xcode", "ios-simulator"]
         Err(ConfigError::Validation(_))
     ));
 
-    // 4. Unknown capacity_group, duplicate IDs, missing image/base_image, and memory_mib overflow fail closed.
+    // 4. Unknown capacity_group, duplicate IDs, missing image/base_image, mutable tags without
+    //    allow_mutable_tag, short/uppercase digests, and memory_mib overflow fail closed.
     let unknown_group = spec_3_1.replace(
         "capacity_group = \"studio-linux-vm\"",
         "capacity_group = \"missing-group\"",
@@ -348,11 +350,40 @@ capabilities = ["macos", "arm64", "xcode", "ios-simulator"]
         Err(ConfigError::Validation(_))
     ));
 
-    let missing_docker_image = spec_3_1.replace("image = \"tsf-linux-runner@sha256:1111\"\n", "");
+    let missing_docker_image = spec_3_1.replace(
+        "image = \"tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111\"\n",
+        "",
+    );
     assert!(matches!(
         HostConfig::from_toml_str(&missing_docker_image),
         Err(ConfigError::Validation(_))
     ));
+
+    let mutable_tag_rejected = spec_3_1.replace(
+        "image = \"tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111\"",
+        "image = \"tsf-linux-runner:latest\"",
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&mutable_tag_rejected),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let short_digest_rejected = spec_3_1.replace(
+        "image = \"tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111\"",
+        "image = \"tsf-linux-runner@sha256:1111\"",
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&short_digest_rejected),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let mutable_tag_allowed = spec_3_1.replace(
+        "image = \"tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111\"",
+        "image = \"tsf-linux-runner:local\"\nallow_mutable_tag = true",
+    );
+    let parsed_mutable =
+        HostConfig::from_toml_str(&mutable_tag_allowed).expect("explicit allow_mutable_tag parses");
+    assert!(parsed_mutable.runner_platforms[0].allow_mutable_tag);
 
     let missing_tart_base =
         spec_3_1.replace("\nbase_image = \"tsf-macos-xcode-27.2\"\n", "\n");

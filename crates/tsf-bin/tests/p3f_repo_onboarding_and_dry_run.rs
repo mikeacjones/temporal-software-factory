@@ -55,7 +55,7 @@ use tsf_bin::ui::onboarding_routes::{
     OnboardingPrOpener, OnboardingPrStatusChecker, OnboardingPrStatusRequest,
     OnboardingPrStatusResult, OnboardingProposalResponse, OpenConfigPrError,
     OpenConfigPrExecutionRequest, OpenConfigPrPayload, OpenedConfigPrResult,
-    build_disposable_docker_dry_run_args, compute_config_pr_policy_revision,
+    compute_config_pr_policy_revision,
     compute_config_pr_validation_evidence, detect_repo_stacks, generate_config_pr_branch_name,
     handle_onboarding_dry_run, handle_onboarding_enroll, handle_onboarding_inspect,
     handle_onboarding_open_config_pr, handle_onboarding_pr_status,
@@ -1331,12 +1331,14 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
     );
 }
 
-#[test]
-fn p3f_disposable_docker_dry_run_args_and_stack_detection_invariants() {
+#[tokio::test]
+async fn p3f_disposable_docker_dry_run_args_and_stack_detection_invariants() {
     let tmp = TempDir::new().unwrap();
-    fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-    fs::write(tmp.path().join("project.yml"), "name: Demo\n").unwrap();
-    let stacks = detect_repo_stacks(tmp.path());
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(ws.join("project.yml"), "name: Demo\n").unwrap();
+    let stacks = detect_repo_stacks(&ws);
     assert!(stacks.contains(&"rust".to_string()));
     assert!(stacks.contains(&"xcode".to_string()));
 
@@ -1345,31 +1347,97 @@ fn p3f_disposable_docker_dry_run_args_and_stack_detection_invariants() {
     assert_eq!(parsed.runner.pool, RunnerPool::MacosXcode);
     assert!(parsed.runner.timeout_minutes <= 40);
 
-    // Hardened Docker arguments MUST isolate network, filesystem, and capabilities.
-    let args = build_disposable_docker_dry_run_args(
-        tmp.path(),
-        "tsf-linux-runner:latest",
-        RunnerPool::LinuxStandard,
-        "cargo test --workspace",
-    )
-    .unwrap();
-    assert!(args.contains(&"--rm".to_string()));
-    assert!(args.contains(&"--network=none".to_string()));
-    assert!(args.contains(&"--read-only".to_string()));
-    assert!(args.contains(&"--cap-drop=ALL".to_string()));
-    assert!(args.contains(&"--security-opt=no-new-privileges:true".to_string()));
-    assert!(args.contains(&"/tmp:rw,noexec,nosuid,size=1g".to_string()));
-    assert!(args.iter().any(|a| a.ends_with(":/workspace")));
+    // Assert production `DockerRunnerBackend` launch argv invariants captured via fake `docker`.
+    let log_file = tmp.path().join("docker-hardening.log");
+    let fake_docker = tmp.path().join("fake-docker-hardening.sh");
+    write_runner_backend_fake_docker(&fake_docker, Some(&log_file), "echo HARDENING_OK");
+    let executor = LiveDisposableOnboardingDryRunExecutor {
+        docker_bin: fake_docker,
+        ..Default::default()
+    };
+    let (exit_code, output, _dur_ms, timed_out, container_name) = executor
+        .run_disposable_docker_step(
+            &ws,
+            RunnerPool::LinuxStandard,
+            "echo HARDENING_OK",
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .expect("production DockerRunnerBackend step should succeed");
+    assert_eq!(exit_code, 0);
+    assert!(!timed_out);
+    assert!(output.contains("HARDENING_OK"));
+    assert!(container_name.starts_with("tsf-run-"));
+
+    let docker_log = fs::read_to_string(&log_file).unwrap();
+    let run_line = docker_log
+        .lines()
+        .find(|line| line.starts_with("run -d "))
+        .unwrap_or_else(|| panic!("expected production `docker run -d` invocation in log:\n{docker_log}"));
+    assert!(run_line.contains("--init"), "missing --init: {run_line}");
+    assert!(
+        run_line.contains(&format!("--name {container_name}")),
+        "missing explicit container --name: {run_line}"
+    );
+    assert!(
+        run_line.contains("--memory=8192m"),
+        "missing admitted --memory=8192m: {run_line}"
+    );
+    assert!(
+        run_line.contains("--memory-swap=8192m"),
+        "missing admitted --memory-swap=8192m: {run_line}"
+    );
+    assert!(run_line.contains("--cpus=4"), "missing admitted --cpus=4: {run_line}");
+    assert!(
+        run_line.contains("--pids-limit=1024"),
+        "missing --pids-limit: {run_line}"
+    );
+    assert!(
+        run_line.contains("--tmpfs /tmp:rw,exec,size=2g"),
+        "missing bounded --tmpfs /tmp: {run_line}"
+    );
+    assert!(
+        run_line.contains("tsf.managed=true"),
+        "missing tsf.managed=true ownership label: {run_line}"
+    );
+    assert!(
+        run_line.contains("tsf.platform_id=studio-linux-base"),
+        "missing tsf.platform_id label: {run_line}"
+    );
+    assert!(
+        run_line.contains("sha256:1111111111111111111111111111111111111111111111111111111111111111"),
+        "container MUST launch by immutable image digest, never mutable tag: {run_line}"
+    );
+    assert!(
+        !run_line.contains("docker.sock"),
+        "production container MUST NEVER mount Docker socket: {run_line}"
+    );
+    assert!(
+        !run_line.contains("--privileged"),
+        "workload container MUST NEVER run --privileged: {run_line}"
+    );
+    assert!(
+        !run_line.contains(":/workspace"),
+        "workspace MUST be streamed via tar, never host bind-mounted: {run_line}"
+    );
+    assert!(
+        docker_log
+            .lines()
+            .any(|line| line == format!("rm -f {container_name}")),
+        "disposable container MUST be removed via `docker rm -f {container_name}`:\n{docker_log}"
+    );
 
     // `macos-xcode` MUST NEVER use Docker (must use disposable Tart VM over softnet).
     assert!(
-        build_disposable_docker_dry_run_args(
-            tmp.path(),
-            "tsf-linux-runner:latest",
-            RunnerPool::MacosXcode,
-            "xcodebuild test",
-        )
-        .is_err()
+        executor
+            .run_disposable_docker_step(
+                &ws,
+                RunnerPool::MacosXcode,
+                "xcodebuild test",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .is_err()
     );
 }
 
@@ -2585,6 +2653,8 @@ fn write_runner_backend_fake_docker(
     log_path: Option<&Path>,
     exec_body: &str,
 ) {
+    let containers_dir = path.with_extension("containers");
+    let _ = fs::create_dir_all(&containers_dir);
     let log_stmt = match log_path {
         Some(p) => format!("printf '%s\\n' \"$*\" >> '{}'", p.display()),
         None => ":".to_string(),
@@ -2592,6 +2662,8 @@ fn write_runner_backend_fake_docker(
     let script = format!(
         r#"#!/bin/sh
 set -eu
+CONTAINERS='{containers}'
+mkdir -p "$CONTAINERS"
 {log_stmt}
 case "${{1:-}}" in
   image)
@@ -2602,10 +2674,21 @@ case "${{1:-}}" in
     shift
     IS_RM=0
     IS_PRIV=0
+    NAME=""
+    RUN_ID=""
+    OWNER_WF=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --rm) IS_RM=1; shift ;;
         --privileged) IS_PRIV=1; shift ;;
+        --name) NAME="$2"; shift 2 ;;
+        --label)
+          case "$2" in
+            tsf.run_id=*) RUN_ID="${{2#tsf.run_id=}}" ;;
+            tsf.owner_workflow_id=*) OWNER_WF="${{2#tsf.owner_workflow_id=}}" ;;
+          esac
+          shift 2
+          ;;
         -c)
           if [ "$IS_RM" = "1" ] && [ "$IS_PRIV" = "0" ]; then
             echo "CAP_OK:rust"
@@ -2637,6 +2720,9 @@ case "${{1:-}}" in
 EOF
       exit 0
     fi
+    if [ -n "$NAME" ]; then
+      printf '%s\t%s\t%s\n' "$NAME" "$RUN_ID" "$OWNER_WF" > "$CONTAINERS/$NAME"
+    fi
     exit 0
     ;;
   exec)
@@ -2664,16 +2750,31 @@ EOF
     exit 0
     ;;
   ps)
+    for f in "$CONTAINERS"/*; do
+      [ -f "$f" ] || continue
+      cat "$f"
+    done
     exit 0
     ;;
   rm)
+    shift
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -f|--force) shift ;;
+        *)
+          rm -f "$CONTAINERS/$1"
+          shift
+          ;;
+      esac
+    done
     exit 0
     ;;
   *)
     exit 0
     ;;
 esac
-"#
+"#,
+        containers = containers_dir.display(),
     );
     write_executable_script(path, &script);
 }

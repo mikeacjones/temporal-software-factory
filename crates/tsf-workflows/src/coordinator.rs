@@ -22,6 +22,11 @@ use crate::WorkflowTimingConfig;
 use crate::run::{LeaseGrantNotice, RunWorkflow};
 use crate::select::{RaceOutcome, race_biased};
 
+/// Temporal patch ID activating Phase 4C unified 128 GiB / 96 GiB resource-group admission
+/// inside `CapacityCoordinatorWorkflow` while keeping pre-Phase-4 coordinator histories
+/// 100% replay-safe on legacy pool admission (Spec §3.1, ADR-0021).
+pub const P4C_RESOURCE_GROUP_ADMISSION_PATCH: &str = "p4c_resource_group_admission_v1";
+
 /// Input for starting `CapacityCoordinatorWorkflow` (`coordinator/mac-studio`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoordinatorInput {
@@ -198,14 +203,22 @@ pub struct CapacityCoordinatorWorkflow {
     pending_grants: Vec<RunId>,
     grant_targets: BTreeMap<RunId, String>,
     last_workflow_time_ms: u64,
+    /// When `true` (via `ctx.patched("p4c_resource_group_admission_v1")` or a live
+    /// `update_budget` carrying explicit `capacity_groups`), runs Phase 4 unified resource-group
+    /// admission; when `false`, runs exact pre-Phase-4 legacy admission for historical replay.
+    use_resource_group_admission: bool,
 }
 
 impl CapacityCoordinatorWorkflow {
     fn admit_pending(&mut self, now_ms: u64) {
         self.last_workflow_time_ms = self.last_workflow_time_ms.max(now_ms);
-        let granted = self
-            .admission
-            .admit_ready_at(self.draining, self.last_workflow_time_ms);
+        let granted = if self.use_resource_group_admission {
+            self.admission
+                .admit_ready_at(self.draining, self.last_workflow_time_ms)
+        } else {
+            self.admission
+                .admit_ready_at_legacy(self.draining, self.last_workflow_time_ms)
+        };
         for lease in granted {
             let owner_workflow_id = self.grant_targets.get(&lease.run_id).cloned();
             let active = ActiveLease::from_granted(&lease, owner_workflow_id);
@@ -241,8 +254,10 @@ impl CapacityCoordinatorWorkflow {
         input: CoordinatorInput,
     ) -> WorkflowResult<CoordinatorStatus> {
         let init_now_ms = system_time_to_ms(ctx.workflow_time());
+        let use_rg = ctx.patched(P4C_RESOURCE_GROUP_ADMISSION_PATCH);
         ctx.state_mut(|s| {
-            s.admission.set_budget(input.budget);
+            s.use_resource_group_admission = use_rg;
+            s.admission.update_budget(input.budget);
             s.admit_pending(init_now_ms);
         });
         let ttl = Duration::from_secs(input.timing.drain_lease_ttl_secs.max(1));
@@ -394,10 +409,14 @@ impl CapacityCoordinatorWorkflow {
         self.admit_pending(system_time_to_ms(ctx.workflow_time()));
     }
 
-    /// Update the live capacity budget (e.g., after `host.toml` `macos_slots` change).
+    /// Update the live capacity budget (e.g., after `host.toml` `[[capacity_groups]]` or
+    /// `macos_slots` changes) and immediately admit any newly unblocked queued Runs.
     #[signal(name = "update_budget")]
     pub fn update_budget(&mut self, ctx: &mut SyncWorkflowContext<Self>, budget: CapacityBudget) {
-        self.admission.set_budget(budget);
+        if !budget.capacity_groups.is_empty() {
+            self.use_resource_group_admission = true;
+        }
+        self.admission.update_budget(budget);
         self.admit_pending(system_time_to_ms(ctx.workflow_time()));
     }
 

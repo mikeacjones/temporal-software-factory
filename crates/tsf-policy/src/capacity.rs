@@ -353,6 +353,12 @@ impl CapacityAdmissionState {
     }
 
     pub fn set_budget(&mut self, budget: CapacityBudget) {
+        self.update_budget(budget);
+    }
+
+    /// Replace the active capacity budget (e.g. when `host.toml` `[[capacity_groups]]` or
+    /// `macos_slots` changes on a live coordinator).
+    pub fn update_budget(&mut self, budget: CapacityBudget) {
         self.budget = budget;
     }
 
@@ -584,19 +590,59 @@ impl CapacityAdmissionState {
             .sum()
     }
 
-    /// Number of active Linux Runner leases (excluding maintenance barrier itself if active).
+    /// Number of active Linux Runner leases across ALL non-macOS-guest, non-trusted-release
+    /// Linux capacity groups (including `studio-linux`, `studio-linux-vm`, and custom Linux
+    /// groups; excluding maintenance barrier itself if active).
     pub fn active_linux_count(&self) -> usize {
         self.active
             .values()
             .filter(|l| {
                 !l.maintenance_barrier
                     && !l.trusted_macos_release
-                    && l.capacity_group
-                        .as_deref()
-                        .is_none_or(|g| g == "studio-linux")
+                    && !self.is_macos_guest_lease(l)
+            })
+            .count()
+    }
+
+    /// Pre-Phase-4 legacy Linux pool RAM held (GiB) used strictly for historical replay.
+    fn used_linux_gib_legacy(&self) -> u32 {
+        self.active
+            .values()
+            .filter(|l| {
+                !l.trusted_macos_release
+                    && matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy)
+            })
+            .map(|l| l.ram_gib)
+            .sum()
+    }
+
+    /// Pre-Phase-4 legacy active Linux lease count used strictly for historical replay.
+    fn active_linux_count_legacy(&self) -> usize {
+        self.active
+            .values()
+            .filter(|l| {
+                !l.maintenance_barrier
+                    && !l.trusted_macos_release
                     && matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy)
             })
             .count()
+    }
+
+    /// Pre-Phase-4 legacy macOS pool RAM held (GiB) used strictly for historical replay.
+    fn used_macos_gib_legacy(&self) -> u32 {
+        self.active
+            .values()
+            .filter(|l| !l.trusted_macos_release && l.pool == RunnerPool::MacosXcode)
+            .map(|l| l.ram_gib)
+            .sum()
+    }
+
+    /// Pre-Phase-4 legacy active macOS lease count used strictly for historical replay.
+    fn active_macos_count_legacy(&self) -> u32 {
+        self.active
+            .values()
+            .filter(|l| !l.trusted_macos_release && l.pool == RunnerPool::MacosXcode)
+            .count() as u32
     }
 
     /// Total macOS pool RAM currently held (GiB).
@@ -732,6 +778,254 @@ impl CapacityAdmissionState {
     /// `P1 > P2 > P3 > P4` priority anti-starvation and `draining` lease pause.
     pub fn admit_ready(&mut self, draining: bool) -> Vec<GrantedLease> {
         self.admit_ready_at(draining, 0)
+    }
+
+    /// Pre-Phase-4 legacy time-aware admission pass preserved verbatim for deterministic replay
+    /// of historical `CapacityCoordinatorWorkflow` executions that predate
+    /// `p4c_resource_group_admission_v1`.
+    pub fn admit_ready_at_legacy(&mut self, draining: bool, now_ms: u64) -> Vec<GrantedLease> {
+        self.prune_expired_fallbacks(now_ms);
+        if draining || self.wait_queue.is_empty() {
+            return Vec::new();
+        }
+
+        // Ensure deterministic `(priority, enqueued_seq)` ordering.
+        self.wait_queue
+            .sort_by_key(|e| (e.request.priority, e.enqueued_seq));
+
+        let mut granted = Vec::new();
+        let mut remaining = Vec::with_capacity(self.wait_queue.len());
+
+        let mut linux_blocked_at: Option<LeasePriority> = None;
+        let mut macos_blocked_at: Option<LeasePriority> = None;
+        let mut trusted_release_blocked_at: Option<LeasePriority> = None;
+        let mut agy_blocked_at: Option<LeasePriority> = None;
+        let mut claude_blocked_at: Option<LeasePriority> = None;
+        let mut codex_blocked_at: Option<LeasePriority> = None;
+        let mut project_blocked_at: BTreeMap<String, LeasePriority> = BTreeMap::new();
+        let mut project_base_check_blocked_at: BTreeMap<String, LeasePriority> = BTreeMap::new();
+
+        let entries = std::mem::take(&mut self.wait_queue);
+        for entry in entries {
+            let req = &entry.request;
+            let is_trusted_release = req.trusted_macos_release;
+            let is_linux = !is_trusted_release
+                && matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
+            let is_macos = !is_trusted_release && req.pool == RunnerPool::MacosXcode;
+            let is_base_check = is_post_merge_base_check_workitem(req.workitem_id.as_deref());
+            let effective_slot = if is_trusted_release {
+                None
+            } else {
+                self.effective_cli_slot_for(req, now_ms)
+            };
+
+            let project_starved = if is_trusted_release {
+                false
+            } else if is_base_check {
+                project_base_check_blocked_at
+                    .get(&req.project_id)
+                    .is_some_and(|&p| p < req.priority)
+            } else {
+                project_blocked_at
+                    .get(&req.project_id)
+                    .is_some_and(|&p| p < req.priority)
+            };
+
+            let starved_by_higher_priority =
+                (is_linux && linux_blocked_at.is_some_and(|p| p < req.priority))
+                    || (is_macos && macos_blocked_at.is_some_and(|p| p < req.priority))
+                    || (is_trusted_release
+                        && trusted_release_blocked_at.is_some_and(|p| p < req.priority))
+                    || (effective_slot == Some(CliSlotKind::Agy)
+                        && agy_blocked_at.is_some_and(|p| p < req.priority))
+                    || (effective_slot == Some(CliSlotKind::Claude)
+                        && claude_blocked_at.is_some_and(|p| p < req.priority))
+                    || (effective_slot == Some(CliSlotKind::Codex)
+                        && codex_blocked_at.is_some_and(|p| p < req.priority))
+                    || project_starved;
+
+            if starved_by_higher_priority {
+                remaining.push(entry);
+                continue;
+            }
+
+            match self.check_admission_legacy(req, effective_slot) {
+                AdmissionCheck::Admit { ram_gib, .. } => {
+                    let lease = GrantedLease {
+                        run_id: req.run_id,
+                        pool: req.pool,
+                        ram_gib,
+                        cli_slot: effective_slot,
+                        requested_cli_slot: if is_trusted_release {
+                            None
+                        } else {
+                            req.cli_slot
+                        },
+                        workitem_id: req.workitem_id.clone(),
+                        project_id: req.project_id.clone(),
+                        priority: req.priority,
+                        maintenance_barrier: req.maintenance_barrier,
+                        trusted_macos_release: is_trusted_release,
+                        capacity_group: None,
+                        memory_mib: None,
+                    };
+                    self.active.insert(lease.run_id, lease.clone());
+                    granted.push(lease);
+                }
+                AdmissionCheck::Blocked(reason) => {
+                    match reason {
+                        BlockReason::LinuxPool | BlockReason::TotalRam => {
+                            if is_trusted_release {
+                                trusted_release_blocked_at.get_or_insert(req.priority);
+                            } else {
+                                linux_blocked_at.get_or_insert(req.priority);
+                            }
+                        }
+                        BlockReason::MacosPool => {
+                            macos_blocked_at.get_or_insert(req.priority);
+                        }
+                        BlockReason::TrustedMacosReleasePool => {
+                            trusted_release_blocked_at.get_or_insert(req.priority);
+                        }
+                        BlockReason::AgyCap => {
+                            agy_blocked_at.get_or_insert(req.priority);
+                        }
+                        BlockReason::ClaudeCap => {
+                            claude_blocked_at.get_or_insert(req.priority);
+                        }
+                        BlockReason::CodexCap => {
+                            codex_blocked_at.get_or_insert(req.priority);
+                        }
+                        BlockReason::ProjectCap => {
+                            project_blocked_at
+                                .entry(req.project_id.clone())
+                                .or_insert(req.priority);
+                        }
+                        BlockReason::ProjectBaseCheckCap => {
+                            project_base_check_blocked_at
+                                .entry(req.project_id.clone())
+                                .or_insert(req.priority);
+                        }
+                        BlockReason::MaintenanceBarrier | BlockReason::CapacityGroup(_) => {}
+                    }
+                    remaining.push(entry);
+                }
+            }
+        }
+
+        self.wait_queue = remaining;
+        granted
+    }
+
+    fn check_admission_legacy(
+        &self,
+        req: &LeaseRequest,
+        effective_cli_slot: Option<CliSlotKind>,
+    ) -> AdmissionCheck {
+        let is_linux = !req.trusted_macos_release
+            && matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
+        if is_linux && self.active.values().any(|l| l.maintenance_barrier) {
+            return AdmissionCheck::Blocked(BlockReason::LinuxPool);
+        }
+
+        if req.maintenance_barrier {
+            if self.active_linux_count_legacy() > 0 {
+                return AdmissionCheck::Blocked(BlockReason::MaintenanceBarrier);
+            }
+            return AdmissionCheck::Admit {
+                ram_gib: 0,
+                memory_mib: 0,
+            };
+        }
+
+        if req.trusted_macos_release {
+            if self.active_trusted_macos_release_count() >= self.budget.trusted_macos_release_slots
+            {
+                return AdmissionCheck::Blocked(BlockReason::TrustedMacosReleasePool);
+            }
+            let ram_gib = self.budget.trusted_macos_release_ram_gib;
+            let total_after = self
+                .budget
+                .host_reserve_gib
+                .saturating_add(self.used_linux_gib_legacy())
+                .saturating_add(self.used_macos_gib_legacy())
+                .saturating_add(self.used_trusted_macos_release_gib())
+                .saturating_add(ram_gib);
+            if total_after > self.budget.total_ram_gib {
+                return AdmissionCheck::Blocked(BlockReason::TotalRam);
+            }
+            return AdmissionCheck::Admit {
+                ram_gib,
+                memory_mib: ram_gib.saturating_mul(1024),
+            };
+        }
+
+        let is_base_check = is_post_merge_base_check_workitem(req.workitem_id.as_deref());
+        if is_base_check && self.active_project_base_check_count(&req.project_id) >= 1 {
+            return AdmissionCheck::Blocked(BlockReason::ProjectBaseCheckCap);
+        }
+
+        let ram_gib = match req.pool {
+            RunnerPool::MacosXcode => self.budget.macos_slot_gib,
+            other => pool_ram_gib(other),
+        };
+
+        if is_linux {
+            if self.used_linux_gib_legacy().saturating_add(ram_gib) > self.budget.linux_pool_gib {
+                return AdmissionCheck::Blocked(BlockReason::LinuxPool);
+            }
+        } else if self.active_macos_count_legacy() >= self.budget.macos_slots
+            || self.used_macos_gib_legacy().saturating_add(ram_gib)
+                > self
+                    .budget
+                    .macos_slot_gib
+                    .saturating_mul(self.budget.macos_slots)
+        {
+            return AdmissionCheck::Blocked(BlockReason::MacosPool);
+        }
+
+        let total_after = self
+            .budget
+            .host_reserve_gib
+            .saturating_add(self.used_linux_gib_legacy())
+            .saturating_add(self.used_macos_gib_legacy())
+            .saturating_add(self.used_trusted_macos_release_gib())
+            .saturating_add(ram_gib);
+        if total_after > self.budget.total_ram_gib {
+            return AdmissionCheck::Blocked(BlockReason::TotalRam);
+        }
+
+        match effective_cli_slot {
+            Some(CliSlotKind::Agy) if self.used_agy_slots() >= self.budget.max_concurrent_agy => {
+                return AdmissionCheck::Blocked(BlockReason::AgyCap);
+            }
+            Some(CliSlotKind::Claude)
+                if self.used_claude_slots() >= self.budget.max_concurrent_claude =>
+            {
+                return AdmissionCheck::Blocked(BlockReason::ClaudeCap);
+            }
+            Some(CliSlotKind::Codex)
+                if self.used_codex_slots() >= self.budget.max_concurrent_codex =>
+            {
+                return AdmissionCheck::Blocked(BlockReason::CodexCap);
+            }
+            _ => {}
+        }
+
+        if !is_base_check
+            && let Some(wi) = req.workitem_id.as_deref()
+        {
+            let cap = req.max_project_workitems.max(1) as usize;
+            let active_wis = self.active_project_workitems(&req.project_id);
+            if !active_wis.contains(wi) && active_wis.len() >= cap {
+                return AdmissionCheck::Blocked(BlockReason::ProjectCap);
+            }
+        }
+
+        AdmissionCheck::Admit {
+            ram_gib,
+            memory_mib: ram_gib.saturating_mul(1024),
+        }
     }
 
     /// Time-aware admission pass evaluating active CLI fallback overrides against `now_ms`.
@@ -935,13 +1229,27 @@ impl CapacityAdmissionState {
         req: &LeaseRequest,
         effective_cli_slot: Option<CliSlotKind>,
     ) -> AdmissionCheck {
-        let req_group = effective_request_group(req);
-        let is_linux_shared_pool = !req.trusted_macos_release && req_group == Some("studio-linux");
-
-        // Active maintenance barrier holds exclusive access over Linux pool until released.
-        if is_linux_shared_pool && self.active.values().any(|l| l.maintenance_barrier) {
+        // Active maintenance barrier holds exclusive access unconditionally until released:
+        // neither a second maintenance barrier nor any workload (regardless of capacity_group)
+        // may be admitted while a maintenance barrier is active.
+        if self.active.values().any(|l| l.maintenance_barrier) {
+            if req.maintenance_barrier {
+                return AdmissionCheck::Blocked(BlockReason::MaintenanceBarrier);
+            }
+            if req.trusted_macos_release {
+                return AdmissionCheck::Blocked(BlockReason::TrustedMacosReleasePool);
+            }
+            if self.is_macos_guest_request(req) {
+                return AdmissionCheck::Blocked(BlockReason::MacosPool);
+            }
+            if let Some(group_id) = req.capacity_group.as_deref() {
+                return AdmissionCheck::Blocked(BlockReason::CapacityGroup(group_id.to_string()));
+            }
             return AdmissionCheck::Blocked(BlockReason::LinuxPool);
         }
+
+        let req_group = effective_request_group(req);
+        let is_linux_shared_pool = !req.trusted_macos_release && req_group == Some("studio-linux");
 
         if req.maintenance_barrier {
             if self.active_linux_count() > 0 {

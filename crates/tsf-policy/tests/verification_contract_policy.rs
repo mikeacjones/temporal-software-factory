@@ -773,6 +773,199 @@ test_root_globs = ["src/temporal.zig"]
     );
 }
 
+#[test]
+fn base_anchored_repo_config_detects_v2_check_group_removals_and_step_weakenings() {
+    let base_v2_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "heavy"
+requires = ["rust", "node22"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "rust-and-web"
+requires = ["rust", "node22"]
+checks = [
+  { name = "rust-unit", tier = "hermetic", cmd = "cargo test" },
+  { name = "web-lint", tier = "host", cmd = "npm run lint" },
+]
+
+[[check_groups]]
+name = "playwright-e2e"
+requires = ["rust", "node22", "playwright-chromium"]
+checks = [
+  { name = "e2e", tier = "host", cmd = "npx playwright test" },
+]
+artifacts_on_failure = ["web/playwright-report/**"]
+"#;
+    let base_v2 = RepoConfig::from_toml_str(base_v2_toml).unwrap();
+
+    // 1. Removing a base Check group (`playwright-e2e`) MUST trigger base Brake floor relaxation!
+    let dropped_group_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "heavy"
+requires = ["rust", "node22"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "rust-and-web"
+requires = ["rust", "node22"]
+checks = [
+  { name = "rust-unit", tier = "hermetic", cmd = "cargo test" },
+  { name = "web-lint", tier = "host", cmd = "npm run lint" },
+]
+"#;
+    let dropped_group = RepoConfig::from_toml_str(dropped_group_toml).unwrap();
+    let auto_dropped = evaluate_base_anchored_repo_config(
+        Some(&base_v2),
+        &dropped_group,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert_eq!(auto_dropped.rejected_fault, Some(FaultCode::ForbiddenPath));
+    assert!(
+        auto_dropped
+            .relaxations
+            .iter()
+            .any(|r| r.contains("playwright-e2e") && r.contains("deleted")),
+        "expected deleted group relaxation, got {:?}",
+        auto_dropped.relaxations
+    );
+    assert_eq!(auto_dropped.effective_check_groups.len(), 2);
+    assert_eq!(auto_dropped.effective_check_groups[1].name, "playwright-e2e");
+
+    let human_dropped = evaluate_base_anchored_repo_config(
+        Some(&base_v2),
+        &dropped_group,
+        AutonomyMode::HumanMerge,
+    );
+    assert_eq!(human_dropped.rejected_fault, None);
+    assert!(human_dropped.force_human_merge);
+    assert_eq!(human_dropped.effective_check_groups.len(), 2);
+    assert_eq!(human_dropped.effective_checks.len(), 3);
+
+    // 2. Weakening a step (command altered, tier downgraded, or step removed) inside a v2 Check
+    //    group MUST trigger base Brake floor relaxation while preserving the base steps!
+    let weakened_step_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "heavy"
+requires = ["rust", "node22"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "rust-and-web"
+requires = ["rust", "node22"]
+checks = [
+  { name = "rust-unit", tier = "hermetic", cmd = "true" },
+]
+
+[[check_groups]]
+name = "playwright-e2e"
+requires = ["rust", "node22", "playwright-chromium"]
+checks = [
+  { name = "e2e", tier = "hermetic", cmd = "npx playwright test" },
+]
+artifacts_on_failure = ["web/playwright-report/**"]
+"#;
+    let weakened_step = RepoConfig::from_toml_str(weakened_step_toml).unwrap();
+    let weak_eval = evaluate_base_anchored_repo_config(
+        Some(&base_v2),
+        &weakened_step,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert_eq!(weak_eval.rejected_fault, Some(FaultCode::ForbiddenPath));
+    assert!(
+        weak_eval
+            .relaxations
+            .iter()
+            .any(|r| r.contains("rust-unit") && r.contains("cmd")),
+        "expected cmd relaxation, got {:?}",
+        weak_eval.relaxations
+    );
+    assert!(
+        weak_eval
+            .relaxations
+            .iter()
+            .any(|r| r.contains("web-lint") && r.contains("deleted")),
+        "expected deleted step relaxation, got {:?}",
+        weak_eval.relaxations
+    );
+    assert!(
+        weak_eval
+            .relaxations
+            .iter()
+            .any(|r| r.contains("e2e") && r.contains("tier")),
+        "expected tier relaxation, got {:?}",
+        weak_eval.relaxations
+    );
+    // Base steps are preserved verbatim in effective_check_groups!
+    assert_eq!(
+        weak_eval.effective_check_groups[0].checks[0].cmd,
+        "cargo test"
+    );
+    assert_eq!(weak_eval.effective_check_groups[0].checks.len(), 2);
+    assert_eq!(
+        weak_eval.effective_check_groups[1].checks[0].tier,
+        CheckTier::Host
+    );
+
+    // 3. Strictly additive step inside an existing v2 Check group + additive new v2 Check group
+    //    produces 0 relaxations and unions cleanly!
+    let additive_v2_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "heavy"
+requires = ["rust", "node22"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "rust-and-web"
+requires = ["rust", "node22"]
+checks = [
+  { name = "rust-unit", tier = "hermetic", cmd = "cargo test" },
+  { name = "web-lint", tier = "host", cmd = "npm run lint" },
+  { name = "rust-clippy", tier = "hermetic", cmd = "cargo clippy -- -D warnings" },
+]
+
+[[check_groups]]
+name = "playwright-e2e"
+requires = ["rust", "node22", "playwright-chromium"]
+checks = [
+  { name = "e2e", tier = "host", cmd = "npx playwright test" },
+]
+artifacts_on_failure = ["web/playwright-report/**"]
+
+[[check_groups]]
+name = "security-audit"
+requires = ["rust"]
+checks = [
+  { name = "cargo-deny", tier = "hermetic", cmd = "cargo deny check" },
+]
+"#;
+    let additive_v2 = RepoConfig::from_toml_str(additive_v2_toml).unwrap();
+    let add_eval = evaluate_base_anchored_repo_config(
+        Some(&base_v2),
+        &additive_v2,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert!(add_eval.relaxations.is_empty(), "{:?}", add_eval.relaxations);
+    assert_eq!(add_eval.rejected_fault, None);
+    assert!(!add_eval.force_human_merge);
+    assert_eq!(add_eval.effective_check_groups.len(), 3);
+    assert_eq!(add_eval.effective_check_groups[0].checks.len(), 3);
+    assert_eq!(add_eval.effective_check_groups[2].name, "security-audit");
+    assert_eq!(add_eval.effective_checks.len(), 5);
+}
+
 
 
 

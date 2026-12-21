@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command as TokioCommand;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tsf_policy::capacity::CapacityGroupBudget;
 use tsf_policy::config::{
     CheckStepConfig, HostConfig, RunnerAdapterKind, RunnerCache, RunnerPlatformConfig, RunnerPool,
@@ -29,7 +30,7 @@ use tsf_policy::id::RunId;
 
 use crate::crypto::sha256_hex;
 use crate::runner::{
-    DockerRunner, DockerRunnerConfig, EgressGuardStatus, RunnerError, TSF_MANAGED_LABEL,
+    DockerRunner, DockerRunnerConfig, EgressGuardStatus, Runner, RunnerError, TSF_MANAGED_LABEL,
     linux_cache_volume_mounts,
 };
 use crate::tart_runner::{
@@ -95,8 +96,137 @@ pub struct AdmittedExecutionPlan {
     pub plan: ResolvedExecutionPlan,
 }
 
-/// Deterministic Check / Check group workload (Spec §3.2, §3.3).
+/// Additional host->guest bind mount passed to a Docker Runner container.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerMount {
+    pub host_path: PathBuf,
+    pub guest_path: String,
+    pub read_only: bool,
+}
+
+/// File streamed into a disposable Runner guest before command execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileInjection {
+    pub guest_path: String,
+    pub bytes: Vec<u8>,
+    pub mode: String,
+    pub owner: Option<String>,
+}
+
+/// Tar archive streamed to a specific guest directory before command execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestTarInjection {
+    pub guest_path: String,
+    pub tar_bytes: Vec<u8>,
+    pub owner: Option<String>,
+}
+
+/// Guest file extracted after execution and before disposable Runner teardown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileExtractRequest {
+    pub guest_path: String,
+    pub max_bytes: usize,
+}
+
+/// Live admitted Runner context passed to [`RunnerExecutionHook`] inside
+/// [`RunnerBackend::execute`] AFTER live revision verification and container/VM launch,
+/// and BEFORE unconditional teardown.
+pub struct AdmittedRunnerContext {
+    pub container_name: String,
+    pub workspace_root: String,
+    pub plan: AdmittedExecutionPlan,
+    pub runner: Arc<dyn Runner>,
+    pub output_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+/// Structured result returned by a [`RunnerExecutionHook`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookExecutionResult {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub combined_output: String,
+    pub steps: Vec<StepExecutionRecord>,
+    pub failure_artifacts: Vec<CapturedArtifact>,
+    pub extracted_files: Vec<CapturedArtifact>,
+}
+
+/// Object-safe async hook signature invoked inside an admitted disposable Runner container/VM.
+pub type RunnerExecutionHookFn = dyn for<'a> Fn(
+        &'a AdmittedRunnerContext,
+        CancellationToken,
+    ) -> BoxRunnerBackendFuture<'a, HookExecutionResult>
+    + Send
+    + Sync;
+
+/// Structured async execution hook invoked inside the admitted disposable Runner container/VM.
+///
+/// Enables Agent runs (MCP broker relay + two-stage CLI deadline yield), specialized Check runs
+/// (companions, perf guards, climbs, simulators), and Interactive Session turns (workspace
+/// continuation, provider setup, MCP broker, streaming) to execute strictly inside
+/// [`RunnerBackend::execute`] with fail-closed revision verification, admitted cgroup/VM resource
+/// limits, and guaranteed teardown on completion, error, or cancellation.
+#[derive(Clone)]
+pub struct RunnerExecutionHook(Arc<RunnerExecutionHookFn>);
+
+impl RunnerExecutionHook {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: for<'a> Fn(
+                &'a AdmittedRunnerContext,
+                CancellationToken,
+            ) -> BoxRunnerBackendFuture<'a, HookExecutionResult>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub fn invoke<'a>(
+        &'a self,
+        ctx: &'a AdmittedRunnerContext,
+        cancel: CancellationToken,
+    ) -> BoxRunnerBackendFuture<'a, HookExecutionResult> {
+        (self.0)(ctx, cancel)
+    }
+}
+
+impl std::fmt::Debug for RunnerExecutionHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunnerExecutionHook(..)")
+    }
+}
+
+/// Shared execution primitives supported uniformly across [`CheckGroupWorkload`],
+/// [`AgentWorkload`], [`InteractiveTurnWorkload`], and [`OnboardingDryRunWorkload`].
+#[derive(Debug, Clone, Default)]
+pub struct WorkloadExecutionOptions {
+    /// Additional host->guest bind mounts (Docker containers only).
+    pub extra_mounts: Vec<ContainerMount>,
+    /// Optional Docker network override (e.g. `tsf-bootstrap-egress`).
+    pub network: Option<String>,
+    /// Optional container user override (e.g. `runner`).
+    pub user: Option<String>,
+    /// Optional working directory override inside the guest.
+    pub workdir: Option<String>,
+    /// Additional workspace tar archives streamed into the workspace root (e.g. companion repos).
+    pub extra_workspace_tars: Vec<Vec<u8>>,
+    /// Additional tar archives streamed into arbitrary guest paths (e.g. guest `$HOME`).
+    pub extra_tars: Vec<GuestTarInjection>,
+    /// Files streamed into the guest before pre-exec and main commands.
+    pub injected_files: Vec<GuestFileInjection>,
+    /// Shell commands executed after staging and before main workload / custom hook.
+    pub pre_exec_commands: Vec<String>,
+    /// Guest files extracted after execution and before disposable Runner destruction.
+    pub post_exec_extract_files: Vec<GuestFileExtractRequest>,
+    /// Optional real-time output stream channel receiving stdout/stderr chunks during execution.
+    pub output_tx: Option<mpsc::UnboundedSender<String>>,
+    /// Optional structured async lifecycle hook executed inside the admitted container/VM.
+    pub custom_hook: Option<RunnerExecutionHook>,
+}
+
+/// Deterministic Check / Check group workload (Spec §3.2, §3.3).
+#[derive(Debug, Clone)]
 pub struct CheckGroupWorkload {
     pub group_name: String,
     pub workspace_tar: Option<Vec<u8>>,
@@ -109,6 +239,7 @@ pub struct CheckGroupWorkload {
     pub artifacts_on_failure: Vec<String>,
     pub max_output_bytes: usize,
     pub max_artifact_bytes: usize,
+    pub options: WorkloadExecutionOptions,
 }
 
 impl CheckGroupWorkload {
@@ -123,22 +254,37 @@ impl CheckGroupWorkload {
             artifacts_on_failure: Vec::new(),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            options: WorkloadExecutionOptions::default(),
         }
     }
 }
 
 /// Disposable agent Run workload executed through [`RunnerBackend`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AgentWorkload {
     pub workspace_tar: Option<Vec<u8>>,
     pub caches: Vec<RunnerCache>,
     pub env: Vec<(String, String)>,
     pub command: String,
     pub max_output_bytes: usize,
+    pub options: WorkloadExecutionOptions,
+}
+
+impl AgentWorkload {
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            workspace_tar: None,
+            caches: Vec::new(),
+            env: Vec::new(),
+            command: command.into(),
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            options: WorkloadExecutionOptions::default(),
+        }
+    }
 }
 
 /// Disposable Interactive Agent Session turn workload executed through [`RunnerBackend`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct InteractiveTurnWorkload {
     pub session_id: String,
     pub turn_id: String,
@@ -147,10 +293,11 @@ pub struct InteractiveTurnWorkload {
     pub env: Vec<(String, String)>,
     pub command: String,
     pub max_output_bytes: usize,
+    pub options: WorkloadExecutionOptions,
 }
 
 /// Onboarding dry-run verification workload executed through [`RunnerBackend`] (Spec §3.3, §4.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct OnboardingDryRunWorkload {
     pub group_name: String,
     pub workspace_tar: Option<Vec<u8>>,
@@ -161,10 +308,11 @@ pub struct OnboardingDryRunWorkload {
     pub artifacts_on_failure: Vec<String>,
     pub max_output_bytes: usize,
     pub max_artifact_bytes: usize,
+    pub options: WorkloadExecutionOptions,
 }
 
 /// Unified workload enum executed across all Runner-backed factory flows (Spec §3.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum RunnerWorkload {
     CheckGroup(CheckGroupWorkload),
     Agent(AgentWorkload),
@@ -182,7 +330,7 @@ pub struct StepExecutionRecord {
     pub output: String,
 }
 
-/// Bounded failure artifact extracted from a failing Check group / dry-run.
+/// Bounded failure artifact or extracted guest file from a disposable Run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedArtifact {
     pub path: String,
@@ -204,6 +352,8 @@ pub struct ExecutionOutcome {
     pub steps: Vec<StepExecutionRecord>,
     #[serde(default)]
     pub failure_artifacts: Vec<CapturedArtifact>,
+    #[serde(default)]
+    pub extracted_files: Vec<CapturedArtifact>,
     pub duration_ms: u64,
 }
 
@@ -344,6 +494,7 @@ impl DockerRunnerBackend {
 
     async fn probe_declared_capabilities(
         &self,
+        image_ref: &str,
     ) -> Result<(BTreeSet<RunnerCapability>, Vec<String>), RunnerError> {
         let mut verified = BTreeSet::new();
         let mut diagnostics = Vec::new();
@@ -390,9 +541,8 @@ impl DockerRunnerBackend {
         }
         let script = script_lines.join("; ");
 
-        let image = self.runner.config().image.as_str();
         let mut cmd = TokioCommand::new(&self.runner.config().docker_bin);
-        cmd.args(["run", "--rm", "--entrypoint", "sh", image, "-c", &script])
+        cmd.args(["run", "--rm", "--entrypoint", "sh", image_ref, "-c", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -402,7 +552,7 @@ impl DockerRunnerBackend {
             Ok(Err(err)) => return Err(RunnerError::Io(err)),
             Err(_) => {
                 return Err(RunnerError::SetupIoTimeout {
-                    operation: format!("docker capability probe for '{image}'"),
+                    operation: format!("docker capability probe for '{image_ref}'"),
                     timeout: self.probe_timeout,
                 });
             }
@@ -426,7 +576,7 @@ impl DockerRunnerBackend {
                 diagnostics.push(format!(
                     "capability '{}' probe failed inside curated image '{}'",
                     cap.trim(),
-                    image
+                    image_ref
                 ));
             }
         }
@@ -441,7 +591,7 @@ impl DockerRunnerBackend {
                 .any(|d| d.contains(&format!("capability '{cap}'")))
             {
                 diagnostics.push(format!(
-                    "capability '{cap}' probe did not report OK inside curated image '{image}'"
+                    "capability '{cap}' probe did not report OK inside curated image '{image_ref}'"
                 ));
             }
         }
@@ -485,7 +635,7 @@ impl DockerRunnerBackend {
         };
 
         let capabilities = if !image_revision.is_empty() {
-            match self.probe_declared_capabilities().await {
+            match self.probe_declared_capabilities(&image_revision).await {
                 Ok((caps, tool_diags)) => {
                     if !tool_diags.is_empty() {
                         verified = false;
@@ -528,12 +678,22 @@ impl DockerRunnerBackend {
         plan: &AdmittedExecutionPlan,
         caches: &[RunnerCache],
         env: &[(String, String)],
+        options: &WorkloadExecutionOptions,
     ) -> Result<String, RunnerError> {
         let container_name = plan.run_id.runner_name();
         let memory_mib = plan.plan.allocation.memory_mib.max(256);
         let vcpus = plan.plan.allocation.vcpus.max(1);
         let memory_flag = format!("{memory_mib}m");
         let cpus_flag = vcpus.to_string();
+
+        // Always launch by the verified immutable image digest from the admitted plan,
+        // NEVER by a mutable tag string (Spec §3.3, ADR-0021).
+        let image_ref = plan.plan.image_revision.trim();
+        if image_ref.is_empty() {
+            return Err(RunnerError::VerificationFailed {
+                reason: "admitted execution plan has empty image_revision".into(),
+            });
+        }
 
         let mut args = vec![
             "run".to_string(),
@@ -558,6 +718,15 @@ impl DockerRunnerBackend {
             args.push(format!("tsf.owner_workflow_id={wf}"));
         }
 
+        if let Some(net) = options.network.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.push("--network".to_string());
+            args.push(net.to_string());
+        }
+        if let Some(user) = options.user.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.push("-u".to_string());
+            args.push(user.to_string());
+        }
+
         args.extend([
             format!("--memory={memory_flag}"),
             format!("--memory-swap={memory_flag}"),
@@ -577,12 +746,23 @@ impl DockerRunnerBackend {
             }
         }
 
+        for mount in &options.extra_mounts {
+            let mode = if mount.read_only { ":ro" } else { "" };
+            args.push("-v".to_string());
+            args.push(format!(
+                "{}:{}{}",
+                mount.host_path.display(),
+                mount.guest_path,
+                mode
+            ));
+        }
+
         for (k, v) in env {
             args.push("-e".to_string());
             args.push(format!("{k}={v}"));
         }
 
-        args.push(self.runner.config().image.clone());
+        args.push(image_ref.to_string());
         args.push("sleep".to_string());
         args.push("infinity".to_string());
 
@@ -619,9 +799,17 @@ impl DockerRunnerBackend {
         verify_live_matches_admitted(&plan.plan, &live)?;
 
         let parts = decompose_workload(&workload);
-        let container_name = self
-            .start_admitted_container(plan, parts.caches, parts.env)
-            .await?;
+        let container_name = plan.run_id.runner_name();
+        let start_res = run_cancellable(
+            &cancel,
+            self.start_admitted_container(plan, parts.caches, parts.env, parts.options),
+            "cancelled while starting Docker container",
+        )
+        .await;
+        if let Err(err) = start_res {
+            let _ = self.runner.remove_container(&container_name).await;
+            return Err(err);
+        }
 
         let exec_result = self
             .run_workload_inside_container(&container_name, plan, &parts, &cancel)
@@ -633,7 +821,7 @@ impl DockerRunnerBackend {
             .await
             .is_ok_and(|o| o.is_oom());
 
-        // ALWAYS remove the disposable container before returning (completion, error, or cancel).
+        // ALWAYS stop & delete the disposable container BEFORE returning (completion, error, or cancel).
         let _ = self.runner.remove_container(&container_name).await;
 
         let mut outcome = exec_result?;
@@ -649,6 +837,13 @@ impl DockerRunnerBackend {
         parts: &WorkloadParts<'_>,
         cancel: &CancellationToken,
     ) -> Result<ExecutionOutcome, RunnerError> {
+        let workdir = parts
+            .options
+            .workdir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("/workspace");
+
         if let Some(tar_bytes) = parts.workspace_tar {
             run_cancellable(
                 cancel,
@@ -658,33 +853,75 @@ impl DockerRunnerBackend {
             )
             .await?;
         }
+        for extra_ws_tar in &parts.options.extra_workspace_tars {
+            run_cancellable(
+                cancel,
+                self.runner
+                    .stream_tar_to_workspace(container_name, extra_ws_tar),
+                "cancelled while streaming extra workspace tar",
+            )
+            .await?;
+        }
+        for extra_tar in &parts.options.extra_tars {
+            run_cancellable(
+                cancel,
+                self.runner.stream_tar_to_path(
+                    container_name,
+                    &extra_tar.guest_path,
+                    &extra_tar.tar_bytes,
+                    extra_tar.owner.as_deref(),
+                ),
+                "cancelled while streaming extra guest tar",
+            )
+            .await?;
+        }
+        for file in &parts.options.injected_files {
+            run_cancellable(
+                cancel,
+                self.runner.stream_file_to_guest(
+                    container_name,
+                    &file.guest_path,
+                    &file.bytes,
+                    &file.mode,
+                    file.owner.as_deref(),
+                ),
+                "cancelled while injecting guest file",
+            )
+            .await?;
+        }
 
         let mut combined_output = String::new();
         let mut steps = Vec::new();
         let mut all_passed = true;
         let mut last_exit_code = Some(0);
+        let mut failure_artifacts = Vec::new();
+        let mut extracted_files = Vec::new();
 
-        for (phase, name, cmd) in &parts.commands {
+        for (idx, pre_cmd) in parts.options.pre_exec_commands.iter().enumerate() {
             let exec_out = exec_docker_shell_cancellable(
                 &self.runner.config().docker_bin,
                 container_name,
-                Some("/workspace"),
-                cmd,
+                Some(workdir),
+                pre_cmd,
                 cancel,
+                parts.options.output_tx.as_ref(),
             )
             .await?;
-
             let step_passed = exec_out.exit_code == Some(0);
             last_exit_code = exec_out.exit_code;
-            let bounded_step_out = truncate_utf8_owned(&exec_out.combined_output, parts.max_output_bytes);
+            let bounded_step_out =
+                truncate_utf8_owned(&exec_out.combined_output, parts.max_output_bytes);
             append_bounded_output(
                 &mut combined_output,
-                &format!("=== [{phase}] {name} (exit={:?}) ===\n{bounded_step_out}\n", exec_out.exit_code),
+                &format!(
+                    "=== [pre_exec] pre_exec_{idx} (exit={:?}) ===\n{bounded_step_out}\n",
+                    exec_out.exit_code
+                ),
                 parts.max_output_bytes,
             );
             steps.push(StepExecutionRecord {
-                name: (*name).to_string(),
-                phase: (*phase).to_string(),
+                name: format!("pre_exec_{idx}"),
+                phase: "pre_exec".to_string(),
                 exit_code: exec_out.exit_code,
                 passed: step_passed,
                 output: bounded_step_out,
@@ -695,18 +932,95 @@ impl DockerRunnerBackend {
             }
         }
 
-        let failure_artifacts = if !all_passed && !parts.artifacts_on_failure.is_empty() {
-            collect_docker_failure_artifacts(
-                &self.runner,
-                container_name,
-                "/workspace",
-                parts.artifacts_on_failure,
-                parts.max_artifact_bytes,
-            )
-            .await
-        } else {
-            Vec::new()
-        };
+        if all_passed {
+            if let Some(hook) = &parts.options.custom_hook {
+                let hook_ctx = AdmittedRunnerContext {
+                    container_name: container_name.to_string(),
+                    workspace_root: workdir.to_string(),
+                    plan: plan.clone(),
+                    runner: Arc::new(self.runner.clone()),
+                    output_tx: parts.options.output_tx.clone(),
+                };
+                let hook_res = run_cancellable(
+                    cancel,
+                    hook.invoke(&hook_ctx, cancel.clone()),
+                    "cancelled during Runner execution hook",
+                )
+                .await?;
+                all_passed = hook_res.passed;
+                last_exit_code = hook_res.exit_code;
+                append_bounded_output(
+                    &mut combined_output,
+                    &hook_res.combined_output,
+                    parts.max_output_bytes,
+                );
+                steps.extend(hook_res.steps);
+                failure_artifacts.extend(hook_res.failure_artifacts);
+                extracted_files.extend(hook_res.extracted_files);
+            } else {
+                for (phase, name, cmd) in &parts.commands {
+                    let exec_out = exec_docker_shell_cancellable(
+                        &self.runner.config().docker_bin,
+                        container_name,
+                        Some(workdir),
+                        cmd,
+                        cancel,
+                        parts.options.output_tx.as_ref(),
+                    )
+                    .await?;
+
+                    let step_passed = exec_out.exit_code == Some(0);
+                    last_exit_code = exec_out.exit_code;
+                    let bounded_step_out =
+                        truncate_utf8_owned(&exec_out.combined_output, parts.max_output_bytes);
+                    append_bounded_output(
+                        &mut combined_output,
+                        &format!(
+                            "=== [{phase}] {name} (exit={:?}) ===\n{bounded_step_out}\n",
+                            exec_out.exit_code
+                        ),
+                        parts.max_output_bytes,
+                    );
+                    steps.push(StepExecutionRecord {
+                        name: (*name).to_string(),
+                        phase: (*phase).to_string(),
+                        exit_code: exec_out.exit_code,
+                        passed: step_passed,
+                        output: bounded_step_out,
+                    });
+                    if !step_passed {
+                        all_passed = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !all_passed && !parts.artifacts_on_failure.is_empty() {
+            failure_artifacts.extend(
+                collect_docker_failure_artifacts(
+                    &self.runner,
+                    container_name,
+                    workdir,
+                    parts.artifacts_on_failure,
+                    parts.max_artifact_bytes,
+                )
+                .await,
+            );
+        }
+
+        for req in &parts.options.post_exec_extract_files {
+            if let Ok(bytes) = self
+                .runner
+                .read_file_from_guest(container_name, &req.guest_path, req.max_bytes)
+                .await
+            {
+                extracted_files.push(CapturedArtifact {
+                    path: req.guest_path.clone(),
+                    bytes,
+                });
+            }
+        }
 
         Ok(ExecutionOutcome {
             platform_id: plan.plan.platform_id.clone(),
@@ -719,6 +1033,7 @@ impl DockerRunnerBackend {
             combined_output,
             steps,
             failure_artifacts,
+            extracted_files,
             duration_ms: 0,
         })
     }
@@ -865,45 +1180,44 @@ impl TartMacosRunnerBackend {
         &self.runner
     }
 
-    async fn probe_base_image_revision(&self) -> Result<Option<String>, RunnerError> {
+    async fn probe_base_image_metadata(&self) -> Result<TartBaseImageMetadata, RunnerError> {
         let base_image = self.runner.config().base_image.as_str();
         let output = TokioCommand::new(&self.runner.config().tart_bin)
-            .args(["list"])
+            .args(["get", base_image, "--format", "json"])
             .stdin(Stdio::null())
             .output()
             .await?;
 
         if !output.status.success() {
             return Err(RunnerError::TartCommandFailed {
-                args: "list".into(),
+                args: format!("get {base_image} --format json"),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(extract_tart_image_revision(&stdout, base_image))
+        parse_tart_get_json_metadata(&stdout, base_image)
     }
 
     async fn inspect_impl(&self) -> Result<RunnerCapabilities, RunnerError> {
         let mut diagnostics = Vec::new();
         let mut verified = true;
 
-        let image_revision = match self.probe_base_image_revision().await {
-            Ok(Some(rev)) => rev,
-            Ok(None) => {
-                verified = false;
-                diagnostics.push(format!(
-                    "tart base_image '{}' not found in `tart list`",
-                    self.runner.config().base_image
-                ));
-                String::new()
-            }
+        let metadata = match self.probe_base_image_metadata().await {
+            Ok(meta) => Some(meta),
             Err(err) => {
                 verified = false;
-                diagnostics.push(format!("`tart list` failed: {err}"));
-                String::new()
+                diagnostics.push(format!(
+                    "`tart get {} --format json` failed: {err}",
+                    self.runner.config().base_image
+                ));
+                None
             }
         };
+        let image_revision = metadata
+            .as_ref()
+            .map(|m| m.image_revision.clone())
+            .unwrap_or_default();
 
         let softnet_verified = match self.runner.verify_egress_guard().await {
             Ok(EgressGuardStatus::Verified) => true,
@@ -927,12 +1241,20 @@ impl TartMacosRunnerBackend {
             }
         };
 
-        let capabilities: BTreeSet<RunnerCapability> = self
-            .platform
-            .capabilities
-            .iter()
-            .filter_map(|c| RunnerCapability::new(c.as_str()).ok())
-            .collect();
+        let mut capabilities = BTreeSet::new();
+        if let Some(meta) = metadata.as_ref() {
+            let (verified_caps, cap_diags) = verify_tart_macos_capabilities(
+                &self.platform.capabilities,
+                &self.runner.config().base_image,
+                meta,
+                softnet_verified,
+            );
+            capabilities = verified_caps;
+            if !cap_diags.is_empty() {
+                verified = false;
+                diagnostics.extend(cap_diags);
+            }
+        }
 
         let platform_revision = compute_platform_revision(
             &self.platform,
@@ -982,9 +1304,16 @@ impl TartMacosRunnerBackend {
             env: parts.env.to_vec(),
         };
 
+        // Pin exact vCPU count and Unified Memory from the admitted ResolvedExecutionPlan
+        // (NEVER from legacy RunnerPool defaults).
+        let admitted_cpus = plan.plan.allocation.vcpus.max(1);
+        let admitted_memory_mib =
+            (plan.plan.allocation.memory_mib.min(u64::from(u32::MAX)) as u32).max(1024);
+
         let start_res = run_cancellable(
             &cancel,
-            self.runner.start_container(&spec),
+            self.runner
+                .start_container_with_resources(&spec, admitted_cpus, admitted_memory_mib),
             "cancelled while starting Tart macOS VM",
         )
         .await;
@@ -997,7 +1326,7 @@ impl TartMacosRunnerBackend {
             .run_workload_inside_vm(&vm_name, plan, &parts, &cancel)
             .await;
 
-        // ALWAYS destroy disposable Tart VM on completion, error, or cancellation.
+        // ALWAYS stop & delete the disposable Tart VM BEFORE returning (completion, error, or cancel).
         let _ = self.runner.remove_container(&vm_name).await;
 
         let mut outcome = exec_result?;
@@ -1012,6 +1341,14 @@ impl TartMacosRunnerBackend {
         parts: &WorkloadParts<'_>,
         cancel: &CancellationToken,
     ) -> Result<ExecutionOutcome, RunnerError> {
+        let workdir = parts
+            .options
+            .workdir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|w| self.runner.translate_guest_path(w))
+            .unwrap_or_else(|| TART_GUEST_WORKSPACE_ROOT.to_string());
+
         if let Some(tar_bytes) = parts.workspace_tar {
             run_cancellable(
                 cancel,
@@ -1029,22 +1366,59 @@ impl TartMacosRunnerBackend {
                 )
                 .await;
         }
+        for extra_ws_tar in &parts.options.extra_workspace_tars {
+            run_cancellable(
+                cancel,
+                self.runner.stream_tar_to_workspace(vm_name, extra_ws_tar),
+                "cancelled while streaming extra workspace tar to Tart VM",
+            )
+            .await?;
+        }
+        for extra_tar in &parts.options.extra_tars {
+            run_cancellable(
+                cancel,
+                self.runner.stream_tar_to_path(
+                    vm_name,
+                    &extra_tar.guest_path,
+                    &extra_tar.tar_bytes,
+                    extra_tar.owner.as_deref(),
+                ),
+                "cancelled while streaming extra guest tar to Tart VM",
+            )
+            .await?;
+        }
+        for file in &parts.options.injected_files {
+            run_cancellable(
+                cancel,
+                self.runner.stream_file_to_guest(
+                    vm_name,
+                    &file.guest_path,
+                    &file.bytes,
+                    &file.mode,
+                    file.owner.as_deref(),
+                ),
+                "cancelled while injecting guest file into Tart VM",
+            )
+            .await?;
+        }
 
         let mut combined_output = String::new();
         let mut steps = Vec::new();
         let mut all_passed = true;
         let mut last_exit_code = Some(0);
+        let mut failure_artifacts = Vec::new();
+        let mut extracted_files = Vec::new();
 
-        for (phase, name, cmd) in &parts.commands {
+        for (idx, pre_cmd) in parts.options.pre_exec_commands.iter().enumerate() {
             let exec_out = exec_tart_shell_cancellable(
                 &self.runner.config().tart_bin,
                 vm_name,
-                TART_GUEST_WORKSPACE_ROOT,
-                cmd,
+                &workdir,
+                pre_cmd,
                 cancel,
+                parts.options.output_tx.as_ref(),
             )
             .await?;
-
             let step_passed = exec_out.exit_code == Some(0);
             last_exit_code = exec_out.exit_code;
             let bounded_step_out =
@@ -1052,14 +1426,14 @@ impl TartMacosRunnerBackend {
             append_bounded_output(
                 &mut combined_output,
                 &format!(
-                    "=== [{phase}] {name} (exit={:?}) ===\n{bounded_step_out}\n",
+                    "=== [pre_exec] pre_exec_{idx} (exit={:?}) ===\n{bounded_step_out}\n",
                     exec_out.exit_code
                 ),
                 parts.max_output_bytes,
             );
             steps.push(StepExecutionRecord {
-                name: (*name).to_string(),
-                phase: (*phase).to_string(),
+                name: format!("pre_exec_{idx}"),
+                phase: "pre_exec".to_string(),
                 exit_code: exec_out.exit_code,
                 passed: step_passed,
                 output: bounded_step_out,
@@ -1070,18 +1444,95 @@ impl TartMacosRunnerBackend {
             }
         }
 
-        let failure_artifacts = if !all_passed && !parts.artifacts_on_failure.is_empty() {
-            collect_tart_failure_artifacts(
-                &self.runner,
-                vm_name,
-                TART_GUEST_WORKSPACE_ROOT,
-                parts.artifacts_on_failure,
-                parts.max_artifact_bytes,
-            )
-            .await
-        } else {
-            Vec::new()
-        };
+        if all_passed {
+            if let Some(hook) = &parts.options.custom_hook {
+                let hook_ctx = AdmittedRunnerContext {
+                    container_name: vm_name.to_string(),
+                    workspace_root: workdir.clone(),
+                    plan: plan.clone(),
+                    runner: Arc::new(self.runner.clone()),
+                    output_tx: parts.options.output_tx.clone(),
+                };
+                let hook_res = run_cancellable(
+                    cancel,
+                    hook.invoke(&hook_ctx, cancel.clone()),
+                    "cancelled during Tart VM execution hook",
+                )
+                .await?;
+                all_passed = hook_res.passed;
+                last_exit_code = hook_res.exit_code;
+                append_bounded_output(
+                    &mut combined_output,
+                    &hook_res.combined_output,
+                    parts.max_output_bytes,
+                );
+                steps.extend(hook_res.steps);
+                failure_artifacts.extend(hook_res.failure_artifacts);
+                extracted_files.extend(hook_res.extracted_files);
+            } else {
+                for (phase, name, cmd) in &parts.commands {
+                    let exec_out = exec_tart_shell_cancellable(
+                        &self.runner.config().tart_bin,
+                        vm_name,
+                        &workdir,
+                        cmd,
+                        cancel,
+                        parts.options.output_tx.as_ref(),
+                    )
+                    .await?;
+
+                    let step_passed = exec_out.exit_code == Some(0);
+                    last_exit_code = exec_out.exit_code;
+                    let bounded_step_out =
+                        truncate_utf8_owned(&exec_out.combined_output, parts.max_output_bytes);
+                    append_bounded_output(
+                        &mut combined_output,
+                        &format!(
+                            "=== [{phase}] {name} (exit={:?}) ===\n{bounded_step_out}\n",
+                            exec_out.exit_code
+                        ),
+                        parts.max_output_bytes,
+                    );
+                    steps.push(StepExecutionRecord {
+                        name: (*name).to_string(),
+                        phase: (*phase).to_string(),
+                        exit_code: exec_out.exit_code,
+                        passed: step_passed,
+                        output: bounded_step_out,
+                    });
+                    if !step_passed {
+                        all_passed = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !all_passed && !parts.artifacts_on_failure.is_empty() {
+            failure_artifacts.extend(
+                collect_tart_failure_artifacts(
+                    &self.runner,
+                    vm_name,
+                    &workdir,
+                    parts.artifacts_on_failure,
+                    parts.max_artifact_bytes,
+                )
+                .await,
+            );
+        }
+
+        for req in &parts.options.post_exec_extract_files {
+            if let Ok(bytes) = self
+                .runner
+                .read_file_from_guest(vm_name, &req.guest_path, req.max_bytes)
+                .await
+            {
+                extracted_files.push(CapturedArtifact {
+                    path: req.guest_path.clone(),
+                    bytes,
+                });
+            }
+        }
 
         Ok(ExecutionOutcome {
             platform_id: plan.plan.platform_id.clone(),
@@ -1094,6 +1545,7 @@ impl TartMacosRunnerBackend {
             combined_output,
             steps,
             failure_artifacts,
+            extracted_files,
             duration_ms: 0,
         })
     }
@@ -1321,6 +1773,7 @@ struct WorkloadParts<'a> {
     artifacts_on_failure: &'a [String],
     max_output_bytes: usize,
     max_artifact_bytes: usize,
+    options: &'a WorkloadExecutionOptions,
 }
 
 fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
@@ -1341,6 +1794,7 @@ fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
                 artifacts_on_failure: &w.artifacts_on_failure,
                 max_output_bytes: w.max_output_bytes.max(1024),
                 max_artifact_bytes: w.max_artifact_bytes.max(1024),
+                options: &w.options,
             }
         }
         RunnerWorkload::OnboardingDryRun(w) => {
@@ -1359,6 +1813,7 @@ fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
                 artifacts_on_failure: &w.artifacts_on_failure,
                 max_output_bytes: w.max_output_bytes.max(1024),
                 max_artifact_bytes: w.max_artifact_bytes.max(1024),
+                options: &w.options,
             }
         }
         RunnerWorkload::Agent(w) => WorkloadParts {
@@ -1369,6 +1824,7 @@ fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
             artifacts_on_failure: &[],
             max_output_bytes: w.max_output_bytes.max(1024),
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            options: &w.options,
         },
         RunnerWorkload::InteractiveTurn(w) => WorkloadParts {
             workspace_tar: w.workspace_tar.as_deref(),
@@ -1378,6 +1834,7 @@ fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
             artifacts_on_failure: &[],
             max_output_bytes: w.max_output_bytes.max(1024),
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            options: &w.options,
         },
     }
 }
@@ -1417,6 +1874,7 @@ async fn exec_docker_shell_cancellable(
     workdir: Option<&str>,
     script: &str,
     cancel: &CancellationToken,
+    output_tx: Option<&mpsc::UnboundedSender<String>>,
 ) -> Result<crate::runner::ContainerExecOutput, RunnerError> {
     let mut cmd = TokioCommand::new(docker_bin);
     cmd.kill_on_drop(true).arg("exec");
@@ -1429,7 +1887,13 @@ async fn exec_docker_shell_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    run_output_cancellable(cmd, cancel, "cancelled during Docker command execution").await
+    run_output_cancellable(
+        cmd,
+        cancel,
+        "cancelled during Docker command execution",
+        output_tx,
+    )
+    .await
 }
 
 async fn exec_tart_shell_cancellable(
@@ -1438,6 +1902,7 @@ async fn exec_tart_shell_cancellable(
     workdir: &str,
     script: &str,
     cancel: &CancellationToken,
+    output_tx: Option<&mpsc::UnboundedSender<String>>,
 ) -> Result<crate::runner::ContainerExecOutput, RunnerError> {
     let wrapped = format!(
         "export HOME='/Users/admin'; export PATH='/Users/admin/.local/bin:/opt/homebrew/bin:/usr/local/bin:'\"$PATH\"; cd '{}' && {{ {script}\n}}",
@@ -1450,31 +1915,84 @@ async fn exec_tart_shell_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    run_output_cancellable(cmd, cancel, "cancelled during Tart VM command execution").await
+    run_output_cancellable(
+        cmd,
+        cancel,
+        "cancelled during Tart VM command execution",
+        output_tx,
+    )
+    .await
 }
 
 async fn run_output_cancellable(
     mut cmd: TokioCommand,
     cancel: &CancellationToken,
     cancel_reason: &str,
+    output_tx: Option<&mpsc::UnboundedSender<String>>,
 ) -> Result<crate::runner::ContainerExecOutput, RunnerError> {
     if cancel.is_cancelled() {
         return Err(RunnerError::Cancelled {
             reason: cancel_reason.to_string(),
         });
     }
-    let child = cmd.spawn()?;
-    let output = tokio::select! {
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let tx_out = output_tx.cloned();
+    let stdout_task = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        if let Some(mut reader) = stdout_pipe {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Some(ref tx) = tx_out {
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+                collected.extend_from_slice(&buf[..n]);
+            }
+        }
+        collected
+    });
+
+    let tx_err = output_tx.cloned();
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        if let Some(mut reader) = stderr_pipe {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Some(ref tx) = tx_err {
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+                collected.extend_from_slice(&buf[..n]);
+            }
+        }
+        collected
+    });
+
+    let status = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
             return Err(RunnerError::Cancelled {
                 reason: cancel_reason.to_string(),
             });
         }
-        res = child.wait_with_output() => res?,
+        res = child.wait() => res?,
     };
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !stderr.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
@@ -1482,7 +2000,7 @@ async fn run_output_cancellable(
         combined.push_str(&stderr);
     }
     Ok(crate::runner::ContainerExecOutput {
-        exit_code: output.status.code(),
+        exit_code: status.code(),
         combined_output: combined,
     })
 }
@@ -1518,6 +2036,12 @@ fn extract_docker_image_revision(raw: &str) -> Option<String> {
         return None;
     }
     let (id_part, repo_digests_json) = trimmed.split_once('|').unwrap_or((trimmed, "[]"));
+    let id = id_part.trim();
+    // Prefer the immutable content-addressed local image ID (`sha256:<64 hex>`) because it is
+    // ALWAYS directly runnable via `docker run <id>` regardless of tag mutation or local build.
+    if id.starts_with("sha256:") && id.len() > "sha256:".len() {
+        return Some(id.to_string());
+    }
     if let Ok(digests) = serde_json::from_str::<Vec<String>>(repo_digests_json.trim()) {
         for entry in digests {
             if let Some((_, digest)) = entry.split_once('@')
@@ -1527,7 +2051,6 @@ fn extract_docker_image_revision(raw: &str) -> Option<String> {
             }
         }
     }
-    let id = id_part.trim();
     if id.is_empty() {
         None
     } else {
@@ -1535,60 +2058,265 @@ fn extract_docker_image_revision(raw: &str) -> Option<String> {
     }
 }
 
-fn extract_tart_image_revision(tart_list_stdout: &str, base_image: &str) -> Option<String> {
-    let trimmed = tart_list_stdout.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // Support JSON array output (`tart list --format json`) if returned.
-    if trimmed.starts_with('[')
-        && let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed)
-    {
-        for entry in entries {
-            let name = entry
-                .get("Name")
-                .or_else(|| entry.get("name"))
-                .and_then(|v| v.as_str());
-            if name == Some(base_image) {
-                if let Some(digest) = entry
-                    .get("Digest")
-                    .or_else(|| entry.get("digest"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    return Some(digest.trim().to_string());
-                }
-                let fingerprint = format!("tart:{base_image}:{entry}");
-                return Some(format!("sha256:{}", sha256_hex(fingerprint.as_bytes())));
+#[derive(Debug, Clone)]
+struct TartBaseImageMetadata {
+    image_revision: String,
+    vm_os: Option<String>,
+    vm_arch: Option<String>,
+    vm_disk_gb: Option<u64>,
+    declared_vm_capabilities: Option<BTreeSet<String>>,
+    xcode_present: Option<bool>,
+}
+
+fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(v));
             }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
         }
-        return None;
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn parse_tart_get_json_metadata(
+    raw_json: &str,
+    base_image: &str,
+) -> Result<TartBaseImageMetadata, RunnerError> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Err(RunnerError::VerificationFailed {
+            reason: format!("`tart get {base_image} --format json` returned empty output"),
+        });
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|err| RunnerError::VerificationFailed {
+            reason: format!(
+                "`tart get {base_image} --format json` returned invalid JSON: {err}"
+            ),
+        })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(RunnerError::VerificationFailed {
+            reason: format!(
+                "`tart get {base_image} --format json` returned non-object JSON payload"
+            ),
+        });
+    };
+
+    let explicit_digest = obj
+        .get("Digest")
+        .or_else(|| obj.get("digest"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let image_revision = match explicit_digest {
+        Some(digest) => digest,
+        None => {
+            // Hash deterministic canonicalized VM config JSON excluding transient runtime keys.
+            let mut static_map = serde_json::Map::new();
+            for (k, v) in obj {
+                if matches!(k.as_str(), "Running" | "running" | "State" | "state" | "Accessed" | "accessed") {
+                    continue;
+                }
+                static_map.insert(k.clone(), v.clone());
+            }
+            let canonical = canonicalize_json_value(&serde_json::Value::Object(static_map));
+            let canonical_str = serde_json::to_string(&canonical)?;
+            format!(
+                "sha256:{}",
+                sha256_hex(format!("tart-vm-config-v1:{base_image}:{canonical_str}").as_bytes())
+            )
+        }
+    };
+
+    let vm_os = obj
+        .get("OS")
+        .or_else(|| obj.get("os"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let vm_arch = obj
+        .get("Arch")
+        .or_else(|| obj.get("arch"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let vm_disk_gb = obj
+        .get("Disk")
+        .or_else(|| obj.get("disk"))
+        .and_then(|v| v.as_u64());
+
+    let declared_vm_capabilities = obj
+        .get("Capabilities")
+        .or_else(|| obj.get("capabilities"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<BTreeSet<String>>()
+        });
+
+    let xcode_present = obj
+        .get("Xcode")
+        .or_else(|| obj.get("xcode"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            obj.get("XcodeVersion")
+                .or_else(|| obj.get("xcode_version"))
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+        });
+
+    Ok(TartBaseImageMetadata {
+        image_revision,
+        vm_os,
+        vm_arch,
+        vm_disk_gb,
+        declared_vm_capabilities,
+        xcode_present,
+    })
+}
+
+fn verify_tart_macos_capabilities(
+    declared: &BTreeSet<String>,
+    base_image: &str,
+    meta: &TartBaseImageMetadata,
+    softnet_verified: bool,
+) -> (BTreeSet<RunnerCapability>, Vec<String>) {
+    let mut verified = BTreeSet::new();
+    let mut diagnostics = Vec::new();
+
+    let is_darwin_vm = matches!(meta.vm_os.as_deref(), Some("darwin" | "macos"));
+    let effective_arch = meta.vm_arch.as_deref().unwrap_or(if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    });
+    let base_name_has_xcode = base_image.to_ascii_lowercase().contains("xcode");
+    let disk_ok = meta.vm_disk_gb.is_none_or(|d| d > 0);
+
+    for cap in declared {
+        let cap_lc = cap.to_ascii_lowercase();
+        let ok = match cap_lc.as_str() {
+            "macos" => {
+                if !is_darwin_vm {
+                    diagnostics.push(format!(
+                        "capability 'macos' failed verification for Tart VM '{base_image}': expected OS 'darwin'/'macos', got {:?}",
+                        meta.vm_os
+                    ));
+                    false
+                } else {
+                    true
+                }
+            }
+            "arm64" => {
+                if matches!(effective_arch, "arm64" | "aarch64") {
+                    true
+                } else {
+                    diagnostics.push(format!(
+                        "capability 'arm64' failed verification for Tart VM '{base_image}': detected arch '{effective_arch}'"
+                    ));
+                    false
+                }
+            }
+            "x86_64" => {
+                if matches!(effective_arch, "x86_64" | "amd64") {
+                    true
+                } else {
+                    diagnostics.push(format!(
+                        "capability 'x86_64' failed verification for Tart VM '{base_image}': detected arch '{effective_arch}'"
+                    ));
+                    false
+                }
+            }
+            "softnet" => {
+                if softnet_verified {
+                    true
+                } else {
+                    diagnostics.push(format!(
+                        "capability 'softnet' failed verification for Tart VM '{base_image}': softnet SUID 04755 root:wheel preflight failed"
+                    ));
+                    false
+                }
+            }
+            "xcode" | "ios-simulator" => {
+                if !is_darwin_vm {
+                    diagnostics.push(format!(
+                        "capability '{cap}' failed verification for Tart VM '{base_image}': VM OS is not darwin/macos ({:?})",
+                        meta.vm_os
+                    ));
+                    false
+                } else if !softnet_verified {
+                    diagnostics.push(format!(
+                        "capability '{cap}' failed verification for Tart VM '{base_image}': softnet SUID preflight not verified"
+                    ));
+                    false
+                } else if !disk_ok {
+                    diagnostics.push(format!(
+                        "capability '{cap}' failed verification for Tart VM '{base_image}': invalid VM disk size {:?}",
+                        meta.vm_disk_gb
+                    ));
+                    false
+                } else if let Some(vm_caps) = &meta.declared_vm_capabilities {
+                    if vm_caps.contains(&cap_lc) {
+                        true
+                    } else {
+                        diagnostics.push(format!(
+                            "capability '{cap}' missing from Tart VM '{base_image}' metadata capabilities {vm_caps:?}"
+                        ));
+                        false
+                    }
+                } else if meta.xcode_present == Some(false) {
+                    diagnostics.push(format!(
+                        "capability '{cap}' rejected: Tart VM '{base_image}' metadata explicitly reports xcode=false"
+                    ));
+                    false
+                } else if meta.xcode_present == Some(true) || base_name_has_xcode {
+                    true
+                } else {
+                    diagnostics.push(format!(
+                        "capability '{cap}' failed metadata verification for Tart VM '{base_image}': no Xcode metadata or Xcode base image marker found"
+                    ));
+                    false
+                }
+            }
+            _ => {
+                if let Some(vm_caps) = &meta.declared_vm_capabilities {
+                    if vm_caps.contains(&cap_lc) {
+                        true
+                    } else {
+                        diagnostics.push(format!(
+                            "capability '{cap}' missing from Tart VM '{base_image}' metadata capabilities {vm_caps:?}"
+                        ));
+                        false
+                    }
+                } else {
+                    true
+                }
+            }
+        };
+
+        if ok && let Ok(parsed) = RunnerCapability::new(cap.as_str()) {
+            verified.insert(parsed);
+        }
     }
 
-    // Standard tabular `tart list` output:
-    // Source  Name                    Disk  Size  State
-    // local   tsf-macos-xcode-27.2    50    48    stopped
-    for line in trimmed.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        if cols[0].eq_ignore_ascii_case("source") && cols[1].eq_ignore_ascii_case("name") {
-            continue;
-        }
-        let matches_name = cols[1] == base_image || cols[0] == base_image;
-        if matches_name {
-            if let Some(digest_col) = cols.iter().find(|c| c.starts_with("sha256:")) {
-                return Some((*digest_col).to_string());
-            }
-            let normalized = cols.join("|");
-            return Some(format!(
-                "sha256:{}",
-                sha256_hex(format!("tart:{normalized}").as_bytes())
-            ));
-        }
-    }
-    None
+    (verified, diagnostics)
 }
 
 fn parse_tart_vm_names(tart_list_stdout: &str) -> Vec<String> {

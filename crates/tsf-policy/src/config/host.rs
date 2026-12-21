@@ -147,6 +147,10 @@ pub struct RunnerPlatformConfig {
     pub runtime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Explicit opt-in allowing mutable container tags (e.g. `tsf-linux-runner:local`) instead of
+    /// `@sha256:<64 lowercase hex>` digest-pinned image references. Defaults to `false` (fail closed).
+    #[serde(default)]
+    pub allow_mutable_tag: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_image: Option<String>,
     pub capacity_group: String,
@@ -155,6 +159,20 @@ pub struct RunnerPlatformConfig {
     pub isolation: RunnerIsolationProfile,
     #[serde(default)]
     pub capabilities: BTreeSet<String>,
+}
+
+/// Return `true` when `image` is a digest-pinned OCI/Docker image reference
+/// (`<non-empty-repo>@sha256:<64 lowercase hex>`).
+pub fn is_digest_pinned_docker_image(image: &str) -> bool {
+    let trimmed = image.trim();
+    let Some((repo, digest)) = trimmed.split_once("@sha256:") else {
+        return false;
+    };
+    !repo.trim().is_empty()
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +424,7 @@ impl HostConfig {
             adapter: RunnerAdapterKind::Docker,
             runtime: Some("orbstack".to_string()),
             image: Some(DEFAULT_LEGACY_LINUX_PLATFORM_IMAGE.to_string()),
+            allow_mutable_tag: true,
             base_image: None,
             capacity_group: "studio-linux".to_string(),
             os: RunnerOs::Linux,
@@ -425,6 +444,7 @@ impl HostConfig {
                 adapter: RunnerAdapterKind::TartMacos,
                 runtime: None,
                 image: None,
+                allow_mutable_tag: false,
                 base_image: Some(self.capacity.tart_base_image.clone()),
                 capacity_group: "studio-macos".to_string(),
                 os: RunnerOs::Macos,
@@ -521,14 +541,17 @@ fn validate_capacity_groups_and_platforms(
 
         match platform.adapter {
             RunnerAdapterKind::Docker => {
-                if platform
-                    .image
-                    .as_deref()
-                    .is_none_or(|s| s.trim().is_empty())
-                {
+                let image = platform.image.as_deref().map(str::trim).unwrap_or("");
+                if image.is_empty() {
                     return Err(ConfigError::validation(format!(
                         "runner_platforms '{}' with adapter = \"docker\" requires a non-empty image",
                         platform.id
+                    )));
+                }
+                if !platform.allow_mutable_tag && !is_digest_pinned_docker_image(image) {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' image '{}' must be digest-pinned ('<repo>@sha256:<64 lowercase hex>') unless allow_mutable_tag = true",
+                        platform.id, image
                     )));
                 }
             }

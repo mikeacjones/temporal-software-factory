@@ -8,7 +8,7 @@ use temporalio_workflow::{
     WorkflowCancellationToken, WorkflowContext, WorkflowResult,
 };
 use tsf_policy::capacity::LeasePriority;
-use tsf_policy::execution_plan::ResolvedExecutionPlan;
+use tsf_policy::execution_plan::{PlatformId, ResolvedExecutionPlan};
 use tsf_policy::fault::{
     CheckRunConclusion, FaultCode, FaultContext, SurfacingMode, classify_fault,
 };
@@ -86,7 +86,10 @@ pub(crate) fn exhaust_brake_alert_retry_policy(timing: WorkflowTimingConfig) -> 
 }
 
 pub(crate) enum ChildCheckResult {
-    Completed(Box<ExecuteCheckRunOutput>),
+    Completed {
+        output: Box<ExecuteCheckRunOutput>,
+        executed_platform_id: Option<String>,
+    },
     Cancelled,
 }
 
@@ -301,7 +304,10 @@ async fn execute_child_check_run(
                             });
                             Ok(ChildCheckResult::Cancelled)
                         } else if let Some(check_out) = run_out.check_outcome {
-                            Ok(ChildCheckResult::Completed(Box::new(check_out)))
+                            Ok(ChildCheckResult::Completed {
+                                output: Box::new(check_out),
+                                executed_platform_id: run_out.executed_platform_id,
+                            })
                         } else {
                             Ok(ChildCheckResult::Cancelled)
                         }
@@ -670,10 +676,17 @@ async fn execute_planned_check_groups(
             .await?
             {
                 ChildCheckResult::Cancelled => return Ok(None),
-                ChildCheckResult::Completed(out) => {
+                ChildCheckResult::Completed {
+                    output: out,
+                    executed_platform_id,
+                } => {
                     let hard_stop =
                         out.forbidden_path_failure.is_some() || out.disk_floor_refused.is_some();
-                    group_outcomes.push((group.clone(), *out));
+                    let mut actual_group = group.clone();
+                    if let Some(actual_plat) = executed_platform_id {
+                        actual_group.plan.platform_id = PlatformId(actual_plat);
+                    }
+                    group_outcomes.push((actual_group, *out));
                     if hard_stop {
                         break;
                     }
@@ -709,7 +722,7 @@ async fn execute_planned_check_groups(
     .await?
     {
         ChildCheckResult::Cancelled => Ok(None),
-        ChildCheckResult::Completed(out) => Ok(Some((*out, None))),
+        ChildCheckResult::Completed { output: out, .. } => Ok(Some((*out, None))),
     }
 }
 
@@ -1338,26 +1351,183 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 }
 
                 // Cache miss: execute clean-room `Check` on `base_sha` once across all Work items.
-                match execute_child_check_run(
-                    ctx,
-                    input,
-                    ChildCheckRequest {
-                        owner: &eff_owner,
-                        repo: &eff_repo,
-                        target_sha: &base_sha,
-                        base_sha: None,
-                        pr_number: pending.pr_number,
-                        is_base_check: true,
-                        watch_head_sha: &pending.head_sha,
-                        climb_name: None,
-                        resolved_plan: None,
-                        check_group_name: None,
-                    },
-                )
-                .await?
-                {
-                    ChildCheckResult::Cancelled => return Ok(()),
-                    ChildCheckResult::Completed(base_out) => {
+                // Under `p4c_check_groups_v1`, resolve and execute ALL base Check groups sequentially
+                // and aggregate deterministically so a failing group 1 ALWAYS fails the base check!
+                let base_exec: Option<(ExecuteCheckRunOutput, Option<String>)> =
+                    if ctx.patched(P4C_CHECK_GROUPS_PATCH) {
+                        let base_plan_run_id = allocate_deterministic_run_id(ctx);
+                        let plan_opts =
+                            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                                .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                                .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+                                .build();
+                        let base_plan_req = ResolveExecutionPlanInput {
+                            run_id: base_plan_run_id,
+                            workitem_id: Some(input.workitem_id.clone()),
+                            project_id: input.project_id.clone(),
+                            owner: Some(eff_owner.clone()),
+                            repo: Some(eff_repo.clone()),
+                            commit_sha: Some(base_sha.clone()),
+                            task_kind: ExecutionPlanTaskKind::Check,
+                            task_name: None,
+                            check_group_name: None,
+                            fallback_pool: input.default_pool,
+                            requested_timeout_minutes: None,
+                            explicit_requirements: None,
+                        };
+                        match ctx
+                            .execute_activity(
+                                OrchestratorActivities::resolve_execution_plan,
+                                base_plan_req,
+                                plan_opts,
+                            )
+                            .await
+                        {
+                            Ok(plan_out) if plan_out.check_groups.len() > 1 => {
+                                let mut base_group_outcomes: Vec<(
+                                    ResolvedCheckGroupPlan,
+                                    ExecuteCheckRunOutput,
+                                )> = Vec::with_capacity(plan_out.check_groups.len());
+                                for group in &plan_out.check_groups {
+                                    match execute_child_check_run(
+                                        ctx,
+                                        input,
+                                        ChildCheckRequest {
+                                            owner: &eff_owner,
+                                            repo: &eff_repo,
+                                            target_sha: &base_sha,
+                                            base_sha: None,
+                                            pr_number: pending.pr_number,
+                                            is_base_check: true,
+                                            watch_head_sha: &pending.head_sha,
+                                            climb_name: None,
+                                            resolved_plan: Some(group.plan.clone()),
+                                            check_group_name: Some(group.name.clone()),
+                                        },
+                                    )
+                                    .await?
+                                    {
+                                        ChildCheckResult::Cancelled => return Ok(()),
+                                        ChildCheckResult::Completed {
+                                            output: out,
+                                            executed_platform_id,
+                                        } => {
+                                            let hard_stop = out.forbidden_path_failure.is_some()
+                                                || out.disk_floor_refused.is_some();
+                                            let mut actual_group = group.clone();
+                                            if let Some(actual_plat) = executed_platform_id {
+                                                actual_group.plan.platform_id =
+                                                    PlatformId(actual_plat);
+                                            }
+                                            base_group_outcomes.push((actual_group, *out));
+                                            if hard_stop {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let (agg, md) =
+                                    aggregate_check_group_outcomes(&base_group_outcomes);
+                                Some((agg, Some(md)))
+                            }
+                            Ok(plan_out) => {
+                                let (resolved_plan, check_group_name) =
+                                    if let Some(only) = plan_out.check_groups.first() {
+                                        (Some(only.plan.clone()), Some(only.name.clone()))
+                                    } else {
+                                        (Some(plan_out.plan), None)
+                                    };
+                                match execute_child_check_run(
+                                    ctx,
+                                    input,
+                                    ChildCheckRequest {
+                                        owner: &eff_owner,
+                                        repo: &eff_repo,
+                                        target_sha: &base_sha,
+                                        base_sha: None,
+                                        pr_number: pending.pr_number,
+                                        is_base_check: true,
+                                        watch_head_sha: &pending.head_sha,
+                                        climb_name: None,
+                                        resolved_plan,
+                                        check_group_name,
+                                    },
+                                )
+                                .await?
+                                {
+                                    ChildCheckResult::Cancelled => None,
+                                    ChildCheckResult::Completed { output: out, .. } => {
+                                        Some((*out, None))
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let err_msg =
+                                    format!("ResolveExecutionPlan failed for base_sha: {err}");
+                                Some((
+                                    ExecuteCheckRunOutput {
+                                        run_id: base_plan_run_id,
+                                        passed: false,
+                                        check_config_sha: check_out.check_config_sha.clone(),
+                                        flaky_reruns_allowed: 0,
+                                        failing_step: Some("resolve-execution-plan".into()),
+                                        exit_code: None,
+                                        raw_excerpt: err_msg.clone(),
+                                        preflight_failure: Some(
+                                            tsf_policy::triage::PreflightFailure::InvalidTsfToml(
+                                                err_msg,
+                                            ),
+                                        ),
+                                        runner_failure: None,
+                                        disk_floor_refused: None,
+                                        duration_ms: 0,
+                                        step_results: Vec::new(),
+                                        archive_path: None,
+                                        started_at_ms: 0,
+                                        finished_at_ms: 0,
+                                        adversarial_enabled: false,
+                                        force_human_merge: false,
+                                        policy_floor_relaxations: Vec::new(),
+                                        forbidden_path_failure: None,
+                                        climb_measurement: None,
+                                        executed_tests: None,
+                                        perf_guard_results: Vec::new(),
+                                        perf_evidence: None,
+                                        verified_companions: Vec::new(),
+                                        check_group_name: None,
+                                        failure_artifact_paths: Vec::new(),
+                                    },
+                                    None,
+                                ))
+                            }
+                        }
+                    } else {
+                        match execute_child_check_run(
+                            ctx,
+                            input,
+                            ChildCheckRequest {
+                                owner: &eff_owner,
+                                repo: &eff_repo,
+                                target_sha: &base_sha,
+                                base_sha: None,
+                                pr_number: pending.pr_number,
+                                is_base_check: true,
+                                watch_head_sha: &pending.head_sha,
+                                climb_name: None,
+                                resolved_plan: None,
+                                check_group_name: None,
+                            },
+                        )
+                        .await?
+                        {
+                            ChildCheckResult::Cancelled => None,
+                            ChildCheckResult::Completed { output: out, .. } => Some((*out, None)),
+                        }
+                    };
+
+                match base_exec {
+                    None => return Ok(()),
+                    Some((base_out, base_group_summary_md)) => {
                         let (base_result, base_sig, base_conclusion, base_health) =
                             if base_out.passed {
                                 (
@@ -1417,10 +1587,13 @@ pub(crate) async fn run_check_with_six_gate_triage(
                                 failing_step: base_out.failing_step.clone(),
                                 failure_sig_hash: base_sig,
                                 title: "Gate-5 base_sha verification".into(),
-                                summary: format!(
-                                    "Base branch `{}` verification {}",
-                                    short_sha(&base_sha),
-                                    if base_out.passed { "passed" } else { "failed" }
+                                summary: append_group_summary(
+                                    format!(
+                                        "Base branch `{}` verification {}",
+                                        short_sha(&base_sha),
+                                        if base_out.passed { "passed" } else { "failed" }
+                                    ),
+                                    base_group_summary_md.as_deref(),
                                 ),
                                 excerpt: base_out.raw_excerpt.clone(),
                                 duration_ms: base_out.duration_ms,
@@ -1698,7 +1871,9 @@ async fn finalize_climb_check_flow(
         .await?
         {
             ChildCheckResult::Cancelled => return Ok(()),
-            ChildCheckResult::Completed(base_out) => {
+            ChildCheckResult::Completed {
+                output: base_out, ..
+            } => {
                 if !base_out.passed || base_out.climb_measurement.is_none() {
                     let reason = if let Some(ref f) = base_out.forbidden_path_failure {
                         f.clone()

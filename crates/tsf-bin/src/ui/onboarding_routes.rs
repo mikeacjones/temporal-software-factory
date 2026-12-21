@@ -23,8 +23,8 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
@@ -33,6 +33,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use temporalio_client::{Client as TemporalClient, WorkflowQueryOptions, WorkflowSignalOptions};
 use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_operator::{GhCliOperatorClient, GhOperatorError};
@@ -57,11 +58,14 @@ use tsf_adapters::runner_backend::{
     ExecutionOutcome, OnboardingDryRunWorkload, ResourceOwnership, RunnerBackend,
     RunnerBackendRegistry, RunnerWorkload, TartMacosRunnerBackend,
 };
-use tsf_policy::capacity::CapacityGroupBudget;
+use tsf_policy::capacity::{
+    CapacityAdmissionState, CapacityBudget, CapacityGroupBudget, GrantedLease, LeasePriority,
+    LeaseRequest, parse_runner_pool_name, pool_ram_gib, runner_pool_as_str,
+};
 use tsf_policy::config::{
-    AutonomyMode, CheckStepConfig, CheckTier, HostConfig, ProjectEntry, ProjectRepoEntry,
-    ProjectsConfig, RepoConfig, RepoRole, RunnerAdapterKind, RunnerArch, RunnerOs,
-    RunnerPlatformConfig, RunnerPool, ScheduledTicketPolicy,
+    AutonomyMode, CheckStepConfig, CheckTier, HostConfig, MAX_MACOS_SLOTS, ProjectEntry,
+    ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole, RunnerAdapterKind, RunnerArch,
+    RunnerOs, RunnerPlatformConfig, RunnerPool, ScheduledTicketPolicy,
 };
 use tsf_policy::execution_plan::{
     PlatformId, RunnerIsolationProfile, portable_requirements_from_v1_pool,
@@ -77,6 +81,8 @@ use tsf_policy::console_contracts::{
 
 use tsf_policy::macos::verify_zero_codesign_identities;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
+use tsf_workflows::COORDINATOR_WORKFLOW_ID;
+use tsf_workflows::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
 
 use crate::project::resolve_onboard_git_auth;
 use crate::ui::UiConsoleState;
@@ -2545,103 +2551,584 @@ pub trait OnboardingDryRunExecutor: Send + Sync {
         &'a self,
         input: OnboardingDryRunExecutionInput,
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>>;
-}
 
-/// Mint a unique, safe Docker container name (`tsf-onboard-dryrun-<24-hex>`) so timed-out
-/// or interrupted dry-run containers can ALWAYS be terminated via `docker rm -f <name>` (P2 #14).
-pub fn mint_disposable_docker_container_name() -> Result<String, String> {
-    let suffix = random_hex(12)
-        .map_err(|e| format!("failed to mint disposable Docker container name: {e}"))?;
-    Ok(format!("tsf-onboard-dryrun-{}", suffix.as_str()))
-}
-
-/// Build the hardened `docker run` argument vector for a disposable `linux-standard` / `linux-heavy`
-/// onboarding dry-run container with an explicit unique `--name <container_name>` (Spec §6.2, P2 #14):
-/// - `--rm --name <container_name> --init --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true`
-/// - `--tmpfs /tmp:rw,noexec,nosuid,size=1g`
-/// - Mounts ONLY the isolated scratch checkout at `/workspace` (NEVER executes on host shell!).
-pub fn build_disposable_docker_dry_run_args_with_name(
-    workspace_dir: &Path,
-    image: &str,
-    pool: RunnerPool,
-    container_name: &str,
-    command_script: &str,
-) -> Result<Vec<String>, String> {
-    let name = container_name.trim();
-    if name.is_empty()
-        || !name.starts_with("tsf-onboard-dryrun-")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(format!("unsafe disposable Docker container name '{container_name}'"));
+    /// Execute a dry-run using an optional host-provided [`OnboardingCapacityAdmitter`]
+    /// (defaults to delegating to [`Self::execute_dry_run`] for custom test doubles).
+    fn execute_dry_run_with_admitter<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+        _admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+    ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
+        self.execute_dry_run(input)
     }
-    let (memory_flag, cpus_flag) = match pool {
-        RunnerPool::LinuxStandard => ("4g", "4"),
-        RunnerPool::LinuxHeavy => ("8g", "8"),
-        RunnerPool::MacosXcode => {
-            return Err(
-                "macos-xcode dry-runs MUST run inside a disposable Tart VM, never Docker".into(),
-            );
-        }
-    };
-    let ws = workspace_dir
-        .to_str()
-        .ok_or_else(|| "non-UTF-8 scratch workspace path".to_string())?;
-    Ok(vec![
-        "run".to_string(),
-        "--rm".to_string(),
-        "--name".to_string(),
-        name.to_string(),
-        "--init".to_string(),
-        "--network=none".to_string(),
-        "--read-only".to_string(),
-        "--cap-drop=ALL".to_string(),
-        "--security-opt=no-new-privileges:true".to_string(),
-        "--tmpfs".to_string(),
-        "/tmp:rw,noexec,nosuid,size=1g".to_string(),
-        format!("--memory={memory_flag}"),
-        format!("--memory-swap={memory_flag}"),
-        format!("--cpus={cpus_flag}"),
-        "--pids-limit=512".to_string(),
-        "--label".to_string(),
-        "tsf.managed=true".to_string(),
-        "--label".to_string(),
-        "tsf.kind=onboarding_dry_run".to_string(),
-        "-v".to_string(),
-        format!("{ws}:/workspace"),
-        "-w".to_string(),
-        "/workspace".to_string(),
-        image.to_string(),
-        "sh".to_string(),
-        "-eu".to_string(),
-        "-c".to_string(),
-        command_script.to_string(),
-    ])
 }
 
-/// Convenience wrapper minting a fresh unique `tsf-onboard-dryrun-<hex>` container name and
-/// building the hardened `docker run` argument vector.
-pub fn build_disposable_docker_dry_run_args(
-    workspace_dir: &Path,
-    image: &str,
-    pool: RunnerPool,
-    command_script: &str,
-) -> Result<Vec<String>, String> {
-    let container_name = mint_disposable_docker_container_name()?;
-    build_disposable_docker_dry_run_args_with_name(
-        workspace_dir,
-        image,
+/// Boxed `Send` future returned by object-safe [`OnboardingCapacityAdmitter`] methods.
+pub type BoxOnboardingCapacityFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Structured error returned when onboarding capacity admission cannot grant a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnboardingCapacityError {
+    /// Unified 96 GiB memory ceiling, per-`capacity_group` budget, Apple 2-VM macOS guest cap,
+    /// or coordinator drain prevented admission.
+    CapacityUnavailable(String),
+    /// Live Temporal coordinator query/signal transport failed.
+    CoordinatorUnavailable(String),
+}
+
+impl std::fmt::Display for OnboardingCapacityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityUnavailable(msg) => write!(f, "CapacityUnavailable: {msg}"),
+            Self::CoordinatorUnavailable(msg) => {
+                write!(f, "CapacityUnavailable (coordinator unavailable): {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OnboardingCapacityError {}
+
+/// Capacity admission request for a single disposable onboarding dry-run execution unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnboardingCapacityLeaseRequest {
+    pub lease: LeaseRequest,
+    pub owner_workflow_id: String,
+    pub budget: CapacityBudget,
+}
+
+/// Proof of an admitted onboarding capacity lease that MUST be released via
+/// [`OnboardingCapacityAdmitter::release_lease`] strictly AFTER Runner cleanup finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedOnboardingCapacityLease {
+    pub run_id: RunId,
+    pub capacity_group: String,
+    pub memory_mib: u32,
+}
+
+/// Capacity admission authority enforced before any onboarding dry-run constructs an
+/// [`AdmittedExecutionPlan`] or launches a disposable Runner (ADR-0021, Spec §3.1, §3.3).
+///
+/// - **Primary**: [`TemporalOnboardingCapacityAdmitter`] acquires and releases real leases on
+///   the singleton `CapacityCoordinatorWorkflow` (`coordinator/mac-studio`).
+/// - **Fallback**: [`LocalCapacityAdmissionGuard`] enforces the exact same unified `96 GiB`
+///   memory ceiling, per-`capacity_group` limits, and Apple 2-VM macOS guest EULA cap locally via
+///   [`CapacityAdmissionState`] when Temporal is intentionally unavailable (pre-bootstrap or
+///   isolated offline tests).
+pub trait OnboardingCapacityAdmitter: Send + Sync {
+    fn acquire_lease<'a>(
+        &'a self,
+        request: OnboardingCapacityLeaseRequest,
+        deadline: Instant,
+    ) -> BoxOnboardingCapacityFuture<
+        'a,
+        Result<GrantedOnboardingCapacityLease, OnboardingCapacityError>,
+    >;
+
+    fn release_lease<'a>(
+        &'a self,
+        lease: GrantedOnboardingCapacityLease,
+    ) -> BoxOnboardingCapacityFuture<'a, ()>;
+}
+
+fn active_lease_to_granted(active: &ActiveLease) -> GrantedLease {
+    let pool = parse_runner_pool_name(&active.pool);
+    let ram_gib = if active.maintenance_barrier {
+        0
+    } else if active.ram_gib > 0 {
+        active.ram_gib
+    } else {
+        pool_ram_gib(pool)
+    };
+    GrantedLease {
+        run_id: active.run_id,
         pool,
-        &container_name,
-        command_script,
-    )
+        ram_gib,
+        cli_slot: active.cli_slot,
+        requested_cli_slot: active.cli_slot,
+        workitem_id: active.workitem_id.clone(),
+        project_id: active.project_id.clone(),
+        priority: active.priority,
+        maintenance_barrier: active.maintenance_barrier,
+        trusted_macos_release: active.trusted_macos_release,
+        capacity_group: active.capacity_group.clone(),
+        memory_mib: active.memory_mib,
+    }
+}
+
+fn verify_active_leases_within_budget(
+    active_leases: &BTreeMap<RunId, ActiveLease>,
+    budget: &CapacityBudget,
+    target_group: &str,
+    target_run_id: RunId,
+) -> Result<(), String> {
+    let mut state = CapacityAdmissionState::new(budget.clone());
+    for lease in active_leases.values() {
+        if lease.maintenance_barrier && lease.run_id != target_run_id {
+            return Err("coordinator holds an active maintenance barrier".to_string());
+        }
+        state.insert_active_direct(active_lease_to_granted(lease));
+    }
+    let used_total = state.used_total_ram_mib();
+    let usable_total = state.usable_ram_mib();
+    if used_total > usable_total {
+        return Err(format!(
+            "unified memory ceiling exceeded ({used_total} MiB > {usable_total} MiB)"
+        ));
+    }
+    let active_macos = state.active_macos_guest_count();
+    if active_macos > MAX_MACOS_SLOTS {
+        return Err(format!(
+            "Apple macOS guest VM EULA cap exceeded ({active_macos} > {MAX_MACOS_SLOTS})"
+        ));
+    }
+    if let Some(group_budget) = budget.capacity_groups.get(target_group) {
+        let max_runs = if group_budget.is_macos_guest {
+            group_budget.max_concurrent_runs.min(MAX_MACOS_SLOTS)
+        } else {
+            group_budget.max_concurrent_runs
+        };
+        let active_group = state.active_group_count(target_group);
+        let used_group_mib = state.used_group_memory_mib(target_group);
+        if active_group > max_runs {
+            return Err(format!(
+                "capacity_group '{target_group}' concurrent run limit exceeded ({active_group} > {max_runs})"
+            ));
+        }
+        if used_group_mib > group_budget.memory_mib {
+            return Err(format!(
+                "capacity_group '{target_group}' memory budget exceeded ({used_group_mib} MiB > {} MiB)",
+                group_budget.memory_mib
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Process-local fallback [`OnboardingCapacityAdmitter`] backed by
+/// [`CapacityAdmissionState`] (`CapacityBudget::from(&host_cfg)`), enforcing the unified `96 GiB`
+/// host memory ceiling, per-`capacity_group` limits, and Apple's 2-VM macOS guest EULA cap when
+/// Temporal is intentionally unavailable (pre-bootstrap or isolated unit tests).
+pub struct LocalCapacityAdmissionGuard {
+    state: StdMutex<CapacityAdmissionState>,
+    fixed_budget: bool,
+}
+
+impl std::fmt::Debug for LocalCapacityAdmissionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalCapacityAdmissionGuard")
+            .field("fixed_budget", &self.fixed_budget)
+            .field("active_lease_count", &self.active_lease_count())
+            .field("used_total_ram_mib", &self.used_total_ram_mib())
+            .finish()
+    }
+}
+
+impl LocalCapacityAdmissionGuard {
+    /// Create a guard locked to an explicit [`CapacityBudget`] (ideal for deterministic tests
+    /// or dedicated host budget wiring).
+    pub fn new(budget: CapacityBudget) -> Self {
+        Self {
+            state: StdMutex::new(CapacityAdmissionState::new(budget)),
+            fixed_budget: true,
+        }
+    }
+
+    /// Create a dynamic process-wide guard that synchronizes its budget from incoming
+    /// `host.toml` / executor [`CapacityBudget`] snapshots while preserving active lease
+    /// accounting.
+    pub fn new_dynamic() -> Self {
+        Self {
+            state: StdMutex::new(CapacityAdmissionState::new(CapacityBudget::default())),
+            fixed_budget: false,
+        }
+    }
+
+    pub fn active_lease_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|s| s.active_leases().len())
+            .unwrap_or(0)
+    }
+
+    pub fn used_total_ram_mib(&self) -> u32 {
+        self.state
+            .lock()
+            .map(|s| s.used_total_ram_mib())
+            .unwrap_or(0)
+    }
+
+    pub fn active_macos_guest_count(&self) -> u32 {
+        self.state
+            .lock()
+            .map(|s| s.active_macos_guest_count())
+            .unwrap_or(0)
+    }
+
+    pub fn has_active_lease(&self, run_id: RunId) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.active_leases().contains_key(&run_id))
+            .unwrap_or(false)
+    }
+}
+
+/// Shared process-wide [`LocalCapacityAdmissionGuard`] used automatically whenever no live
+/// Temporal coordinator admitter is attached (pre-Temporal bootstrap or offline tests).
+pub fn shared_local_capacity_admission_guard() -> Arc<LocalCapacityAdmissionGuard> {
+    static GUARD: OnceLock<Arc<LocalCapacityAdmissionGuard>> = OnceLock::new();
+    Arc::clone(GUARD.get_or_init(|| Arc::new(LocalCapacityAdmissionGuard::new_dynamic())))
+}
+
+impl OnboardingCapacityAdmitter for LocalCapacityAdmissionGuard {
+    fn acquire_lease<'a>(
+        &'a self,
+        request: OnboardingCapacityLeaseRequest,
+        _deadline: Instant,
+    ) -> BoxOnboardingCapacityFuture<
+        'a,
+        Result<GrantedOnboardingCapacityLease, OnboardingCapacityError>,
+    > {
+        Box::pin(async move {
+            let mut state = self.state.lock().map_err(|_| {
+                OnboardingCapacityError::CapacityUnavailable(
+                    "local onboarding capacity admission mutex poisoned".to_string(),
+                )
+            })?;
+
+            if !self.fixed_budget {
+                if state.active_leases().is_empty() {
+                    state.update_budget(request.budget.clone());
+                } else {
+                    let mut merged = state.budget();
+                    for (group_id, group_budget) in &request.budget.capacity_groups {
+                        merged
+                            .capacity_groups
+                            .entry(group_id.clone())
+                            .or_insert(*group_budget);
+                    }
+                    state.update_budget(merged);
+                }
+            }
+
+            let run_id = request.lease.run_id;
+            let group_id = request
+                .lease
+                .capacity_group
+                .clone()
+                .unwrap_or_else(|| "studio-linux".to_string());
+            let requested_mib = request
+                .lease
+                .memory_mib
+                .unwrap_or_else(|| pool_ram_gib(request.lease.pool).saturating_mul(1024));
+
+            state.enqueue(request.lease);
+            let granted = state.admit_ready(false);
+            if let Some(lease) = granted.into_iter().find(|g| g.run_id == run_id) {
+                return Ok(GrantedOnboardingCapacityLease {
+                    run_id,
+                    capacity_group: lease.capacity_group.unwrap_or(group_id),
+                    memory_mib: lease.memory_mib.unwrap_or(requested_mib),
+                });
+            }
+
+            // Fail closed without leaving an orphaned waiter in the local queue.
+            state.cancel_waiter(run_id);
+            Err(OnboardingCapacityError::CapacityUnavailable(format!(
+                "local capacity budget saturated for group '{group_id}' requesting {requested_mib} MiB \
+                 (active_total={} / {} MiB, group_active={}, macos_guests={} / {})",
+                state.used_total_ram_mib(),
+                state.usable_ram_mib(),
+                state.active_group_count(&group_id),
+                state.active_macos_guest_count(),
+                MAX_MACOS_SLOTS,
+            )))
+        })
+    }
+
+    fn release_lease<'a>(
+        &'a self,
+        lease: GrantedOnboardingCapacityLease,
+    ) -> BoxOnboardingCapacityFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(mut state) = self.state.lock() {
+                state.release(lease.run_id);
+            }
+        })
+    }
+}
+
+/// Live Temporal [`OnboardingCapacityAdmitter`] coordinating onboarding dry-run capacity leases
+/// with the singleton `CapacityCoordinatorWorkflow` (`coordinator/mac-studio`).
+#[derive(Clone)]
+pub struct TemporalOnboardingCapacityAdmitter {
+    client: TemporalClient,
+    coordinator_workflow_id: String,
+    admission_wait_timeout: Duration,
+    poll_interval: Duration,
+    handshake_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl std::fmt::Debug for TemporalOnboardingCapacityAdmitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemporalOnboardingCapacityAdmitter")
+            .field("coordinator_workflow_id", &self.coordinator_workflow_id)
+            .field("admission_wait_timeout", &self.admission_wait_timeout)
+            .field("poll_interval", &self.poll_interval)
+            .finish()
+    }
+}
+
+impl TemporalOnboardingCapacityAdmitter {
+    pub fn new(client: TemporalClient) -> Self {
+        Self {
+            client,
+            coordinator_workflow_id: COORDINATOR_WORKFLOW_ID.to_string(),
+            admission_wait_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(50),
+            handshake_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn with_coordinator_workflow_id(mut self, workflow_id: impl Into<String>) -> Self {
+        self.coordinator_workflow_id = workflow_id.into();
+        self
+    }
+
+    pub fn with_admission_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.admission_wait_timeout = timeout;
+        self
+    }
+
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval.max(Duration::from_millis(5));
+        self
+    }
+}
+
+impl OnboardingCapacityAdmitter for TemporalOnboardingCapacityAdmitter {
+    fn acquire_lease<'a>(
+        &'a self,
+        request: OnboardingCapacityLeaseRequest,
+        deadline: Instant,
+    ) -> BoxOnboardingCapacityFuture<
+        'a,
+        Result<GrantedOnboardingCapacityLease, OnboardingCapacityError>,
+    > {
+        Box::pin(async move {
+            let wait_deadline = deadline.min(Instant::now() + self.admission_wait_timeout);
+            let run_id = request.lease.run_id;
+            let group_id = request
+                .lease
+                .capacity_group
+                .clone()
+                .unwrap_or_else(|| "studio-linux".to_string());
+            let requested_mib = request
+                .lease
+                .memory_mib
+                .unwrap_or_else(|| pool_ram_gib(request.lease.pool).saturating_mul(1024));
+            let coord = self
+                .client
+                .get_workflow_handle::<CapacityCoordinatorWorkflow>(&self.coordinator_workflow_id);
+
+            loop {
+                let block_reason = {
+                    let _handshake = self.handshake_lock.lock().await;
+                    let status = coord
+                        .query(
+                            CapacityCoordinatorWorkflow::status,
+                            (),
+                            WorkflowQueryOptions::default(),
+                        )
+                        .await
+                        .map_err(|err| {
+                            OnboardingCapacityError::CoordinatorUnavailable(format!(
+                                "failed to query CapacityCoordinatorWorkflow '{}': {err}",
+                                self.coordinator_workflow_id
+                            ))
+                        })?;
+
+                    if status.draining {
+                        Some(format!(
+                            "coordinator '{}' is draining (drain_generation={})",
+                            self.coordinator_workflow_id, status.drain_generation
+                        ))
+                    } else {
+                        let mut sim = CapacityAdmissionState::new(request.budget.clone());
+                        for active in status.active_leases.values() {
+                            sim.insert_active_direct(active_lease_to_granted(active));
+                        }
+                        sim.enqueue(request.lease.clone());
+                        let admitted = sim.admit_ready(false);
+                        if let Some(granted) = admitted.into_iter().find(|g| g.run_id == run_id) {
+                            let active_lease = ActiveLease {
+                                run_id: granted.run_id,
+                                pool: runner_pool_as_str(granted.pool).to_string(),
+                                workitem_id: granted.workitem_id.clone(),
+                                project_id: granted.project_id.clone(),
+                                ram_gib: granted.ram_gib,
+                                cli_slot: None,
+                                priority: granted.priority,
+                                maintenance_barrier: false,
+                                trusted_macos_release: false,
+                                owner_workflow_id: Some(request.owner_workflow_id.clone()),
+                                capacity_group: granted.capacity_group.clone(),
+                                memory_mib: granted.memory_mib,
+                            };
+
+                            coord
+                                .signal(
+                                    CapacityCoordinatorWorkflow::acquire_lease,
+                                    active_lease,
+                                    WorkflowSignalOptions::default(),
+                                )
+                                .await
+                                .map_err(|err| {
+                                    OnboardingCapacityError::CoordinatorUnavailable(format!(
+                                        "failed to signal acquire_lease on '{}': {err}",
+                                        self.coordinator_workflow_id
+                                    ))
+                                })?;
+
+                            // Confirm the coordinator recorded the lease AND verify no concurrent
+                            // workflow raced past the unified 96 GiB / group / 2-macOS-VM ceiling.
+                            let confirm_deadline =
+                                Instant::now() + Duration::from_secs(3).min(wait_deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(250)));
+                            let mut confirmed_status = None;
+                            loop {
+                                let post = coord
+                                    .query(
+                                        CapacityCoordinatorWorkflow::status,
+                                        (),
+                                        WorkflowQueryOptions::default(),
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        OnboardingCapacityError::CoordinatorUnavailable(format!(
+                                            "failed to confirm lease on '{}': {err}",
+                                            self.coordinator_workflow_id
+                                        ))
+                                    })?;
+                                if post.active_leases.contains_key(&run_id) {
+                                    confirmed_status = Some(post);
+                                    break;
+                                }
+                                if Instant::now() >= confirm_deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+
+                            let Some(post_status) = confirmed_status else {
+                                let _ = coord
+                                    .signal(
+                                        CapacityCoordinatorWorkflow::release_lease,
+                                        run_id,
+                                        WorkflowSignalOptions::default(),
+                                    )
+                                    .await;
+                                return Err(OnboardingCapacityError::CoordinatorUnavailable(
+                                    format!(
+                                        "coordinator '{}' did not confirm onboarding lease {run_id} before timeout",
+                                        self.coordinator_workflow_id
+                                    ),
+                                ));
+                            };
+
+                            if post_status.draining {
+                                let _ = coord
+                                    .signal(
+                                        CapacityCoordinatorWorkflow::release_lease,
+                                        run_id,
+                                        WorkflowSignalOptions::default(),
+                                    )
+                                    .await;
+                                Some(format!(
+                                    "coordinator '{}' entered drain during lease confirmation",
+                                    self.coordinator_workflow_id
+                                ))
+                            } else if let Err(overcommit_reason) = verify_active_leases_within_budget(
+                                &post_status.active_leases,
+                                &request.budget,
+                                &group_id,
+                                run_id,
+                            ) {
+                                let _ = coord
+                                    .signal(
+                                        CapacityCoordinatorWorkflow::release_lease,
+                                        run_id,
+                                        WorkflowSignalOptions::default(),
+                                    )
+                                    .await;
+                                Some(format!(
+                                    "concurrent coordinator admission race detected ({overcommit_reason})"
+                                ))
+                            } else {
+                                return Ok(GrantedOnboardingCapacityLease {
+                                    run_id,
+                                    capacity_group: granted.capacity_group.unwrap_or(group_id),
+                                    memory_mib: granted.memory_mib.unwrap_or(requested_mib),
+                                });
+                            }
+                        } else {
+                            Some(format!(
+                                "coordinator '{}' capacity saturated for group '{group_id}' requesting {requested_mib} MiB \
+                                 (active_total={} / {} MiB, group_active={}, macos_guests={} / {})",
+                                self.coordinator_workflow_id,
+                                sim.used_total_ram_mib(),
+                                sim.usable_ram_mib(),
+                                sim.active_group_count(&group_id),
+                                sim.active_macos_guest_count(),
+                                MAX_MACOS_SLOTS,
+                            ))
+                        }
+                    }
+                };
+
+                let reason = block_reason.unwrap_or_else(|| "capacity unavailable".to_string());
+                let now = Instant::now();
+                if now >= wait_deadline {
+                    return Err(OnboardingCapacityError::CapacityUnavailable(reason));
+                }
+                let sleep_for = self
+                    .poll_interval
+                    .min(wait_deadline.saturating_duration_since(now));
+                tokio::time::sleep(sleep_for).await;
+            }
+        })
+    }
+
+    fn release_lease<'a>(
+        &'a self,
+        lease: GrantedOnboardingCapacityLease,
+    ) -> BoxOnboardingCapacityFuture<'a, ()> {
+        Box::pin(async move {
+            let coord = self
+                .client
+                .get_workflow_handle::<CapacityCoordinatorWorkflow>(&self.coordinator_workflow_id);
+            if let Err(err) = coord
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    lease.run_id,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+            {
+                tracing::warn!(
+                    run_id = %lease.run_id,
+                    coordinator = %self.coordinator_workflow_id,
+                    error = %err,
+                    "failed to release onboarding dry-run capacity lease on CapacityCoordinatorWorkflow"
+                );
+            }
+        })
+    }
 }
 
 /// Production [`OnboardingDryRunExecutor`] running drafted `.tsf.toml` v1 (`[preflight]` +
 /// `[[checks]]`) and v2 (`[[check_groups]]` + optional credential-free `prep_commands`)
 /// EXCLUSIVELY through [`RunnerBackendRegistry`] (`DockerRunnerBackend` /
-/// `TartMacosRunnerBackend`, Spec §3.3, ADR-0021).
+/// `TartMacosRunnerBackend`, Spec §3.3, ADR-0021) under strict capacity admission.
 ///
 /// NEVER executes untrusted repository commands on the host shell.
 #[derive(Clone)]
@@ -2657,6 +3144,11 @@ pub struct LiveDisposableOnboardingDryRunExecutor {
     pub registry_override: Option<Arc<RunnerBackendRegistry>>,
     /// Optional capacity group budgets paired with `registry_override`.
     pub capacity_groups_override: Option<BTreeMap<String, CapacityGroupBudget>>,
+    /// Optional explicit [`OnboardingCapacityAdmitter`] override (e.g., live Temporal
+    /// [`TemporalOnboardingCapacityAdmitter`] or a dedicated [`LocalCapacityAdmissionGuard`]).
+    /// When `None`, inherits `UiConsoleState.onboarding_capacity_admitter` or falls back to
+    /// [`shared_local_capacity_admission_guard`].
+    pub capacity_admitter: Option<Arc<dyn OnboardingCapacityAdmitter>>,
 }
 
 impl std::fmt::Debug for LiveDisposableOnboardingDryRunExecutor {
@@ -2677,6 +3169,7 @@ impl std::fmt::Debug for LiveDisposableOnboardingDryRunExecutor {
                     .map(|reg| reg.platform_ids()),
             )
             .field("capacity_groups_override", &self.capacity_groups_override)
+            .field("has_capacity_admitter", &self.capacity_admitter.is_some())
             .finish()
     }
 }
@@ -2693,6 +3186,7 @@ impl Default for LiveDisposableOnboardingDryRunExecutor {
             remote_url_override: None,
             registry_override: None,
             capacity_groups_override: None,
+            capacity_admitter: None,
         }
     }
 }
@@ -2736,12 +3230,15 @@ fn create_workspace_tar_bytes(workspace: &Path) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-/// Async drop guard ensuring cancellation and [`RunnerBackend::reconcile`] cleanup run even if
-/// the onboarding dry-run future is dropped mid-flight (e.g., client disconnect or task abort).
+/// Async drop guard ensuring cancellation, [`RunnerBackend::reconcile`] cleanup, and
+/// [`OnboardingCapacityAdmitter::release_lease`] (strictly AFTER `reconcile` finishes!) run
+/// even if the onboarding dry-run future is dropped mid-flight (e.g., client disconnect or task abort).
 struct RunnerBackendReconcileDropGuard {
     backend: Arc<dyn RunnerBackend>,
     ownership: ResourceOwnership,
     cancel: CancellationToken,
+    admitter: Arc<dyn OnboardingCapacityAdmitter>,
+    lease: Option<GrantedOnboardingCapacityLease>,
     armed: bool,
 }
 
@@ -2750,17 +3247,22 @@ impl RunnerBackendReconcileDropGuard {
         backend: Arc<dyn RunnerBackend>,
         ownership: ResourceOwnership,
         cancel: CancellationToken,
+        admitter: Arc<dyn OnboardingCapacityAdmitter>,
+        lease: GrantedOnboardingCapacityLease,
     ) -> Self {
         Self {
             backend,
             ownership,
             cancel,
+            admitter,
+            lease: Some(lease),
             armed: true,
         }
     }
 
-    fn disarm(&mut self) {
+    fn disarm_and_take_lease(&mut self) -> Option<GrantedOnboardingCapacityLease> {
         self.armed = false;
+        self.lease.take()
     }
 }
 
@@ -2773,6 +3275,8 @@ impl Drop for RunnerBackendReconcileDropGuard {
         self.cancel.cancel();
         let backend = Arc::clone(&self.backend);
         let ownership = self.ownership.clone();
+        let admitter = Arc::clone(&self.admitter);
+        let lease = self.lease.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = tokio::time::timeout(
@@ -2780,6 +3284,13 @@ impl Drop for RunnerBackendReconcileDropGuard {
                     backend.reconcile(&ownership),
                 )
                 .await;
+                if let Some(lease) = lease {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        admitter.release_lease(lease),
+                    )
+                    .await;
+                }
             });
         }
     }
@@ -2790,6 +3301,8 @@ async fn execute_admitted_with_deadline_and_reconcile(
     admitted: &AdmittedExecutionPlan,
     workload: RunnerWorkload,
     ownership: ResourceOwnership,
+    admitter: Arc<dyn OnboardingCapacityAdmitter>,
+    granted_lease: GrantedOnboardingCapacityLease,
     deadline: Instant,
 ) -> (Result<ExecutionOutcome, RunnerError>, bool) {
     let cancel = CancellationToken::new();
@@ -2797,13 +3310,18 @@ async fn execute_admitted_with_deadline_and_reconcile(
         Arc::clone(&backend),
         ownership.clone(),
         cancel.clone(),
+        Arc::clone(&admitter),
+        granted_lease,
     );
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await;
-        guard.disarm();
+        if let Some(lease) = guard.disarm_and_take_lease() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), admitter.release_lease(lease))
+                .await;
+        }
         return (
             Err(RunnerError::Cancelled {
                 reason: "disposable runner step exceeded bounded timeout ceiling".into(),
@@ -2821,7 +3339,7 @@ async fn execute_admitted_with_deadline_and_reconcile(
         cancel_for_timer.cancel();
     });
 
-    let outer_limit = remaining.saturating_add(Duration::from_secs(5));
+    let outer_limit = remaining.saturating_add(Duration::from_millis(250));
     let exec_res = match tokio::time::timeout(
         outer_limit,
         backend.execute(admitted, workload, cancel.clone()),
@@ -2848,7 +3366,9 @@ async fn execute_admitted_with_deadline_and_reconcile(
     if needs_reconcile || timed_out {
         let _ = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await;
     }
-    guard.disarm();
+    if let Some(lease) = guard.disarm_and_take_lease() {
+        let _ = tokio::time::timeout(Duration::from_secs(10), admitter.release_lease(lease)).await;
+    }
 
     (exec_res, timed_out)
 }
@@ -3058,20 +3578,37 @@ where
     })
 }
 
+type OnboardingRegistryContext = (
+    Arc<RunnerBackendRegistry>,
+    BTreeMap<String, CapacityGroupBudget>,
+    CapacityBudget,
+);
+
 impl LiveDisposableOnboardingDryRunExecutor {
-    /// Construct a default [`RunnerBackendRegistry`] and [`CapacityGroupBudget`] map from the
-    /// executor's configured `docker_bin`/`linux_image` and `tart_bin`/`tart_base_image`/`softnet_bin`
-    /// (used when `<state_dir>/host.toml` is absent).
-    fn build_default_registry_and_groups(
+    fn resolve_admitter(
         &self,
-        include_macos: bool,
-    ) -> (Arc<RunnerBackendRegistry>, BTreeMap<String, CapacityGroupBudget>) {
+        admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+    ) -> Arc<dyn OnboardingCapacityAdmitter> {
+        if let Some(admitter) = &self.capacity_admitter {
+            Arc::clone(admitter)
+        } else if let Some(admitter) = admitter_override {
+            admitter
+        } else {
+            shared_local_capacity_admission_guard()
+        }
+    }
+
+    /// Construct a default [`RunnerBackendRegistry`], [`CapacityGroupBudget`] map, and unified
+    /// [`CapacityBudget`] from the executor's configured binaries/images (used when
+    /// `<state_dir>/host.toml` is absent).
+    fn build_default_registry_and_groups(&self, include_macos: bool) -> OnboardingRegistryContext {
         let mut reg = RunnerBackendRegistry::new();
         let linux_platform = RunnerPlatformConfig {
             id: PlatformId("studio-linux-base".to_string()),
             adapter: RunnerAdapterKind::Docker,
             runtime: Some("orbstack".to_string()),
             image: Some(self.linux_image.clone()),
+            allow_mutable_tag: true,
             base_image: None,
             capacity_group: "studio-linux".to_string(),
             os: RunnerOs::Linux,
@@ -3105,6 +3642,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 adapter: RunnerAdapterKind::TartMacos,
                 runtime: None,
                 image: None,
+                allow_mutable_tag: false,
                 base_image: Some(self.tart_base_image.clone()),
                 capacity_group: "studio-macos".to_string(),
                 os: RunnerOs::Macos,
@@ -3126,24 +3664,26 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 "studio-macos".to_string(),
                 CapacityGroupBudget {
                     memory_mib: 48 * 1024,
-                    max_concurrent_runs: 2,
+                    max_concurrent_runs: MAX_MACOS_SLOTS,
                     is_macos_guest: true,
                 },
             );
         }
 
-        (Arc::new(reg), groups)
+        let budget = CapacityBudget {
+            macos_slots: MAX_MACOS_SLOTS,
+            capacity_groups: groups.clone(),
+            ..CapacityBudget::default()
+        };
+        (Arc::new(reg), groups, budget)
     }
 
-    /// Resolve the active [`RunnerBackendRegistry`] and capacity group budgets from
-    /// `registry_override`, `<state_dir>/host.toml` (fail-closed on symlink or parse errors),
-    /// or the synthesized host defaults.
-    fn build_registry_and_groups(
-        &self,
-        state_dir: &Path,
-    ) -> Result<(Arc<RunnerBackendRegistry>, BTreeMap<String, CapacityGroupBudget>), String> {
+    /// Resolve the active [`RunnerBackendRegistry`], capacity group budgets, and unified
+    /// [`CapacityBudget`] from `registry_override`, `<state_dir>/host.toml` (fail-closed on
+    /// symlink or parse errors), or the synthesized host defaults.
+    fn build_registry_and_groups(&self, state_dir: &Path) -> Result<OnboardingRegistryContext, String> {
         if let Some(reg) = &self.registry_override {
-            let groups = match &self.capacity_groups_override {
+            let mut groups = match &self.capacity_groups_override {
                 Some(g) => g.clone(),
                 None => {
                     let mut g = BTreeMap::from([
@@ -3167,7 +3707,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                             "studio-macos".to_string(),
                             CapacityGroupBudget {
                                 memory_mib: 48 * 1024,
-                                max_concurrent_runs: 2,
+                                max_concurrent_runs: MAX_MACOS_SLOTS,
                                 is_macos_guest: true,
                             },
                         ),
@@ -3178,7 +3718,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                             let is_macos = cfg.adapter == RunnerAdapterKind::TartMacos;
                             g.entry(cfg.capacity_group.clone()).or_insert(CapacityGroupBudget {
                                 memory_mib: 48 * 1024,
-                                max_concurrent_runs: if is_macos { 2 } else { 6 },
+                                max_concurrent_runs: if is_macos { MAX_MACOS_SLOTS } else { 6 },
                                 is_macos_guest: is_macos,
                             });
                         }
@@ -3186,7 +3726,22 @@ impl LiveDisposableOnboardingDryRunExecutor {
                     g
                 }
             };
-            return Ok((Arc::clone(reg), groups));
+            for group in groups.values_mut() {
+                if group.is_macos_guest {
+                    group.max_concurrent_runs = group.max_concurrent_runs.min(MAX_MACOS_SLOTS);
+                }
+            }
+            let host_path = state_dir.join("host.toml");
+            let mut budget = match fs::symlink_metadata(&host_path) {
+                Ok(meta) if !meta.file_type().is_symlink() => fs::read_to_string(&host_path)
+                    .ok()
+                    .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
+                    .map(|cfg| CapacityBudget::from(&cfg))
+                    .unwrap_or_default(),
+                _ => CapacityBudget::default(),
+            };
+            budget.capacity_groups = groups.clone();
+            return Ok((Arc::clone(reg), groups, budget));
         }
 
         let host_path = state_dir.join("host.toml");
@@ -3207,25 +3762,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 let host_cfg = HostConfig::from_toml_str(&raw)
                     .map_err(|e| format!("failed to parse {}: {e}", host_path.display()))?;
                 let platforms = host_cfg.effective_runner_platforms();
-                let groups: BTreeMap<String, CapacityGroupBudget> = host_cfg
-                    .effective_capacity_groups()
-                    .into_iter()
-                    .map(|g| {
-                        let is_macos_guest = g.id == "studio-macos"
-                            || platforms.iter().any(|p| {
-                                p.capacity_group == g.id
-                                    && p.adapter == RunnerAdapterKind::TartMacos
-                            });
-                        (
-                            g.id,
-                            CapacityGroupBudget {
-                                memory_mib: g.memory_mib,
-                                max_concurrent_runs: g.max_concurrent_runs,
-                                is_macos_guest,
-                            },
-                        )
-                    })
-                    .collect();
+                let budget = CapacityBudget::from(&host_cfg);
+                let groups = budget.capacity_groups.clone();
 
                 let registry = if host_cfg.runner_platforms.is_empty()
                     && (self.linux_image != DEFAULT_LINUX_RUNNER_IMAGE
@@ -3261,14 +3799,14 @@ impl LiveDisposableOnboardingDryRunExecutor {
                         Some(self.softnet_bin.clone()),
                     )
                 };
-                Ok((Arc::new(registry), groups))
+                Ok((Arc::new(registry), groups, budget))
             }
         }
     }
 
     /// Execute one isolated Linux Docker dry-run step exclusively through [`RunnerBackendRegistry`]
-    /// -> [`DockerRunnerBackend`] with deadline-driven cancellation and guaranteed
-    /// [`RunnerBackend::reconcile`] cleanup on timeout, abnormal exit, error, or drop.
+    /// -> [`DockerRunnerBackend`] under capacity admission with deadline-driven cancellation and
+    /// guaranteed [`RunnerBackend::reconcile`] + capacity lease release on exit, error, or drop.
     ///
     /// Returns `(exit_code, output, duration_ms, timed_out, container_name)`.
     pub async fn run_disposable_docker_step(
@@ -3290,7 +3828,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 .await
                 .map_err(|e| format!("workspace archive task failed: {e}"))??;
 
-        let (registry, groups) = self.build_default_registry_and_groups(false);
+        let (registry, groups, budget) = self.build_default_registry_and_groups(false);
         let req = portable_requirements_from_v1_pool(pool);
         let resolved = registry
             .resolve_plan(
@@ -3308,10 +3846,37 @@ impl LiveDisposableOnboardingDryRunExecutor {
         );
         let run_id = mint_onboarding_run_id()?;
         let container_name = run_id.runner_name();
-        let workitem_id = "onboarding/dry-run-step".to_string();
+        let workitem_id = format!("onboarding/dry-run/step/{run_id}");
         let owner_workflow_id = format!("onboarding-dry-run/{run_id}");
+        let admitter = self.resolve_admitter(None);
+        let granted_lease = admitter
+            .acquire_lease(
+                OnboardingCapacityLeaseRequest {
+                    lease: LeaseRequest {
+                        run_id,
+                        pool,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(workitem_id.clone()),
+                        project_id: "onboarding/dry-run-step".to_string(),
+                        max_project_workitems: u32::MAX,
+                        priority: LeasePriority::P2,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some(resolved.capacity_group.0.clone()),
+                        memory_mib: Some(
+                            u32::try_from(resolved.allocation.memory_mib).unwrap_or(u32::MAX),
+                        ),
+                    },
+                    owner_workflow_id: owner_workflow_id.clone(),
+                    budget,
+                },
+                deadline,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         let admitted = AdmittedExecutionPlan {
-            run_id,
+            run_id: granted_lease.run_id,
             workitem_id: Some(workitem_id.clone()),
             owner_workflow_id: Some(owner_workflow_id.clone()),
             plan: resolved,
@@ -3336,6 +3901,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
             artifacts_on_failure: Vec::new(),
             max_output_bytes: MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2,
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            options: Default::default(),
         });
 
         let (exec_res, timed_out) = execute_admitted_with_deadline_and_reconcile(
@@ -3343,6 +3909,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
             &admitted,
             workload,
             ownership,
+            admitter,
+            granted_lease,
             deadline,
         )
         .await;
@@ -3375,6 +3943,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
     async fn execute_dry_run_via_runner_backend(
         &self,
         input: OnboardingDryRunExecutionInput,
+        admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
     ) -> Result<OnboardingDryRunExecutionOutput, String> {
         let gh_bin = self.gh_bin.clone();
         let remote_url_override = self.remote_url_override.clone();
@@ -3399,7 +3968,9 @@ impl LiveDisposableOnboardingDryRunExecutor {
         .await
         .map_err(|e| format!("disposable dry-run checkout task join failed: {e}"))??;
 
-        let (registry, capacity_groups) = self.build_registry_and_groups(&input.state_dir)?;
+        let (registry, capacity_groups, capacity_budget) =
+            self.build_registry_and_groups(&input.state_dir)?;
+        let admitter = self.resolve_admitter(admitter_override);
         let timeout_mins = input.timeout_minutes.clamp(1, MAX_DRY_RUN_TIMEOUT_MINUTES);
         let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_mins) * 60);
         let check_groups = input.repo_cfg.effective_check_groups();
@@ -3476,10 +4047,56 @@ impl LiveDisposableOnboardingDryRunExecutor {
             }
 
             let run_id = mint_onboarding_run_id()?;
-            let workitem_id = format!("onboarding/{}/{}", input.owner, input.repo);
+            let lease_pool = if needs_macos_gate0 {
+                RunnerPool::MacosXcode
+            } else if resolved.allocation.memory_mib > 8 * 1024 {
+                RunnerPool::LinuxHeavy
+            } else {
+                RunnerPool::LinuxStandard
+            };
+            let project_id = format!("onboarding/{}/{}", input.owner, input.repo);
+            let workitem_id = format!(
+                "onboarding/dry-run/{}/{}/{}",
+                input.owner, input.repo, group.name
+            );
             let owner_workflow_id = format!("onboarding-dry-run/{run_id}");
+
+            // Acquire strict capacity admission BEFORE constructing `AdmittedExecutionPlan`
+            // or launching any Runner (ADR-0021, unified 96 GiB budget + per-group + 2-macOS-VM cap).
+            let granted_lease = admitter
+                .acquire_lease(
+                    OnboardingCapacityLeaseRequest {
+                        lease: LeaseRequest {
+                            run_id,
+                            pool: lease_pool,
+                            cli_slot: None,
+                            fallback_cli_slot: None,
+                            workitem_id: Some(workitem_id.clone()),
+                            project_id,
+                            max_project_workitems: u32::MAX,
+                            priority: LeasePriority::P2,
+                            maintenance_barrier: false,
+                            trusted_macos_release: false,
+                            capacity_group: Some(resolved.capacity_group.0.clone()),
+                            memory_mib: Some(
+                            u32::try_from(resolved.allocation.memory_mib).unwrap_or(u32::MAX),
+                        ),
+                        },
+                        owner_workflow_id: owner_workflow_id.clone(),
+                        budget: capacity_budget.clone(),
+                    },
+                    deadline,
+                )
+                .await
+                .map_err(|err| {
+                    format!(
+                        "{err} (check group '{}', capacity_group '{}')",
+                        group.name, resolved.capacity_group.0
+                    )
+                })?;
+
             let admitted = AdmittedExecutionPlan {
-                run_id,
+                run_id: granted_lease.run_id,
                 workitem_id: Some(workitem_id.clone()),
                 owner_workflow_id: Some(owner_workflow_id.clone()),
                 plan: resolved,
@@ -3500,6 +4117,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 artifacts_on_failure: group.artifacts_on_failure.clone(),
                 max_output_bytes: MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2,
                 max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+                options: Default::default(),
             });
 
             let (exec_res, timed_out) = execute_admitted_with_deadline_and_reconcile(
@@ -3507,6 +4125,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 &admitted,
                 workload,
                 ownership,
+                Arc::clone(&admitter),
+                granted_lease,
                 deadline,
             )
             .await;
@@ -3638,7 +4258,20 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
         input: OnboardingDryRunExecutionInput,
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
         let executor = self.clone();
-        Box::pin(async move { executor.execute_dry_run_via_runner_backend(input).await })
+        Box::pin(async move { executor.execute_dry_run_via_runner_backend(input, None).await })
+    }
+
+    fn execute_dry_run_with_admitter<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+        admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+    ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
+        let executor = self.clone();
+        Box::pin(async move {
+            executor
+                .execute_dry_run_via_runner_backend(input, admitter_override)
+                .await
+        })
     }
 }
 
@@ -3906,16 +4539,19 @@ pub async fn handle_onboarding_dry_run(
 
     let exec_out = match state
         .onboarding_dry_run_executor
-        .execute_dry_run(OnboardingDryRunExecutionInput {
-            owner: parsed_repo.owner.clone(),
-            repo: parsed_repo.name.clone(),
-            base_sha: base_sha.clone(),
-            tsf_toml: req.tsf_toml.clone(),
-            repo_cfg: repo_cfg.clone(),
-            pool: effective_pool,
-            timeout_minutes,
-            state_dir: state_dir.clone(),
-        })
+        .execute_dry_run_with_admitter(
+            OnboardingDryRunExecutionInput {
+                owner: parsed_repo.owner.clone(),
+                repo: parsed_repo.name.clone(),
+                base_sha: base_sha.clone(),
+                tsf_toml: req.tsf_toml.clone(),
+                repo_cfg: repo_cfg.clone(),
+                pool: effective_pool,
+                timeout_minutes,
+                state_dir: state_dir.clone(),
+            },
+            state.onboarding_capacity_admitter.clone(),
+        )
         .await
     {
         Ok(out) => out,
@@ -3964,6 +4600,8 @@ pub async fn handle_onboarding_dry_run(
                 || err.contains("stale execution plan")
             {
                 (StatusCode::CONFLICT, "stale_execution_plan")
+            } else if err.contains("CapacityUnavailable") || err.contains("capacity unavailable") {
+                (StatusCode::SERVICE_UNAVAILABLE, "capacity_unavailable")
             } else {
                 (StatusCode::BAD_GATEWAY, "disposable_runner_failed")
             };

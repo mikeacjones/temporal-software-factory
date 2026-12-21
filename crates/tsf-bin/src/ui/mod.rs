@@ -56,11 +56,14 @@ pub use console_routes::{
     TemporalInteractiveTurnClient, VerifiedRepoHead, render_projects_toml_canonical_diff,
 };
 pub use onboarding_routes::{
-    InspectedRepoSnapshot, LiveDisposableOnboardingDryRunExecutor, LiveGhOnboardingPrOpener,
-    LiveGhOnboardingPrStatusChecker, LiveOnboardingInspector, OnboardingDryRunCheckResult,
-    OnboardingDryRunExecutionInput, OnboardingDryRunExecutionOutput, OnboardingDryRunExecutor,
-    OnboardingInspector, OnboardingPrOpener, OnboardingPrStatusChecker, OnboardingPrStatusResult,
+    GrantedOnboardingCapacityLease, InspectedRepoSnapshot, LiveDisposableOnboardingDryRunExecutor,
+    LiveGhOnboardingPrOpener, LiveGhOnboardingPrStatusChecker, LiveOnboardingInspector,
+    LocalCapacityAdmissionGuard, OnboardingCapacityAdmitter, OnboardingCapacityError,
+    OnboardingCapacityLeaseRequest, OnboardingDryRunCheckResult, OnboardingDryRunExecutionInput,
+    OnboardingDryRunExecutionOutput, OnboardingDryRunExecutor, OnboardingInspector,
+    OnboardingPrOpener, OnboardingPrStatusChecker, OnboardingPrStatusResult,
     OpenConfigPrExecutionRequest, OpenConfigPrPayload, OpenedConfigPrResult,
+    TemporalOnboardingCapacityAdmitter, shared_local_capacity_admission_guard,
 };
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 
@@ -83,6 +86,12 @@ pub trait UiReleaseClient: Send + Sync {
         project_id: String,
         tag: String,
     ) -> BoxUiFuture<'a, Result<PublishPublicReport, ProjectCliError>>;
+
+    /// Optional underlying live Temporal client exposed so [`UiConsoleState`] can automatically
+    /// attach [`TemporalOnboardingCapacityAdmitter`] without altering existing builder call sites.
+    fn temporal_client(&self) -> Option<Client> {
+        None
+    }
 }
 
 /// Live Temporal implementation of [`UiReleaseClient`] delegating to `ctl_release` and `project`.
@@ -123,6 +132,10 @@ impl UiReleaseClient for TemporalUiReleaseClient {
                 .await
         })
     }
+
+    fn temporal_client(&self) -> Option<Client> {
+        Some(self.client.clone())
+    }
 }
 
 /// Summary returned by [`UiConsoleState::reconcile_interrupted_approvals`].
@@ -143,6 +156,12 @@ pub trait UiScheduleReconciler: Send + Sync {
         &'a self,
         project_filter: Option<String>,
     ) -> BoxUiFuture<'a, Result<ScheduleReconcileReport, ScheduleCliError>>;
+
+    /// Optional underlying live Temporal client exposed so [`UiConsoleState`] can automatically
+    /// attach [`TemporalOnboardingCapacityAdmitter`] without altering existing builder call sites.
+    fn temporal_client(&self) -> Option<Client> {
+        None
+    }
 }
 
 /// Live Temporal implementation of [`UiScheduleReconciler`] delegating to `schedule::reconcile_project_schedules`.
@@ -167,6 +186,10 @@ impl UiScheduleReconciler for TemporalUiScheduleReconciler {
             reconcile_project_schedules(&self.client, &self.state_dir, project_filter.as_deref())
                 .await
         })
+    }
+
+    fn temporal_client(&self) -> Option<Client> {
+        Some(self.client.clone())
     }
 }
 
@@ -212,6 +235,10 @@ pub struct UiConsoleState {
     pub onboarding_inspector: Arc<dyn OnboardingInspector>,
     /// Injectable disposable Runner executor for Step 3 (`POST /local/v1/onboarding/dry-run`).
     pub onboarding_dry_run_executor: Arc<dyn OnboardingDryRunExecutor>,
+    /// Optional capacity admission authority for onboarding dry-runs (automatically wired to
+    /// [`TemporalOnboardingCapacityAdmitter`] when a live Temporal client is attached; falls back
+    /// to [`shared_local_capacity_admission_guard`] when Temporal is unavailable).
+    pub onboarding_capacity_admitter: Option<Arc<dyn OnboardingCapacityAdmitter>>,
     /// Injectable config PR opener for Step 4 (`onboarding.open_config_pr` / `config.open_pr`).
     pub onboarding_pr_opener: Arc<dyn OnboardingPrOpener>,
     /// Injectable PR merge-status & post-merge `HEAD` checker for Step 5 (`POST /local/v1/onboarding/pr-status`).
@@ -261,6 +288,7 @@ impl UiConsoleState {
             dry_run_check_verifier: Arc::new(HostOnboardingDryRunCheckVerifier),
             onboarding_inspector: Arc::new(LiveOnboardingInspector::default()),
             onboarding_dry_run_executor: Arc::new(LiveDisposableOnboardingDryRunExecutor::default()),
+            onboarding_capacity_admitter: None,
             onboarding_pr_opener: Arc::new(LiveGhOnboardingPrOpener::default()),
             onboarding_pr_status_checker: Arc::new(LiveGhOnboardingPrStatusChecker::default()),
             pairing_challenges: Arc::new(PairingChallengeStore::new()),
@@ -694,6 +722,12 @@ impl UiConsoleState {
 
     /// Attach the Temporal release staging dispatcher (`POST /api/v1/releases/...`).
     pub fn with_release_client(mut self, release_client: Arc<dyn UiReleaseClient>) -> Self {
+        if self.onboarding_capacity_admitter.is_none()
+            && let Some(client) = release_client.temporal_client()
+        {
+            self.onboarding_capacity_admitter =
+                Some(Arc::new(TemporalOnboardingCapacityAdmitter::new(client)));
+        }
         self.release_client = Some(release_client);
         self
     }
@@ -703,7 +737,23 @@ impl UiConsoleState {
         mut self,
         schedule_reconciler: Arc<dyn UiScheduleReconciler>,
     ) -> Self {
+        if self.onboarding_capacity_admitter.is_none()
+            && let Some(client) = schedule_reconciler.temporal_client()
+        {
+            self.onboarding_capacity_admitter =
+                Some(Arc::new(TemporalOnboardingCapacityAdmitter::new(client)));
+        }
         self.schedule_reconciler = Some(schedule_reconciler);
+        self
+    }
+
+    /// Attach an explicit capacity admission authority for onboarding dry-runs (e.g.,
+    /// [`TemporalOnboardingCapacityAdmitter`] or a dedicated [`LocalCapacityAdmissionGuard`]).
+    pub fn with_onboarding_capacity_admitter(
+        mut self,
+        admitter: Arc<dyn OnboardingCapacityAdmitter>,
+    ) -> Self {
+        self.onboarding_capacity_admitter = Some(admitter);
         self
     }
 

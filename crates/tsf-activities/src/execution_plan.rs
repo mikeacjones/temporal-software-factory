@@ -11,6 +11,7 @@ use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::GitHubAppClient;
+use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner_backend::RunnerBackendRegistry;
 use tsf_policy::capacity::{CapacityBudget, CapacityGroupBudget};
 use tsf_policy::config::{
@@ -170,17 +171,125 @@ impl LiveExecutionPlanResolver {
         }
     }
 
+    fn resolve_interactive_repo_coordinates(
+        &self,
+        input: &ResolveExecutionPlanInput,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let mut owner = input
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut repo = input
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut commit_sha = input
+            .commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut effective_project_id = Some(input.project_id.trim())
+            .filter(|s| !s.is_empty() && !s.starts_with("_session/"))
+            .map(ToOwned::to_owned);
+
+        // 1. Hydrate pinned `(repo, pinned_sha, project_id)` from `interactive_sessions` in
+        //    `runs-ledger.db` when `workitem_id` carries `session-turn/<session_id>/<turn_id>`.
+        if (owner.is_none() || repo.is_none() || commit_sha.is_none())
+            && let Some(wf_id) = input.workitem_id.as_deref()
+            && let Some(rest) = wf_id.strip_prefix("session-turn/")
+            && let Some((session_id, _turn_id)) = rest.split_once('/')
+            && !session_id.is_empty()
+        {
+            let ledger_path = self.state_dir.join("runs-ledger.db");
+            if ledger_path.is_file()
+                && let Ok(ledger) = RunsLedger::open(&ledger_path)
+                && let Ok(Some(session)) = ledger.get_interactive_session(session_id)
+            {
+                if (owner.is_none() || repo.is_none())
+                    && let Some(ref slug) = session.repo
+                    && let Some((o, r)) = slug.trim().split_once('/')
+                    && !o.trim().is_empty()
+                    && !r.trim().is_empty()
+                {
+                    owner = Some(o.trim().to_string());
+                    repo = Some(r.trim().to_string());
+                }
+                if commit_sha.is_none()
+                    && let Some(ref sha) = session.pinned_sha
+                    && !sha.trim().is_empty()
+                {
+                    commit_sha = Some(sha.trim().to_string());
+                }
+                if effective_project_id.is_none()
+                    && let Some(ref pid) = session.project_id
+                    && !pid.trim().is_empty()
+                {
+                    effective_project_id = Some(pid.trim().to_string());
+                }
+            }
+        }
+
+        // 2. Fall back to `projects.toml` primary repo coordinates when `project_id` is enrolled.
+        if (owner.is_none() || repo.is_none())
+            && let Some(ref pid) = effective_project_id
+            && let Ok(raw) = std::fs::read_to_string(&self.projects_path)
+            && let Ok(cfg) = ProjectsConfig::from_toml_str(&raw)
+            && let Some(proj) = cfg.projects.iter().find(|p| p.project_id == *pid)
+            && let Some(primary) = proj.primary_repo()
+        {
+            if !primary.owner.trim().is_empty() && !primary.name.trim().is_empty() {
+                owner = Some(primary.owner.trim().to_string());
+                repo = Some(primary.name.trim().to_string());
+            } else if let Some(ref slug) = primary.repository
+                && let Some((o, r)) = slug.trim().split_once('/')
+                && !o.trim().is_empty()
+                && !r.trim().is_empty()
+            {
+                owner = Some(o.trim().to_string());
+                repo = Some(r.trim().to_string());
+            }
+        }
+
+        // 3. If `(owner, repo)` are known but `commit_sha` is not explicitly pinned, resolve `HEAD`
+        //    from the local bare mirror so interactive turns inherit repo `.tsf.toml` requirements.
+        if commit_sha.is_none()
+            && let (Some(o), Some(r)) = (&owner, &repo)
+        {
+            let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+            if let Ok(head_sha) = mirrors.resolve_commit_sha(o, r, "HEAD") {
+                commit_sha = Some(head_sha);
+            }
+        }
+
+        (owner, repo, commit_sha)
+    }
+
     /// Resolve a [`ResolveExecutionPlanInput`] directly (used by Temporal and unit/integration tests).
     pub async fn resolve_direct(
         &self,
         input: ResolveExecutionPlanInput,
     ) -> Result<ResolveExecutionPlanOutput, ActivityError> {
         let project_max_timeout = self.resolve_project_max_timeout_minutes(&input.project_id);
+        let (eff_owner, eff_repo, eff_commit_sha) =
+            if input.task_kind == ExecutionPlanTaskKind::InteractiveTurn {
+                self.resolve_interactive_repo_coordinates(&input)
+            } else {
+                (
+                    input.owner.clone(),
+                    input.repo.clone(),
+                    input.commit_sha.clone(),
+                )
+            };
         let repo_cfg = self
             .read_pinned_repo_config(
-                input.owner.as_deref(),
-                input.repo.as_deref(),
-                input.commit_sha.as_deref(),
+                eff_owner.as_deref(),
+                eff_repo.as_deref(),
+                eff_commit_sha.as_deref(),
             )
             .await?;
         let descriptors = self.registry.inspect_descriptors().await;

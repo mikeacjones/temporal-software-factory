@@ -273,6 +273,10 @@ pub struct RunWorkflowOutput {
     pub adversarial_stage1_outcome: Option<ExecuteAdversarialStage1Output>,
     #[serde(default)]
     pub cancelled: bool,
+    /// Actual final admitted `platform_id` executed by this Run (reflecting any
+    /// `StaleExecutionPlan` re-admission, Spec §3.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_platform_id: Option<String>,
 }
 
 /// Payload delivered by `CapacityCoordinatorWorkflow` when a Run's capacity lease is
@@ -555,6 +559,7 @@ fn cancelled_before_lease_output(run_id: RunId) -> RunWorkflowOutput {
         agent_outcome: None,
         adversarial_stage1_outcome: None,
         cancelled: true,
+        executed_platform_id: None,
     }
 }
 
@@ -663,6 +668,7 @@ impl RunWorkflow {
                     agent_outcome: None,
                     adversarial_stage1_outcome: None,
                     cancelled: false,
+                    executed_platform_id: None,
                 })
             }
 
@@ -726,6 +732,7 @@ impl RunWorkflow {
                                         agent_outcome: None,
                                         adversarial_stage1_outcome: None,
                                         cancelled: false,
+                                        executed_platform_id: None,
                                     });
                                 }
                             }
@@ -738,6 +745,7 @@ impl RunWorkflow {
                             });
                         }
 
+                        let executed_platform_id = Some(plan.platform_id.0.clone());
                         let runner_queue = plan.task_queue.clone();
                         let capacity_group = Some(plan.capacity_group.0.clone());
                         let memory_mib = u32::try_from(plan.allocation.memory_mib).ok();
@@ -780,6 +788,7 @@ impl RunWorkflow {
                                         agent_outcome: None,
                                         adversarial_stage1_outcome: None,
                                         cancelled: false,
+                                        executed_platform_id: None,
                                     });
                                 }
                             }
@@ -857,6 +866,7 @@ impl RunWorkflow {
                                 agent_outcome: None,
                                 adversarial_stage1_outcome: None,
                                 cancelled: false,
+                                executed_platform_id: None,
                             });
                         }
 
@@ -919,6 +929,7 @@ impl RunWorkflow {
                             agent_outcome: None,
                             adversarial_stage1_outcome: None,
                             cancelled,
+                            executed_platform_id,
                         });
                     }
                     unreachable!("stale execution plan re-admission loop always returns");
@@ -964,6 +975,7 @@ impl RunWorkflow {
                                 agent_outcome: None,
                                 adversarial_stage1_outcome: None,
                                 cancelled: false,
+                                executed_platform_id: None,
                             });
                         }
                     }
@@ -1062,6 +1074,7 @@ impl RunWorkflow {
                     agent_outcome: None,
                     adversarial_stage1_outcome: None,
                     cancelled,
+                    executed_platform_id: None,
                 })
             }
 
@@ -1106,6 +1119,7 @@ impl RunWorkflow {
                                     err_msg,
                                 )),
                                 cancelled: false,
+                                executed_platform_id: None,
                             });
                         }
                     }
@@ -1210,6 +1224,7 @@ impl RunWorkflow {
                     agent_outcome: None,
                     adversarial_stage1_outcome: adv_outcome,
                     cancelled,
+                    executed_platform_id: None,
                 })
             }
 
@@ -1280,6 +1295,7 @@ impl RunWorkflow {
                                         )),
                                         adversarial_stage1_outcome: None,
                                         cancelled: false,
+                                        executed_platform_id: None,
                                     });
                                 }
                             }
@@ -1292,6 +1308,7 @@ impl RunWorkflow {
                             });
                         }
 
+                        let executed_platform_id = Some(plan.platform_id.0.clone());
                         let runner_queue = plan.task_queue.clone();
                         let capacity_group = Some(plan.capacity_group.0.clone());
                         let memory_mib = u32::try_from(plan.allocation.memory_mib).ok();
@@ -1334,6 +1351,7 @@ impl RunWorkflow {
                                         )),
                                         adversarial_stage1_outcome: None,
                                         cancelled: false,
+                                        executed_platform_id: None,
                                     });
                                 }
                             }
@@ -1506,6 +1524,7 @@ impl RunWorkflow {
                                         )),
                                         adversarial_stage1_outcome: None,
                                         cancelled: false,
+                                        executed_platform_id: None,
                                     });
                                 }
                             }
@@ -1559,6 +1578,7 @@ impl RunWorkflow {
                                 )),
                                 adversarial_stage1_outcome: None,
                                 cancelled: false,
+                                executed_platform_id: None,
                             });
                         }
 
@@ -1673,6 +1693,7 @@ impl RunWorkflow {
                             agent_outcome,
                             adversarial_stage1_outcome: None,
                             cancelled,
+                            executed_platform_id,
                         });
                     }
                     unreachable!("stale execution plan re-admission loop always returns");
@@ -1718,6 +1739,7 @@ impl RunWorkflow {
                                 )),
                                 adversarial_stage1_outcome: None,
                                 cancelled: false,
+                                executed_platform_id: None,
                             });
                         }
                     }
@@ -1889,6 +1911,7 @@ impl RunWorkflow {
                                 )),
                                 adversarial_stage1_outcome: None,
                                 cancelled: false,
+                                executed_platform_id: None,
                             });
                         }
                     }
@@ -2003,6 +2026,7 @@ impl RunWorkflow {
                     agent_outcome,
                     adversarial_stage1_outcome: None,
                     cancelled,
+                    executed_platform_id: None,
                 })
             }
 
@@ -2028,6 +2052,7 @@ impl RunWorkflow {
                     agent_outcome: None,
                     adversarial_stage1_outcome: None,
                     cancelled: false,
+                    executed_platform_id: None,
                 })
             }
 
@@ -2055,6 +2080,7 @@ impl RunWorkflow {
                     agent_outcome: None,
                     adversarial_stage1_outcome: None,
                     cancelled: false,
+                    executed_platform_id: None,
                 })
             }
 
@@ -2088,6 +2114,7 @@ impl RunWorkflow {
                     agent_outcome: None,
                     adversarial_stage1_outcome: None,
                     cancelled: false,
+                    executed_platform_id: None,
                 })
             }
 
@@ -2126,6 +2153,7 @@ impl RunWorkflow {
                                 agent_outcome: None,
                                 adversarial_stage1_outcome: None,
                                 cancelled: false,
+                                executed_platform_id: None,
                             });
                         }
                     }
@@ -2168,6 +2196,7 @@ impl RunWorkflow {
                         agent_outcome: None,
                         adversarial_stage1_outcome: None,
                         cancelled: false,
+                        executed_platform_id: None,
                     }),
                     Err(err) => Err(err.into()),
                 }

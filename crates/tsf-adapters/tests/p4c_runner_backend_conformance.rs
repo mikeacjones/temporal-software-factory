@@ -13,9 +13,10 @@ use tempfile::TempDir;
 use tsf_adapters::host_checks::{CheckStatus, DEFAULT_SOFTNET_PATH, check_softnet_suid};
 use tsf_adapters::runner::RunnerError;
 use tsf_adapters::runner_backend::{
-    AdmittedExecutionPlan, CancellationToken, CheckGroupWorkload, DockerRunnerBackend,
+    AdmittedExecutionPlan, CancellationToken, CheckGroupWorkload, ContainerMount,
+    DockerRunnerBackend, GuestFileExtractRequest, GuestFileInjection, HookExecutionResult,
     OnboardingDryRunWorkload, ResourceOwnership, RunnerBackend, RunnerBackendRegistry,
-    RunnerWorkload, TartMacosRunnerBackend,
+    RunnerExecutionHook, RunnerWorkload, TartMacosRunnerBackend, WorkloadExecutionOptions,
 };
 use tsf_adapters::tart_runner::{TartRunner, TartRunnerConfig};
 use tsf_policy::capacity::CapacityGroupBudget;
@@ -311,6 +312,10 @@ case "${{1:-}}" in
     RUN_ID=""
     OWNER_WF=""
     IMG=""
+    MEM_FLAG=""
+    SWAP_FLAG=""
+    CPUS_FLAG=""
+    MOUNTS=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --rm) IS_RM=1; shift ;;
@@ -324,8 +329,12 @@ case "${{1:-}}" in
           esac
           shift 2
           ;;
-        --entrypoint|-u|-v|-e|--tmpfs) shift 2 ;;
-        --pid=*|--net=*|--memory=*|--memory-swap=*|--cpus=*|--pids-limit=*) shift ;;
+        -v) MOUNTS="$MOUNTS $2"; shift 2 ;;
+        --entrypoint|-u|-e|--tmpfs|--network) shift 2 ;;
+        --memory=*) MEM_FLAG="$1"; shift ;;
+        --memory-swap=*) SWAP_FLAG="$1"; shift ;;
+        --cpus=*) CPUS_FLAG="$1"; shift ;;
+        --pid=*|--net=*|--pids-limit=*) shift ;;
         -c)
           # Tool probe: docker run --rm --entrypoint sh <image> -c <script>
           if [ "$IS_RM" = "1" ] && [ "$IS_PRIV" = "0" ]; then
@@ -333,7 +342,7 @@ case "${{1:-}}" in
             echo "CAP_OK:zig"
             echo "CAP_OK:python3"
             case "$IMG" in
-              *web*)
+              *web*|sha256:2222*)
                 echo "CAP_OK:node22"
                 echo "CAP_OK:playwright-chromium"
                 ;;
@@ -370,6 +379,7 @@ EOF
     fi
     if [ -n "$NAME" ]; then
       printf '%s\t%s\t%s\n' "$NAME" "$RUN_ID" "$OWNER_WF" > "$CONTAINERS/$NAME"
+      printf 'name=%s img=%s mem=%s swap=%s cpus=%s mounts=%s\n' "$NAME" "$IMG" "$MEM_FLAG" "$SWAP_FLAG" "$CPUS_FLAG" "$MOUNTS" >> "$STATE_DIR/docker-run-args.log"
       mkdir -p "$WORKSPACES/$NAME"
     fi
     exit 0
@@ -447,10 +457,24 @@ WORKSPACES="$STATE_DIR/workspaces"
 mkdir -p "$VMS" "$WORKSPACES"
 
 case "${{1:-}}" in
+  get)
+    VM="$2"
+    if [ -f "$VMS/$VM.json" ]; then
+      cat "$VMS/$VM.json"
+      exit 0
+    fi
+    if [ -f "$VMS/$VM" ]; then
+      printf '{{"OS":"darwin","Arch":"arm64","CPU":6,"Memory":24576,"Disk":100,"DiskFormat":"asif","State":"stopped","Running":false}}\n'
+      exit 0
+    fi
+    echo "VM $VM does not exist" >&2
+    exit 1
+    ;;
   list)
     printf 'Source Name Disk Size State\n'
     for f in "$VMS"/*; do
       [ -f "$f" ] || continue
+      case "$f" in *.json) continue ;; esac
       NAME=$(basename "$f")
       DIGEST=$(cat "$f")
       printf 'local %s 50 48 stopped %s\n' "$NAME" "$DIGEST"
@@ -466,6 +490,8 @@ case "${{1:-}}" in
     exit 0
     ;;
   set)
+    shift
+    printf '%s\n' "$*" >> "$STATE_DIR/tart-set-args.log"
     exit 0
     ;;
   run)
@@ -520,6 +546,7 @@ async fn docker_runner_backend_passes_shared_conformance_suite_registry_and_fail
         adapter: RunnerAdapterKind::Docker,
         runtime: Some("orbstack".into()),
         image: Some("tsf-linux-runner:local".into()),
+        allow_mutable_tag: true,
         base_image: None,
         capacity_group: "studio-linux".into(),
         os: RunnerOs::Linux,
@@ -538,6 +565,7 @@ async fn docker_runner_backend_passes_shared_conformance_suite_registry_and_fail
         adapter: RunnerAdapterKind::Docker,
         runtime: Some("orbstack".into()),
         image: Some("tsf-linux-web-runner:local".into()),
+        allow_mutable_tag: true,
         base_image: None,
         capacity_group: "studio-linux".into(),
         os: RunnerOs::Linux,
@@ -662,6 +690,118 @@ async fn docker_runner_backend_passes_shared_conformance_suite_registry_and_fail
     assert_eq!(fail_out.failure_artifacts[0].path, "web/playwright-report/trace.txt");
     assert_eq!(fail_out.failure_artifacts[0].bytes, b"trace-payload\n");
     assert!(!containers_dir.join(fail_run_id.runner_name()).exists());
+
+    // P1 #10: Verify DockerRunnerBackend::execute ALWAYS launches by immutable plan.image_revision
+    // (NOT the mutable tag string!) AND pins exact --memory / --memory-swap / --cpus from plan.allocation!
+    let docker_run_log = fs::read_to_string(tmp.path().join("docker-run-args.log"))
+        .expect("docker-run-args.log recorded");
+    assert!(
+        docker_run_log.contains("img=sha256:2222222222222222222222222222222222222222222222222222222222222222"),
+        "docker run must use immutable image_revision digest, got:\n{docker_run_log}"
+    );
+    assert!(
+        !docker_run_log.contains("img=tsf-linux-web-runner:local"),
+        "docker run must NEVER pass mutable tag string, got:\n{docker_run_log}"
+    );
+    assert!(
+        docker_run_log.contains("mem=--memory=16384m")
+            && docker_run_log.contains("swap=--memory-swap=16384m")
+            && docker_run_log.contains("cpus=--cpus=8"),
+        "docker run must enforce exact plan.allocation memory_mib/vcpus, got:\n{docker_run_log}"
+    );
+
+    // Pass 2 primitives: verify real-time output_tx streaming, extra_mounts, injected_files,
+    // post_exec_extract_files, and custom_hook all work cleanly through RunnerBackend::execute!
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stream_run_id = make_run_id(302);
+    let mut stream_wl = CheckGroupWorkload::new(
+        "stream-and-extract",
+        vec![CheckStepConfig {
+            name: "emit-and-write".into(),
+            tier: CheckTier::Hermetic,
+            cmd: "cat /workspace/injected.txt && echo 'STREAM_CHUNK_OK' && echo 'extracted-data' > /workspace/out.txt".into(),
+        }],
+    );
+    stream_wl.options = WorkloadExecutionOptions {
+        extra_mounts: vec![ContainerMount {
+            host_path: tmp.path().to_path_buf(),
+            guest_path: "/run/tsf-mcp".into(),
+            read_only: true,
+        }],
+        injected_files: vec![GuestFileInjection {
+            guest_path: "/workspace/injected.txt".into(),
+            bytes: b"INJECTED_OK\n".to_vec(),
+            mode: "0644".into(),
+            owner: None,
+        }],
+        post_exec_extract_files: vec![GuestFileExtractRequest {
+            guest_path: "/workspace/out.txt".into(),
+            max_bytes: 4096,
+        }],
+        output_tx: Some(tx),
+        ..Default::default()
+    };
+    let stream_admitted = AdmittedExecutionPlan {
+        run_id: stream_run_id,
+        workitem_id: None,
+        owner_workflow_id: None,
+        plan: fail_admitted.plan.clone(),
+    };
+    let stream_out = web_backend
+        .execute(&stream_admitted, RunnerWorkload::CheckGroup(stream_wl), CancellationToken::new())
+        .await
+        .expect("streaming + extraction execute succeeds");
+    assert!(stream_out.passed);
+    assert!(stream_out.combined_output.contains("INJECTED_OK"));
+    assert!(stream_out.combined_output.contains("STREAM_CHUNK_OK"));
+    assert_eq!(stream_out.extracted_files.len(), 1);
+    assert_eq!(stream_out.extracted_files[0].path, "/workspace/out.txt");
+    assert_eq!(stream_out.extracted_files[0].bytes, b"extracted-data\n");
+    let mut streamed = String::new();
+    while let Ok(chunk) = rx.try_recv() {
+        streamed.push_str(&chunk);
+    }
+    assert!(
+        streamed.contains("STREAM_CHUNK_OK"),
+        "expected real-time output_tx chunk, got '{streamed}'"
+    );
+    let updated_run_log = fs::read_to_string(tmp.path().join("docker-run-args.log")).unwrap();
+    assert!(
+        updated_run_log.contains(":/run/tsf-mcp:ro"),
+        "expected extra_mounts passed to docker run, got:\n{updated_run_log}"
+    );
+    assert!(!containers_dir.join(stream_run_id.runner_name()).exists());
+
+    // Custom hook execution inside admitted Runner container with guaranteed teardown.
+    let hook_run_id = make_run_id(303);
+    let mut hook_wl = CheckGroupWorkload::new("custom-hook", Vec::new());
+    hook_wl.options.custom_hook = Some(RunnerExecutionHook::new(|ctx, _cancel| {
+        Box::pin(async move {
+            let out = ctx
+                .runner
+                .exec_shell(&ctx.container_name, Some(&ctx.workspace_root), "echo HOOK_OK")
+                .await?;
+            Ok(HookExecutionResult {
+                passed: out.exit_code == Some(0),
+                exit_code: out.exit_code,
+                combined_output: out.combined_output,
+                ..Default::default()
+            })
+        })
+    }));
+    let hook_admitted = AdmittedExecutionPlan {
+        run_id: hook_run_id,
+        workitem_id: None,
+        owner_workflow_id: None,
+        plan: fail_admitted.plan,
+    };
+    let hook_out = web_backend
+        .execute(&hook_admitted, RunnerWorkload::CheckGroup(hook_wl), CancellationToken::new())
+        .await
+        .expect("custom hook execute succeeds");
+    assert!(hook_out.passed);
+    assert!(hook_out.combined_output.contains("HOOK_OK"));
+    assert!(!containers_dir.join(hook_run_id.runner_name()).exists());
 }
 
 #[tokio::test]
@@ -675,6 +815,7 @@ async fn tart_macos_runner_backend_passes_shared_conformance_suite_and_rejects_n
         adapter: RunnerAdapterKind::TartMacos,
         runtime: None,
         image: None,
+        allow_mutable_tag: false,
         base_image: Some(base_image.into()),
         capacity_group: "studio-macos".into(),
         os: RunnerOs::Macos,
@@ -700,6 +841,62 @@ async fn tart_macos_runner_backend_passes_shared_conformance_suite_and_rejects_n
     assert!(
         !bad_caps.verified,
         "non-SUID softnet must mark TartMacosRunnerBackend unverified"
+    );
+
+    // 1b. P1 #10: Tart VM with non-darwin OS or missing Xcode metadata MUST fail capability verification!
+    let linux_vm_name = "plain-linux-vm";
+    fs::write(
+        tmp.path().join("vms").join(format!("{linux_vm_name}.json")),
+        r#"{"OS":"linux","Arch":"arm64","CPU":4,"Memory":8192,"Disk":50,"State":"stopped","Running":false}"#,
+    )
+    .unwrap();
+    let mut wrong_os_platform = mac_platform.clone();
+    wrong_os_platform.base_image = Some(linux_vm_name.into());
+    let wrong_os_backend = TartMacosRunnerBackend::new(
+        wrong_os_platform,
+        Some(fake_tart.clone()),
+        Some(PathBuf::from(DEFAULT_SOFTNET_PATH)),
+    );
+    let wrong_os_caps = wrong_os_backend.inspect().await.expect("inspect wrong-os VM");
+    assert!(!wrong_os_caps.verified);
+    assert!(
+        !wrong_os_caps
+            .capabilities
+            .contains(&RunnerCapability::new("macos").unwrap()),
+        "linux Tart VM must NEVER advertise 'macos' capability"
+    );
+    assert!(
+        !wrong_os_caps
+            .capabilities
+            .contains(&RunnerCapability::new("xcode").unwrap()),
+        "linux Tart VM must NEVER advertise 'xcode' capability"
+    );
+
+    // 1c. P1 #10: `tart get --format json` revision must be invariant across volatile State/Running changes!
+    let stable_vm = "tsf-macos-xcode-stable";
+    let stable_json_path = tmp.path().join("vms").join(format!("{stable_vm}.json"));
+    fs::write(
+        &stable_json_path,
+        r#"{"OS":"darwin","Arch":"arm64","CPU":6,"Memory":24576,"Disk":100,"DiskFormat":"asif","State":"stopped","Running":false}"#,
+    )
+    .unwrap();
+    let mut stable_platform = mac_platform.clone();
+    stable_platform.base_image = Some(stable_vm.into());
+    let stable_backend = TartMacosRunnerBackend::new(
+        stable_platform,
+        Some(fake_tart.clone()),
+        Some(PathBuf::from(DEFAULT_SOFTNET_PATH)),
+    );
+    let rev_stopped = stable_backend.inspect().await.unwrap().image_revision;
+    fs::write(
+        &stable_json_path,
+        r#"{"Running":true,"State":"running","DiskFormat":"asif","Disk":100,"Memory":24576,"CPU":6,"Arch":"arm64","OS":"darwin"}"#,
+    )
+    .unwrap();
+    let rev_running = stable_backend.inspect().await.unwrap().image_revision;
+    assert_eq!(
+        rev_stopped, rev_running,
+        "canonical JSON image_revision must be deterministic across key order and State/Running"
     );
 
     // 2. With verified host 04755 root:wheel softnet, run the FULL shared conformance suite!
@@ -754,6 +951,14 @@ async fn tart_macos_runner_backend_passes_shared_conformance_suite_and_rejects_n
         |run_id| vms_dir.join(run_id.runner_name()).exists(),
     )
     .await;
+
+    // Verify TartMacosRunnerBackend::execute pins exact vcpus/memory_mib from plan.allocation!
+    let tart_set_log = fs::read_to_string(tmp.path().join("tart-set-args.log"))
+        .expect("tart-set-args.log recorded");
+    assert!(
+        tart_set_log.contains("--cpu 6 --memory 24576"),
+        "tart set must match admitted plan.allocation, got:\n{tart_set_log}"
+    );
 }
 
 fn live_web_image_available() -> bool {
@@ -777,6 +982,7 @@ async fn live_orbstack_web_runner_backend_cold_cache_rust_node22_and_offline_pla
         adapter: RunnerAdapterKind::Docker,
         runtime: Some("orbstack".into()),
         image: Some("tsf-linux-web-runner:local".into()),
+        allow_mutable_tag: true,
         base_image: None,
         capacity_group: "studio-linux".into(),
         os: RunnerOs::Linux,
@@ -930,6 +1136,7 @@ const { chromium } = require("playwright");
         artifacts_on_failure: Vec::new(),
         max_output_bytes: 512 * 1024,
         max_artifact_bytes: 256 * 1024,
+        options: Default::default(),
     });
 
     let outcome = backend

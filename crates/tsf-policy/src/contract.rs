@@ -455,12 +455,13 @@ pub fn validate_code_change_against_contract(
     }
 }
 
-/// Result of anchoring `.tsf.toml` policy floors (`[[checks]]`, `[adversarial]`, `[evidence]`,
-/// `[triage]`, `[[climbs]]`, `[[perf_guards]]`, `[perf_optimize]`) to `base_sha` while unioning
-/// strictly additive `head_sha` gates (`#46` AC 2, ADR-0013).
+/// Result of anchoring `.tsf.toml` policy floors (`[[checks]]`, `[[check_groups]]`, `[adversarial]`,
+/// `[evidence]`, `[triage]`, `[[climbs]]`, `[[perf_guards]]`, `[perf_optimize]`) to `base_sha` while
+/// unioning strictly additive `head_sha` gates (`#46` AC 2, ADR-0013, ADR-0021).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveRepoPolicyFloor {
     pub effective_checks: Vec<CheckStepConfig>,
+    pub effective_check_groups: Vec<crate::config::CheckGroupConfig>,
     pub effective_adversarial: Option<AdversarialConfig>,
     pub effective_evidence: Option<EvidenceConfig>,
     pub effective_triage: TriageConfig,
@@ -481,8 +482,10 @@ const fn probe_strictness_rank(mode: AdversarialProbeMode) -> u8 {
 }
 
 /// Compare `head_sha:.tsf.toml` against `base_sha:.tsf.toml`:
-/// - Anchors `[[checks]]`, `[adversarial]`, `[evidence]`, `[triage]`, and `[[climbs]]` to `base_sha`.
-/// - Unions strictly additive `head_sha` `[[checks]]` (and additive screenshot/test globs or new climbs).
+/// - Anchors `[[checks]]` / `[[check_groups]]`, `[adversarial]`, `[evidence]`, `[triage]`, and
+///   `[[climbs]]` to `base_sha`.
+/// - Unions strictly additive `head_sha` `[[checks]]` / `[[check_groups]]` (and additive
+///   screenshot/test globs or new climbs).
 /// - On any gate deletion/relaxation:
 ///   - Under [`AutonomyMode::AutonomousSquash`], sets `rejected_fault = Some(FaultCode::ForbiddenPath)`.
 ///   - Under [`AutonomyMode::HumanMerge`], sets `force_human_merge = true` while preserving `base_sha` floors.
@@ -492,8 +495,18 @@ pub fn evaluate_base_anchored_repo_config(
     autonomy_mode: AutonomyMode,
 ) -> EffectiveRepoPolicyFloor {
     let Some(base) = base_cfg else {
+        let effective_check_groups = head_cfg.effective_check_groups();
+        let effective_checks = if !head_cfg.checks.is_empty() {
+            head_cfg.checks.clone()
+        } else {
+            effective_check_groups
+                .iter()
+                .flat_map(|g| g.checks.iter().cloned())
+                .collect()
+        };
         return EffectiveRepoPolicyFloor {
-            effective_checks: head_cfg.checks.clone(),
+            effective_checks,
+            effective_check_groups,
             effective_adversarial: head_cfg.adversarial.clone(),
             effective_evidence: head_cfg.evidence.clone(),
             effective_triage: head_cfg.triage.clone(),
@@ -508,37 +521,102 @@ pub fn evaluate_base_anchored_repo_config(
 
     let mut relaxations = Vec::new();
 
-    // 1. `[[checks]]` floor + additive union.
-    let mut effective_checks = base.checks.clone();
-    let mut base_check_names = BTreeSet::new();
-    for base_step in &base.checks {
-        base_check_names.insert(base_step.name.as_str());
-        match head_cfg.checks.iter().find(|h| h.name == base_step.name) {
-            None => relaxations.push(format!(
-                "[[checks]] step '{}' was deleted from base_sha .tsf.toml",
-                base_step.name
-            )),
-            Some(head_step) => {
-                if head_step.cmd != base_step.cmd {
-                    relaxations.push(format!(
-                        "[[checks]] step '{}' cmd was altered from '{}' to '{}'",
-                        base_step.name, base_step.cmd, head_step.cmd
-                    ));
+    // 1. `[[checks]]` (v1) and `[[check_groups]]` (v2) base-anchored floor + additive union.
+    let base_groups = base.effective_check_groups();
+    let head_groups = head_cfg.effective_check_groups();
+    let is_flat_v1_pair = base.version == 1 && head_cfg.version == 1;
+
+    let mut effective_check_groups = Vec::with_capacity(base_groups.len().max(head_groups.len()));
+    let mut base_group_names = BTreeSet::new();
+
+    for base_group in &base_groups {
+        base_group_names.insert(base_group.name.as_str());
+        match head_groups.iter().find(|h| h.name == base_group.name) {
+            None => {
+                relaxations.push(format!(
+                    "[[check_groups]] '{}' was deleted from base_sha .tsf.toml",
+                    base_group.name
+                ));
+                effective_check_groups.push(base_group.clone());
+            }
+            Some(head_group) => {
+                let mut merged_group = base_group.clone();
+                let mut base_step_names = BTreeSet::new();
+                for base_step in &base_group.checks {
+                    base_step_names.insert(base_step.name.as_str());
+                    match head_group.checks.iter().find(|h| h.name == base_step.name) {
+                        None => {
+                            if is_flat_v1_pair {
+                                relaxations.push(format!(
+                                    "[[checks]] step '{}' was deleted from base_sha .tsf.toml",
+                                    base_step.name
+                                ));
+                            } else {
+                                relaxations.push(format!(
+                                    "[[check_groups]] '{}' step '{}' was deleted from base_sha .tsf.toml",
+                                    base_group.name, base_step.name
+                                ));
+                            }
+                        }
+                        Some(head_step) => {
+                            if head_step.cmd != base_step.cmd {
+                                if is_flat_v1_pair {
+                                    relaxations.push(format!(
+                                        "[[checks]] step '{}' cmd was altered from '{}' to '{}'",
+                                        base_step.name, base_step.cmd, head_step.cmd
+                                    ));
+                                } else {
+                                    relaxations.push(format!(
+                                        "[[check_groups]] '{}' step '{}' cmd was altered from '{}' to '{}'",
+                                        base_group.name, base_step.name, base_step.cmd, head_step.cmd
+                                    ));
+                                }
+                            }
+                            if head_step.tier != base_step.tier {
+                                if is_flat_v1_pair {
+                                    relaxations.push(format!(
+                                        "[[checks]] step '{}' tier was altered from {:?} to {:?}",
+                                        base_step.name, base_step.tier, head_step.tier
+                                    ));
+                                } else {
+                                    relaxations.push(format!(
+                                        "[[check_groups]] '{}' step '{}' tier was altered from {:?} to {:?}",
+                                        base_group.name, base_step.name, base_step.tier, head_step.tier
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
-                if head_step.tier != base_step.tier {
-                    relaxations.push(format!(
-                        "[[checks]] step '{}' tier was altered from {:?} to {:?}",
-                        base_step.name, base_step.tier, head_step.tier
-                    ));
+                for head_step in &head_group.checks {
+                    if !base_step_names.contains(head_step.name.as_str()) {
+                        merged_group.checks.push(head_step.clone());
+                    }
                 }
+                let base_art_set: BTreeSet<&str> = base_group
+                    .artifacts_on_failure
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for glob in &head_group.artifacts_on_failure {
+                    if !base_art_set.contains(glob.as_str()) {
+                        merged_group.artifacts_on_failure.push(glob.clone());
+                    }
+                }
+                effective_check_groups.push(merged_group);
             }
         }
     }
-    for head_step in &head_cfg.checks {
-        if !base_check_names.contains(head_step.name.as_str()) {
-            effective_checks.push(head_step.clone());
+    for head_group in &head_groups {
+        if !base_group_names.contains(head_group.name.as_str()) {
+            effective_check_groups.push(head_group.clone());
         }
     }
+
+    let effective_checks: Vec<CheckStepConfig> = effective_check_groups
+        .iter()
+        .flat_map(|g| g.checks.iter().cloned())
+        .collect();
 
     // 2. `[adversarial]` floor.
     let effective_adversarial = match (&base.adversarial, &head_cfg.adversarial) {
@@ -923,6 +1001,7 @@ pub fn evaluate_base_anchored_repo_config(
 
     EffectiveRepoPolicyFloor {
         effective_checks,
+        effective_check_groups,
         effective_adversarial,
         effective_evidence,
         effective_triage,

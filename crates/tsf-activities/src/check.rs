@@ -30,8 +30,8 @@ use tsf_adapters::runner::{
 };
 use tsf_adapters::runner_backend::{
     AdmittedExecutionPlan, CancellationToken as BackendCancellationToken, CheckGroupWorkload,
-    DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, RunnerBackend, RunnerBackendRegistry,
-    RunnerWorkload,
+    DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, HookExecutionResult, RunnerBackend,
+    RunnerBackendRegistry, RunnerExecutionHook, RunnerWorkload, WorkloadExecutionOptions,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
@@ -45,7 +45,8 @@ use tsf_policy::climb::{
 };
 use tsf_policy::config::{
     AutonomyMode, CheckStepConfig, CheckTier, ClimbConfig, GitHostAdapterKind, HostConfig,
-    PerfGuardConfig, PerfOptimizeConfig, ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
+    PerfGuardConfig, PerfOptimizeConfig, ProjectsConfig, RepoConfig, RepoRole, RunnerAdapterKind,
+    RunnerPool,
 };
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, prepend_greppable_error_summary,
@@ -574,11 +575,12 @@ impl RunnerCheckRunExecutor {
             }
         };
 
-        // 3b. Evaluate `base_sha`-anchored `.tsf.toml` policy floors (`[[checks]]`, `[adversarial]`,
-        //     `[evidence]`, `[triage]`, `[[climbs]]`, `[[perf_guards]]`, `[perf_optimize]`) and
-        //     interactive UI check requirement (`#46` AC 2 & AC 3, ADR-0013 amendment).
+        // 3b. Evaluate `base_sha`-anchored `.tsf.toml` policy floors (`[[checks]]`, `[[check_groups]]`,
+        //     `[adversarial]`, `[evidence]`, `[triage]`, `[[climbs]]`, `[[perf_guards]]`, `[perf_optimize]`)
+        //     and interactive UI check requirement (`#46` AC 2 & AC 3, ADR-0013 amendment).
         let (
             effective_checks,
+            effective_check_groups,
             effective_flaky_reruns,
             adversarial_enabled,
             effective_stage1_checks,
@@ -671,6 +673,7 @@ impl RunnerCheckRunExecutor {
                 .unwrap_or_default();
             (
                 floor.effective_checks,
+                floor.effective_check_groups,
                 floor.effective_triage.flaky_reruns,
                 adv_on,
                 s1_checks,
@@ -695,6 +698,7 @@ impl RunnerCheckRunExecutor {
                 .unwrap_or_default();
             (
                 repo_cfg.checks.clone(),
+                repo_cfg.effective_check_groups(),
                 repo_cfg.triage.flaky_reruns,
                 adv_on,
                 s1_checks,
@@ -707,12 +711,16 @@ impl RunnerCheckRunExecutor {
             )
         };
 
-        // 3e. Resolve `.tsf.toml` v2 Check group selection (`prep_commands`, group `checks`,
-        //     and `artifacts_on_failure`, Spec §3.2, §3.3).
+        // 3e. Resolve base-anchored `.tsf.toml` v2 Check group selection (`prep_commands`, group
+        //     `checks`, and `artifacts_on_failure`, Spec §3.2, §3.3, ADR-0013).
+        //     Uses `effective_check_groups` from the base-anchored policy floor (NEVER raw head
+        //     groups) and NEVER silently drops later groups when `input.check_group_name` is `None`.
         let (effective_checks, group_prep_commands, group_artifacts_on_failure, active_group_name) = {
-            let groups = repo_cfg.effective_check_groups();
             if let Some(ref requested_group) = input.check_group_name {
-                let Some(group) = groups.into_iter().find(|g| g.name == *requested_group) else {
+                let Some(group) = effective_check_groups
+                    .into_iter()
+                    .find(|g| g.name == *requested_group)
+                else {
                     let finished_at_ms = current_unix_ms();
                     return Ok(preflight_failed_output(
                         input.run_id,
@@ -730,13 +738,32 @@ impl RunnerCheckRunExecutor {
                     group.artifacts_on_failure,
                     Some(group.name),
                 )
-            } else if effective_checks.is_empty() && !groups.is_empty() {
-                let first_group = groups.into_iter().next().expect("non-empty groups");
+            } else if effective_check_groups.len() > 1 {
+                // Multi-group `.tsf.toml` v2 repo invoked without an explicit `check_group_name`
+                // (e.g. legacy unnamed path): execute EVERY effective group in declared order so
+                // later groups are NEVER silently dropped!
+                let mut combined_checks = Vec::new();
+                let mut combined_prep = Vec::new();
+                let mut combined_artifacts = Vec::new();
+                for group in effective_check_groups {
+                    combined_prep.extend(group.prep_commands);
+                    for mut step in group.checks {
+                        step.name = format!("{}/{}", group.name, step.name);
+                        combined_checks.push(step);
+                    }
+                    combined_artifacts.extend(group.artifacts_on_failure);
+                }
+                (combined_checks, combined_prep, combined_artifacts, None)
+            } else if effective_checks.is_empty() && !effective_check_groups.is_empty() {
+                let only_group = effective_check_groups
+                    .into_iter()
+                    .next()
+                    .expect("non-empty groups");
                 (
-                    first_group.checks,
-                    first_group.prep_commands,
-                    first_group.artifacts_on_failure,
-                    Some(first_group.name),
+                    only_group.checks,
+                    only_group.prep_commands,
+                    only_group.artifacts_on_failure,
+                    Some(only_group.name),
                 )
             } else {
                 (effective_checks, Vec::new(), Vec::new(), None)
@@ -1329,7 +1356,13 @@ impl RunnerCheckRunExecutor {
         if let Some(base_sha) = primary_base_ref_sha {
             container_env.push(("TSF_BASE_SHA".into(), base_sha.to_string()));
         }
-        if repo_cfg.runner.pool == RunnerPool::MacosXcode {
+        let is_macos_platform = admitted_backend
+            .as_ref()
+            .is_some_and(|b| b.platform_config().adapter == RunnerAdapterKind::TartMacos)
+            || (admitted_backend.is_none()
+                && (repo_cfg.runner.pool == RunnerPool::MacosXcode
+                    || self.cfg.runner.runner_kind() == "tart"));
+        if is_macos_platform {
             for (k, v) in simulator_adhoc_signing_env() {
                 container_env.push((k.to_string(), v.to_string()));
             }
@@ -1426,6 +1459,7 @@ impl RunnerCheckRunExecutor {
                 artifacts_on_failure,
                 max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
                 max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+                options: Default::default(),
             });
 
             let backend_cancel = BackendCancellationToken::new();
@@ -1583,1032 +1617,276 @@ impl RunnerCheckRunExecutor {
             }
         }
 
-        // 5b. Legacy/specialized container path (companions / perf_guards / climbs / simulators).
+        // 5b. Specialized container path (companions / perf_guards / climbs / simulators).
+        //     When an admitted `ResolvedExecutionPlan` + `RunnerBackendRegistry` are configured,
+        //     ALL specialized Checks STILL execute strictly through `RunnerBackend::execute` via
+        //     `RunnerExecutionHook` (preserving exact `plan.allocation`, immutable
+        //     `plan.image_revision`, live revision verification, and guaranteed teardown,
+        //     Spec §3.2, §3.3, ADR-0021).
         let container_name = input.run_id.runner_name();
+        let lease_runner_kind = if admitted_backend.is_some() {
+            if is_macos_platform { "tart" } else { "docker" }
+        } else {
+            self.cfg.runner.runner_kind()
+        };
         let active_lease = write_initial_active_run_lease(
             &self.cfg.cache_dir,
             input.run_id,
-            self.cfg.runner.runner_kind(),
+            lease_runner_kind,
             &container_name,
             started_at_ms,
         );
 
-        let admitted_image = admitted_backend
-            .as_ref()
-            .and_then(|b| {
-                let cfg = b.platform_config();
-                cfg.image.clone().or_else(|| cfg.base_image.clone())
-            })
-            .unwrap_or_else(|| self.cfg.runner.image().to_string());
-
-        let container_spec = RunnerContainerSpec {
-            run_id: input.run_id,
-            workitem_id: input.workitem_id.clone(),
-            pool: repo_cfg.runner.pool,
-            image: admitted_image,
-            caches: repo_cfg.runner.caches.clone(),
-            env: container_env,
-        };
-
-        if let Err(err) = self.cfg.runner.start_container(&container_spec).await {
-            let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
-            let finished_at_ms = current_unix_ms();
-            let kind = match err {
-                RunnerError::ExecReadinessTimeout { .. } => RunnerFailureKind::ExecReadinessTimeout,
-                _ => RunnerFailureKind::StartFailed,
-            };
-            return Ok(runner_failed_output(
-                input.run_id,
-                kind,
-                format!("failed to start Runner: {err}"),
-                started_at_ms,
-                finished_at_ms,
-            ));
-        }
-
-        let workspace_root = self.cfg.runner.guest_workspace_root();
-        let workdir = format!("{workspace_root}/{}", input.repo);
-        let mut full_log = String::new();
-        let mut step_results = Vec::new();
-        let mut failing_step: Option<String> = None;
-        let mut failing_exit: Option<i32> = None;
-        let mut preflight_failure: Option<PreflightFailure> = None;
-        let mut runner_failure: Option<RunnerFailureKind> = None;
-        let mut cancelled_err: Option<ActivityError> = None;
-
-        // 6. Stream checkout tar(s) into `<workspace_root>/<repo>` (`primary` + `companion_working`).
-        if let Err(err) = self
-            .cfg
-            .runner
-            .stream_tar_to_workspace(&container_name, &tar_bytes)
-            .await
-        {
-            runner_failure = Some(RunnerFailureKind::StartFailed);
-            full_log.push_str(&format!("stream_tar_to_workspace failed: {err}\n"));
-        }
-        if runner_failure.is_none() {
-            for comp in &companion_checkouts {
-                if let Err(err) = self
-                    .cfg
-                    .runner
-                    .stream_tar_to_workspace(&container_name, &comp.tar_bytes)
-                    .await
-                {
-                    runner_failure = Some(RunnerFailureKind::StartFailed);
-                    full_log.push_str(&format!(
-                        "stream_tar_to_workspace ({}) failed: {err}\n",
-                        comp.name
-                    ));
-                    break;
+        let repo_prefix = format!("{}/", input.repo.trim_end_matches('/'));
+        let artifacts_on_failure: Vec<String> = group_artifacts_on_failure
+            .iter()
+            .map(|glob| {
+                if glob.starts_with(&repo_prefix) {
+                    glob.clone()
+                } else {
+                    format!("{repo_prefix}{}", glob.trim_start_matches("./"))
                 }
+            })
+            .collect();
+
+        let primary_base_ref_sha_owned = primary_base_ref_sha.map(str::to_string);
+        let shared = Arc::new(SpecializedCheckSharedInputs {
+            input,
+            repo_cfg,
+            active_lease,
+            tar_bytes,
+            companion_checkouts,
+            base_perf_tar_bytes,
+            base_perf_dir_name,
+            primary_base_ref_sha: primary_base_ref_sha_owned,
+            effective_checks,
+            group_prep_commands,
+            applicable_perf_guards,
+            base_perf_guard_names,
+            effective_perf_optimize,
+            perf_changed_paths,
+            selected_climb,
+            ctx_and_drain,
+        });
+
+        let (mut state, failure_artifact_paths) = if let (Some(plan), Some(backend)) = (
+            shared.input.resolved_plan.as_ref(),
+            admitted_backend.as_ref(),
+        ) {
+            let state_slot: Arc<Mutex<Option<SpecializedCheckRunState>>> =
+                Arc::new(Mutex::new(None));
+            let state_slot_hook = Arc::clone(&state_slot);
+            let hook_cfg_template = self.cfg.clone();
+            let hook_shared = Arc::clone(&shared);
+            let hook_is_macos = is_macos_platform;
+
+            let hook = RunnerExecutionHook::new(move |hook_ctx, _hook_cancel| {
+                let mut cfg_for_hook = hook_cfg_template.clone();
+                cfg_for_hook.runner = Arc::clone(&hook_ctx.runner);
+                let exec = RunnerCheckRunExecutor::new(cfg_for_hook);
+                let shared_c = Arc::clone(&hook_shared);
+                let state_slot_c = Arc::clone(&state_slot_hook);
+                let container_name_c = hook_ctx.container_name.clone();
+                let workspace_root_c = hook_ctx.workspace_root.clone();
+
+                Box::pin(async move {
+                    let st = exec
+                        .execute_specialized_check_inside_container(
+                            &shared_c,
+                            &container_name_c,
+                            &workspace_root_c,
+                            hook_is_macos,
+                        )
+                        .await;
+                    let (passed, _fstep, fexit) = aggregate_check_run_outcome(
+                        st.preflight_failure.as_ref(),
+                        st.runner_failure,
+                        &st.step_results,
+                        &st.perf_guard_results,
+                        st.failing_step.as_deref(),
+                        st.failing_exit,
+                    );
+                    let hook_passed = passed && st.cancelled_err.is_none();
+                    if let Ok(mut slot) = state_slot_c.lock() {
+                        *slot = Some(st);
+                    }
+                    Ok(HookExecutionResult {
+                        passed: hook_passed,
+                        exit_code: fexit.or(Some(if hook_passed { 0 } else { 1 })),
+                        ..Default::default()
+                    })
+                })
+            });
+
+            let admitted_plan = AdmittedExecutionPlan {
+                run_id: shared.input.run_id,
+                workitem_id: shared.input.workitem_id.clone(),
+                owner_workflow_id: shared.input.workitem_id.clone(),
+                plan: plan.clone(),
+            };
+            let workload = RunnerWorkload::CheckGroup(CheckGroupWorkload {
+                group_name: active_group_name
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+                workspace_tar: None,
+                caches: shared.repo_cfg.runner.caches.clone(),
+                env: container_env,
+                prep_commands: Vec::new(),
+                checks: Vec::new(),
+                artifacts_on_failure,
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+                options: WorkloadExecutionOptions {
+                    custom_hook: Some(hook),
+                    ..Default::default()
+                },
+            });
+
+            let backend_cancel = BackendCancellationToken::new();
+            let cancel_watcher = shared.ctx_and_drain.as_ref().map(|(ctx, _)| {
+                let c_ctx = ctx.clone();
+                let c_tok = backend_cancel.clone();
+                tokio::spawn(async move {
+                    c_ctx.cancelled().await;
+                    c_tok.cancel();
+                })
+            });
+
+            let exec_res = backend
+                .execute(&admitted_plan, workload, backend_cancel)
+                .await;
+            if let Some(handle) = cancel_watcher {
+                handle.abort();
             }
-        }
+            hb_guard.stop();
+            let _ = wipe_active_run_dir(&self.cfg.cache_dir, shared.input.run_id);
 
-        if runner_failure.is_none()
-            && let Some(ref base_tar) = base_perf_tar_bytes
-            && let Err(err) = self
-                .cfg
-                .runner
-                .stream_tar_to_workspace(&container_name, base_tar)
-                .await
-        {
-            runner_failure = Some(RunnerFailureKind::StartFailed);
-            full_log.push_str(&format!(
-                "stream_tar_to_workspace (base perf checkout) failed: {err}\n"
-            ));
-        }
-        let base_perf_workdir = base_perf_tar_bytes
-            .as_ref()
-            .map(|_| format!("{workspace_root}/{base_perf_dir_name}"));
-
-        // 6a. Stage `refs/heads/<base_branch>` and `refs/remotes/origin/<base_branch>` at `base_sha`
-        //     inside clean-room `Check` containers so `VerificationContract` / `[[checks]]` commands
-        //     like `git diff --quiet origin/main -- <path>` or `git diff main` succeed (`#71`).
-        if runner_failure.is_none()
-            && let Some(base_sha) = primary_base_ref_sha
-            && let Some(stage_refs_cmd) =
-                build_stage_base_refs_script(&repo_cfg.git.base_branch, base_sha)
-        {
-            match self
-                .cfg
-                .runner
-                .exec_shell(&container_name, Some(&workdir), &stage_refs_cmd)
-                .await
-            {
-                Ok(out) if out.exit_code == Some(0) => {}
-                Ok(out) => {
-                    full_log.push_str(&format!(
-                        "[check:base-refs] warning: staging '{}' refs at {} exited {:?}: {}\n",
-                        repo_cfg.git.base_branch,
-                        base_sha,
-                        out.exit_code,
-                        out.combined_output.trim()
-                    ));
+            match exec_res {
+                Err(RunnerError::StaleExecutionPlan {
+                    expected_platform_rev,
+                    live_platform_rev,
+                    expected_image_rev,
+                    live_image_rev,
+                }) => {
+                    return Err(stale_execution_plan_activity_error(format!(
+                        "platform/image revision drift (platform {expected_platform_rev} != {live_platform_rev}, image {expected_image_rev} != {live_image_rev})"
+                    )));
+                }
+                Err(RunnerError::Cancelled { .. }) => {
+                    if shared
+                        .ctx_and_drain
+                        .as_ref()
+                        .is_some_and(|(_, drain)| drain.load(std::sync::atomic::Ordering::SeqCst))
+                    {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(
+                                "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
+                            )
+                            .type_name(FaultCode::RunnerReaped.as_str().to_string())
+                            .non_retryable(true)
+                            .build(),
+                        )));
+                    }
+                    return Err(ActivityError::Cancelled { details: None });
                 }
                 Err(err) => {
-                    full_log.push_str(&format!(
-                        "[check:base-refs] warning: failed to stage '{}' refs at {}: {err}\n",
-                        repo_cfg.git.base_branch, base_sha
+                    let finished_at_ms = current_unix_ms();
+                    let kind = match err {
+                        RunnerError::ExecReadinessTimeout { .. } => {
+                            RunnerFailureKind::ExecReadinessTimeout
+                        }
+                        _ => RunnerFailureKind::StartFailed,
+                    };
+                    return Ok(runner_failed_output(
+                        shared.input.run_id,
+                        kind,
+                        format!("RunnerBackend::execute failed: {err}"),
+                        started_at_ms,
+                        finished_at_ms,
                     ));
                 }
-            }
-        }
-        if runner_failure.is_none() {
-            for comp in &companion_checkouts {
-                if let Some(stage_refs_cmd) =
-                    build_stage_base_refs_script(&comp.base_branch, &comp.base_sha)
-                {
-                    let comp_workdir = format!("{workspace_root}/{}", comp.name);
-                    let _ = self
-                        .cfg
-                        .runner
-                        .exec_shell(&container_name, Some(&comp_workdir), &stage_refs_cmd)
-                        .await;
+                Ok(outcome) => {
+                    let mut st = state_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                        .unwrap_or_else(|| SpecializedCheckRunState {
+                            full_log: outcome.combined_output.clone(),
+                            runner_failure: Some(RunnerFailureKind::StartFailed),
+                            ..Default::default()
+                        });
+                    if outcome.oom_killed && st.runner_failure.is_none() {
+                        st.runner_failure = Some(RunnerFailureKind::RunnerOom);
+                    }
+                    let paths = persist_captured_failure_artifacts(
+                        &self.cfg.state_dir,
+                        shared.input.run_id,
+                        &outcome.failure_artifacts,
+                    );
+                    (st, paths)
                 }
             }
-        }
-
-        // 6b. Gate-0 macOS Xcode zero-Apple-Developer-certificate check & Simulator provisioning (`90s` bound).
-        //     When fast `[[perf_guards]]` run ahead of `simulator`-tier `[[checks]]`, defer Simulator
-        //     boot until perf guards pass so perf regressions fail fast without booting simulators.
-        let first_simulator_idx = effective_checks
-            .iter()
-            .position(|s| s.tier == CheckTier::Simulator);
-        let has_applicable_perf_guards = !applicable_perf_guards.is_empty();
-        let defer_simulator_boot = has_applicable_perf_guards && first_simulator_idx.is_some();
-        let is_macos_runner = repo_cfg.runner.pool == RunnerPool::MacosXcode
-            || self.cfg.runner.runner_kind() == "tart";
-
-        if runner_failure.is_none() && is_macos_runner {
-            if let Err(pf_err) =
-                verify_macos_zero_apple_certs(self.cfg.runner.as_ref(), &container_name).await
-            {
-                full_log.push_str(&format!("[preflight:codesign] FAILED: {pf_err:?}\n"));
-                preflight_failure = Some(pf_err);
-                failing_step = Some("preflight".into());
-            } else {
-                full_log.push_str("[preflight:codesign] 0 Apple Developer identities OK\n");
-            }
-
-            if !defer_simulator_boot
-                && preflight_failure.is_none()
-                && let Some(sim) = &repo_cfg.simulator
-                && !sim.devices.is_empty()
-            {
-                match provision_and_boot_simulators(
-                    self.cfg.runner.as_ref(),
-                    &container_name,
-                    &sim.devices,
-                    self.cfg.simctl_boot_timeout,
-                )
-                .await
-                {
-                    Ok(devs) => {
-                        for d in devs {
-                            full_log.push_str(&format!(
-                                "[preflight:simulator] {} ({}) udid={} booted={} created={}\n",
-                                d.name, d.runtime, d.udid, d.booted, d.created
-                            ));
-                        }
-                    }
-                    Err(pf_err) => {
-                        full_log.push_str(&format!("[preflight:simulator] FAILED: {pf_err:?}\n"));
-                        preflight_failure = Some(pf_err);
-                        failing_step = Some("preflight".into());
-                    }
-                }
-            }
-        }
-
-        // 7. Gate-0 in-Runner `[preflight]` checks (`require_bins` & `commands`).
-        if runner_failure.is_none()
-            && let Some(pf) = &repo_cfg.preflight
-        {
-            for bin in &pf.require_bins {
-                let cmd = format!("command -v {}", shell_single_quote(bin));
-                match exec_cancellable_params(CancellableExecParams {
-                    runner: &self.cfg.runner,
-                    container_name: &container_name,
-                    workdir: Some(&workdir),
-                    script: &cmd,
-                    cache_dir: &self.cfg.cache_dir,
-                    active_lease: &active_lease,
-                    ctx_and_drain: ctx_and_drain.as_ref(),
-                })
-                .await
-                {
-                    Ok(out) if out.exit_code == Some(0) => {
-                        full_log.push_str(&format!("[preflight:bin] {bin} OK\n"));
-                    }
-                    Ok(out) => {
-                        full_log.push_str(&format!(
-                            "[preflight:bin] MISSING {bin}: {}\n",
-                            out.combined_output
-                        ));
-                        preflight_failure =
-                            Some(PreflightFailure::MissingPreflightBinary(bin.clone()));
-                        failing_step = Some("preflight".into());
-                        failing_exit = out.exit_code;
-                        break;
-                    }
-                    Err(act_err) => {
-                        cancelled_err = Some(act_err);
-                        break;
-                    }
-                }
-            }
-
-            if preflight_failure.is_none() && cancelled_err.is_none() {
-                for pf_cmd in &pf.commands {
-                    match exec_cancellable_params(CancellableExecParams {
-                        runner: &self.cfg.runner,
-                        container_name: &container_name,
-                        workdir: Some(&workdir),
-                        script: pf_cmd,
-                        cache_dir: &self.cfg.cache_dir,
-                        active_lease: &active_lease,
-                        ctx_and_drain: ctx_and_drain.as_ref(),
-                    })
-                    .await
-                    {
-                        Ok(out) if out.exit_code == Some(0) => {
-                            full_log.push_str(&format!(
-                                "[preflight:cmd] `{pf_cmd}` OK\n{}\n",
-                                out.combined_output
-                            ));
-                        }
-                        Ok(out) => {
-                            full_log.push_str(&format!(
-                                "[preflight:cmd] `{pf_cmd}` FAILED (exit {:?}):\n{}\n",
-                                out.exit_code, out.combined_output
-                            ));
-                            preflight_failure = Some(PreflightFailure::PreflightCommandFailed {
-                                command: pf_cmd.clone(),
-                                detail: truncate_tail(&out.combined_output, 1024),
-                            });
-                            failing_step = Some("preflight".into());
-                            failing_exit = out.exit_code;
-                            break;
-                        }
-                        Err(act_err) => {
-                            cancelled_err = Some(act_err);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 8. Ordered `base_sha`-anchored `.tsf.toml` `[[checks]]` + fail-fast `[[perf_guards]]`
-        //    execution (`#46` AC 2, `#108`, Spec §3.1 #6):
-        //    - Run fast `hermetic`/`host` `[[checks]]` prefix before any `simulator` check.
-        //    - Run applicable `[[perf_guards]]` BEFORE slow `simulator`-tier `[[checks]]`.
-        //    - Boot simulators (if deferred) and execute remaining `[[checks]]`.
-        let mut step_test_counts: Vec<(String, Option<u64>)> =
-            Vec::with_capacity(effective_checks.len());
-        let mut perf_guard_results: Vec<PerfGuardResult> = Vec::new();
-        let perf_insert_idx = if has_applicable_perf_guards {
-            first_simulator_idx.unwrap_or(effective_checks.len())
         } else {
-            effective_checks.len()
+            let container_spec = RunnerContainerSpec {
+                run_id: shared.input.run_id,
+                workitem_id: shared.input.workitem_id.clone(),
+                pool: shared.repo_cfg.runner.pool,
+                image: self.cfg.runner.image().to_string(),
+                caches: shared.repo_cfg.runner.caches.clone(),
+                env: container_env,
+            };
+
+            if let Err(err) = self.cfg.runner.start_container(&container_spec).await {
+                let _ = wipe_active_run_dir(&self.cfg.cache_dir, shared.input.run_id);
+                let finished_at_ms = current_unix_ms();
+                let kind = match err {
+                    RunnerError::ExecReadinessTimeout { .. } => {
+                        RunnerFailureKind::ExecReadinessTimeout
+                    }
+                    _ => RunnerFailureKind::StartFailed,
+                };
+                return Ok(runner_failed_output(
+                    shared.input.run_id,
+                    kind,
+                    format!("failed to start Runner: {err}"),
+                    started_at_ms,
+                    finished_at_ms,
+                ));
+            }
+
+            let workspace_root = self.cfg.runner.guest_workspace_root().to_string();
+            let st = self
+                .execute_specialized_check_inside_container(
+                    &shared,
+                    &container_name,
+                    &workspace_root,
+                    is_macos_platform,
+                )
+                .await;
+
+            hb_guard.stop();
+            // 9. Always destroy disposable container and wipe `active-runs/<ulid>/`!
+            let _ = self.cfg.runner.remove_container(&container_name).await;
+            let _ = wipe_active_run_dir(&self.cfg.cache_dir, shared.input.run_id);
+
+            (st, Vec::new())
         };
 
-        // 8a-prefix. Execute fast `[[checks]]` preceding the first `simulator`-tier step.
-        if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
-            for step in &effective_checks[..perf_insert_idx] {
-                let step_start = current_unix_ms();
-                full_log.push_str(&format!(
-                    "=== check step: {} ===\n$ {}\n",
-                    step.name, step.cmd
-                ));
-                match exec_cancellable_params(CancellableExecParams {
-                    runner: &self.cfg.runner,
-                    container_name: &container_name,
-                    workdir: Some(&workdir),
-                    script: &step.cmd,
-                    cache_dir: &self.cfg.cache_dir,
-                    active_lease: &active_lease,
-                    ctx_and_drain: ctx_and_drain.as_ref(),
-                })
-                .await
-                {
-                    Ok(out) => {
-                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        step_test_counts.push((
-                            step.name.clone(),
-                            parse_executed_test_count(&out.combined_output),
-                        ));
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
-                        }
-                        let step_ok = out.exit_code == Some(0);
-                        step_results.push(CheckStepResult {
-                            name: step.name.clone(),
-                            passed: step_ok,
-                            exit_code: out.exit_code,
-                            duration_ms: step_dur,
-                        });
-                        if !step_ok {
-                            failing_step = Some(step.name.clone());
-                            failing_exit = out.exit_code;
-                            let oom_hit = out.exit_code == Some(137)
-                                || self
-                                    .cfg
-                                    .runner
-                                    .inspect_oom(&container_name)
-                                    .await
-                                    .is_ok_and(|insp| insp.is_oom());
-                            if oom_hit {
-                                runner_failure = Some(RunnerFailureKind::RunnerOom);
-                            }
-                            break;
-                        }
-                    }
-                    Err(act_err) => {
-                        cancelled_err = Some(act_err);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 8a-perf. Execute base-anchored `[[perf_guards]]` BEFORE slow `simulator`-tier `[[checks]]`.
-        if runner_failure.is_none()
-            && preflight_failure.is_none()
-            && cancelled_err.is_none()
-            && failing_step.is_none()
-            && has_applicable_perf_guards
-        {
-            for guard in &applicable_perf_guards {
-                let guard_start = current_unix_ms();
-                let step_label = format!("perf-guard:{}", guard.name);
-                let total_runs =
-                    usize::from(guard.warmup_samples) + usize::from(guard.samples.clamp(1, 5));
-                let is_base_anchored =
-                    base_perf_guard_names.contains(&guard.name) && base_perf_workdir.is_some();
-                full_log.push_str(&format!(
-                    "=== perf guard: {} (mode={:?}, direction={:?}, paired={}, samples={}, warmup={}) ===\n$ {}\n",
-                    guard.name,
-                    guard.mode,
-                    guard.direction,
-                    guard.is_paired(),
-                    guard.samples,
-                    guard.warmup_samples,
-                    guard.cmd
-                ));
-
-                let mut raw_base_scores: Vec<f64> = Vec::with_capacity(total_runs);
-                let mut raw_head_scores: Vec<f64> = Vec::with_capacity(total_runs);
-                let mut guard_unit: Option<String> = None;
-                let mut guard_exec_failed = false;
-
-                if is_base_anchored {
-                    let base_dir = base_perf_workdir.as_deref().unwrap();
-                    if guard.is_paired() {
-                        // Interleaved (base, head) sample pairs on the same Runner: B1, H1, B2, H2, ...
-                        for sample_idx in 1..=total_runs {
-                            match self
-                                .run_perf_guard_sample(
-                                    &container_name,
-                                    base_dir,
-                                    &guard.cmd,
-                                    &active_lease,
-                                    ctx_and_drain.as_ref(),
-                                    &mut full_log,
-                                    &format!("perf:{}:base-{sample_idx}", guard.name),
-                                )
-                                .await
-                            {
-                                Ok(PerfSampleRunOutcome::Measured(metric)) => {
-                                    if let Err(unit_err) =
-                                        reconcile_perf_unit(&mut guard_unit, &metric.unit)
-                                    {
-                                        full_log.push_str(&format!("{unit_err}\n"));
-                                        failing_step = Some(step_label.clone());
-                                        failing_exit = Some(1);
-                                        guard_exec_failed = true;
-                                        break;
-                                    }
-                                    raw_base_scores.push(metric.score);
-                                }
-                                Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
-                                    failing_step = Some(step_label.clone());
-                                    failing_exit = exit_code.or(Some(1));
-                                    if oom {
-                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
-                                    }
-                                    guard_exec_failed = true;
-                                    break;
-                                }
-                                Err(act_err) => {
-                                    cancelled_err = Some(act_err);
-                                    guard_exec_failed = true;
-                                    break;
-                                }
-                            }
-
-                            match self
-                                .run_perf_guard_sample(
-                                    &container_name,
-                                    &workdir,
-                                    &guard.cmd,
-                                    &active_lease,
-                                    ctx_and_drain.as_ref(),
-                                    &mut full_log,
-                                    &format!("perf:{}:head-{sample_idx}", guard.name),
-                                )
-                                .await
-                            {
-                                Ok(PerfSampleRunOutcome::Measured(metric)) => {
-                                    if let Err(unit_err) =
-                                        reconcile_perf_unit(&mut guard_unit, &metric.unit)
-                                    {
-                                        full_log.push_str(&format!("{unit_err}\n"));
-                                        failing_step = Some(step_label.clone());
-                                        failing_exit = Some(1);
-                                        guard_exec_failed = true;
-                                        break;
-                                    }
-                                    raw_head_scores.push(metric.score);
-                                }
-                                Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
-                                    failing_step = Some(step_label.clone());
-                                    failing_exit = exit_code.or(Some(1));
-                                    if oom {
-                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
-                                    }
-                                    guard_exec_failed = true;
-                                    break;
-                                }
-                                Err(act_err) => {
-                                    cancelled_err = Some(act_err);
-                                    guard_exec_failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        // Unpaired: measure base samples cleanly, then candidate head samples.
-                        for sample_idx in 1..=total_runs {
-                            match self
-                                .run_perf_guard_sample(
-                                    &container_name,
-                                    base_dir,
-                                    &guard.cmd,
-                                    &active_lease,
-                                    ctx_and_drain.as_ref(),
-                                    &mut full_log,
-                                    &format!("perf:{}:base-{sample_idx}", guard.name),
-                                )
-                                .await
-                            {
-                                Ok(PerfSampleRunOutcome::Measured(metric)) => {
-                                    if let Err(unit_err) =
-                                        reconcile_perf_unit(&mut guard_unit, &metric.unit)
-                                    {
-                                        full_log.push_str(&format!("{unit_err}\n"));
-                                        failing_step = Some(step_label.clone());
-                                        failing_exit = Some(1);
-                                        guard_exec_failed = true;
-                                        break;
-                                    }
-                                    raw_base_scores.push(metric.score);
-                                }
-                                Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
-                                    failing_step = Some(step_label.clone());
-                                    failing_exit = exit_code.or(Some(1));
-                                    if oom {
-                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
-                                    }
-                                    guard_exec_failed = true;
-                                    break;
-                                }
-                                Err(act_err) => {
-                                    cancelled_err = Some(act_err);
-                                    guard_exec_failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !guard_exec_failed {
-                            for sample_idx in 1..=total_runs {
-                                match self
-                                    .run_perf_guard_sample(
-                                        &container_name,
-                                        &workdir,
-                                        &guard.cmd,
-                                        &active_lease,
-                                        ctx_and_drain.as_ref(),
-                                        &mut full_log,
-                                        &format!("perf:{}:head-{sample_idx}", guard.name),
-                                    )
-                                    .await
-                                {
-                                    Ok(PerfSampleRunOutcome::Measured(metric)) => {
-                                        if let Err(unit_err) =
-                                            reconcile_perf_unit(&mut guard_unit, &metric.unit)
-                                        {
-                                            full_log.push_str(&format!("{unit_err}\n"));
-                                            failing_step = Some(step_label.clone());
-                                            failing_exit = Some(1);
-                                            guard_exec_failed = true;
-                                            break;
-                                        }
-                                        raw_head_scores.push(metric.score);
-                                    }
-                                    Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
-                                        failing_step = Some(step_label.clone());
-                                        failing_exit = exit_code.or(Some(1));
-                                        if oom {
-                                            runner_failure = Some(RunnerFailureKind::RunnerOom);
-                                        }
-                                        guard_exec_failed = true;
-                                        break;
-                                    }
-                                    Err(act_err) => {
-                                        cancelled_err = Some(act_err);
-                                        guard_exec_failed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // Strictly additive guard introduced by candidate PR (not present on base_sha):
-                    // validate that it runs cleanly and emits finite metrics on candidate head_sha.
-                    for sample_idx in 1..=total_runs {
-                        match self
-                            .run_perf_guard_sample(
-                                &container_name,
-                                &workdir,
-                                &guard.cmd,
-                                &active_lease,
-                                ctx_and_drain.as_ref(),
-                                &mut full_log,
-                                &format!("perf:{}:head-{sample_idx}", guard.name),
-                            )
-                            .await
-                        {
-                            Ok(PerfSampleRunOutcome::Measured(metric)) => {
-                                if let Err(unit_err) =
-                                    reconcile_perf_unit(&mut guard_unit, &metric.unit)
-                                {
-                                    full_log.push_str(&format!("{unit_err}\n"));
-                                    failing_step = Some(step_label.clone());
-                                    failing_exit = Some(1);
-                                    guard_exec_failed = true;
-                                    break;
-                                }
-                                raw_base_scores.push(metric.score);
-                                raw_head_scores.push(metric.score);
-                            }
-                            Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
-                                failing_step = Some(step_label.clone());
-                                failing_exit = exit_code.or(Some(1));
-                                if oom {
-                                    runner_failure = Some(RunnerFailureKind::RunnerOom);
-                                }
-                                guard_exec_failed = true;
-                                break;
-                            }
-                            Err(act_err) => {
-                                cancelled_err = Some(act_err);
-                                guard_exec_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                let guard_dur = current_unix_ms().saturating_sub(guard_start) as u64;
-                if guard_exec_failed {
-                    if cancelled_err.is_none() {
-                        step_results.push(CheckStepResult {
-                            name: step_label,
-                            passed: false,
-                            exit_code: failing_exit,
-                            duration_ms: guard_dur,
-                        });
-                    }
-                    break;
-                }
-
-                let unit_str = guard_unit.unwrap_or_default();
-                match evaluate_perf_guard_to_check_outcome(
-                    guard,
-                    &raw_base_scores,
-                    &raw_head_scores,
-                    &unit_str,
-                    effective_perf_optimize.as_ref(),
-                    &perf_changed_paths,
-                    guard_dur,
-                ) {
-                    Ok(outcome) => {
-                        full_log.push_str(&format!(
-                            "[perf:{}] verdict={:?} baseline_median={} candidate_median={} delta={} rel_delta={:.4} tol={} unit='{}' warn={} optimize_eligible={}\n",
-                            guard.name,
-                            outcome.result.verdict,
-                            outcome.result.baseline_median,
-                            outcome.result.candidate_median,
-                            outcome.result.delta,
-                            outcome.result.rel_delta,
-                            outcome.result.tolerance,
-                            outcome.result.unit,
-                            outcome.warn_triggered,
-                            outcome.result.optimize_eligible,
-                        ));
-                        let blocking_failed = outcome.blocking_failed;
-                        let step_name = outcome.step_result.name.clone();
-                        perf_guard_results.push(outcome.result);
-                        step_results.push(outcome.step_result);
-                        if blocking_failed {
-                            failing_step = Some(step_name);
-                            failing_exit = Some(1);
-                            break;
-                        }
-                    }
-                    Err(eval_err) => {
-                        full_log.push_str(&format!(
-                            "[perf:{}] evaluation error: {eval_err}\n",
-                            guard.name
-                        ));
-                        step_results.push(CheckStepResult {
-                            name: step_label.clone(),
-                            passed: false,
-                            exit_code: Some(1),
-                            duration_ms: guard_dur,
-                        });
-                        failing_step = Some(step_label);
-                        failing_exit = Some(1);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 8a-sim-boot. Boot deferred macOS Simulators only after fast `[[perf_guards]]` pass.
-        if defer_simulator_boot
-            && is_macos_runner
-            && runner_failure.is_none()
-            && preflight_failure.is_none()
-            && cancelled_err.is_none()
-            && failing_step.is_none()
-            && let Some(sim) = &repo_cfg.simulator
-            && !sim.devices.is_empty()
-        {
-            match provision_and_boot_simulators(
-                self.cfg.runner.as_ref(),
-                &container_name,
-                &sim.devices,
-                self.cfg.simctl_boot_timeout,
-            )
-            .await
-            {
-                Ok(devs) => {
-                    for d in devs {
-                        full_log.push_str(&format!(
-                            "[preflight:simulator] {} ({}) udid={} booted={} created={}\n",
-                            d.name, d.runtime, d.udid, d.booted, d.created
-                        ));
-                    }
-                }
-                Err(pf_err) => {
-                    full_log.push_str(&format!("[preflight:simulator] FAILED: {pf_err:?}\n"));
-                    preflight_failure = Some(pf_err);
-                    failing_step = Some("preflight".into());
-                }
-            }
-        }
-
-        // 8a-rest. Execute remaining `[[checks]]` (starting from the first `simulator`-tier step).
-        if runner_failure.is_none()
-            && preflight_failure.is_none()
-            && cancelled_err.is_none()
-            && failing_step.is_none()
-        {
-            for step in &effective_checks[perf_insert_idx..] {
-                let step_start = current_unix_ms();
-                full_log.push_str(&format!(
-                    "=== check step: {} ===\n$ {}\n",
-                    step.name, step.cmd
-                ));
-                match exec_cancellable_params(CancellableExecParams {
-                    runner: &self.cfg.runner,
-                    container_name: &container_name,
-                    workdir: Some(&workdir),
-                    script: &step.cmd,
-                    cache_dir: &self.cfg.cache_dir,
-                    active_lease: &active_lease,
-                    ctx_and_drain: ctx_and_drain.as_ref(),
-                })
-                .await
-                {
-                    Ok(out) => {
-                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        step_test_counts.push((
-                            step.name.clone(),
-                            parse_executed_test_count(&out.combined_output),
-                        ));
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
-                        }
-                        let step_ok = out.exit_code == Some(0);
-                        step_results.push(CheckStepResult {
-                            name: step.name.clone(),
-                            passed: step_ok,
-                            exit_code: out.exit_code,
-                            duration_ms: step_dur,
-                        });
-                        if !step_ok {
-                            failing_step = Some(step.name.clone());
-                            failing_exit = out.exit_code;
-                            let oom_hit = out.exit_code == Some(137)
-                                || self
-                                    .cfg
-                                    .runner
-                                    .inspect_oom(&container_name)
-                                    .await
-                                    .is_ok_and(|insp| insp.is_oom());
-                            if oom_hit {
-                                runner_failure = Some(RunnerFailureKind::RunnerOom);
-                            }
-                            break;
-                        }
-                    }
-                    Err(act_err) => {
-                        cancelled_err = Some(act_err);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 8b. Execute `.tsf.toml` `[[checks]]` inside modified `companion_working` sibling checkouts.
-        if runner_failure.is_none()
-            && preflight_failure.is_none()
-            && cancelled_err.is_none()
-            && failing_step.is_none()
-        {
-            for comp in &companion_checkouts {
-                if !comp.modified_on_branch {
-                    continue;
-                }
-                let Some(comp_cfg) = &comp.repo_cfg else {
-                    continue;
-                };
-                let comp_name = &comp.name;
-                let comp_workdir = format!("{workspace_root}/{comp_name}");
-                for step in &comp_cfg.checks {
-                    let step_label = format!("{comp_name}:{}", step.name);
-                    let step_start = current_unix_ms();
-                    full_log.push_str(&format!(
-                        "=== check step: {step_label} ===\n$ {}\n",
-                        step.cmd
-                    ));
-                    match exec_cancellable_params(CancellableExecParams {
-                        runner: &self.cfg.runner,
-                        container_name: &container_name,
-                        workdir: Some(&comp_workdir),
-                        script: &step.cmd,
-                        cache_dir: &self.cfg.cache_dir,
-                        active_lease: &active_lease,
-                        ctx_and_drain: ctx_and_drain.as_ref(),
-                    })
-                    .await
-                    {
-                        Ok(out) => {
-                            let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                            full_log.push_str(&out.combined_output);
-                            if !full_log.ends_with('\n') {
-                                full_log.push('\n');
-                            }
-                            let step_ok = out.exit_code == Some(0);
-                            step_results.push(CheckStepResult {
-                                name: step_label.clone(),
-                                passed: step_ok,
-                                exit_code: out.exit_code,
-                                duration_ms: step_dur,
-                            });
-                            if !step_ok {
-                                failing_step = Some(step_label);
-                                failing_exit = out.exit_code;
-                                break;
-                            }
-                        }
-                        Err(act_err) => {
-                            cancelled_err = Some(act_err);
-                            break;
-                        }
-                    }
-                }
-                if failing_step.is_some() || cancelled_err.is_some() {
-                    break;
-                }
-            }
-        }
-
-        // 8c. Execute every `ContractCheck` in the Work item's `VerificationContract` after
-        //     `.tsf.toml` `[[checks]]` (`#46` AC 3 — skipped on Gate 5 `is_base_check` probes!).
-        if !input.is_base_check
-            && runner_failure.is_none()
-            && preflight_failure.is_none()
-            && cancelled_err.is_none()
-            && failing_step.is_none()
-            && let Some(ref contract) = input.verification_contract
-        {
-            for (idx, c_check) in contract.verifications.iter().enumerate() {
-                let step_label = format!("contract:{}", c_check.effective_name(idx));
-                let step_start = current_unix_ms();
-                full_log.push_str(&format!(
-                    "=== check step: {step_label} ===\n$ {}\n",
-                    c_check.cmd
-                ));
-                match exec_cancellable_params(CancellableExecParams {
-                    runner: &self.cfg.runner,
-                    container_name: &container_name,
-                    workdir: Some(&workdir),
-                    script: &c_check.cmd,
-                    cache_dir: &self.cfg.cache_dir,
-                    active_lease: &active_lease,
-                    ctx_and_drain: ctx_and_drain.as_ref(),
-                })
-                .await
-                {
-                    Ok(out) => {
-                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
-                        }
-                        let step_ok = out.exit_code == Some(0);
-                        step_results.push(CheckStepResult {
-                            name: step_label.clone(),
-                            passed: step_ok,
-                            exit_code: out.exit_code,
-                            duration_ms: step_dur,
-                        });
-                        if !step_ok {
-                            failing_step = Some(step_label);
-                            failing_exit = out.exit_code;
-                            let oom_hit = out.exit_code == Some(137)
-                                || self
-                                    .cfg
-                                    .runner
-                                    .inspect_oom(&container_name)
-                                    .await
-                                    .is_ok_and(|insp| insp.is_oom());
-                            if oom_hit {
-                                runner_failure = Some(RunnerFailureKind::RunnerOom);
-                            }
-                            break;
-                        }
-                    }
-                    Err(act_err) => {
-                        cancelled_err = Some(act_err);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 8d. Execute clean-room multi-sample `[[climbs]].metric_cmd` (`1..=5`) after all
-        //     deterministic `[[checks]]` and contract checks pass (`#51` AC 2).
-        let mut climb_measurement: Option<ClimbCheckMeasurement> = None;
-        if runner_failure.is_none()
-            && preflight_failure.is_none()
-            && cancelled_err.is_none()
-            && failing_step.is_none()
-            && let Some(ref climb) = selected_climb
-        {
-            let sample_count = climb.samples.clamp(1, 5);
-            let mut sample_scores: Vec<f64> = Vec::with_capacity(sample_count as usize);
-            let mut sample_unit: Option<String> = None;
-            for sample_idx in 1..=sample_count {
-                let step_label = format!("climb-metric:{}:sample-{sample_idx}", climb.name);
-                let step_start = current_unix_ms();
-                full_log.push_str(&format!(
-                    "=== check step: {step_label} ===\n$ {}\n",
-                    climb.metric_cmd
-                ));
-                match exec_cancellable_params(CancellableExecParams {
-                    runner: &self.cfg.runner,
-                    container_name: &container_name,
-                    workdir: Some(&workdir),
-                    script: &climb.metric_cmd,
-                    cache_dir: &self.cfg.cache_dir,
-                    active_lease: &active_lease,
-                    ctx_and_drain: ctx_and_drain.as_ref(),
-                })
-                .await
-                {
-                    Ok(out) => {
-                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
-                        }
-                        if out.exit_code != Some(0) {
-                            step_results.push(CheckStepResult {
-                                name: step_label.clone(),
-                                passed: false,
-                                exit_code: out.exit_code,
-                                duration_ms: step_dur,
-                            });
-                            failing_step = Some(step_label);
-                            failing_exit = out.exit_code;
-                            let oom_hit = out.exit_code == Some(137)
-                                || self
-                                    .cfg
-                                    .runner
-                                    .inspect_oom(&container_name)
-                                    .await
-                                    .is_ok_and(|insp| insp.is_oom());
-                            if oom_hit {
-                                runner_failure = Some(RunnerFailureKind::RunnerOom);
-                            }
-                            break;
-                        }
-                        match parse_metric_sample_json(&out.combined_output) {
-                            Ok(sample) => {
-                                if let Some(ref existing_unit) = sample_unit {
-                                    if *existing_unit != sample.unit {
-                                        let msg = format!(
-                                            "inconsistent metric unit across samples: expected '{existing_unit}', got '{}'",
-                                            sample.unit
-                                        );
-                                        full_log.push_str(&format!("{msg}\n"));
-                                        step_results.push(CheckStepResult {
-                                            name: step_label.clone(),
-                                            passed: false,
-                                            exit_code: Some(1),
-                                            duration_ms: step_dur,
-                                        });
-                                        failing_step = Some(step_label);
-                                        failing_exit = Some(1);
-                                        break;
-                                    }
-                                } else {
-                                    sample_unit = Some(sample.unit.clone());
-                                }
-                                sample_scores.push(sample.score);
-                                step_results.push(CheckStepResult {
-                                    name: step_label,
-                                    passed: true,
-                                    exit_code: out.exit_code,
-                                    duration_ms: step_dur,
-                                });
-                            }
-                            Err(parse_err) => {
-                                full_log.push_str(&format!(
-                                    "metric output parse error on sample {sample_idx}: {parse_err}\n"
-                                ));
-                                step_results.push(CheckStepResult {
-                                    name: step_label.clone(),
-                                    passed: false,
-                                    exit_code: Some(1),
-                                    duration_ms: step_dur,
-                                });
-                                failing_step = Some(step_label);
-                                failing_exit = Some(1);
-                                break;
-                            }
-                        }
-                    }
-                    Err(act_err) => {
-                        cancelled_err = Some(act_err);
-                        break;
-                    }
-                }
-            }
-            if failing_step.is_none()
-                && cancelled_err.is_none()
-                && runner_failure.is_none()
-                && let Ok(median_score) = compute_median_score(&sample_scores)
-            {
-                climb_measurement = Some(ClimbCheckMeasurement {
-                    climb_name: climb.name.clone(),
-                    direction: climb.direction,
-                    min_delta: climb.min_delta,
-                    target_score: climb.target_score,
-                    samples: sample_scores,
-                    median_score,
-                    unit: sample_unit.unwrap_or_default(),
-                });
-            }
-        }
-
-        hb_guard.stop();
-
-        // 9. Always destroy disposable container and wipe `active-runs/<ulid>/`!
-        let _ = self.cfg.runner.remove_container(&container_name).await;
-        let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
-
-        if let Some(act_err) = cancelled_err {
+        if let Some(act_err) = state.cancelled_err.take() {
             return Err(act_err);
         }
+
+        let input = &shared.input;
+        let effective_checks = &shared.effective_checks;
+        let companion_checkouts = &shared.companion_checkouts;
+        let effective_perf_optimize = &shared.effective_perf_optimize;
+        let full_log = state.full_log;
+        let step_results = state.step_results;
+        let step_test_counts = state.step_test_counts;
+        let perf_guard_results = state.perf_guard_results;
+        let preflight_failure = state.preflight_failure;
+        let runner_failure = state.runner_failure;
+        let climb_measurement = state.climb_measurement;
 
         let finished_at_ms = current_unix_ms();
         let duration_ms = finished_at_ms.saturating_sub(started_at_ms) as u64;
@@ -2617,8 +1895,8 @@ impl RunnerCheckRunExecutor {
             runner_failure,
             &step_results,
             &perf_guard_results,
-            failing_step.as_deref(),
-            failing_exit,
+            state.failing_step.as_deref(),
+            state.failing_exit,
         );
 
         // 9b. Persist executed test count cache for both full `effective_checks` AND any
@@ -2638,8 +1916,8 @@ impl RunnerCheckRunExecutor {
         };
         let executed_tests = if passed {
             let repo_slug = format!("{}/{}", input.owner, input.repo);
-            let full_hash = stage1_checks_hash(&effective_checks);
-            let full_count = compute_subset_count(&effective_checks);
+            let full_hash = stage1_checks_hash(effective_checks);
+            let full_count = compute_subset_count(effective_checks);
             if let Some(count) = full_count {
                 self.store_executed_test_count(&ExecutedTestCountCacheRow {
                     repo: repo_slug.clone(),
@@ -2652,7 +1930,7 @@ impl RunnerCheckRunExecutor {
             }
             if !effective_stage1_checks.is_empty() {
                 let stage1_subset =
-                    select_stage1_checks(&effective_checks, &effective_stage1_checks);
+                    select_stage1_checks(effective_checks, &effective_stage1_checks);
                 let stage1_hash = stage1_checks_hash(&stage1_subset);
                 if stage1_hash != full_hash
                     && let Some(sub_count) = compute_subset_count(&stage1_subset)
@@ -2796,8 +2074,1071 @@ impl RunnerCheckRunExecutor {
             perf_evidence,
             verified_companions,
             check_group_name: active_group_name,
-            failure_artifact_paths: Vec::new(),
+            failure_artifact_paths,
         })
+    }
+
+    async fn execute_specialized_check_inside_container(
+        &self,
+        shared: &SpecializedCheckSharedInputs,
+        container_name: &str,
+        workspace_root: &str,
+        is_macos_runner: bool,
+    ) -> SpecializedCheckRunState {
+        let input = &shared.input;
+        let repo_cfg = &shared.repo_cfg;
+        let active_lease = &shared.active_lease;
+        let container_name = container_name.to_string();
+        let tar_bytes = &shared.tar_bytes;
+        let companion_checkouts = &shared.companion_checkouts;
+        let base_perf_tar_bytes = &shared.base_perf_tar_bytes;
+        let base_perf_dir_name = &shared.base_perf_dir_name;
+        let primary_base_ref_sha = shared.primary_base_ref_sha.as_deref();
+        let effective_checks = &shared.effective_checks;
+        let group_prep_commands = &shared.group_prep_commands;
+        let applicable_perf_guards = &shared.applicable_perf_guards;
+        let base_perf_guard_names = &shared.base_perf_guard_names;
+        let effective_perf_optimize = &shared.effective_perf_optimize;
+        let perf_changed_paths = &shared.perf_changed_paths;
+        let selected_climb = &shared.selected_climb;
+        let ctx_and_drain = &shared.ctx_and_drain;
+
+        let workdir = format!("{workspace_root}/{}", input.repo);
+        let mut full_log = String::new();
+        let mut step_results = Vec::new();
+        let mut failing_step: Option<String> = None;
+        let mut failing_exit: Option<i32> = None;
+        let mut preflight_failure: Option<PreflightFailure> = None;
+        let mut runner_failure: Option<RunnerFailureKind> = None;
+        let mut cancelled_err: Option<ActivityError> = None;
+
+        // 6. Stream checkout tar(s) into `<workspace_root>/<repo>` (`primary` + `companion_working`).
+        if let Err(err) = self
+            .cfg
+            .runner
+            .stream_tar_to_workspace(&container_name, tar_bytes)
+            .await
+        {
+            runner_failure = Some(RunnerFailureKind::StartFailed);
+            full_log.push_str(&format!("stream_tar_to_workspace failed: {err}\n"));
+        }
+        if runner_failure.is_none() {
+            for comp in companion_checkouts {
+                if let Err(err) = self
+                    .cfg
+                    .runner
+                    .stream_tar_to_workspace(&container_name, &comp.tar_bytes)
+                    .await
+                {
+                    runner_failure = Some(RunnerFailureKind::StartFailed);
+                    full_log.push_str(&format!(
+                        "stream_tar_to_workspace ({}) failed: {err}\n",
+                        comp.name
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if runner_failure.is_none()
+            && let Some(base_tar) = base_perf_tar_bytes
+            && let Err(err) = self
+                .cfg
+                .runner
+                .stream_tar_to_workspace(&container_name, base_tar)
+                .await
+        {
+            runner_failure = Some(RunnerFailureKind::StartFailed);
+            full_log.push_str(&format!(
+                "stream_tar_to_workspace (base perf checkout) failed: {err}\n"
+            ));
+        }
+        let base_perf_workdir = base_perf_tar_bytes
+            .as_ref()
+            .map(|_| format!("{workspace_root}/{base_perf_dir_name}"));
+
+        // 6a. Stage `refs/heads/<base_branch>` and `refs/remotes/origin/<base_branch>` at `base_sha`
+        //     inside clean-room `Check` containers so `VerificationContract` / `[[checks]]` commands
+        //     like `git diff --quiet origin/main -- <path>` or `git diff main` succeed (`#71`).
+        if runner_failure.is_none()
+            && let Some(base_sha) = primary_base_ref_sha
+            && let Some(stage_refs_cmd) =
+                build_stage_base_refs_script(&repo_cfg.git.base_branch, base_sha)
+        {
+            match self
+                .cfg
+                .runner
+                .exec_shell(&container_name, Some(&workdir), &stage_refs_cmd)
+                .await
+            {
+                Ok(out) if out.exit_code == Some(0) => {}
+                Ok(out) => {
+                    full_log.push_str(&format!(
+                        "[check:base-refs] warning: staging '{}' refs at {} exited {:?}: {}\n",
+                        repo_cfg.git.base_branch,
+                        base_sha,
+                        out.exit_code,
+                        out.combined_output.trim()
+                    ));
+                }
+                Err(err) => {
+                    full_log.push_str(&format!(
+                        "[check:base-refs] warning: failed to stage '{}' refs at {}: {err}\n",
+                        repo_cfg.git.base_branch, base_sha
+                    ));
+                }
+            }
+        }
+        if runner_failure.is_none() {
+            for comp in companion_checkouts {
+                if let Some(stage_refs_cmd) =
+                    build_stage_base_refs_script(&comp.base_branch, &comp.base_sha)
+                {
+                    let comp_workdir = format!("{workspace_root}/{}", comp.name);
+                    let _ = self
+                        .cfg
+                        .runner
+                        .exec_shell(&container_name, Some(&comp_workdir), &stage_refs_cmd)
+                        .await;
+                }
+            }
+        }
+
+        // 6b. Gate-0 macOS Xcode zero-Apple-Developer-certificate check & Simulator provisioning (`90s` bound).
+        //     When fast `[[perf_guards]]` run ahead of `simulator`-tier `[[checks]]`, defer Simulator
+        //     boot until perf guards pass so perf regressions fail fast without booting simulators.
+        let first_simulator_idx = effective_checks
+            .iter()
+            .position(|s| s.tier == CheckTier::Simulator);
+        let has_applicable_perf_guards = !applicable_perf_guards.is_empty();
+        let defer_simulator_boot = has_applicable_perf_guards && first_simulator_idx.is_some();
+
+        if runner_failure.is_none() && is_macos_runner {
+            if let Err(pf_err) =
+                verify_macos_zero_apple_certs(self.cfg.runner.as_ref(), &container_name).await
+            {
+                full_log.push_str(&format!("[preflight:codesign] FAILED: {pf_err:?}\n"));
+                preflight_failure = Some(pf_err);
+                failing_step = Some("preflight".into());
+            } else {
+                full_log.push_str("[preflight:codesign] 0 Apple Developer identities OK\n");
+            }
+
+            if !defer_simulator_boot
+                && preflight_failure.is_none()
+                && let Some(sim) = &repo_cfg.simulator
+                && !sim.devices.is_empty()
+            {
+                match provision_and_boot_simulators(
+                    self.cfg.runner.as_ref(),
+                    &container_name,
+                    &sim.devices,
+                    self.cfg.simctl_boot_timeout,
+                )
+                .await
+                {
+                    Ok(devs) => {
+                        for d in devs {
+                            full_log.push_str(&format!(
+                                "[preflight:simulator] {} ({}) udid={} booted={} created={}\n",
+                                d.name, d.runtime, d.udid, d.booted, d.created
+                            ));
+                        }
+                    }
+                    Err(pf_err) => {
+                        full_log.push_str(&format!("[preflight:simulator] FAILED: {pf_err:?}\n"));
+                        preflight_failure = Some(pf_err);
+                        failing_step = Some("preflight".into());
+                    }
+                }
+            }
+        }
+
+        // 7. Gate-0 in-Runner `[preflight]` checks (`require_bins` & `commands`).
+        if runner_failure.is_none()
+            && let Some(pf) = &repo_cfg.preflight
+        {
+            for bin in &pf.require_bins {
+                let cmd = format!("command -v {}", shell_single_quote(bin));
+                match exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: &cmd,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await
+                {
+                    Ok(out) if out.exit_code == Some(0) => {
+                        full_log.push_str(&format!("[preflight:bin] {bin} OK\n"));
+                    }
+                    Ok(out) => {
+                        full_log.push_str(&format!(
+                            "[preflight:bin] MISSING {bin}: {}\n",
+                            out.combined_output
+                        ));
+                        preflight_failure =
+                            Some(PreflightFailure::MissingPreflightBinary(bin.clone()));
+                        failing_step = Some("preflight".into());
+                        failing_exit = out.exit_code;
+                        break;
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                        break;
+                    }
+                }
+            }
+
+            if preflight_failure.is_none() && cancelled_err.is_none() {
+                for pf_cmd in &pf.commands {
+                    match exec_cancellable_params(CancellableExecParams {
+                        runner: &self.cfg.runner,
+                        container_name: &container_name,
+                        workdir: Some(&workdir),
+                        script: pf_cmd,
+                        cache_dir: &self.cfg.cache_dir,
+                        active_lease,
+                        ctx_and_drain: ctx_and_drain.as_ref(),
+                    })
+                    .await
+                    {
+                        Ok(out) if out.exit_code == Some(0) => {
+                            full_log.push_str(&format!(
+                                "[preflight:cmd] `{pf_cmd}` OK\n{}\n",
+                                out.combined_output
+                            ));
+                        }
+                        Ok(out) => {
+                            full_log.push_str(&format!(
+                                "[preflight:cmd] `{pf_cmd}` FAILED (exit {:?}):\n{}\n",
+                                out.exit_code, out.combined_output
+                            ));
+                            preflight_failure = Some(PreflightFailure::PreflightCommandFailed {
+                                command: pf_cmd.clone(),
+                                detail: truncate_tail(&out.combined_output, 1024),
+                            });
+                            failing_step = Some("preflight".into());
+                            failing_exit = out.exit_code;
+                            break;
+                        }
+                        Err(act_err) => {
+                            cancelled_err = Some(act_err);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7b. Execute `.tsf.toml` v2 Check group `prep_commands` before checks (Spec §3.2, §3.3).
+        if runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && !group_prep_commands.is_empty()
+        {
+            for (idx, prep_cmd) in group_prep_commands.iter().enumerate() {
+                let step_label = format!("prep_{idx}");
+                full_log.push_str(&format!("=== prep step: {step_label} ===\n$ {prep_cmd}\n"));
+                match exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: prep_cmd,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await
+                {
+                    Ok(out) => {
+                        full_log.push_str(&out.combined_output);
+                        if !full_log.ends_with('\n') {
+                            full_log.push('\n');
+                        }
+                        if out.exit_code != Some(0) {
+                            failing_step = Some(step_label);
+                            failing_exit = out.exit_code;
+                            let oom_hit = out.exit_code == Some(137)
+                                || self
+                                    .cfg
+                                    .runner
+                                    .inspect_oom(&container_name)
+                                    .await
+                                    .is_ok_and(|insp| insp.is_oom());
+                            if oom_hit {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            }
+                            break;
+                        }
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 8. Ordered `base_sha`-anchored `.tsf.toml` `[[checks]]` + fail-fast `[[perf_guards]]`
+        //    execution (`#46` AC 2, `#108`, Spec §3.1 #6):
+        //    - Run fast `hermetic`/`host` `[[checks]]` prefix before any `simulator` check.
+        //    - Run applicable `[[perf_guards]]` BEFORE slow `simulator`-tier `[[checks]]`.
+        //    - Boot simulators (if deferred) and execute remaining `[[checks]]`.
+        let mut step_test_counts: Vec<(String, Option<u64>)> =
+            Vec::with_capacity(effective_checks.len());
+        let mut perf_guard_results: Vec<PerfGuardResult> = Vec::new();
+        let perf_insert_idx = if has_applicable_perf_guards {
+            first_simulator_idx.unwrap_or(effective_checks.len())
+        } else {
+            effective_checks.len()
+        };
+
+        // 8a-prefix. Execute fast `[[checks]]` preceding the first `simulator`-tier step.
+        if runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+        {
+            for step in &effective_checks[..perf_insert_idx] {
+                let step_start = current_unix_ms();
+                full_log.push_str(&format!(
+                    "=== check step: {} ===\n$ {}\n",
+                    step.name, step.cmd
+                ));
+                match exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: &step.cmd,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await
+                {
+                    Ok(out) => {
+                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                        step_test_counts.push((
+                            step.name.clone(),
+                            parse_executed_test_count(&out.combined_output),
+                        ));
+                        full_log.push_str(&out.combined_output);
+                        if !full_log.ends_with('\n') {
+                            full_log.push('\n');
+                        }
+                        let step_ok = out.exit_code == Some(0);
+                        step_results.push(CheckStepResult {
+                            name: step.name.clone(),
+                            passed: step_ok,
+                            exit_code: out.exit_code,
+                            duration_ms: step_dur,
+                        });
+                        if !step_ok {
+                            failing_step = Some(step.name.clone());
+                            failing_exit = out.exit_code;
+                            let oom_hit = out.exit_code == Some(137)
+                                || self
+                                    .cfg
+                                    .runner
+                                    .inspect_oom(&container_name)
+                                    .await
+                                    .is_ok_and(|insp| insp.is_oom());
+                            if oom_hit {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            }
+                            break;
+                        }
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 8a-perf. Execute base-anchored `[[perf_guards]]` BEFORE slow `simulator`-tier `[[checks]]`.
+        if runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+            && has_applicable_perf_guards
+        {
+            for guard in applicable_perf_guards {
+                let guard_start = current_unix_ms();
+                let step_label = format!("perf-guard:{}", guard.name);
+                let total_runs =
+                    usize::from(guard.warmup_samples) + usize::from(guard.samples.clamp(1, 5));
+                let is_base_anchored =
+                    base_perf_guard_names.contains(&guard.name) && base_perf_workdir.is_some();
+                full_log.push_str(&format!(
+                    "=== perf guard: {} (mode={:?}, direction={:?}, paired={}, samples={}, warmup={}) ===\n$ {}\n",
+                    guard.name,
+                    guard.mode,
+                    guard.direction,
+                    guard.is_paired(),
+                    guard.samples,
+                    guard.warmup_samples,
+                    guard.cmd
+                ));
+
+                let mut raw_base_scores: Vec<f64> = Vec::with_capacity(total_runs);
+                let mut raw_head_scores: Vec<f64> = Vec::with_capacity(total_runs);
+                let mut guard_unit: Option<String> = None;
+                let mut guard_exec_failed = false;
+
+                if is_base_anchored {
+                    let base_dir = base_perf_workdir.as_deref().unwrap();
+                    if guard.is_paired() {
+                        // Interleaved (base, head) sample pairs on the same Runner: B1, H1, B2, H2, ...
+                        for sample_idx in 1..=total_runs {
+                            match self
+                                .run_perf_guard_sample(
+                                    &container_name,
+                                    base_dir,
+                                    &guard.cmd,
+                                    active_lease,
+                                    ctx_and_drain.as_ref(),
+                                    &mut full_log,
+                                    &format!("perf:{}:base-{sample_idx}", guard.name),
+                                )
+                                .await
+                            {
+                                Ok(PerfSampleRunOutcome::Measured(metric)) => {
+                                    if let Err(unit_err) =
+                                        reconcile_perf_unit(&mut guard_unit, &metric.unit)
+                                    {
+                                        full_log.push_str(&format!("{unit_err}\n"));
+                                        failing_step = Some(step_label.clone());
+                                        failing_exit = Some(1);
+                                        guard_exec_failed = true;
+                                        break;
+                                    }
+                                    raw_base_scores.push(metric.score);
+                                }
+                                Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
+                                    failing_step = Some(step_label.clone());
+                                    failing_exit = exit_code.or(Some(1));
+                                    if oom {
+                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                    }
+                                    guard_exec_failed = true;
+                                    break;
+                                }
+                                Err(act_err) => {
+                                    cancelled_err = Some(act_err);
+                                    guard_exec_failed = true;
+                                    break;
+                                }
+                            }
+
+                            match self
+                                .run_perf_guard_sample(
+                                    &container_name,
+                                    &workdir,
+                                    &guard.cmd,
+                                    active_lease,
+                                    ctx_and_drain.as_ref(),
+                                    &mut full_log,
+                                    &format!("perf:{}:head-{sample_idx}", guard.name),
+                                )
+                                .await
+                            {
+                                Ok(PerfSampleRunOutcome::Measured(metric)) => {
+                                    if let Err(unit_err) =
+                                        reconcile_perf_unit(&mut guard_unit, &metric.unit)
+                                    {
+                                        full_log.push_str(&format!("{unit_err}\n"));
+                                        failing_step = Some(step_label.clone());
+                                        failing_exit = Some(1);
+                                        guard_exec_failed = true;
+                                        break;
+                                    }
+                                    raw_head_scores.push(metric.score);
+                                }
+                                Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
+                                    failing_step = Some(step_label.clone());
+                                    failing_exit = exit_code.or(Some(1));
+                                    if oom {
+                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                    }
+                                    guard_exec_failed = true;
+                                    break;
+                                }
+                                Err(act_err) => {
+                                    cancelled_err = Some(act_err);
+                                    guard_exec_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        // Unpaired: measure base samples cleanly, then candidate head samples.
+                        for sample_idx in 1..=total_runs {
+                            match self
+                                .run_perf_guard_sample(
+                                    &container_name,
+                                    base_dir,
+                                    &guard.cmd,
+                                    active_lease,
+                                    ctx_and_drain.as_ref(),
+                                    &mut full_log,
+                                    &format!("perf:{}:base-{sample_idx}", guard.name),
+                                )
+                                .await
+                            {
+                                Ok(PerfSampleRunOutcome::Measured(metric)) => {
+                                    if let Err(unit_err) =
+                                        reconcile_perf_unit(&mut guard_unit, &metric.unit)
+                                    {
+                                        full_log.push_str(&format!("{unit_err}\n"));
+                                        failing_step = Some(step_label.clone());
+                                        failing_exit = Some(1);
+                                        guard_exec_failed = true;
+                                        break;
+                                    }
+                                    raw_base_scores.push(metric.score);
+                                }
+                                Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
+                                    failing_step = Some(step_label.clone());
+                                    failing_exit = exit_code.or(Some(1));
+                                    if oom {
+                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                    }
+                                    guard_exec_failed = true;
+                                    break;
+                                }
+                                Err(act_err) => {
+                                    cancelled_err = Some(act_err);
+                                    guard_exec_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !guard_exec_failed {
+                            for sample_idx in 1..=total_runs {
+                                match self
+                                    .run_perf_guard_sample(
+                                        &container_name,
+                                        &workdir,
+                                        &guard.cmd,
+                                        active_lease,
+                                        ctx_and_drain.as_ref(),
+                                        &mut full_log,
+                                        &format!("perf:{}:head-{sample_idx}", guard.name),
+                                    )
+                                    .await
+                                {
+                                    Ok(PerfSampleRunOutcome::Measured(metric)) => {
+                                        if let Err(unit_err) =
+                                            reconcile_perf_unit(&mut guard_unit, &metric.unit)
+                                        {
+                                            full_log.push_str(&format!("{unit_err}\n"));
+                                            failing_step = Some(step_label.clone());
+                                            failing_exit = Some(1);
+                                            guard_exec_failed = true;
+                                            break;
+                                        }
+                                        raw_head_scores.push(metric.score);
+                                    }
+                                    Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
+                                        failing_step = Some(step_label.clone());
+                                        failing_exit = exit_code.or(Some(1));
+                                        if oom {
+                                            runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                        }
+                                        guard_exec_failed = true;
+                                        break;
+                                    }
+                                    Err(act_err) => {
+                                        cancelled_err = Some(act_err);
+                                        guard_exec_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Strictly additive guard introduced by candidate PR (not present on base_sha):
+                    // validate that it runs cleanly and emits finite metrics on candidate head_sha.
+                    for sample_idx in 1..=total_runs {
+                        match self
+                            .run_perf_guard_sample(
+                                &container_name,
+                                &workdir,
+                                &guard.cmd,
+                                active_lease,
+                                ctx_and_drain.as_ref(),
+                                &mut full_log,
+                                &format!("perf:{}:head-{sample_idx}", guard.name),
+                            )
+                            .await
+                        {
+                            Ok(PerfSampleRunOutcome::Measured(metric)) => {
+                                if let Err(unit_err) =
+                                    reconcile_perf_unit(&mut guard_unit, &metric.unit)
+                                {
+                                    full_log.push_str(&format!("{unit_err}\n"));
+                                    failing_step = Some(step_label.clone());
+                                    failing_exit = Some(1);
+                                    guard_exec_failed = true;
+                                    break;
+                                }
+                                raw_base_scores.push(metric.score);
+                                raw_head_scores.push(metric.score);
+                            }
+                            Ok(PerfSampleRunOutcome::Failed { exit_code, oom }) => {
+                                failing_step = Some(step_label.clone());
+                                failing_exit = exit_code.or(Some(1));
+                                if oom {
+                                    runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                }
+                                guard_exec_failed = true;
+                                break;
+                            }
+                            Err(act_err) => {
+                                cancelled_err = Some(act_err);
+                                guard_exec_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let guard_dur = current_unix_ms().saturating_sub(guard_start) as u64;
+                if guard_exec_failed {
+                    if cancelled_err.is_none() {
+                        step_results.push(CheckStepResult {
+                            name: step_label,
+                            passed: false,
+                            exit_code: failing_exit,
+                            duration_ms: guard_dur,
+                        });
+                    }
+                    break;
+                }
+
+                let unit_str = guard_unit.unwrap_or_default();
+                match evaluate_perf_guard_to_check_outcome(
+                    guard,
+                    &raw_base_scores,
+                    &raw_head_scores,
+                    &unit_str,
+                    effective_perf_optimize.as_ref(),
+                    perf_changed_paths,
+                    guard_dur,
+                ) {
+                    Ok(outcome) => {
+                        full_log.push_str(&format!(
+                            "[perf:{}] verdict={:?} baseline_median={} candidate_median={} delta={} rel_delta={:.4} tol={} unit='{}' warn={} optimize_eligible={}\n",
+                            guard.name,
+                            outcome.result.verdict,
+                            outcome.result.baseline_median,
+                            outcome.result.candidate_median,
+                            outcome.result.delta,
+                            outcome.result.rel_delta,
+                            outcome.result.tolerance,
+                            outcome.result.unit,
+                            outcome.warn_triggered,
+                            outcome.result.optimize_eligible,
+                        ));
+                        let blocking_failed = outcome.blocking_failed;
+                        let step_name = outcome.step_result.name.clone();
+                        perf_guard_results.push(outcome.result);
+                        step_results.push(outcome.step_result);
+                        if blocking_failed {
+                            failing_step = Some(step_name);
+                            failing_exit = Some(1);
+                            break;
+                        }
+                    }
+                    Err(eval_err) => {
+                        full_log.push_str(&format!(
+                            "[perf:{}] evaluation error: {eval_err}\n",
+                            guard.name
+                        ));
+                        step_results.push(CheckStepResult {
+                            name: step_label.clone(),
+                            passed: false,
+                            exit_code: Some(1),
+                            duration_ms: guard_dur,
+                        });
+                        failing_step = Some(step_label);
+                        failing_exit = Some(1);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 8a-sim-boot. Boot deferred macOS Simulators only after fast `[[perf_guards]]` pass.
+        if defer_simulator_boot
+            && is_macos_runner
+            && runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+            && let Some(sim) = &repo_cfg.simulator
+            && !sim.devices.is_empty()
+        {
+            match provision_and_boot_simulators(
+                self.cfg.runner.as_ref(),
+                &container_name,
+                &sim.devices,
+                self.cfg.simctl_boot_timeout,
+            )
+            .await
+            {
+                Ok(devs) => {
+                    for d in devs {
+                        full_log.push_str(&format!(
+                            "[preflight:simulator] {} ({}) udid={} booted={} created={}\n",
+                            d.name, d.runtime, d.udid, d.booted, d.created
+                        ));
+                    }
+                }
+                Err(pf_err) => {
+                    full_log.push_str(&format!("[preflight:simulator] FAILED: {pf_err:?}\n"));
+                    preflight_failure = Some(pf_err);
+                    failing_step = Some("preflight".into());
+                }
+            }
+        }
+
+        // 8a-rest. Execute remaining `[[checks]]` (starting from the first `simulator`-tier step).
+        if runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+        {
+            for step in &effective_checks[perf_insert_idx..] {
+                let step_start = current_unix_ms();
+                full_log.push_str(&format!(
+                    "=== check step: {} ===\n$ {}\n",
+                    step.name, step.cmd
+                ));
+                match exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: &step.cmd,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await
+                {
+                    Ok(out) => {
+                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                        step_test_counts.push((
+                            step.name.clone(),
+                            parse_executed_test_count(&out.combined_output),
+                        ));
+                        full_log.push_str(&out.combined_output);
+                        if !full_log.ends_with('\n') {
+                            full_log.push('\n');
+                        }
+                        let step_ok = out.exit_code == Some(0);
+                        step_results.push(CheckStepResult {
+                            name: step.name.clone(),
+                            passed: step_ok,
+                            exit_code: out.exit_code,
+                            duration_ms: step_dur,
+                        });
+                        if !step_ok {
+                            failing_step = Some(step.name.clone());
+                            failing_exit = out.exit_code;
+                            let oom_hit = out.exit_code == Some(137)
+                                || self
+                                    .cfg
+                                    .runner
+                                    .inspect_oom(&container_name)
+                                    .await
+                                    .is_ok_and(|insp| insp.is_oom());
+                            if oom_hit {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            }
+                            break;
+                        }
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 8b. Execute `.tsf.toml` `[[checks]]` inside modified `companion_working` sibling checkouts.
+        if runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+        {
+            for comp in companion_checkouts {
+                if !comp.modified_on_branch {
+                    continue;
+                }
+                let Some(comp_cfg) = &comp.repo_cfg else {
+                    continue;
+                };
+                let comp_name = &comp.name;
+                let comp_workdir = format!("{workspace_root}/{comp_name}");
+                for step in &comp_cfg.checks {
+                    let step_label = format!("{comp_name}:{}", step.name);
+                    let step_start = current_unix_ms();
+                    full_log.push_str(&format!(
+                        "=== check step: {step_label} ===\n$ {}\n",
+                        step.cmd
+                    ));
+                    match exec_cancellable_params(CancellableExecParams {
+                        runner: &self.cfg.runner,
+                        container_name: &container_name,
+                        workdir: Some(&comp_workdir),
+                        script: &step.cmd,
+                        cache_dir: &self.cfg.cache_dir,
+                        active_lease,
+                        ctx_and_drain: ctx_and_drain.as_ref(),
+                    })
+                    .await
+                    {
+                        Ok(out) => {
+                            let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                            full_log.push_str(&out.combined_output);
+                            if !full_log.ends_with('\n') {
+                                full_log.push('\n');
+                            }
+                            let step_ok = out.exit_code == Some(0);
+                            step_results.push(CheckStepResult {
+                                name: step_label.clone(),
+                                passed: step_ok,
+                                exit_code: out.exit_code,
+                                duration_ms: step_dur,
+                            });
+                            if !step_ok {
+                                failing_step = Some(step_label);
+                                failing_exit = out.exit_code;
+                                break;
+                            }
+                        }
+                        Err(act_err) => {
+                            cancelled_err = Some(act_err);
+                            break;
+                        }
+                    }
+                }
+                if failing_step.is_some() || cancelled_err.is_some() {
+                    break;
+                }
+            }
+        }
+
+        // 8c. Execute every `ContractCheck` in the Work item's `VerificationContract` after
+        //     `.tsf.toml` `[[checks]]` (`#46` AC 3 — skipped on Gate 5 `is_base_check` probes!).
+        if !input.is_base_check
+            && runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+            && let Some(ref contract) = input.verification_contract
+        {
+            for (idx, c_check) in contract.verifications.iter().enumerate() {
+                let step_label = format!("contract:{}", c_check.effective_name(idx));
+                let step_start = current_unix_ms();
+                full_log.push_str(&format!(
+                    "=== check step: {step_label} ===\n$ {}\n",
+                    c_check.cmd
+                ));
+                match exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: &c_check.cmd,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await
+                {
+                    Ok(out) => {
+                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                        full_log.push_str(&out.combined_output);
+                        if !full_log.ends_with('\n') {
+                            full_log.push('\n');
+                        }
+                        let step_ok = out.exit_code == Some(0);
+                        step_results.push(CheckStepResult {
+                            name: step_label.clone(),
+                            passed: step_ok,
+                            exit_code: out.exit_code,
+                            duration_ms: step_dur,
+                        });
+                        if !step_ok {
+                            failing_step = Some(step_label);
+                            failing_exit = out.exit_code;
+                            let oom_hit = out.exit_code == Some(137)
+                                || self
+                                    .cfg
+                                    .runner
+                                    .inspect_oom(&container_name)
+                                    .await
+                                    .is_ok_and(|insp| insp.is_oom());
+                            if oom_hit {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            }
+                            break;
+                        }
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 8d. Execute clean-room multi-sample `[[climbs]].metric_cmd` (`1..=5`) after all
+        //     deterministic `[[checks]]` and contract checks pass (`#51` AC 2).
+        let mut climb_measurement: Option<ClimbCheckMeasurement> = None;
+        if runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+            && let Some(climb) = selected_climb
+        {
+            let sample_count = climb.samples.clamp(1, 5);
+            let mut sample_scores: Vec<f64> = Vec::with_capacity(sample_count as usize);
+            let mut sample_unit: Option<String> = None;
+            for sample_idx in 1..=sample_count {
+                let step_label = format!("climb-metric:{}:sample-{sample_idx}", climb.name);
+                let step_start = current_unix_ms();
+                full_log.push_str(&format!(
+                    "=== check step: {step_label} ===\n$ {}\n",
+                    climb.metric_cmd
+                ));
+                match exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: &climb.metric_cmd,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await
+                {
+                    Ok(out) => {
+                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                        full_log.push_str(&out.combined_output);
+                        if !full_log.ends_with('\n') {
+                            full_log.push('\n');
+                        }
+                        if out.exit_code != Some(0) {
+                            step_results.push(CheckStepResult {
+                                name: step_label.clone(),
+                                passed: false,
+                                exit_code: out.exit_code,
+                                duration_ms: step_dur,
+                            });
+                            failing_step = Some(step_label);
+                            failing_exit = out.exit_code;
+                            let oom_hit = out.exit_code == Some(137)
+                                || self
+                                    .cfg
+                                    .runner
+                                    .inspect_oom(&container_name)
+                                    .await
+                                    .is_ok_and(|insp| insp.is_oom());
+                            if oom_hit {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            }
+                            break;
+                        }
+                        match parse_metric_sample_json(&out.combined_output) {
+                            Ok(sample) => {
+                                if let Some(ref existing_unit) = sample_unit {
+                                    if *existing_unit != sample.unit {
+                                        let msg = format!(
+                                            "inconsistent metric unit across samples: expected '{existing_unit}', got '{}'",
+                                            sample.unit
+                                        );
+                                        full_log.push_str(&format!("{msg}\n"));
+                                        step_results.push(CheckStepResult {
+                                            name: step_label.clone(),
+                                            passed: false,
+                                            exit_code: Some(1),
+                                            duration_ms: step_dur,
+                                        });
+                                        failing_step = Some(step_label);
+                                        failing_exit = Some(1);
+                                        break;
+                                    }
+                                } else {
+                                    sample_unit = Some(sample.unit.clone());
+                                }
+                                sample_scores.push(sample.score);
+                                step_results.push(CheckStepResult {
+                                    name: step_label,
+                                    passed: true,
+                                    exit_code: out.exit_code,
+                                    duration_ms: step_dur,
+                                });
+                            }
+                            Err(parse_err) => {
+                                full_log.push_str(&format!(
+                                    "metric output parse error on sample {sample_idx}: {parse_err}\n"
+                                ));
+                                step_results.push(CheckStepResult {
+                                    name: step_label.clone(),
+                                    passed: false,
+                                    exit_code: Some(1),
+                                    duration_ms: step_dur,
+                                });
+                                failing_step = Some(step_label);
+                                failing_exit = Some(1);
+                                break;
+                            }
+                        }
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                        break;
+                    }
+                }
+            }
+            if failing_step.is_none()
+                && cancelled_err.is_none()
+                && runner_failure.is_none()
+                && let Ok(median_score) = compute_median_score(&sample_scores)
+            {
+                climb_measurement = Some(ClimbCheckMeasurement {
+                    climb_name: climb.name.clone(),
+                    direction: climb.direction,
+                    min_delta: climb.min_delta,
+                    target_score: climb.target_score,
+                    samples: sample_scores,
+                    median_score,
+                    unit: sample_unit.unwrap_or_default(),
+                });
+            }
+        }
+
+        SpecializedCheckRunState {
+            full_log,
+            step_results,
+            step_test_counts,
+            perf_guard_results,
+            failing_step,
+            failing_exit,
+            preflight_failure,
+            runner_failure,
+            cancelled_err,
+            climb_measurement,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4676,6 +5017,39 @@ struct CompanionCheckCheckout {
     modified_on_branch: bool,
     base_branch: String,
     base_sha: String,
+}
+
+struct SpecializedCheckSharedInputs {
+    input: ExecuteCheckRunInput,
+    repo_cfg: RepoConfig,
+    active_lease: ActiveRunLease,
+    tar_bytes: Vec<u8>,
+    companion_checkouts: Vec<CompanionCheckCheckout>,
+    base_perf_tar_bytes: Option<Vec<u8>>,
+    base_perf_dir_name: String,
+    primary_base_ref_sha: Option<String>,
+    effective_checks: Vec<CheckStepConfig>,
+    group_prep_commands: Vec<String>,
+    applicable_perf_guards: Vec<PerfGuardConfig>,
+    base_perf_guard_names: BTreeSet<String>,
+    effective_perf_optimize: Option<PerfOptimizeConfig>,
+    perf_changed_paths: Vec<String>,
+    selected_climb: Option<ClimbConfig>,
+    ctx_and_drain: Option<(ActivityContext, Arc<AtomicBool>)>,
+}
+
+#[derive(Default)]
+struct SpecializedCheckRunState {
+    full_log: String,
+    step_results: Vec<CheckStepResult>,
+    step_test_counts: Vec<(String, Option<u64>)>,
+    perf_guard_results: Vec<PerfGuardResult>,
+    failing_step: Option<String>,
+    failing_exit: Option<i32>,
+    preflight_failure: Option<PreflightFailure>,
+    runner_failure: Option<RunnerFailureKind>,
+    cancelled_err: Option<ActivityError>,
+    climb_measurement: Option<ClimbCheckMeasurement>,
 }
 
 /// Outcome of evaluating one `[[perf_guards]]` benchmark from raw baseline/candidate samples

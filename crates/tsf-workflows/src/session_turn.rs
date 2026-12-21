@@ -272,6 +272,36 @@ async fn mark_turn_failed_best_effort(
         .await;
 }
 
+fn parse_interactive_repo_hint(
+    project_id: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(raw) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None, None);
+    };
+    if raw.starts_with("_session/") {
+        return (None, None, None);
+    }
+    let (slug, sha_opt) = match raw.split_once('@') {
+        Some((s, sha)) => {
+            let trimmed_sha = sha.trim();
+            (
+                s.trim(),
+                (!trimmed_sha.is_empty()).then(|| trimmed_sha.to_string()),
+            )
+        }
+        None => (raw, None),
+    };
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return (None, None, sha_opt);
+    };
+    let owner = owner.trim();
+    let repo = repo.trim();
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return (None, None, sha_opt);
+    }
+    (Some(owner.to_string()), Some(repo.to_string()), sha_opt)
+}
+
 #[workflow_methods]
 impl InteractiveTurnWorkflow {
     #[run]
@@ -333,6 +363,8 @@ impl InteractiveTurnWorkflow {
                         .task_queue(ORCHESTRATOR_TASK_QUEUE)
                         .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
                         .build();
+                let (hint_owner, hint_repo, hint_sha) =
+                    parse_interactive_repo_hint(input.project_id.as_deref());
                 let plan_req = ResolveExecutionPlanInput {
                     run_id: input.run_id,
                     workitem_id: Some(owner_workflow_id.clone()),
@@ -340,9 +372,9 @@ impl InteractiveTurnWorkflow {
                         .project_id
                         .clone()
                         .unwrap_or_else(|| format!("_session/{}", input.profile.as_db_str())),
-                    owner: None,
-                    repo: None,
-                    commit_sha: None,
+                    owner: hint_owner,
+                    repo: hint_repo,
+                    commit_sha: hint_sha,
                     task_kind: ExecutionPlanTaskKind::InteractiveTurn,
                     task_name: Some(input.profile.as_db_str().to_string()),
                     check_group_name: None,

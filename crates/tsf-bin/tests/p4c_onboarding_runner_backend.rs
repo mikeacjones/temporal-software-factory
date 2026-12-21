@@ -199,7 +199,7 @@ case "${{1:-}}" in
             echo "CAP_OK:zig"
             echo "CAP_OK:python3"
             case "$IMG" in
-              *web*)
+              *web*|sha256:2222*)
                 echo "CAP_OK:node22"
                 echo "CAP_OK:playwright-chromium"
                 ;;
@@ -337,7 +337,7 @@ max_concurrent_runs = 6
 id = "studio-linux-base"
 adapter = "docker"
 runtime = "orbstack"
-image = "tsf-linux-runner:local"
+image = "tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 capacity_group = "studio-linux"
 os = "linux"
 arch = "arm64"
@@ -348,7 +348,7 @@ capabilities = ["linux", "arm64", "rust", "zig", "python3"]
 id = "studio-linux-web"
 adapter = "docker"
 runtime = "orbstack"
-image = "tsf-linux-web-runner:local"
+image = "tsf-linux-web-runner@sha256:2222222222222222222222222222222222222222222222222222222222222222"
 capacity_group = "studio-linux"
 os = "linux"
 arch = "arm64"
@@ -690,6 +690,7 @@ async fn p4c_onboarding_dry_run_invokes_backend_reconcile_on_error_and_drop() {
         adapter: RunnerAdapterKind::Docker,
         runtime: Some("orbstack".into()),
         image: Some("tsf-linux-runner:mock".into()),
+        allow_mutable_tag: true,
         base_image: None,
         capacity_group: "studio-linux".into(),
         os: RunnerOs::Linux,
@@ -797,4 +798,1166 @@ checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
         drop_reconcile_calls.load(Ordering::SeqCst) >= 1,
         "dropping dry-run future mid-flight MUST trigger backend.reconcile(&ownership)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// P1 #3 — Onboarding Dry-Run Capacity Admission Regression Tests
+// ---------------------------------------------------------------------------
+
+/// Test admitter wrapping [`LocalCapacityAdmissionGuard`] and recording an ordered event log
+/// (`acquire`, `release`) + captured `LeaseRequest`s for strict lifecycle & ordering assertions.
+struct RecordingCapacityAdmitter {
+    inner: Arc<tsf_bin::ui::LocalCapacityAdmissionGuard>,
+    events: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<tsf_bin::ui::OnboardingCapacityLeaseRequest>>>,
+}
+
+impl RecordingCapacityAdmitter {
+    fn new(
+        budget: tsf_policy::capacity::CapacityBudget,
+        events: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(tsf_bin::ui::LocalCapacityAdmissionGuard::new(budget)),
+            events,
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl tsf_bin::ui::OnboardingCapacityAdmitter for RecordingCapacityAdmitter {
+    fn acquire_lease<'a>(
+        &'a self,
+        request: tsf_bin::ui::OnboardingCapacityLeaseRequest,
+        deadline: std::time::Instant,
+    ) -> tsf_bin::ui::onboarding_routes::BoxOnboardingCapacityFuture<
+        'a,
+        Result<
+            tsf_bin::ui::GrantedOnboardingCapacityLease,
+            tsf_bin::ui::OnboardingCapacityError,
+        >,
+    > {
+        let inner = Arc::clone(&self.inner);
+        let events = Arc::clone(&self.events);
+        let requests = Arc::clone(&self.requests);
+        Box::pin(async move {
+            requests.lock().unwrap().push(request.clone());
+            let res = inner.acquire_lease(request, deadline).await;
+            if res.is_ok() {
+                events.lock().unwrap().push("acquire".to_string());
+            } else {
+                events.lock().unwrap().push("acquire_denied".to_string());
+            }
+            res
+        })
+    }
+
+    fn release_lease<'a>(
+        &'a self,
+        lease: tsf_bin::ui::GrantedOnboardingCapacityLease,
+    ) -> tsf_bin::ui::onboarding_routes::BoxOnboardingCapacityFuture<'a, ()> {
+        let inner = Arc::clone(&self.inner);
+        let events = Arc::clone(&self.events);
+        Box::pin(async move {
+            inner.release_lease(lease).await;
+            events.lock().unwrap().push("release".to_string());
+        })
+    }
+}
+
+/// Configurable mock `RunnerBackend` supporting barrier synchronization, event-timeline logging,
+/// launch counting, macOS/Linux capabilities, and simulated success/failure.
+struct ControlledRunnerBackend {
+    platform: RunnerPlatformConfig,
+    capabilities: BTreeSet<RunnerCapability>,
+    fail_with_error: bool,
+    launch_count: Arc<AtomicUsize>,
+    events: Option<Arc<Mutex<Vec<String>>>>,
+    admitter_check: Option<Arc<tsf_bin::ui::LocalCapacityAdmissionGuard>>,
+    observed_lease_held_during_execute: Arc<AtomicBool>,
+    observed_run_id: Arc<Mutex<Option<tsf_policy::id::RunId>>>,
+    entered_notify: Option<Arc<tokio::sync::Notify>>,
+    release_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl RunnerBackend for ControlledRunnerBackend {
+    fn platform_id(&self) -> &PlatformId {
+        &self.platform.id
+    }
+
+    fn platform_config(&self) -> &RunnerPlatformConfig {
+        &self.platform
+    }
+
+    fn inspect(&self) -> BoxRunnerBackendFuture<'_, RunnerCapabilities> {
+        let platform = self.platform.clone();
+        let capabilities = self.capabilities.clone();
+        Box::pin(async move {
+            Ok(RunnerCapabilities {
+                platform_id: platform.id.clone(),
+                platform_revision: format!("sha256:rev-{}", platform.id.0),
+                image_revision: format!("sha256:img-{}", platform.id.0),
+                os: platform.os.as_str().to_string(),
+                arch: platform.arch.as_str().to_string(),
+                isolation: platform.isolation,
+                capabilities,
+                verified: true,
+                diagnostics: Vec::new(),
+            })
+        })
+    }
+
+    fn execute(
+        &self,
+        plan: &AdmittedExecutionPlan,
+        workload: RunnerWorkload,
+        _cancel: CancellationToken,
+    ) -> BoxRunnerBackendFuture<'_, ExecutionOutcome> {
+        let plan = plan.clone();
+        let fail_with_error = self.fail_with_error;
+        let launch_count = Arc::clone(&self.launch_count);
+        let events = self.events.clone();
+        let admitter_check = self.admitter_check.clone();
+        let held_flag = Arc::clone(&self.observed_lease_held_during_execute);
+        let observed_run_id = Arc::clone(&self.observed_run_id);
+        let entered_notify = self.entered_notify.clone();
+        let release_notify = self.release_notify.clone();
+        Box::pin(async move {
+            launch_count.fetch_add(1, Ordering::SeqCst);
+            *observed_run_id.lock().unwrap() = Some(plan.run_id);
+            if let Some(guard) = &admitter_check
+                && guard.has_active_lease(plan.run_id)
+            {
+                held_flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(ev) = &events {
+                ev.lock().unwrap().push(if fail_with_error {
+                    "execute_err".to_string()
+                } else {
+                    "execute_ok".to_string()
+                });
+            }
+            if let Some(notify) = entered_notify {
+                notify.notify_waiters();
+            }
+            if let Some(wait) = release_notify {
+                wait.notified().await;
+            }
+            if fail_with_error {
+                return Err(RunnerError::DockerCommandFailed {
+                    args: "exec controlled-fail".into(),
+                    stderr: "simulated controlled error".into(),
+                });
+            }
+
+            let mut steps = Vec::new();
+            if let RunnerWorkload::OnboardingDryRun(w) = workload {
+                for (i, _prep) in w.prep_commands.iter().enumerate() {
+                    let output = if i == 0 && plan.plan.isolation == RunnerIsolationProfile::DisposableVmSoftnet {
+                        "0 valid identities found\n".to_string()
+                    } else {
+                        "prep ok\n".to_string()
+                    };
+                    steps.push(tsf_adapters::runner_backend::StepExecutionRecord {
+                        name: format!("prep_{i}"),
+                        phase: "prep".to_string(),
+                        exit_code: Some(0),
+                        passed: true,
+                        output,
+                    });
+                }
+                for chk in w.checks {
+                    steps.push(tsf_adapters::runner_backend::StepExecutionRecord {
+                        name: chk.name,
+                        phase: "check".to_string(),
+                        exit_code: Some(0),
+                        passed: true,
+                        output: "ok\n".to_string(),
+                    });
+                }
+            }
+            Ok(ExecutionOutcome {
+                platform_id: plan.plan.platform_id.clone(),
+                platform_revision: plan.plan.platform_revision.clone(),
+                image_revision: plan.plan.image_revision.clone(),
+                run_id: plan.run_id,
+                passed: true,
+                exit_code: Some(0),
+                oom_killed: false,
+                combined_output: "ok\n".to_string(),
+                steps,
+                failure_artifacts: Vec::new(),
+                extracted_files: Vec::new(),
+                duration_ms: 5,
+            })
+        })
+    }
+
+    fn reconcile(
+        &self,
+        _ownership: &ResourceOwnership,
+    ) -> BoxRunnerBackendFuture<'_, CleanupOutcome> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            if let Some(ev) = &events {
+                ev.lock().unwrap().push("reconcile".to_string());
+            }
+            Ok(CleanupOutcome::default())
+        })
+    }
+}
+
+fn mock_linux_platform() -> RunnerPlatformConfig {
+    RunnerPlatformConfig {
+        id: PlatformId::new("studio-linux-mock").unwrap(),
+        adapter: RunnerAdapterKind::Docker,
+        runtime: Some("orbstack".into()),
+        image: Some("tsf-linux-runner:mock".into()),
+        allow_mutable_tag: true,
+        base_image: None,
+        capacity_group: "studio-linux".into(),
+        os: RunnerOs::Linux,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+        capabilities: BTreeSet::from(["linux".into(), "arm64".into(), "rust".into()]),
+    }
+}
+
+fn mock_macos_platform() -> RunnerPlatformConfig {
+    RunnerPlatformConfig {
+        id: PlatformId::new("studio-macos-mock").unwrap(),
+        adapter: RunnerAdapterKind::TartMacos,
+        runtime: None,
+        image: None,
+        allow_mutable_tag: false,
+        base_image: Some("tsf-macos-xcode-mock".into()),
+        capacity_group: "studio-macos".into(),
+        os: RunnerOs::Macos,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from(["macos".into(), "arm64".into(), "xcode".into()]),
+    }
+}
+
+#[tokio::test]
+async fn p4c_onboarding_dry_run_acquires_and_releases_capacity_lease_on_success_and_error() {
+    use tsf_bin::ui::onboarding_routes::{
+        OnboardingDryRunExecutionInput, OnboardingDryRunExecutor,
+    };
+    use tsf_policy::capacity::{CapacityBudget, LeasePriority};
+    use tsf_policy::config::{RepoConfig, RunnerPool};
+
+    let tmp = TempDir::new().unwrap();
+    let (bare_repo, base_sha) = create_bare_repo_with_commit(tmp.path());
+    let platform = mock_linux_platform();
+    let caps = BTreeSet::from([
+        RunnerCapability::new("linux").unwrap(),
+        RunnerCapability::new("arm64").unwrap(),
+        RunnerCapability::new("rust").unwrap(),
+    ]);
+    let groups = BTreeMap::from([(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 6,
+            is_macos_guest: false,
+        },
+    )]);
+    let budget = CapacityBudget {
+        capacity_groups: groups.clone(),
+        ..CapacityBudget::default()
+    };
+
+    let v2_toml = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+    let repo_cfg = RepoConfig::from_toml_str(v2_toml).unwrap();
+
+    // 1. Success path: lease MUST be held during `RunnerBackend::execute` and released afterward.
+    let ok_events = Arc::new(Mutex::new(Vec::new()));
+    let ok_admitter = Arc::new(RecordingCapacityAdmitter::new(
+        budget.clone(),
+        Arc::clone(&ok_events),
+    ));
+    let ok_held = Arc::new(AtomicBool::new(false));
+    let mut ok_reg = RunnerBackendRegistry::new();
+    ok_reg.register(Arc::new(ControlledRunnerBackend {
+        platform: platform.clone(),
+        capabilities: caps.clone(),
+        fail_with_error: false,
+        launch_count: Arc::new(AtomicUsize::new(0)),
+        events: Some(Arc::clone(&ok_events)),
+        admitter_check: Some(Arc::clone(&ok_admitter.inner)),
+        observed_lease_held_during_execute: Arc::clone(&ok_held),
+        observed_run_id: Arc::new(Mutex::new(None)),
+        entered_notify: None,
+        release_notify: None,
+    }));
+    let ok_exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(ok_reg)),
+        capacity_groups_override: Some(groups.clone()),
+        capacity_admitter: Some(ok_admitter.clone()),
+        ..Default::default()
+    };
+    let out = ok_exec
+        .execute_dry_run(OnboardingDryRunExecutionInput {
+            owner: "mikeacjones".into(),
+            repo: "lease-lifecycle".into(),
+            base_sha: base_sha.clone(),
+            tsf_toml: v2_toml.into(),
+            repo_cfg: repo_cfg.clone(),
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+            state_dir: tmp.path().to_path_buf(),
+        })
+        .await
+        .expect("success path should pass");
+    assert!(out.checks_passed);
+    assert!(
+        ok_held.load(Ordering::SeqCst),
+        "capacity lease MUST be actively held during RunnerBackend::execute"
+    );
+    assert_eq!(
+        ok_admitter.inner.active_lease_count(),
+        0,
+        "capacity lease MUST be released after successful execution"
+    );
+    assert_eq!(
+        *ok_events.lock().unwrap(),
+        vec!["acquire", "execute_ok", "release"]
+    );
+    {
+        let captured_reqs = ok_admitter.requests.lock().unwrap();
+        assert_eq!(captured_reqs.len(), 1);
+        assert_eq!(
+            captured_reqs[0].lease.capacity_group.as_deref(),
+            Some("studio-linux")
+        );
+        assert_eq!(captured_reqs[0].lease.memory_mib, Some(8 * 1024));
+        assert_eq!(captured_reqs[0].lease.priority, LeasePriority::P2);
+        assert_eq!(
+            captured_reqs[0].lease.workitem_id.as_deref(),
+            Some("onboarding/dry-run/mikeacjones/lease-lifecycle/unit")
+        );
+    }
+
+    // 2. Error path: `RunnerBackend::reconcile` MUST finish strictly BEFORE `release_lease`!
+    let err_events = Arc::new(Mutex::new(Vec::new()));
+    let err_admitter = Arc::new(RecordingCapacityAdmitter::new(
+        budget,
+        Arc::clone(&err_events),
+    ));
+    let err_held = Arc::new(AtomicBool::new(false));
+    let mut err_reg = RunnerBackendRegistry::new();
+    err_reg.register(Arc::new(ControlledRunnerBackend {
+        platform,
+        capabilities: caps,
+        fail_with_error: true,
+        launch_count: Arc::new(AtomicUsize::new(0)),
+        events: Some(Arc::clone(&err_events)),
+        admitter_check: Some(Arc::clone(&err_admitter.inner)),
+        observed_lease_held_during_execute: Arc::clone(&err_held),
+        observed_run_id: Arc::new(Mutex::new(None)),
+        entered_notify: None,
+        release_notify: None,
+    }));
+    let err_exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(err_reg)),
+        capacity_groups_override: Some(groups),
+        capacity_admitter: Some(err_admitter.clone()),
+        ..Default::default()
+    };
+    let err = err_exec
+        .execute_dry_run(OnboardingDryRunExecutionInput {
+            owner: "mikeacjones".into(),
+            repo: "lease-lifecycle".into(),
+            base_sha,
+            tsf_toml: v2_toml.into(),
+            repo_cfg,
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+            state_dir: tmp.path().to_path_buf(),
+        })
+        .await
+        .expect_err("simulated backend failure must return Err");
+    assert!(err.contains("simulated controlled error"));
+    assert!(
+        err_held.load(Ordering::SeqCst),
+        "capacity lease MUST be actively held during failing RunnerBackend::execute"
+    );
+    assert_eq!(
+        err_admitter.inner.active_lease_count(),
+        0,
+        "capacity lease MUST be released after execution error"
+    );
+    assert_eq!(
+        *err_events.lock().unwrap(),
+        vec!["acquire", "execute_err", "reconcile", "release"],
+        "reconcile cleanup MUST finish strictly BEFORE capacity lease release!"
+    );
+}
+
+#[tokio::test]
+async fn p4c_onboarding_concurrent_dry_runs_enforce_group_unified_ram_and_macos_eula_caps() {
+    use tsf_bin::ui::LocalCapacityAdmissionGuard;
+    use tsf_policy::capacity::{CapacityBudget, LeasePriority, LeaseRequest};
+    use tsf_policy::config::RunnerPool;
+    use tsf_policy::id::RunId;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (bare_repo, base_sha) = create_bare_repo_with_commit(tmp.path());
+
+    let linux_v2_std = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+    let linux_v2_heavy = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "heavy"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "heavy-unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+    let macos_v2 = r#"version = 2
+
+[runner]
+os = "macos"
+resources = "standard"
+requires = ["xcode"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "ios-unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+
+    // --- Part A: Per-capacity_group concurrency ceiling (max_concurrent_runs = 1) ---
+    let groups_1slot = BTreeMap::from([(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 1,
+            is_macos_guest: false,
+        },
+    )]);
+    let guard_1slot = Arc::new(LocalCapacityAdmissionGuard::new(CapacityBudget {
+        capacity_groups: groups_1slot.clone(),
+        ..CapacityBudget::default()
+    }));
+    let launches_a = Arc::new(AtomicUsize::new(0));
+    let entered_a = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new(tokio::sync::Notify::new());
+    let mut reg_a = RunnerBackendRegistry::new();
+    reg_a.register(Arc::new(ControlledRunnerBackend {
+        platform: mock_linux_platform(),
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("linux").unwrap(),
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("rust").unwrap(),
+        ]),
+        fail_with_error: false,
+        launch_count: Arc::clone(&launches_a),
+        events: None,
+        admitter_check: None,
+        observed_lease_held_during_execute: Arc::new(AtomicBool::new(false)),
+        observed_run_id: Arc::new(Mutex::new(None)),
+        entered_notify: Some(Arc::clone(&entered_a)),
+        release_notify: Some(Arc::clone(&release_a)),
+    }));
+    let exec_a = Arc::new(LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(reg_a)),
+        capacity_groups_override: Some(groups_1slot),
+        ..Default::default()
+    });
+    let state_a = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: vec![],
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_onboarding_dry_run_executor(exec_a)
+        .with_onboarding_capacity_admitter(guard_1slot.clone()),
+    );
+    let router_a = build_local_helper_router(state_a, Zeroizing::new(TEST_CAPABILITY.to_string()));
+
+    let router_first = router_a.clone();
+    let sha_first = base_sha.clone();
+    let first_task = tokio::spawn(async move {
+        post_local_json(
+            &router_first,
+            "/local/v1/onboarding/dry-run",
+            &json!({
+                "repo": "mikeacjones/cap-first",
+                "base_sha": sha_first,
+                "tsf_toml": linux_v2_std,
+            }),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_a.notified())
+        .await
+        .expect("first dry-run must enter RunnerBackend::execute");
+    assert_eq!(guard_1slot.active_lease_count(), 1);
+
+    // Concurrent 2nd dry-run MUST fail closed with 503 capacity_unavailable WITHOUT launching!
+    let (st_second, body_second) = post_local_json(
+        &router_a,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/cap-second",
+            "base_sha": base_sha,
+            "tsf_toml": linux_v2_std,
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_second,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "excess concurrent dry-run must fail closed with 503: {body_second}"
+    );
+    assert_eq!(body_second["code"], "capacity_unavailable");
+    assert_eq!(
+        launches_a.load(Ordering::SeqCst),
+        1,
+        "rejected concurrent dry-run MUST NOT launch a Runner!"
+    );
+
+    release_a.notify_waiters();
+    let (st_first, body_first) = first_task.await.unwrap();
+    assert_eq!(st_first, StatusCode::OK, "first dry-run failed: {body_first}");
+    assert_eq!(guard_1slot.active_lease_count(), 0);
+
+    // --- Part B: Unified 96 GiB memory ceiling (128 GiB - 32 GiB host reserve) ---
+    let groups_96g = BTreeMap::from([
+        (
+            "studio-linux".to_string(),
+            CapacityGroupBudget {
+                memory_mib: 48 * 1024,
+                max_concurrent_runs: 6,
+                is_macos_guest: false,
+            },
+        ),
+        (
+            "studio-macos".to_string(),
+            CapacityGroupBudget {
+                memory_mib: 48 * 1024,
+                max_concurrent_runs: 2,
+                is_macos_guest: true,
+            },
+        ),
+    ]);
+    let budget_96g = CapacityBudget {
+        total_ram_gib: 128,
+        host_reserve_gib: 32,
+        macos_slots: 2,
+        capacity_groups: groups_96g.clone(),
+        ..CapacityBudget::default()
+    };
+    let guard_96g = Arc::new(LocalCapacityAdmissionGuard::new(budget_96g.clone()));
+    // Pre-allocate 88 GiB (2 × 24 GiB macOS + 40 GiB Linux), leaving exactly 8 GiB under 96 GiB!
+    use tsf_bin::ui::{OnboardingCapacityAdmitter, OnboardingCapacityLeaseRequest};
+    let pre_leases = vec![
+        (RunId::from_parts(1_000, 1), RunnerPool::MacosXcode, "studio-macos", 24 * 1024),
+        (RunId::from_parts(1_000, 2), RunnerPool::MacosXcode, "studio-macos", 24 * 1024),
+        (RunId::from_parts(1_000, 3), RunnerPool::LinuxHeavy, "studio-linux", 16 * 1024),
+        (RunId::from_parts(1_000, 4), RunnerPool::LinuxHeavy, "studio-linux", 16 * 1024),
+        (RunId::from_parts(1_000, 5), RunnerPool::LinuxStandard, "studio-linux", 8 * 1024),
+    ];
+    let mut held_pre = Vec::new();
+    for (rid, pool, grp, mib) in pre_leases {
+        let g = guard_96g
+            .acquire_lease(
+                OnboardingCapacityLeaseRequest {
+                    lease: LeaseRequest {
+                        run_id: rid,
+                        pool,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(format!("pre/{rid}")),
+                        project_id: "pre/test".into(),
+                        max_project_workitems: u32::MAX,
+                        priority: LeasePriority::P2,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some(grp.to_string()),
+                        memory_mib: Some(mib),
+                    },
+                    owner_workflow_id: format!("pre/{rid}"),
+                    budget: budget_96g.clone(),
+                },
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("pre-lease fits within 96 GiB");
+        held_pre.push(g);
+    }
+    assert_eq!(guard_96g.used_total_ram_mib(), 88 * 1024);
+
+    let launches_b = Arc::new(AtomicUsize::new(0));
+    let mut reg_b = RunnerBackendRegistry::new();
+    reg_b.register(Arc::new(ControlledRunnerBackend {
+        platform: mock_linux_platform(),
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("linux").unwrap(),
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("rust").unwrap(),
+        ]),
+        fail_with_error: false,
+        launch_count: Arc::clone(&launches_b),
+        events: None,
+        admitter_check: None,
+        observed_lease_held_during_execute: Arc::new(AtomicBool::new(false)),
+        observed_run_id: Arc::new(Mutex::new(None)),
+        entered_notify: None,
+        release_notify: None,
+    }));
+    let exec_b = Arc::new(LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(reg_b)),
+        capacity_groups_override: Some(groups_96g.clone()),
+        capacity_admitter: Some(guard_96g.clone()),
+        ..Default::default()
+    });
+    let state_b = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: vec![],
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_onboarding_dry_run_executor(exec_b),
+    );
+    let router_b = build_local_helper_router(state_b, Zeroizing::new(TEST_CAPABILITY.to_string()));
+
+    // 16 GiB heavy dry-run MUST fail closed (88 + 16 = 104 GiB > 96 GiB) with ZERO launches!
+    let (st_heavy, body_heavy) = post_local_json(
+        &router_b,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/ram-overcommit",
+            "base_sha": base_sha,
+            "tsf_toml": linux_v2_heavy,
+        }),
+    )
+    .await;
+    assert_eq!(st_heavy, StatusCode::SERVICE_UNAVAILABLE, "body: {body_heavy}");
+    assert_eq!(body_heavy["code"], "capacity_unavailable");
+    assert_eq!(
+        launches_b.load(Ordering::SeqCst),
+        0,
+        "16 GiB dry-run exceeding unified 96 GiB ceiling MUST NOT launch a Runner!"
+    );
+
+    // 8 GiB standard dry-run fits (88 + 8 = 96 GiB <= 96 GiB) and succeeds!
+    let (st_std, body_std) = post_local_json(
+        &router_b,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/ram-fits",
+            "base_sha": base_sha,
+            "tsf_toml": linux_v2_std,
+        }),
+    )
+    .await;
+    assert_eq!(st_std, StatusCode::OK, "8 GiB dry-run should fit within 96 GiB: {body_std}");
+    assert_eq!(launches_b.load(Ordering::SeqCst), 1);
+
+    for lease in held_pre {
+        guard_96g.release_lease(lease).await;
+    }
+    assert_eq!(guard_96g.active_lease_count(), 0);
+
+    // --- Part C: Apple 2-VM macOS guest EULA hard cap ---
+    // Even if a group attempts `max_concurrent_runs = 4`, Apple's MAX_MACOS_SLOTS = 2 MUST hold!
+    let groups_macos = BTreeMap::from([(
+        "studio-macos".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 96 * 1024,
+            max_concurrent_runs: 4,
+            is_macos_guest: true,
+        },
+    )]);
+    let guard_macos = Arc::new(LocalCapacityAdmissionGuard::new(CapacityBudget {
+        total_ram_gib: 128,
+        host_reserve_gib: 32,
+        macos_slots: 2,
+        capacity_groups: groups_macos.clone(),
+        ..CapacityBudget::default()
+    }));
+    let launches_mac = Arc::new(AtomicUsize::new(0));
+    let entered_mac = Arc::new(tokio::sync::Notify::new());
+    let release_mac = Arc::new(tokio::sync::Notify::new());
+    let mut reg_mac = RunnerBackendRegistry::new();
+    reg_mac.register(Arc::new(ControlledRunnerBackend {
+        platform: mock_macos_platform(),
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("macos").unwrap(),
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("xcode").unwrap(),
+        ]),
+        fail_with_error: false,
+        launch_count: Arc::clone(&launches_mac),
+        events: None,
+        admitter_check: None,
+        observed_lease_held_during_execute: Arc::new(AtomicBool::new(false)),
+        observed_run_id: Arc::new(Mutex::new(None)),
+        entered_notify: Some(Arc::clone(&entered_mac)),
+        release_notify: Some(Arc::clone(&release_mac)),
+    }));
+    let exec_mac = Arc::new(LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(reg_mac)),
+        capacity_groups_override: Some(groups_macos),
+        capacity_admitter: Some(guard_macos.clone()),
+        ..Default::default()
+    });
+    let state_mac = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+            projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                version: 1,
+                projects: vec![],
+            })),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(state_dir)
+        .with_onboarding_dry_run_executor(exec_mac),
+    );
+    let router_mac = build_local_helper_router(state_mac, Zeroizing::new(TEST_CAPABILITY.to_string()));
+
+    let r1 = router_mac.clone();
+    let s1 = base_sha.clone();
+    let t1 = tokio::spawn(async move {
+        post_local_json(
+            &r1,
+            "/local/v1/onboarding/dry-run",
+            &json!({ "repo": "mikeacjones/mac-1", "base_sha": s1, "tsf_toml": macos_v2 }),
+        )
+        .await
+    });
+    let r2 = router_mac.clone();
+    let s2 = base_sha.clone();
+    let t2 = tokio::spawn(async move {
+        post_local_json(
+            &r2,
+            "/local/v1/onboarding/dry-run",
+            &json!({ "repo": "mikeacjones/mac-2", "base_sha": s2, "tsf_toml": macos_v2 }),
+        )
+        .await
+    });
+
+    // Wait until both macOS VMs have entered `RunnerBackend::execute`.
+    for _ in 0..80 {
+        if launches_mac.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(launches_mac.load(Ordering::SeqCst), 2);
+    assert_eq!(guard_macos.active_macos_guest_count(), 2);
+
+    // 3rd concurrent macOS VM dry-run MUST fail closed (Apple 2-VM EULA hard ceiling)!
+    let (st_mac3, body_mac3) = post_local_json(
+        &router_mac,
+        "/local/v1/onboarding/dry-run",
+        &json!({ "repo": "mikeacjones/mac-3", "base_sha": base_sha, "tsf_toml": macos_v2 }),
+    )
+    .await;
+    assert_eq!(
+        st_mac3,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "3rd concurrent macOS guest MUST fail closed: {body_mac3}"
+    );
+    assert_eq!(body_mac3["code"], "capacity_unavailable");
+    assert_eq!(
+        launches_mac.load(Ordering::SeqCst),
+        2,
+        "3rd concurrent macOS guest MUST NEVER launch a Tart VM!"
+    );
+
+    release_mac.notify_waiters();
+    let (st1, _) = t1.await.unwrap();
+    let (st2, _) = t2.await.unwrap();
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(guard_macos.active_macos_guest_count(), 0);
+}
+
+#[tokio::test]
+async fn p4c_onboarding_dry_run_acquires_and_releases_real_temporal_coordinator_lease() {
+    use std::net::TcpListener;
+    use temporalio_client::{
+        ClientOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    };
+    use temporalio_sdk::testing::{
+        EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
+    };
+    use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+    use tokio::task::LocalSet;
+    use tsf_bin::ui::TemporalOnboardingCapacityAdmitter;
+    use tsf_policy::capacity::{CapacityBudget, LeasePriority};
+    use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+    use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (bare_repo, base_sha) = create_bare_repo_with_commit(tmp.path());
+
+    let temporal_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .port(temporal_port)
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let worker_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .build();
+    let mut worker = Worker::new(&runtime, client.clone(), worker_opts).unwrap();
+    let worker_shutdown = worker.shutdown_handle();
+
+    let groups_1slot = BTreeMap::from([(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 1,
+            is_macos_guest: false,
+        },
+    )]);
+    let coord_budget = CapacityBudget {
+        capacity_groups: groups_1slot.clone(),
+        ..CapacityBudget::default()
+    };
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let worker_handle = tokio::task::spawn_local(async move { worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: coord_budget,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start CapacityCoordinatorWorkflow");
+            let coord =
+                client.get_workflow_handle::<CapacityCoordinatorWorkflow>(COORDINATOR_WORKFLOW_ID);
+
+            let v2_toml = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+
+            let launches = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let observed_run_id = Arc::new(Mutex::new(None));
+            let mut reg = RunnerBackendRegistry::new();
+            reg.register(Arc::new(ControlledRunnerBackend {
+                platform: mock_linux_platform(),
+                capabilities: BTreeSet::from([
+                    RunnerCapability::new("linux").unwrap(),
+                    RunnerCapability::new("arm64").unwrap(),
+                    RunnerCapability::new("rust").unwrap(),
+                ]),
+                fail_with_error: false,
+                launch_count: Arc::clone(&launches),
+                events: None,
+                admitter_check: None,
+                observed_lease_held_during_execute: Arc::new(AtomicBool::new(false)),
+                observed_run_id: Arc::clone(&observed_run_id),
+                entered_notify: Some(Arc::clone(&entered)),
+                release_notify: Some(Arc::clone(&release)),
+            }));
+            let executor = Arc::new(LiveDisposableOnboardingDryRunExecutor {
+                remote_url_override: Some(bare_repo.display().to_string()),
+                registry_override: Some(Arc::new(reg)),
+                capacity_groups_override: Some(groups_1slot.clone()),
+                ..Default::default()
+            });
+            let temporal_admitter = Arc::new(
+                TemporalOnboardingCapacityAdmitter::new(client.clone())
+                    .with_admission_wait_timeout(Duration::from_millis(250))
+                    .with_poll_interval(Duration::from_millis(25)),
+            );
+            let state = Arc::new(
+                UiConsoleState::new(UiConsoleConfig {
+                    ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+                    projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                        version: 1,
+                        projects: vec![],
+                    })),
+                    secret_store: Arc::new(InMemorySecretStore::new()),
+                    ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()])
+                        .unwrap(),
+                    quota_reserves: QuotaReserves::default(),
+                    poll_interval_ms: 25,
+                    default_long_poll_timeout_ms: 500,
+                })
+                .with_state_dir(state_dir.clone())
+                .with_onboarding_dry_run_executor(executor)
+                .with_onboarding_capacity_admitter(temporal_admitter.clone()),
+            );
+            let router =
+                build_local_helper_router(state, Zeroizing::new(TEST_CAPABILITY.to_string()));
+
+            // Launch first dry-run and pause it inside `RunnerBackend::execute`.
+            let router_1 = router.clone();
+            let sha_1 = base_sha.clone();
+            let first_task = tokio::spawn(async move {
+                post_local_json(
+                    &router_1,
+                    "/local/v1/onboarding/dry-run",
+                    &json!({
+                        "repo": "mikeacjones/temporal-lease-repo",
+                        "base_sha": sha_1,
+                        "tsf_toml": v2_toml,
+                    }),
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .expect("first dry-run must enter RunnerBackend::execute");
+
+            // Query LIVE `CapacityCoordinatorWorkflow::status` while execution is in flight!
+            let active_run_id = observed_run_id
+                .lock()
+                .unwrap()
+                .expect("observed RunId in execute");
+            let mid_status = coord
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query coordinator status mid-flight");
+            assert_eq!(mid_status.active_leases.len(), 1);
+            let active_lease = mid_status
+                .active_leases
+                .get(&active_run_id)
+                .expect("coordinator must hold active lease for onboarding RunId");
+            assert_eq!(
+                active_lease.capacity_group.as_deref(),
+                Some("studio-linux")
+            );
+            assert_eq!(active_lease.memory_mib, Some(8 * 1024));
+            assert_eq!(active_lease.priority, LeasePriority::P2);
+            assert_eq!(
+                active_lease.workitem_id.as_deref(),
+                Some("onboarding/dry-run/mikeacjones/temporal-lease-repo/unit")
+            );
+
+            // Second concurrent dry-run MUST see the coordinator's active lease and fail closed!
+            let (st_sat, body_sat) = post_local_json(
+                &router,
+                "/local/v1/onboarding/dry-run",
+                &json!({
+                    "repo": "mikeacjones/temporal-lease-second",
+                    "base_sha": base_sha,
+                    "tsf_toml": v2_toml,
+                }),
+            )
+            .await;
+            assert_eq!(
+                st_sat,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "saturated coordinator must reject excess onboarding dry-run with 503: {body_sat}"
+            );
+            assert_eq!(body_sat["code"], "capacity_unavailable");
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                1,
+                "rejected dry-run must NOT launch a Runner"
+            );
+
+            // Unblock first dry-run and confirm coordinator lease is released cleanly!
+            release.notify_waiters();
+            let (st_ok, body_ok) = first_task.await.unwrap();
+            assert_eq!(st_ok, StatusCode::OK, "first dry-run response: {body_ok}");
+
+            let mut released_after_ok = false;
+            for _ in 0..40 {
+                let st = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.active_leases.is_empty() && st.total_released >= 1 {
+                    released_after_ok = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                released_after_ok,
+                "CapacityCoordinatorWorkflow lease MUST be released after dry-run completes"
+            );
+
+            // Also confirm a failing dry-run releases its real coordinator lease!
+            let mut fail_reg = RunnerBackendRegistry::new();
+            fail_reg.register(Arc::new(ControlledRunnerBackend {
+                platform: mock_linux_platform(),
+                capabilities: BTreeSet::from([
+                    RunnerCapability::new("linux").unwrap(),
+                    RunnerCapability::new("arm64").unwrap(),
+                    RunnerCapability::new("rust").unwrap(),
+                ]),
+                fail_with_error: true,
+                launch_count: Arc::new(AtomicUsize::new(0)),
+                events: None,
+                admitter_check: None,
+                observed_lease_held_during_execute: Arc::new(AtomicBool::new(false)),
+                observed_run_id: Arc::new(Mutex::new(None)),
+                entered_notify: None,
+                release_notify: None,
+            }));
+            let fail_exec = Arc::new(LiveDisposableOnboardingDryRunExecutor {
+                remote_url_override: Some(bare_repo.display().to_string()),
+                registry_override: Some(Arc::new(fail_reg)),
+                capacity_groups_override: Some(groups_1slot),
+                ..Default::default()
+            });
+            let fail_state = Arc::new(
+                UiConsoleState::new(UiConsoleConfig {
+                    ledger: Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap())),
+                    projects: Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+                        version: 1,
+                        projects: vec![],
+                    })),
+                    secret_store: Arc::new(InMemorySecretStore::new()),
+                    ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()])
+                        .unwrap(),
+                    quota_reserves: QuotaReserves::default(),
+                    poll_interval_ms: 25,
+                    default_long_poll_timeout_ms: 500,
+                })
+                .with_state_dir(state_dir)
+                .with_onboarding_dry_run_executor(fail_exec)
+                .with_onboarding_capacity_admitter(temporal_admitter),
+            );
+            let fail_router =
+                build_local_helper_router(fail_state, Zeroizing::new(TEST_CAPABILITY.to_string()));
+            let (st_fail, _body_fail) = post_local_json(
+                &fail_router,
+                "/local/v1/onboarding/dry-run",
+                &json!({
+                    "repo": "mikeacjones/temporal-lease-fail",
+                    "base_sha": base_sha,
+                    "tsf_toml": v2_toml,
+                }),
+            )
+            .await;
+            assert_eq!(st_fail, StatusCode::BAD_GATEWAY);
+
+            let mut released_after_err = false;
+            for _ in 0..40 {
+                let st = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.active_leases.is_empty() && st.total_released == st.total_acquired {
+                    released_after_err = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                released_after_err,
+                "CapacityCoordinatorWorkflow lease MUST be released after dry-run failure"
+            );
+
+            let _ = coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await;
+            worker_shutdown();
+            let _ = worker_handle.await;
+        })
+        .await;
 }

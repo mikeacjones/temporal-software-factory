@@ -91,8 +91,9 @@ use crate::runner::{
     DEFAULT_LINUX_RUNNER_IMAGE, LINUX_RUNNER_IMAGE_ENV, Runner, RunnerError, TSF_MANAGED_LABEL,
 };
 use crate::runner_backend::{
-    AdmittedExecutionPlan, CancellationToken as BackendCancellationToken, DEFAULT_MAX_OUTPUT_BYTES,
-    InteractiveTurnWorkload, RunnerBackendRegistry, RunnerWorkload,
+    AdmittedExecutionPlan, CancellationToken as BackendCancellationToken, ContainerMount,
+    DEFAULT_MAX_OUTPUT_BYTES, HookExecutionResult, InteractiveTurnWorkload, ResourceOwnership,
+    RunnerBackendRegistry, RunnerExecutionHook, RunnerWorkload, WorkloadExecutionOptions,
 };
 use crate::time::current_unix_ms;
 
@@ -11160,7 +11161,7 @@ impl RunnerSessionTurnExecutor {
             });
         };
 
-        // Fail-closed live revision verification BEFORE launching any Runner (Spec §3.3).
+        // Fail-closed live revision verification BEFORE staging or launching any Runner (Spec §3.3).
         let live = backend.inspect().await.map_err(|err| {
             SessionRuntimeError::StaleExecutionPlan {
                 platform_id: plan.platform_id.0.clone(),
@@ -11181,7 +11182,11 @@ impl RunnerSessionTurnExecutor {
                     MIN_SESSION_TURN_TIMEOUT_SECS,
                     MAX_SESSION_TURN_TIMEOUT_SECS,
                 )),
-                None => self.docker_executor.config.turn_timeout.min(MAX_SESSION_TURN_TIMEOUT),
+                None => self
+                    .docker_executor
+                    .config
+                    .turn_timeout
+                    .min(MAX_SESSION_TURN_TIMEOUT),
             },
         };
         if attempt_budget.is_zero() {
@@ -11190,23 +11195,220 @@ impl RunnerSessionTurnExecutor {
                 ..Default::default()
             });
         }
-        let cli_timeout_secs = attempt_budget
+        let attempt_deadline = Instant::now() + attempt_budget;
+
+        // 1. Full ephemeral staging pipeline (provider credentials, isolated read-only workspace
+        //    checkout, continuation restore, and per-turn MCP session host broker with cooperative
+        //    yield — 100% parity with `DockerSessionContainerExecutor`, Spec §2.5 & §3.3).
+        let cfg = &self.docker_executor.config;
+        let yield_signal = TurnYieldSignal::new();
+        let staging = EphemeralTurnStagingDir::create(
+            cfg.scratch_root.as_deref(),
+            &req.session_id,
+            &req.turn_id,
+        )?;
+        stage_provider_credentials_into_home(
+            cfg.state_dir.as_deref(),
+            &staging.home_dir,
+            req.adapter_kind,
+        )?;
+
+        let remaining_for_staging = attempt_deadline.saturating_duration_since(Instant::now());
+        if remaining_for_staging.is_zero() {
+            return Ok(ExecuteTurnAttemptOutput {
+                timed_out: true,
+                ..Default::default()
+            });
+        }
+        let stage_repo = req.repo.clone();
+        let stage_pinned_sha = req.pinned_sha.clone();
+        let stage_state_dir = cfg.state_dir.clone();
+        let stage_workspace_checkout = cfg.workspace_checkout_dir.clone();
+        let stage_dest = staging.workspace_dir.clone();
+        let stage_task = tokio::task::spawn_blocking(move || {
+            stage_isolated_workspace_checkout_owned(
+                stage_repo.as_deref(),
+                stage_pinned_sha.as_deref(),
+                stage_state_dir.as_deref(),
+                stage_workspace_checkout.as_deref(),
+                &stage_dest,
+                attempt_deadline,
+            )
+        });
+        let staged_workspace = match tokio::time::timeout(remaining_for_staging, stage_task).await {
+            Ok(Ok(res)) => res?,
+            Ok(Err(join_err)) => {
+                return Err(SessionRuntimeError::Executor(format!(
+                    "isolated workspace staging task failed: {join_err}"
+                )));
+            }
+            Err(_elapsed) => {
+                return Ok(ExecuteTurnAttemptOutput {
+                    timed_out: true,
+                    ..Default::default()
+                });
+            }
+        };
+
+        if let Some(ref bundle) = req.restored_continuation {
+            stage_restored_continuation_dir(&staging.continuation_dir, bundle)?;
+        }
+
+        let mut broker_guard: Option<McpSessionHostBroker> = None;
+        if let (Some(state_dir), Some(ledger)) = (cfg.state_dir.as_deref(), cfg.ledger.as_ref()) {
+            let principal = req
+                .authorized_principal
+                .clone()
+                .unwrap_or_else(|| format!("session:{}", req.session_id));
+            let mut mcp_ctx = McpSessionContext::new(&req.session_id, req.profile, principal)
+                .with_turn_id(&req.turn_id)
+                .with_state_dir(state_dir);
+            if let Some(ref proj) = req.project_id {
+                mcp_ctx = mcp_ctx.with_project_id(proj);
+            }
+            if let Some(ref repo) = req.repo {
+                mcp_ctx = mcp_ctx.with_repo(repo);
+            }
+            if let Some(ref ws) = staged_workspace {
+                mcp_ctx = mcp_ctx.with_workspace_root(ws);
+            }
+            let broker = McpSessionHostBroker::bind_for_turn_with_yield(
+                state_dir,
+                &req.turn_id,
+                mcp_ctx,
+                Arc::clone(ledger),
+                Some(yield_signal.clone()),
+            )
+            .map_err(|e| {
+                SessionRuntimeError::Executor(format!(
+                    "failed to bind per-turn MCP session host broker: {e}"
+                ))
+            })?;
+            broker_guard = Some(broker);
+        }
+
+        let broker_sock_container = broker_guard
+            .as_ref()
+            .map(|_| CONTAINER_MCP_BROKER_SOCKET_PATH);
+        let mcp_json = render_mcp_session_config_json(
+            &cfg.tsf_bin_container_path,
+            req.profile,
+            &req.session_id,
+            &req.turn_id,
+            broker_sock_container,
+        );
+        write_confined_file(
+            &staging.mcp_dir,
+            Path::new("tsf-mcp-session.json"),
+            mcp_json.as_bytes(),
+            0o600,
+        )?;
+        if req.adapter_kind == InteractiveCliAdapterKind::AgyStreamJson {
+            let agy_mcp_json = render_agy_mcp_session_config_json(
+                &cfg.tsf_bin_container_path,
+                req.profile,
+                &req.session_id,
+                &req.turn_id,
+                broker_sock_container,
+            );
+            let agy_bytes = agy_mcp_json.as_bytes();
+            write_confined_file(
+                &staging.mcp_dir,
+                Path::new(".agents/mcp_config.json"),
+                agy_bytes,
+                0o600,
+            )?;
+            write_confined_file(
+                &staging.home_dir,
+                Path::new(".agents/mcp_config.json"),
+                agy_bytes,
+                0o600,
+            )?;
+            write_confined_file(
+                &staging.home_dir,
+                Path::new(".gemini/config/mcp_config.json"),
+                agy_bytes,
+                0o600,
+            )?;
+            write_confined_file(
+                &staging.home_dir,
+                Path::new(".gemini/antigravity-cli/mcp_config.json"),
+                agy_bytes,
+                0o600,
+            )?;
+            if staged_workspace.as_deref() == Some(staging.workspace_dir.as_path()) {
+                write_confined_file(
+                    &staging.workspace_dir,
+                    Path::new(".agents/mcp_config.json"),
+                    agy_bytes,
+                    0o600,
+                )?;
+            }
+        }
+
+        // Recheck cancellation and ledger eligibility BEFORE launching container.
+        if cancel.is_cancelled() {
+            if let Some(broker) = broker_guard.take() {
+                broker.shutdown().await;
+            }
+            return Ok(ExecuteTurnAttemptOutput {
+                interrupted: true,
+                ..Default::default()
+            });
+        }
+        if let Some(ledger) = &cfg.ledger {
+            let check_res = {
+                let guard = ledger.lock().expect("runs-ledger mutex");
+                guard.ensure_turn_active_for_spawn(&req.session_id, &req.turn_id)
+            };
+            match check_res {
+                Ok(()) => {}
+                Err(SessionLedgerError::Conflict(_)) => {
+                    if let Some(broker) = broker_guard.take() {
+                        broker.shutdown().await;
+                    }
+                    return Ok(ExecuteTurnAttemptOutput {
+                        interrupted: true,
+                        ..Default::default()
+                    });
+                }
+                Err(other) => {
+                    if let Some(broker) = broker_guard.take() {
+                        broker.shutdown().await;
+                    }
+                    return Err(SessionRuntimeError::Ledger(other));
+                }
+            }
+        }
+
+        let effective_timeout = attempt_deadline.saturating_duration_since(Instant::now());
+        if effective_timeout.is_zero() {
+            if let Some(broker) = broker_guard.take() {
+                broker.shutdown().await;
+            }
+            return Ok(ExecuteTurnAttemptOutput {
+                timed_out: true,
+                ..Default::default()
+            });
+        }
+        let cli_timeout_secs = effective_timeout
             .as_secs()
-            .saturating_add(u64::from(attempt_budget.subsec_nanos() > 0))
+            .saturating_add(u64::from(effective_timeout.subsec_nanos() > 0))
             .clamp(1, MAX_SESSION_TURN_TIMEOUT_SECS);
 
         let invocation = build_cli_turn_invocation_for_session(
             req.adapter_kind,
             &req.prompt,
             req.cli_session_ref.as_deref(),
-            None,
-            &self.docker_executor.config.tsf_bin_container_path,
-            None,
+            Some(CONTAINER_MCP_CONFIG_PATH),
+            &cfg.tsf_bin_container_path,
+            broker_sock_container,
             req.profile,
             &req.session_id,
             &req.turn_id,
             cli_timeout_secs,
         );
+
         let mut cmd_parts = Vec::with_capacity(invocation.args.len() + 1);
         cmd_parts.push(
             shell_single_quote(&invocation.program).map_err(SessionRuntimeError::Executor)?,
@@ -11215,7 +11417,7 @@ impl RunnerSessionTurnExecutor {
             cmd_parts.push(shell_single_quote(arg).map_err(SessionRuntimeError::Executor)?);
         }
         let base_cmd = cmd_parts.join(" ");
-        let command = match invocation.stdin_payload.as_deref() {
+        let fallback_command = match invocation.stdin_payload.as_deref() {
             Some(stdin_text) if !stdin_text.is_empty() => format!(
                 "printf '%s' {} | {base_cmd}",
                 shell_single_quote(stdin_text).map_err(SessionRuntimeError::Executor)?
@@ -11223,9 +11425,501 @@ impl RunnerSessionTurnExecutor {
             _ => base_cmd,
         };
 
-        let mut env = invocation.env_set;
-        env.push(("TSF_SESSION_ID".to_string(), req.session_id.clone()));
-        env.push(("TSF_TURN_ID".to_string(), req.turn_id.clone()));
+        // 2. Construct admitted mounts + env matching `DisposableRunner` invariants.
+        let vendor_cont_dir = vendor_continuation_container_dir(req.adapter_kind);
+        let mut extra_mounts = Vec::new();
+        if let Some(ref ws) = staged_workspace {
+            extra_mounts.push(ContainerMount {
+                host_path: ws.clone(),
+                guest_path: "/workspace".to_string(),
+                read_only: true,
+            });
+        }
+        extra_mounts.push(ContainerMount {
+            host_path: staging.home_dir.clone(),
+            guest_path: CONTAINER_RUNNER_HOME.to_string(),
+            read_only: false,
+        });
+        extra_mounts.push(ContainerMount {
+            host_path: staging.continuation_dir.clone(),
+            guest_path: vendor_cont_dir.to_string(),
+            read_only: false,
+        });
+        extra_mounts.push(ContainerMount {
+            host_path: staging.mcp_dir.clone(),
+            guest_path: CONTAINER_MCP_CONFIG_DIR.to_string(),
+            read_only: true,
+        });
+        if let Some(ref broker) = broker_guard {
+            extra_mounts.push(ContainerMount {
+                host_path: broker.socket_path().to_path_buf(),
+                guest_path: CONTAINER_MCP_BROKER_SOCKET_PATH.to_string(),
+                read_only: false,
+            });
+        }
+        if let Some(ref host_tsf_bin) = cfg.tsf_bin_host_mount {
+            extra_mounts.push(ContainerMount {
+                host_path: host_tsf_bin.clone(),
+                guest_path: cfg.tsf_bin_container_path.clone(),
+                read_only: true,
+            });
+        }
+
+        let mut env = vec![
+            ("HOME".to_string(), CONTAINER_RUNNER_HOME.to_string()),
+            (
+                "TSF_CONTINUATION_DIR".to_string(),
+                vendor_cont_dir.to_string(),
+            ),
+            ("TSF_SESSION_ID".to_string(), req.session_id.clone()),
+            ("TSF_TURN_ID".to_string(), req.turn_id.clone()),
+            (
+                "TSF_SESSION_PROFILE".to_string(),
+                req.profile.as_db_str().to_string(),
+            ),
+        ];
+        match req.adapter_kind {
+            InteractiveCliAdapterKind::CodexAppServer
+            | InteractiveCliAdapterKind::CodexExecFallback => {
+                env.push((
+                    "CODEX_HOME".to_string(),
+                    format!("{CONTAINER_RUNNER_HOME}/.codex"),
+                ));
+            }
+            InteractiveCliAdapterKind::AgyStreamJson => {
+                env.push((
+                    "AGY_HOME".to_string(),
+                    format!("{CONTAINER_RUNNER_HOME}/.gemini/antigravity-cli"),
+                ));
+                env.push((
+                    "XDG_CONFIG_HOME".to_string(),
+                    format!("{CONTAINER_RUNNER_HOME}/.config"),
+                ));
+            }
+            InteractiveCliAdapterKind::ClaudeStreamJson => {
+                env.push((
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    format!("{CONTAINER_RUNNER_HOME}/.claude"),
+                ));
+            }
+        }
+        env.extend(invocation.env_set.iter().cloned());
+        for (k, v) in &cfg.env_overrides {
+            env.push((k.clone(), v.clone()));
+        }
+
+        let network = cfg
+            .egress_network
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != DEFAULT_BOOTSTRAP_EGRESS_NETWORK)
+            .map(ToOwned::to_owned);
+
+        // 3. Build `RunnerExecutionHook` running the real interactive CLI inside the admitted
+        //    container with live line-by-line streaming to `line_tx` BEFORE process exit, full
+        //    Codex JSON-RPC handshake, cooperative yield, and clean kill on cancel/timeout!
+        struct HookTurnOutcome {
+            stdout_lines: Vec<String>,
+            exit_code: Option<i32>,
+            stderr_tail: Option<String>,
+            interrupted: bool,
+            yielded_reason: Option<TurnYieldReason>,
+        }
+        let hook_result_slot: Arc<Mutex<Option<Result<HookTurnOutcome, SessionRuntimeError>>>> =
+            Arc::new(Mutex::new(None));
+        let hook_result_slot_inner = Arc::clone(&hook_result_slot);
+        let hook_docker_bin = cfg.docker_bin.clone();
+        let hook_has_workspace = staged_workspace.is_some();
+        let hook_invocation = invocation.clone();
+        let hook_adapter_kind = req.adapter_kind;
+        let hook_prompt = req.prompt.clone();
+        let hook_cli_session_ref = req.cli_session_ref.clone();
+        let hook_line_tx = line_tx.clone();
+        let hook_cancel_ext = cancel.clone();
+        let hook_yield = yield_signal.clone();
+
+        let hook = RunnerExecutionHook::new(move |hook_ctx, hook_cancel| {
+            let docker_bin = hook_docker_bin.clone();
+            let container_name = hook_ctx.container_name.clone();
+            let runner_kind = hook_ctx.runner.runner_kind();
+            let inv = hook_invocation.clone();
+            let adapter_kind = hook_adapter_kind;
+            let prompt = hook_prompt.clone();
+            let cli_session_ref = hook_cli_session_ref.clone();
+            let line_tx_c = hook_line_tx.clone();
+            let cancel_ext = hook_cancel_ext.clone();
+            let yield_sig = hook_yield.clone();
+            let slot = Arc::clone(&hook_result_slot_inner);
+
+            Box::pin(async move {
+                let mut cmd = if runner_kind == "tart" {
+                    let mut c = TokioCommand::new("tart");
+                    c.args(["exec", "-i", &container_name]);
+                    c
+                } else {
+                    let mut c = TokioCommand::new(&docker_bin);
+                    c.args(["exec", "-i"]);
+                    if hook_has_workspace {
+                        c.args(["-w", "/workspace"]);
+                    }
+                    c.arg(&container_name);
+                    c
+                };
+                if !inv.env_unset.is_empty() {
+                    cmd.arg("env");
+                    for var in &inv.env_unset {
+                        cmd.arg("-u").arg(var);
+                    }
+                }
+                cmd.arg(&inv.program);
+                cmd.args(&inv.args);
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let err = SessionRuntimeError::Executor(format!(
+                            "failed to exec interactive CLI inside admitted container '{container_name}': {e}"
+                        ));
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(Err(err));
+                        }
+                        return Ok(HookExecutionResult {
+                            passed: false,
+                            exit_code: Some(-1),
+                            ..Default::default()
+                        });
+                    }
+                };
+
+                let stderr_task = child.stderr.take().map(|mut stderr| {
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        const MAX_STDERR_BYTES: usize = 16 * 1024;
+                        while let Ok(n) = stderr.read(&mut chunk).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if buf.len() < MAX_STDERR_BYTES {
+                                let take = (MAX_STDERR_BYTES - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                        String::from_utf8_lossy(&buf).to_string()
+                    })
+                });
+
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.start_kill();
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(Err(SessionRuntimeError::Executor(
+                            "admitted container stdout pipe unavailable".into(),
+                        )));
+                    }
+                    return Ok(HookExecutionResult {
+                        passed: false,
+                        exit_code: Some(-1),
+                        ..Default::default()
+                    });
+                };
+
+                let mut stdin_opt = child.stdin.take();
+                let mut lines_reader = BufReader::new(stdout).lines();
+                let mut stdout_lines = Vec::new();
+                let mut interrupted = false;
+                let mut yielded_reason: Option<TurnYieldReason> = None;
+                let mut stream_err: Option<SessionRuntimeError> = None;
+
+                if adapter_kind == InteractiveCliAdapterKind::CodexAppServer {
+                    #[derive(Clone, Copy, PartialEq, Eq)]
+                    enum CodexStage {
+                        WaitingInitialize,
+                        WaitingThread,
+                        StreamingTurn,
+                    }
+
+                    if let Some(stdin) = stdin_opt.as_mut() {
+                        let init_frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "clientInfo": { "name": "tsf", "version": "0.1.0" }
+                            }
+                        })
+                        .to_string()
+                            + "\n";
+                        if let Err(e) = stdin.write_all(init_frame.as_bytes()).await {
+                            stream_err = Some(SessionRuntimeError::Executor(format!(
+                                "failed writing codex initialize frame to '{container_name}': {e}"
+                            )));
+                        } else if let Err(e) = stdin.flush().await {
+                            stream_err = Some(SessionRuntimeError::Executor(format!(
+                                "failed flushing codex initialize frame to '{container_name}': {e}"
+                            )));
+                        }
+                    }
+
+                    let mut stage = CodexStage::WaitingInitialize;
+                    while stream_err.is_none() {
+                        tokio::select! {
+                            _ = hook_cancel.cancelled() => {
+                                interrupted = true;
+                                break;
+                            }
+                            _ = cancel_ext.cancelled() => {
+                                interrupted = true;
+                                break;
+                            }
+                            reason = yield_sig.yielded() => {
+                                yielded_reason = Some(reason);
+                                break;
+                            }
+                            next = lines_reader.next_line() => {
+                                match next {
+                                    Ok(Some(line)) => {
+                                        let _ = line_tx_c.send(line.clone());
+                                        stdout_lines.push(line.clone());
+                                        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                                            match stage {
+                                                CodexStage::WaitingInitialize => {
+                                                    if val.get("id") == Some(&json!(1)) {
+                                                        if val.get("error").is_some() {
+                                                            drop(stdin_opt.take());
+                                                            stage = CodexStage::StreamingTurn;
+                                                        } else if let Some(stdin) = stdin_opt.as_mut() {
+                                                            let initialized_frame = json!({
+                                                                "jsonrpc": "2.0",
+                                                                "method": "initialized",
+                                                                "params": {}
+                                                            })
+                                                            .to_string()
+                                                                + "\n";
+                                                            let thread_frame = if let Some(tid) = cli_session_ref
+                                                                .as_deref()
+                                                                .map(str::trim)
+                                                                .filter(|s| !s.is_empty())
+                                                            {
+                                                                json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "id": 2,
+                                                                    "method": "thread/resume",
+                                                                    "params": { "threadId": tid, "sandbox": "read-only" }
+                                                                })
+                                                            } else {
+                                                                json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "id": 2,
+                                                                    "method": "thread/start",
+                                                                    "params": { "sandbox": "read-only" }
+                                                                })
+                                                            }
+                                                            .to_string()
+                                                                + "\n";
+                                                            if let Err(e) = stdin.write_all(initialized_frame.as_bytes()).await
+                                                                .and(stdin.write_all(thread_frame.as_bytes()).await)
+                                                                .and(stdin.flush().await)
+                                                            {
+                                                                stream_err = Some(SessionRuntimeError::Executor(format!(
+                                                                    "failed writing codex thread frame to '{container_name}': {e}"
+                                                                )));
+                                                                break;
+                                                            }
+                                                            stage = CodexStage::WaitingThread;
+                                                        }
+                                                    }
+                                                }
+                                                CodexStage::WaitingThread => {
+                                                    if val.get("id") == Some(&json!(2)) {
+                                                        if val.get("error").is_some() {
+                                                            drop(stdin_opt.take());
+                                                            stage = CodexStage::StreamingTurn;
+                                                        } else {
+                                                            let extracted_tid = val
+                                                                .pointer("/result/thread/id")
+                                                                .or_else(|| val.pointer("/result/threadId"))
+                                                                .and_then(Value::as_str)
+                                                                .map(str::trim)
+                                                                .filter(|s| !s.is_empty())
+                                                                .or_else(|| {
+                                                                    cli_session_ref
+                                                                        .as_deref()
+                                                                        .map(str::trim)
+                                                                        .filter(|s| !s.is_empty())
+                                                                });
+                                                            let Some(thread_id) = extracted_tid else {
+                                                                drop(stdin_opt.take());
+                                                                stream_err = Some(SessionRuntimeError::Executor(
+                                                                    "codex app-server thread/start response missing threadId".into(),
+                                                                ));
+                                                                break;
+                                                            };
+                                                            if let Some(stdin) = stdin_opt.as_mut() {
+                                                                let turn_frame = json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "id": 3,
+                                                                    "method": "turn/start",
+                                                                    "params": {
+                                                                        "threadId": thread_id,
+                                                                        "input": [{ "type": "text", "text": prompt }],
+                                                                        "sandboxPolicy": { "type": "readOnly", "networkAccess": false }
+                                                                    }
+                                                                })
+                                                                .to_string()
+                                                                    + "\n";
+                                                                if let Err(e) = stdin.write_all(turn_frame.as_bytes()).await
+                                                                    .and(stdin.flush().await)
+                                                                {
+                                                                    stream_err = Some(SessionRuntimeError::Executor(format!(
+                                                                        "failed writing codex turn/start frame to '{container_name}': {e}"
+                                                                    )));
+                                                                    break;
+                                                                }
+                                                            }
+                                                            stage = CodexStage::StreamingTurn;
+                                                        }
+                                                    }
+                                                }
+                                                CodexStage::StreamingTurn => {
+                                                    let is_terminal = matches!(
+                                                        val.get("method").and_then(Value::as_str),
+                                                        Some("turn/completed" | "turn/failed" | "turn/interrupted")
+                                                    ) || (val.get("id") == Some(&json!(3))
+                                                        && val.get("error").is_some());
+                                                    if is_terminal {
+                                                        drop(stdin_opt.take());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        stream_err = Some(SessionRuntimeError::Executor(format!(
+                                            "error reading admitted container stdout stream: {e}"
+                                        )));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    drop(stdin_opt.take());
+                } else {
+                    if let Some(mut stdin) = stdin_opt.take() {
+                        if let Some(payload) = inv.stdin_payload.as_deref()
+                            && let Err(e) = stdin
+                                .write_all(payload.as_bytes())
+                                .await
+                                .and(stdin.flush().await)
+                        {
+                            stream_err = Some(SessionRuntimeError::Executor(format!(
+                                "failed to write CLI stdin to admitted container '{container_name}': {e}"
+                            )));
+                        }
+                        drop(stdin);
+                    }
+                    while stream_err.is_none() {
+                        tokio::select! {
+                            _ = hook_cancel.cancelled() => {
+                                interrupted = true;
+                                break;
+                            }
+                            _ = cancel_ext.cancelled() => {
+                                interrupted = true;
+                                break;
+                            }
+                            reason = yield_sig.yielded() => {
+                                yielded_reason = Some(reason);
+                                break;
+                            }
+                            next = lines_reader.next_line() => {
+                                match next {
+                                    Ok(Some(line)) => {
+                                        let _ = line_tx_c.send(line.clone());
+                                        stdout_lines.push(line);
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        stream_err = Some(SessionRuntimeError::Executor(format!(
+                                            "error reading admitted container stdout stream: {e}"
+                                        )));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if interrupted || yielded_reason.is_some() || stream_err.is_some() {
+                    let _ = child.start_kill();
+                }
+
+                let status_opt = match tokio::time::timeout(
+                    if interrupted || yielded_reason.is_some() || stream_err.is_some() {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(5)
+                    },
+                    child.wait(),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => Some(s),
+                    _ => {
+                        let _ = child.start_kill();
+                        None
+                    }
+                };
+
+                let stderr_raw = match stderr_task {
+                    Some(mut h) => match tokio::time::timeout(Duration::from_millis(250), &mut h).await {
+                        Ok(Ok(s)) => s,
+                        _ => {
+                            h.abort();
+                            String::new()
+                        }
+                    },
+                    None => String::new(),
+                };
+                let stderr_tail = {
+                    let scrubbed = scrub_secrets(stderr_raw.trim());
+                    (!scrubbed.is_empty()).then_some(scrubbed)
+                };
+
+                let exit_code = status_opt.and_then(|s| s.code());
+                let passed = stream_err.is_none()
+                    && !interrupted
+                    && yielded_reason.is_none()
+                    && exit_code == Some(0);
+                let combined_output = stdout_lines.join("\n");
+
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(match stream_err {
+                        Some(err) => Err(err),
+                        None => Ok(HookTurnOutcome {
+                            stdout_lines,
+                            exit_code,
+                            stderr_tail,
+                            interrupted,
+                            yielded_reason,
+                        }),
+                    });
+                }
+
+                Ok(HookExecutionResult {
+                    passed,
+                    exit_code,
+                    combined_output,
+                    ..Default::default()
+                })
+            })
+        });
 
         let run_id = parse_tsf_runner_name(&req.container_name).unwrap_or_else(|| {
             RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce()))
@@ -11236,75 +11930,232 @@ impl RunnerSessionTurnExecutor {
             owner_workflow_id: Some(req.owner_workflow_id.clone()),
             plan: plan.clone(),
         };
+
+        // Fallback streaming channel in case a test double executes `command` instead of `custom_hook`.
+        let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
+        let line_tx_fallback = line_tx.clone();
+        let fallback_stream_task = tokio::spawn(async move {
+            let mut partial = String::new();
+            while let Some(chunk) = chunk_rx.recv().await {
+                partial.push_str(&chunk);
+                while let Some(nl_pos) = partial.find('\n') {
+                    let line = partial[..nl_pos].trim_end_matches('\r').to_string();
+                    let _ = line_tx_fallback.send(line);
+                    partial.drain(..=nl_pos);
+                }
+            }
+            if !partial.is_empty() {
+                let _ = line_tx_fallback.send(partial);
+            }
+        });
+
         let workload = RunnerWorkload::InteractiveTurn(InteractiveTurnWorkload {
             session_id: req.session_id.clone(),
             turn_id: req.turn_id.clone(),
             workspace_tar: None,
             caches: Vec::new(),
             env,
-            command,
+            command: fallback_command,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            options: WorkloadExecutionOptions {
+                extra_mounts,
+                network,
+                workdir: staged_workspace.as_ref().map(|_| "/workspace".to_string()),
+                output_tx: Some(chunk_tx),
+                custom_hook: Some(hook),
+                ..Default::default()
+            },
         });
 
+        // 4. Cancellation-before-drop: signal `backend_cancel` on deadline timeout, interrupt, or
+        //    cooperative yield, and ALWAYS AWAIT `backend.execute(...)` to finish its guaranteed
+        //    stop+remove teardown (NEVER dropping `backend.execute` before cancellation!).
         let backend_cancel = BackendCancellationToken::new();
+        let timed_out_flag = Arc::new(AtomicBool::new(false));
+
         let cancel_bridge = cancel.clone();
-        let backend_cancel_bridge = backend_cancel.clone();
+        let backend_cancel_for_cancel = backend_cancel.clone();
         let cancel_task = tokio::spawn(async move {
             cancel_bridge.cancelled().await;
-            backend_cancel_bridge.cancel();
+            backend_cancel_for_cancel.cancel();
         });
 
-        let exec_res = tokio::time::timeout(
-            attempt_budget,
-            backend.execute(&admitted, workload, backend_cancel.clone()),
-        )
-        .await;
+        let yield_bridge = yield_signal.clone();
+        let backend_cancel_for_yield = backend_cancel.clone();
+        let yield_task = tokio::spawn(async move {
+            let _ = yield_bridge.yielded().await;
+            backend_cancel_for_yield.cancel();
+        });
+
+        let timed_out_for_timer = Arc::clone(&timed_out_flag);
+        let backend_cancel_for_timer = backend_cancel.clone();
+        let timer_task = tokio::spawn(async move {
+            tokio::time::sleep(effective_timeout).await;
+            timed_out_for_timer.store(true, Ordering::SeqCst);
+            backend_cancel_for_timer.cancel();
+        });
+
+        let exec_res = backend
+            .execute(&admitted, workload, backend_cancel.clone())
+            .await;
+
+        timer_task.abort();
         cancel_task.abort();
+        yield_task.abort();
+        let _ = fallback_stream_task.await;
+
+        let did_timeout = timed_out_flag.load(Ordering::SeqCst);
+        let did_yield = yield_signal.reason();
+
+        // Safety-net `reconcile(&ownership)` on timeout, cancel, yield, or error BEFORE returning
+        // / releasing coordinator capacity so zero orphan containers can survive!
+        if did_timeout || cancel.is_cancelled() || did_yield.is_some() || exec_res.is_err() {
+            let ownership = ResourceOwnership {
+                run_id: Some(run_id),
+                workitem_id: None,
+                owner_workflow_id: Some(req.owner_workflow_id.clone()),
+                active_run_ids: BTreeSet::new(),
+            };
+            let _ = backend.reconcile(&ownership).await;
+        }
+
+        if let Some(broker) = broker_guard.take() {
+            broker.shutdown().await;
+        }
+
+        let hook_slot_out = hook_result_slot.lock().ok().and_then(|mut g| g.take());
 
         match exec_res {
-            Err(_elapsed) => {
-                backend_cancel.cancel();
-                Ok(ExecuteTurnAttemptOutput {
-                    timed_out: true,
-                    ..Default::default()
-                })
-            }
-            Ok(Err(RunnerError::StaleExecutionPlan {
+            Err(RunnerError::StaleExecutionPlan {
                 expected_platform_rev,
                 live_platform_rev,
                 expected_image_rev,
                 live_image_rev,
-            })) => Err(SessionRuntimeError::StaleExecutionPlan {
+            }) => Err(SessionRuntimeError::StaleExecutionPlan {
                 platform_id: plan.platform_id.0,
                 reason: format!(
                     "revision drift (platform {expected_platform_rev} != {live_platform_rev}, image {expected_image_rev} != {live_image_rev})"
                 ),
             }),
-            Ok(Err(RunnerError::Cancelled { .. })) => Ok(ExecuteTurnAttemptOutput {
-                interrupted: true,
-                ..Default::default()
-            }),
-            Ok(Err(other)) => Err(SessionRuntimeError::Executor(format!(
+            Err(RunnerError::Cancelled { .. }) => {
+                if let Some(y_reason) = did_yield {
+                    let (extracted_continuation_files, continuation_oversized) =
+                        capture_continuation_dir(&staging.continuation_dir)?;
+                    let (stdout_lines, stderr_tail) = match hook_slot_out {
+                        Some(Ok(h)) => (h.stdout_lines, h.stderr_tail),
+                        _ => (Vec::new(), None),
+                    };
+                    return Ok(ExecuteTurnAttemptOutput {
+                        stdout_lines,
+                        extracted_continuation_files,
+                        yielded_reason: Some(y_reason),
+                        stderr_tail,
+                        continuation_oversized,
+                        ..Default::default()
+                    });
+                }
+                if did_timeout {
+                    let (stdout_lines, stderr_tail) = match hook_slot_out {
+                        Some(Ok(h)) => (h.stdout_lines, h.stderr_tail),
+                        _ => (Vec::new(), None),
+                    };
+                    return Ok(ExecuteTurnAttemptOutput {
+                        stdout_lines,
+                        timed_out: true,
+                        stderr_tail,
+                        ..Default::default()
+                    });
+                }
+                let (stdout_lines, stderr_tail) = match hook_slot_out {
+                    Some(Ok(h)) => (h.stdout_lines, h.stderr_tail),
+                    _ => (Vec::new(), None),
+                };
+                Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines,
+                    interrupted: true,
+                    stderr_tail,
+                    ..Default::default()
+                })
+            }
+            Err(other) => Err(SessionRuntimeError::Executor(format!(
                 "RunnerBackend interactive turn execution failed: {other}"
             ))),
-            Ok(Ok(outcome)) => {
+            Ok(outcome) => {
+                if let Some(hook_res) = hook_slot_out {
+                    let h = hook_res?;
+                    if did_timeout {
+                        return Ok(ExecuteTurnAttemptOutput {
+                            stdout_lines: h.stdout_lines,
+                            timed_out: true,
+                            stderr_tail: h.stderr_tail,
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(y_reason) = h.yielded_reason.or(did_yield) {
+                        let (extracted_continuation_files, continuation_oversized) =
+                            capture_continuation_dir(&staging.continuation_dir)?;
+                        return Ok(ExecuteTurnAttemptOutput {
+                            stdout_lines: h.stdout_lines,
+                            extracted_continuation_files,
+                            yielded_reason: Some(y_reason),
+                            stderr_tail: h.stderr_tail,
+                            continuation_oversized,
+                            ..Default::default()
+                        });
+                    }
+                    if h.interrupted || cancel.is_cancelled() {
+                        return Ok(ExecuteTurnAttemptOutput {
+                            stdout_lines: h.stdout_lines,
+                            interrupted: true,
+                            exit_code: h.exit_code,
+                            stderr_tail: h.stderr_tail,
+                            ..Default::default()
+                        });
+                    }
+                    let exit_code = Some(h.exit_code.unwrap_or(-1));
+                    let (extracted_continuation_files, continuation_oversized) =
+                        if exit_code == Some(0) {
+                            capture_continuation_dir(&staging.continuation_dir)?
+                        } else {
+                            (BTreeMap::new(), false)
+                        };
+                    return Ok(ExecuteTurnAttemptOutput {
+                        stdout_lines: h.stdout_lines,
+                        extracted_continuation_files,
+                        resume_failed_reason: None,
+                        cli_session_ref: None,
+                        interrupted: false,
+                        timed_out: false,
+                        yielded_reason: None,
+                        exit_code,
+                        stderr_tail: h.stderr_tail,
+                        continuation_oversized,
+                    });
+                }
+
+                // Fallback when a test-double backend returned `Ok(outcome)` without running `custom_hook`.
                 let raw_out = outcome
                     .steps
                     .first()
                     .map(|s| s.output.as_str())
                     .unwrap_or(outcome.combined_output.as_str());
-                let stdout_lines: Vec<String> = raw_out
-                    .lines()
-                    .map(str::to_string)
-                    .collect();
+                let stdout_lines: Vec<String> = raw_out.lines().map(str::to_string).collect();
                 for line in &stdout_lines {
                     let _ = line_tx.send(line.clone());
                 }
+                let (extracted_continuation_files, continuation_oversized) =
+                    if outcome.exit_code == Some(0) {
+                        capture_continuation_dir(&staging.continuation_dir)?
+                    } else {
+                        (BTreeMap::new(), false)
+                    };
                 Ok(ExecuteTurnAttemptOutput {
                     stdout_lines,
+                    extracted_continuation_files,
                     cli_session_ref: req.cli_session_ref,
                     exit_code: outcome.exit_code,
                     interrupted: cancel.is_cancelled(),
+                    continuation_oversized,
                     ..Default::default()
                 })
             }
