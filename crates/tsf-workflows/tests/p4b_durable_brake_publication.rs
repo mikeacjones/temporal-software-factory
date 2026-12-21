@@ -47,6 +47,7 @@ use tsf_workflows::{
 
 #[derive(Default)]
 struct BrakePubTestState {
+    resolve_plan_inputs: Vec<tsf_workflows::activities::ResolveExecutionPlanInput>,
     runner_inputs: Vec<ExecuteCheckRunInput>,
     persisted_inputs: Vec<PersistBrakeOutcomeInput>,
     publish_brake_inputs: Vec<PublishBrakeInput>,
@@ -266,6 +267,7 @@ impl ScriptedBrakePubActivities {
         _ctx: ActivityContext,
         input: tsf_workflows::activities::ResolveExecutionPlanInput,
     ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        self.state.lock().unwrap().resolve_plan_inputs.push(input.clone());
         Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
             input.fallback_pool,
             input.requested_timeout_minutes,
@@ -708,6 +710,7 @@ async fn post_merge_base_check_workflow_honors_publish_base_checks_setting() {
                             ScheduledPostMergeBaseCheckInput {
                                 owner: "mikeacjones".into(),
                                 repo: "shelfarr".into(),
+                                git_host: None,
                                 base_sha: "aaaa111122223333444455556666777788889999".into(),
                                 pool: RunnerPool::LinuxStandard,
                                 autonomy_mode: AutonomyMode::HumanMerge,
@@ -738,6 +741,7 @@ async fn post_merge_base_check_workflow_honors_publish_base_checks_setting() {
                             ScheduledPostMergeBaseCheckInput {
                                 owner: "mikeacjones".into(),
                                 repo: "legacy-app".into(),
+                                git_host: None,
                                 base_sha: "bbbb222233334444555566667777888899990000".into(),
                                 pool: RunnerPool::LinuxStandard,
                                 autonomy_mode: AutonomyMode::HumanMerge,
@@ -864,6 +868,7 @@ async fn scheduled_post_merge_base_check_propagates_persistence_failure_never_re
                             ScheduledPostMergeBaseCheckInput {
                                 owner: "mikeacjones".into(),
                                 repo: "shelfarr".into(),
+                                git_host: None,
                                 base_sha: "cccc111122223333444455556666777788889999".into(),
                                 pool: RunnerPool::LinuxStandard,
                                 autonomy_mode: AutonomyMode::HumanMerge,
@@ -1289,5 +1294,437 @@ async fn r2_p1_2_flaky_rerun_preserves_empty_verified_companions_without_publish
         st.publish_brake_inputs[0].verified_companions.is_empty(),
         "R2 P1 #2: published verified_companions MUST be empty (zero publication against failed_attempt_companion_sha_A)! got: {:?}",
         st.publish_brake_inputs[0].verified_companions
+    );
+}
+
+#[tokio::test]
+async fn p4h_r18_same_slug_companions_preserve_git_host_through_queue_and_failure_triage() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // Scripted Runner outputs:
+    // 1. Companion #1 (`github:org/lib`, PR #11): PASS
+    // 2. Companion #2 (`forgejo_local:org/lib`, PR #22): FAIL (survives Gate-4 0 flaky reruns)
+    // 3. Companion #2 Gate-5 base comparison (`forgejo_local:org/lib` at base_sha): PASS
+    //    -> Companion #2 reaches WakeRework / Failure publication!
+    let make_out = |passed: bool, failing_step: Option<&str>, excerpt: &str| ExecuteCheckRunOutput {
+        run_id: tsf_policy::id::RunId::from_parts(1_766_300_000_000, 1),
+        passed,
+        check_config_sha: "cfg-r18-companions".into(),
+        flaky_reruns_allowed: 0,
+        failing_step: failing_step.map(str::to_string),
+        exit_code: Some(if passed { 0 } else { 1 }),
+        raw_excerpt: excerpt.into(),
+        preflight_failure: None,
+        runner_failure: None,
+        disk_floor_refused: None,
+        duration_ms: 15,
+        step_results: Vec::new(),
+        archive_path: None,
+        started_at_ms: 1_766_300_000_000,
+        finished_at_ms: 1_766_300_000_015,
+        adversarial_enabled: false,
+        force_human_merge: false,
+        policy_floor_relaxations: Vec::new(),
+        forbidden_path_failure: None,
+        climb_measurement: None,
+        executed_tests: Some(4),
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
+        verified_companions: Vec::new(),
+        check_group_name: None,
+        failure_artifact_paths: Vec::new(),
+    };
+
+    let state = Arc::new(Mutex::new(BrakePubTestState {
+        scripted_check_outputs: VecDeque::from(vec![
+            make_out(true, None, "github companion green"),
+            make_out(false, Some("cargo test"), "assertion failed in forgejo companion"),
+            make_out(true, None, "forgejo companion base green"),
+        ]),
+        ..Default::default()
+    }));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        budget: CapacityBudget::default(),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = "workitem/org/app/issue/918".to_string();
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "multi-host-demo".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        kind: WorkItemKind::Delivery,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r18-comp-github".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "github companion PR".into(),
+                        pr_number: Some(11),
+                        issue_number: Some(918),
+                        head_sha: Some("sha-gh-lib-111".into()),
+                        base_sha: Some("sha-gh-base-000".into()),
+                        head_branch: Some("tsf/issue-918".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("github".into()),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            // Immediately queue the second same-slug companion on `forgejo_local` while #1 is queued/running!
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r18-comp-forgejo".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "forgejo companion PR".into(),
+                        pr_number: Some(22),
+                        issue_number: Some(918),
+                        head_sha: Some("sha-fj-lib-222".into()),
+                        base_sha: Some("sha-fj-base-000".into()),
+                        head_branch: Some("tsf/issue-918".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("forgejo_local".into()),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let snap = loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 2 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(snap.completed_check_runs, 2);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    let st = state.lock().unwrap();
+    // 3 Runner executions: github:org/lib PASS, forgejo_local:org/lib FAIL, forgejo_local:org/lib Gate-5 base PASS.
+    assert_eq!(
+        st.runner_inputs.len(),
+        3,
+        "both same-slug companions must execute without clobbering each other + Gate-5 base check"
+    );
+    assert_eq!(st.runner_inputs[0].owner, "org");
+    assert_eq!(st.runner_inputs[0].repo, "lib");
+    assert_eq!(st.runner_inputs[0].git_host.as_deref(), Some("github"));
+
+    assert_eq!(st.runner_inputs[1].owner, "org");
+    assert_eq!(st.runner_inputs[1].repo, "lib");
+    assert_eq!(
+        st.runner_inputs[1].git_host.as_deref(),
+        Some("forgejo_local")
+    );
+
+    assert_eq!(st.runner_inputs[2].owner, "org");
+    assert_eq!(st.runner_inputs[2].repo, "lib");
+    assert_eq!(
+        st.runner_inputs[2].git_host.as_deref(),
+        Some("forgejo_local")
+    );
+    assert!(st.runner_inputs[2].is_base_check);
+
+    // 3 persisted Brake outcomes:
+    //   [0] github:org/lib PR #11 PASS
+    //   [1] forgejo_local:org/lib Gate-5 base comparison (LedgerOnly) — MUST carry forgejo_local + org/lib!
+    //   [2] forgejo_local:org/lib PR #22 FAILURE — MUST carry forgejo_local + org/lib (NOT primary org/app)!
+    assert_eq!(st.persisted_inputs.len(), 3);
+    assert_eq!(st.persisted_inputs[0].effects.owner, "org");
+    assert_eq!(st.persisted_inputs[0].effects.repo, "lib");
+    assert_eq!(
+        st.persisted_inputs[0].effects.git_host.as_deref(),
+        Some("github")
+    );
+    assert_eq!(
+        st.persisted_inputs[0].effects.conclusion,
+        CheckRunConclusion::Success
+    );
+
+    assert_eq!(st.persisted_inputs[1].effects.owner, "org");
+    assert_eq!(st.persisted_inputs[1].effects.repo, "lib");
+    assert_eq!(
+        st.persisted_inputs[1].effects.git_host.as_deref(),
+        Some("forgejo_local")
+    );
+    assert!(st.persisted_inputs[1].is_base_comparison);
+
+    assert_eq!(st.persisted_inputs[2].effects.owner, "org");
+    assert_eq!(st.persisted_inputs[2].effects.repo, "lib");
+    assert_eq!(
+        st.persisted_inputs[2].effects.git_host.as_deref(),
+        Some("forgejo_local")
+    );
+    assert_eq!(
+        st.persisted_inputs[2].effects.conclusion,
+        CheckRunConclusion::Failure
+    );
+    assert_eq!(st.persisted_inputs[2].effects.pr_number, Some(22));
+
+    // 2 external Brake publications (PR #11 github PASS + PR #22 forgejo_local FAILURE):
+    assert_eq!(st.publish_brake_inputs.len(), 2);
+    assert_eq!(st.publish_brake_inputs[0].owner, "org");
+    assert_eq!(st.publish_brake_inputs[0].repo, "lib");
+    assert_eq!(
+        st.publish_brake_inputs[0].git_host.as_deref(),
+        Some("github")
+    );
+    assert_eq!(st.publish_brake_inputs[0].pr_number, Some(11));
+    assert_eq!(
+        st.publish_brake_inputs[0].conclusion,
+        CheckRunConclusion::Success
+    );
+
+    assert_eq!(st.publish_brake_inputs[1].owner, "org");
+    assert_eq!(st.publish_brake_inputs[1].repo, "lib");
+    assert_eq!(
+        st.publish_brake_inputs[1].git_host.as_deref(),
+        Some("forgejo_local")
+    );
+    assert_eq!(st.publish_brake_inputs[1].pr_number, Some(22));
+    assert_eq!(
+        st.publish_brake_inputs[1].conclusion,
+        CheckRunConclusion::Failure
+    );
+}
+
+#[tokio::test]
+async fn p4h_r18_scheduled_post_merge_base_check_propagates_git_host() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BrakePubTestState::default()));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<ScheduledTriggerWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        budget: CapacityBudget::default(),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let h = client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    ScheduledTriggerInput {
+                        schedule_name: "post-merge-base-check-forgejo".into(),
+                        project_id: "forgejo-proj".into(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: "org".into(),
+                                repo: "lib".into(),
+                                git_host: Some("forgejo_local".into()),
+                                base_sha: "dddd111122223333444455556666777788889999".into(),
+                                pool: RunnerPool::LinuxStandard,
+                                autonomy_mode: AutonomyMode::HumanMerge,
+                                publish_base_checks: Some(true),
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        "sched/forgejo-proj/post-merge-base-check-forgejo",
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            let out = h.get_result(Default::default()).await.unwrap();
+            assert!(out.succeeded);
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.resolve_plan_inputs.len(), 1);
+    assert_eq!(
+        st.resolve_plan_inputs[0].git_host.as_deref(),
+        Some("forgejo_local")
+    );
+    assert_eq!(st.runner_inputs.len(), 1);
+    assert_eq!(
+        st.runner_inputs[0].git_host.as_deref(),
+        Some("forgejo_local")
+    );
+    assert_eq!(st.persisted_inputs.len(), 1);
+    assert_eq!(
+        st.persisted_inputs[0].effects.git_host.as_deref(),
+        Some("forgejo_local")
+    );
+    assert_eq!(st.publish_brake_inputs.len(), 1);
+    assert_eq!(
+        st.publish_brake_inputs[0].git_host.as_deref(),
+        Some("forgejo_local")
     );
 }

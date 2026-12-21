@@ -1817,6 +1817,7 @@ async fn p1_7_scheduled_post_merge_base_check_runs_all_v2_groups_and_fails_on_gr
                             ScheduledPostMergeBaseCheckInput {
                                 owner: "mikeacjones".into(),
                                 repo: "shelfarr".into(),
+                                git_host: None,
                                 base_sha: "base111111111111111111111111111111111111".into(),
                                 pool: RunnerPool::LinuxHeavy,
                                 autonomy_mode: AutonomyMode::HumanMerge,

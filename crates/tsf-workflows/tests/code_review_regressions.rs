@@ -1720,6 +1720,7 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                             ScheduledPostMergeBaseCheckInput {
                                 owner: "mikeacjones".into(),
                                 repo: "temporal-sdk-zig".into(),
+                                git_host: None,
                                 base_sha: "ddf81da0dbbb1111111111111111111111111111".into(),
                                 pool: RunnerPool::LinuxHeavy,
                                 autonomy_mode: AutonomyMode::HumanMerge,
@@ -1749,6 +1750,7 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                             ScheduledPostMergeBaseCheckInput {
                                 owner: "mikeacjones".into(),
                                 repo: "temporal-sdk-zig".into(),
+                                git_host: None,
                                 base_sha: "58934e17d0cc2222222222222222222222222222".into(),
                                 pool: RunnerPool::LinuxHeavy,
                                 autonomy_mode: AutonomyMode::HumanMerge,

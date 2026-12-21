@@ -835,7 +835,9 @@ desktop_notifications = false
     ));
     let orch_activities = OrchestratorActivitiesImpl::default()
         .with_context_fetcher(live_context_fetcher as Arc<dyn WorkItemContextFetcher>)
-        .with_implement_publisher(live_implement_publisher as Arc<dyn ImplementEffectsPublisher>);
+        .with_implement_publisher(
+            Arc::clone(&live_implement_publisher) as Arc<dyn ImplementEffectsPublisher>,
+        );
     let runner_activities =
         RunnerActivitiesImpl::default().with_agent_executor(Arc::new(StubImplementAgentExecutor));
 
@@ -2937,12 +2939,145 @@ role = "companion_working"
                 let reloaded_meta = tsf_activities::runner_common::read_companion_bundles_meta(
                     ambig_dir.path(),
                     bundle_meta_run,
-                );
+                )
+                .expect("valid companion-bundles.json must parse cleanly");
                 assert_eq!(reloaded_meta.len(), 1);
                 assert_eq!(
                     reloaded_meta[0].git_host.as_deref(),
                     Some("forgejo_local"),
                     "PersistedCompanionBundleMeta must preserve git_host across persistence"
+                );
+
+                // Round-18 P2-1: Invalid explicit `git_host` on `ExecuteCheckRun` returns a
+                // classified `RunnerFailureKind::StartFailed` outcome (NOT `Err(ActivityError)`)!
+                let mut bad_host_cfg = tsf_activities::check::RunnerCheckRunConfig::new(
+                    ambig_dir.path().to_path_buf(),
+                    ambig_dir.path().join("cache"),
+                    tsf_adapters::runner::DockerRunner::new(
+                        tsf_adapters::runner::DockerRunnerConfig::default(),
+                    ),
+                );
+                bad_host_cfg.free_ssd_floor_gib = 0;
+                bad_host_cfg.verify_egress_guard = false;
+                bad_host_cfg.sync_mirror_before_checkout = false;
+                let bad_host_runner = tsf_activities::check::RunnerCheckRunExecutor::new(bad_host_cfg);
+                let bad_host_out = bad_host_runner
+                    .run_without_temporal_ctx(
+                        tsf_workflows::activities::ExecuteCheckRunInput {
+                            run_id: RunId::from_parts(1_700_000_000_212, 18),
+                            workitem_id: Some("workitem/operator/forgejo-app/issue/1".into()),
+                            project_id: "same-slug-proj".into(),
+                            owner: "operator".into(),
+                            repo: "forgejo-app".into(),
+                            git_host: Some("bad host!".into()),
+                            head_sha: "1111111111111111111111111111111111111111".into(),
+                            base_sha: None,
+                            pr_number: None,
+                            is_base_check: false,
+                            pool: RunnerPool::LinuxStandard,
+                            timeout_minutes: None,
+                            extra_refspecs: Vec::new(),
+                            checkout_target: None,
+                            verification_contract: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            climb_name: None,
+                            resolved_plan: None,
+                            check_group_name: None,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("invalid explicit git_host must return classified Ok(runner_failed_output)");
+                assert!(!bad_host_out.passed);
+                assert_eq!(
+                    bad_host_out.runner_failure,
+                    Some(tsf_policy::triage::RunnerFailureKind::StartFailed),
+                    "invalid explicit git_host must classify as RunnerFailureKind::StartFailed"
+                );
+
+                // Round-18 P2-2: Missing staged companion `.bundle` file on disk fails closed
+                // BEFORE pushing any commits!
+                let key_tmp = TempDir::new().expect("signing key tempdir");
+                let key_file = key_tmp.path().join("id_ed25519");
+                let keygen_ok = std::process::Command::new("ssh-keygen")
+                    .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+                    .arg(&key_file)
+                    .status()
+                    .expect("run ssh-keygen")
+                    .success();
+                assert!(keygen_ok, "ssh-keygen must succeed");
+                let ed25519_pem = std::fs::read_to_string(&key_file).expect("read ed25519 key");
+                let test_kc = FactoryKeychain::in_dir(&state_dir)
+                    .with_trusted_bin(std::env::current_exe().expect("current test exe"));
+                test_kc
+                    .set_secret("unused-signing-key", ed25519_pem.as_bytes())
+                    .expect("store test signing key in isolated keychain");
+                let missing_bundle_run = RunId::from_parts(1_700_000_000_213, 18);
+                let missing_run_dir = state_dir.join("runs").join(missing_bundle_run.to_string());
+                std::fs::create_dir_all(&missing_run_dir).unwrap();
+                std::fs::write(
+                    missing_run_dir.join("companion-bundles.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!([{
+                        "owner": "operator",
+                        "repo": "missing-comp",
+                        "git_host": "forgejo_local",
+                        "base_branch": "main",
+                        "base_sha": "1111111111111111111111111111111111111111",
+                        "expected_remote_tip": null,
+                        "bundle_filename": "workspace-missing-comp.bundle",
+                        "immutable_globs": [],
+                        "require_pr_screenshots_on_globs": []
+                    }]))
+                    .unwrap(),
+                )
+                .unwrap();
+                let missing_bundle_err = live_implement_publisher
+                    .publish_implement_effects(PublishImplementEffectsInput {
+                        run_id: missing_bundle_run,
+                        workitem_id: "workitem/v2/ticket/forgejo_local/operator%2Fforgejo-app/issue/1".into(),
+                        project_id: "forgejo-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        issue_number: 1,
+                        epoch_id: 1,
+                        pool: RunnerPool::LinuxStandard,
+                        task_role: None,
+                        harness: None,
+                        model: None,
+                        duration_ms: 1,
+                        started_at_ms: 1,
+                        finished_at_ms: 2,
+                        usage: UsageStats::default(),
+                        effect: ImplementEffectKind::CodeChange {
+                            proposal: Box::new(CodeChangeProposal {
+                                pr_title: "Missing bundle test".into(),
+                                summary_md: "Summary".into(),
+                                evidence_md: "Evidence".into(),
+                                merge_danger_md: "Low".into(),
+                                change_kind: tsf_policy::mcp::ChangeKind::Bugfix,
+                                review_replies: Vec::new(),
+                            }),
+                            base_branch: "main".into(),
+                            base_sha: "1111111111111111111111111111111111111111".into(),
+                            branch_name: "tsf/issue-1".into(),
+                            expected_remote_tip: None,
+                            bundle_path: None,
+                            proposal_path: None,
+                            staged_artifact_ids: Vec::new(),
+                            immutable_globs: Vec::new(),
+                            task_role: None,
+                            pr_number_hint: None,
+                            allow_force_with_lease_rebase: false,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                        },
+                    })
+                    .await
+                    .expect_err("missing staged companion .bundle file must fail closed before push");
+                assert!(
+                    format!("{missing_bundle_err:?}").contains("missing on disk"),
+                    "expected missing-on-disk error, got: {missing_bundle_err:?}"
                 );
 
                 // Round-15/16 P2-2 & P2-3: Legacy GitHub owner `"v2"` IDs (including repos named

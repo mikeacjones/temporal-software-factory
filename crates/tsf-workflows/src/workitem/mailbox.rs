@@ -41,6 +41,7 @@ fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
 
 fn cancel_if_superseded(
     active_run: ActiveChildRun<'_>,
+    repo_git_host: Option<&str>,
     repo_owner: &str,
     repo_name: &str,
     new_sha: &str,
@@ -49,9 +50,23 @@ fn cancel_if_superseded(
         ActiveChildRun::Check {
             owner,
             repo,
+            git_host,
             head_sha,
+        } => {
+            let host_matches = match (
+                git_host.map(str::trim).filter(|s| !s.is_empty()),
+                repo_git_host.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            host_matches
+                && owner.eq_ignore_ascii_case(repo_owner)
+                && repo.eq_ignore_ascii_case(repo_name)
+                && head_sha != new_sha
         }
-        | ActiveChildRun::Adversarial {
+        ActiveChildRun::Adversarial {
             owner,
             repo,
             head_sha,
@@ -87,16 +102,38 @@ impl WorkItemWorkflow {
             .or_else(|| parse_pr_number_from_workitem_id(&self.workitem_id))
     }
 
-    fn companion_source(&self, sig: &WorkItemSignal) -> Option<(String, String)> {
+    fn primary_git_host(&self) -> String {
+        let segs: Vec<&str> = self.workitem_id.split('/').collect();
+        if matches!(
+            segs.as_slice(),
+            ["workitem", "v2", "pr", _, _, _] | ["workitem", "v2", "ticket", _, _, _, _]
+        ) && let Ok(id) = tsf_policy::identity::WorkItemIdentity::from_workflow_id(&self.workitem_id)
+        {
+            return id.repository().git_host.as_str().to_string();
+        }
+        "github".to_string()
+    }
+
+    fn companion_source(&self, sig: &WorkItemSignal) -> Option<(Option<String>, String, String)> {
         if self.primary_repo.is_empty() {
             return None;
         }
         let owner = sig.source_owner.as_deref().unwrap_or(&self.primary_owner);
         let repo = sig.source_repo.as_deref().unwrap_or(&self.primary_repo);
-        if !owner.eq_ignore_ascii_case(&self.primary_owner)
+        let source_host = sig
+            .source_git_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let host_differs = source_host
+            .as_deref()
+            .is_some_and(|h| h != self.primary_git_host());
+        if host_differs
+            || !owner.eq_ignore_ascii_case(&self.primary_owner)
             || !repo.eq_ignore_ascii_case(&self.primary_repo)
         {
-            Some((owner.to_string(), repo.to_string()))
+            Some((source_host, owner.to_string(), repo.to_string()))
         } else {
             None
         }
@@ -310,16 +347,21 @@ impl WorkItemWorkflow {
                 self.last_issue_number = Some(issue);
             }
 
-            if let Some((comp_owner, comp_repo)) = &companion {
-                let comp_key = format!("{comp_owner}/{comp_repo}");
+            if let Some((comp_host, comp_owner, comp_repo)) = &companion {
+                let comp_key =
+                    self.resolve_companion_state_key(comp_host.as_deref(), comp_owner, comp_repo);
                 let entry = self.companion_repos.entry(comp_key).or_insert_with(|| {
                     CompanionWorkItemState {
                         owner: comp_owner.clone(),
                         repo: comp_repo.clone(),
+                        git_host: comp_host.clone(),
                         pr_is_draft: true,
                         ..Default::default()
                     }
                 });
+                if entry.git_host.is_none() && comp_host.is_some() {
+                    entry.git_host = comp_host.clone();
+                }
                 if let Some(pr) = sig.pr_number {
                     entry.pr_number = Some(pr);
                 }
@@ -1050,14 +1092,15 @@ impl WorkItemWorkflow {
                                 Ok(SlashCommand::Review) if is_operator => {
                                     // Spec P4: `/tsf review` runs a cold review without unpausing
                                     // or stripping `tsf:paused` / `needs-human` / `tsf:fault`.
-                                    if let Some((comp_owner, comp_repo)) = &companion {
-                                        let comp_key = format!("{comp_owner}/{comp_repo}");
-                                        if let Some(comp) = self.companion_repos.get(&comp_key)
-                                            && let (Some(pr_num), Some(sha)) = (
-                                                sig.pr_number.or(comp.pr_number),
-                                                comp.active_head_sha.clone(),
-                                            )
-                                        {
+                                    if let Some((comp_host, comp_owner, comp_repo)) = &companion {
+                                        if let Some(comp) = self.get_companion_repo(
+                                            comp_host.as_deref(),
+                                            comp_owner,
+                                            comp_repo,
+                                        ) && let (Some(pr_num), Some(sha)) = (
+                                            sig.pr_number.or(comp.pr_number),
+                                            comp.active_head_sha.clone(),
+                                        ) {
                                             self.pending_review = Some(PendingReview {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
@@ -1091,14 +1134,16 @@ impl WorkItemWorkflow {
                                     // When a queued/running `Automated review` child Run is active on
                                     // a `human_merge` Work item, cancel it immediately (`#72`).
                                     let skip_allowed = self.skip_review_allowed();
-                                    if let Some((comp_owner, comp_repo)) = &companion {
-                                        let comp_key = format!("{comp_owner}/{comp_repo}");
-                                        if let Some(comp) = self.companion_repos.get(&comp_key)
-                                            && let (Some(pr_num), Some(sha)) = (
-                                                sig.pr_number.or(comp.pr_number),
-                                                comp.active_head_sha.clone(),
-                                            )
-                                        {
+                                    if let Some((comp_host, comp_owner, comp_repo)) = &companion {
+                                        if let Some(comp) = self.get_companion_repo(
+                                            comp_host.as_deref(),
+                                            comp_owner,
+                                            comp_repo,
+                                        ) && let (Some(pr_num), Some(sha)) = (
+                                            sig.pr_number.or(comp.pr_number),
+                                            comp.active_head_sha.clone(),
+                                        ) {
+                                            let base_sha = comp.base_sha.clone();
                                             if skip_allowed {
                                                 self.pending_review = None;
                                                 if self.quota_resume_review.take().is_some() {
@@ -1116,7 +1161,7 @@ impl WorkItemWorkflow {
                                             self.pending_skip_review = Some(PendingSkipReview {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
-                                                base_sha: comp.base_sha.clone(),
+                                                base_sha,
                                                 issue_number: self
                                                     .resolve_issue_number(sig.issue_number),
                                                 reason,
@@ -1159,14 +1204,15 @@ impl WorkItemWorkflow {
                                     }
                                 }
                                 Ok(SlashCommand::Verify) if is_operator => {
-                                    if let Some((comp_owner, comp_repo)) = &companion {
-                                        let comp_key = format!("{comp_owner}/{comp_repo}");
-                                        if let Some(comp) = self.companion_repos.get(&comp_key)
-                                            && let (Some(pr_num), Some(sha)) = (
-                                                sig.pr_number.or(comp.pr_number),
-                                                comp.active_head_sha.clone(),
-                                            )
-                                        {
+                                    if let Some((comp_host, comp_owner, comp_repo)) = &companion {
+                                        if let Some(comp) = self.get_companion_repo(
+                                            comp_host.as_deref(),
+                                            comp_owner,
+                                            comp_repo,
+                                        ) && let (Some(pr_num), Some(sha)) = (
+                                            sig.pr_number.or(comp.pr_number),
+                                            comp.active_head_sha.clone(),
+                                        ) {
                                             self.pending_adversarial = Some(PendingAdversarial {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
@@ -1195,14 +1241,15 @@ impl WorkItemWorkflow {
                                     }
                                 }
                                 Ok(SlashCommand::SkipVerify { reason }) if is_operator => {
-                                    if let Some((comp_owner, comp_repo)) = &companion {
-                                        let comp_key = format!("{comp_owner}/{comp_repo}");
-                                        if let Some(comp) = self.companion_repos.get(&comp_key)
-                                            && let (Some(pr_num), Some(sha)) = (
-                                                sig.pr_number.or(comp.pr_number),
-                                                comp.active_head_sha.clone(),
-                                            )
-                                        {
+                                    if let Some((comp_host, comp_owner, comp_repo)) = &companion {
+                                        if let Some(comp) = self.get_companion_repo(
+                                            comp_host.as_deref(),
+                                            comp_owner,
+                                            comp_repo,
+                                        ) && let (Some(pr_num), Some(sha)) = (
+                                            sig.pr_number.or(comp.pr_number),
+                                            comp.active_head_sha.clone(),
+                                        ) {
                                             self.pending_skip_verify = Some(PendingSkipVerify {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
@@ -1653,8 +1700,9 @@ impl WorkItemWorkflow {
                 continue;
             }
 
-            if let Some((comp_owner, comp_repo)) = companion {
-                let comp_key = format!("{comp_owner}/{comp_repo}");
+            if let Some((comp_host, comp_owner, comp_repo)) = companion {
+                let comp_key =
+                    self.resolve_companion_state_key(comp_host.as_deref(), &comp_owner, &comp_repo);
                 match sig.event_type.as_str() {
                     "pull_request" if matches!(action, "opened" | "synchronize" | "reopened") => {
                         if let Some(new_sha) = sig.head_sha {
@@ -1666,16 +1714,20 @@ impl WorkItemWorkflow {
                             if is_auto_echo {
                                 continue;
                             }
-                            let (had_prior_sha, sha_changed, base_sha, pr_num) = {
+                            let (had_prior_sha, sha_changed, base_sha, pr_num, resolved_host) = {
                                 let entry =
                                     self.companion_repos.entry(comp_key).or_insert_with(|| {
                                         CompanionWorkItemState {
                                             owner: comp_owner.clone(),
                                             repo: comp_repo.clone(),
+                                            git_host: comp_host.clone(),
                                             pr_is_draft: true,
                                             ..Default::default()
                                         }
                                     });
+                                if entry.git_host.is_none() && comp_host.is_some() {
+                                    entry.git_host = comp_host.clone();
+                                }
                                 let had_prior = entry.active_head_sha.is_some();
                                 let changed =
                                     entry.active_head_sha.as_deref() != Some(new_sha.as_str());
@@ -1686,12 +1738,24 @@ impl WorkItemWorkflow {
                                 if let Some(pr) = sig.pr_number {
                                     entry.pr_number = Some(pr);
                                 }
-                                (had_prior, changed, entry.base_sha.clone(), entry.pr_number)
+                                (
+                                    had_prior,
+                                    changed,
+                                    entry.base_sha.clone(),
+                                    entry.pr_number,
+                                    comp_host.clone().or_else(|| entry.git_host.clone()),
+                                )
                             };
                             if had_prior_sha && sha_changed && sig.by_human.unwrap_or(true) {
                                 self.reset_epoch_with_effects(rework_enabled);
                             }
-                            if cancel_if_superseded(active_run, &comp_owner, &comp_repo, &new_sha) {
+                            if cancel_if_superseded(
+                                active_run,
+                                resolved_host.as_deref(),
+                                &comp_owner,
+                                &comp_repo,
+                                &new_sha,
+                            ) {
                                 cancel_active = true;
                             }
                             self.enqueue_companion_check(PendingCheck {
@@ -1701,13 +1765,13 @@ impl WorkItemWorkflow {
                                 issue_number: self.resolve_issue_number(sig.issue_number),
                                 target_owner: Some(comp_owner),
                                 target_repo: Some(comp_repo),
-                                target_git_host: None,
+                                target_git_host: resolved_host,
                                 refresh_verification_contract: false,
                             });
                         }
                     }
                     "check_run" | "check_suite" if action == "rerequested" => {
-                        let (target_sha, base_sha, pr_num) = {
+                        let (target_sha, base_sha, pr_num, resolved_host) = {
                             let existing = self.companion_repos.get(&comp_key);
                             (
                                 sig.head_sha
@@ -1715,15 +1779,27 @@ impl WorkItemWorkflow {
                                 sig.base_sha
                                     .or_else(|| existing.and_then(|c| c.base_sha.clone())),
                                 sig.pr_number.or_else(|| existing.and_then(|c| c.pr_number)),
+                                comp_host.clone().or_else(|| {
+                                    existing.and_then(|c| c.git_host.clone())
+                                }),
                             )
                         };
                         if let Some(sha) = target_sha {
                             if let Some(entry) = self.companion_repos.get_mut(&comp_key) {
                                 entry.active_head_sha = Some(sha.clone());
+                                if entry.git_host.is_none() && resolved_host.is_some() {
+                                    entry.git_host = resolved_host.clone();
+                                }
                             }
                             self.consecutive_runner_faults = 0;
                             self.halted = false;
-                            if cancel_if_superseded(active_run, &comp_owner, &comp_repo, &sha) {
+                            if cancel_if_superseded(
+                                active_run,
+                                resolved_host.as_deref(),
+                                &comp_owner,
+                                &comp_repo,
+                                &sha,
+                            ) {
                                 cancel_active = true;
                             }
                             if implement_enabled
@@ -1760,7 +1836,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: Some(comp_owner),
                                     target_repo: Some(comp_repo),
-                                    target_git_host: None,
+                                    target_git_host: resolved_host,
                                     refresh_verification_contract: false,
                                 });
                             }
@@ -1828,7 +1904,13 @@ impl WorkItemWorkflow {
                             self.pending_review = None;
                             self.pending_rework = None;
                         }
-                        if cancel_if_superseded(active_run, &primary_owner, &primary_repo, &new_sha)
+                        if cancel_if_superseded(
+                            active_run,
+                            None,
+                            &primary_owner,
+                            &primary_repo,
+                            &new_sha,
+                        )
                         {
                             cancel_active = true;
                         }
@@ -1954,7 +2036,7 @@ impl WorkItemWorkflow {
                         self.active_head_sha = Some(sha.clone());
                         self.consecutive_runner_faults = 0;
                         self.halted = false;
-                        if cancel_if_superseded(active_run, &primary_owner, &primary_repo, &sha) {
+                        if cancel_if_superseded(active_run, None, &primary_owner, &primary_repo, &sha) {
                             cancel_active = true;
                         }
                         if implement_enabled

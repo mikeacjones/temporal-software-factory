@@ -1453,14 +1453,30 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         &input.owner,
                         &input.repo,
                     );
-                    // P1-3 (Round 17): Every staged companion bundle file MUST match EXACTLY ONE
-                    // enrolled companion repository before any push executes (fail closed on 0
-                    // matches or >1 ambiguous matches!).
+                    // P1-3 (Round 17) & P2-2 (Round 18): Fail closed on malformed/unreadable
+                    // `companion-bundles.json`, missing `.bundle` files on disk, or 0 / >1
+                    // matching enrolled companion repos BEFORE any push executes!
+                    let staged_companion_metas =
+                        read_companion_bundles_meta(&self.state_dir, input.run_id).map_err(
+                            |e| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "refusing partial publication due to invalid companion bundle metadata: {e}"
+                                    )),
+                                ))
+                            },
+                        )?;
                     let mut active_companions: Vec<(PersistedCompanionBundleMeta, GitHostId)> =
                         Vec::new();
-                    for meta in read_companion_bundles_meta(&self.state_dir, input.run_id) {
-                        if !run_dir.join(&meta.bundle_filename).exists() {
-                            continue;
+                    for meta in staged_companion_metas {
+                        let comp_bundle_path = run_dir.join(&meta.bundle_filename);
+                        if !comp_bundle_path.is_file() {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "staged companion bundle file '{}' ({}/{}, git_host={:?}) referenced in companion-bundles.json is missing on disk; refusing partial publication",
+                                    meta.bundle_filename, meta.owner, meta.repo, meta.git_host
+                                )),
+                            )));
                         }
                         let matches: Vec<&tsf_policy::config::ProjectRepoEntry> =
                             enrolled_companions

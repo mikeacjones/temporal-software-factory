@@ -27,7 +27,7 @@ use super::implement::publish_implement_effects;
 use super::{
     CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingCheck, PendingRework,
     WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
-    deterministic_workflow_time_ms,
+    companion_repo_state_key, companion_target_matches, deterministic_workflow_time_ms,
 };
 
 /// Describes the currently executing child `RunWorkflow` while draining incoming signals.
@@ -41,6 +41,7 @@ pub(crate) enum ActiveChildRun<'a> {
     Check {
         owner: &'a str,
         repo: &'a str,
+        git_host: Option<&'a str>,
         head_sha: &'a str,
     },
     Adversarial {
@@ -189,7 +190,11 @@ pub(crate) fn apply_published_companion_repos(
         if repo_eff.is_primary {
             continue;
         }
-        let key = format!("{}/{}", repo_eff.owner, repo_eff.repo);
+        let key = companion_repo_state_key(
+            repo_eff.git_host.as_deref(),
+            &repo_eff.owner,
+            &repo_eff.repo,
+        );
         if companion_only_publish {
             if !s.paused {
                 s.enqueue_companion_check(PendingCheck {
@@ -207,8 +212,14 @@ pub(crate) fn apply_published_companion_repos(
             // Coordinated multi-repo primary Check covers this companion SHA; clear any stale
             // pre-publish companion check queued for this repo while Coding was in flight.
             s.pending_companion_checks.retain(|c| {
-                !(c.target_owner.as_deref() == Some(repo_eff.owner.as_str())
-                    && c.target_repo.as_deref() == Some(repo_eff.repo.as_str()))
+                !companion_target_matches(
+                    c.target_git_host.as_deref(),
+                    c.target_owner.as_deref(),
+                    c.target_repo.as_deref(),
+                    repo_eff.git_host.as_deref(),
+                    Some(repo_eff.owner.as_str()),
+                    Some(repo_eff.repo.as_str()),
+                )
             });
         }
         s.companion_repos.insert(
@@ -216,6 +227,7 @@ pub(crate) fn apply_published_companion_repos(
             CompanionWorkItemState {
                 owner: repo_eff.owner.clone(),
                 repo: repo_eff.repo.clone(),
+                git_host: repo_eff.git_host.clone(),
                 pr_number: Some(repo_eff.pr_number),
                 active_head_sha: Some(repo_eff.head_sha.clone()),
                 base_sha: Some(repo_eff.base_sha.clone()),

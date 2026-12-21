@@ -89,7 +89,7 @@ use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteA
 use crate::execution_plan::stale_execution_plan_activity_error;
 use crate::runner_common::{
     CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
-    PersistedCompanionBundleMeta, companion_bundle_filename, companion_workspace_dir_name,
+    PersistedCompanionBundleMeta, WorkingRepoKey, allocate_companion_workspace_dirs,
     ensure_egress_guard, find_delivery_branch_at_sha_for_host,
     load_companion_working_repos_excluding_host, load_project_working_repos,
     make_lease_pgid_updater,
@@ -940,6 +940,23 @@ impl RunnerAgentRunExecutor {
             let mut evaluated_companion_shas: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
 
+            let allocated_companion_dirs = match allocate_companion_workspace_dirs(
+                &all_working_repos,
+                &repo_git_host,
+                &input.owner,
+                &input.repo,
+            ) {
+                Ok(dirs) => dirs,
+                Err(err) => {
+                    return Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        format!("failed to allocate unique companion workspace directories: {err}"),
+                        started_at_ms,
+                    ));
+                }
+            };
+
             let mut staged_companions = Vec::with_capacity(comp_entries.len());
             for comp in comp_entries {
                 let comp_git_host = comp.effective_git_host_id();
@@ -1048,15 +1065,21 @@ impl RunnerAgentRunExecutor {
                     .map(|e| e.require_pr_screenshots_on_globs.clone())
                     .unwrap_or_default();
 
-                // P1-1 & P1-5 (Round 16): Allocate collision-free workspace directory name via
-                // shared helper and carry it on `StagedCompanionCheckout` across all operations.
-                let comp_workspace_dir = companion_workspace_dir_name(
-                    &all_working_repos,
-                    &input.repo,
-                    &comp_git_host,
-                    &comp.owner,
-                    &comp.name,
-                );
+                // P1-3 (Round 18): Reuse the pre-verified collision-free workspace directory allocation
+                // across checkout and bundle extraction.
+                let comp_workspace_dir = allocated_companion_dirs
+                    .get(&WorkingRepoKey::new(&comp_git_host, &comp.owner, &comp.name))
+                    .cloned()
+                    .ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "missing workspace directory allocation for companion {}/{}/{}",
+                                comp_git_host.as_str(),
+                                comp.owner,
+                                comp.name
+                            ),
+                        )))
+                    })?;
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),
@@ -2274,18 +2297,7 @@ impl RunnerAgentRunExecutor {
             if !matches!(input.role, AgentTaskRole::Simplify | AgentTaskRole::Optimize) {
                 for comp in companion_checkouts {
                     let comp_wd = format!("{workspace_root}/{}", comp.workspace_dir_name);
-                    let comp_bundle_filename = companion_bundle_filename(
-                        &load_project_working_repos(
-                            &self.cfg.state_dir,
-                            &input.project_id,
-                            &input.owner,
-                            &input.repo,
-                        ),
-                        &input.repo,
-                        &comp.git_host,
-                        &comp.owner,
-                        &comp.repo,
-                    );
+                    let comp_bundle_filename = format!("workspace-{}.bundle", comp.workspace_dir_name);
                     let comp_guest_path = format!("/tmp/{comp_bundle_filename}");
                     let comp_script = format!(
                         "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
@@ -2895,8 +2907,29 @@ impl RunnerAgentRunExecutor {
             extracted_companion_bundles.clear();
         }
 
-        // 9. Atomically fsync transcript.ndjson.zst, hooks.ndjson, proposal.json,
-        //    workspace-<repo>.bundle, and manifest.json on the host BEFORE returning to teardown!
+        // 9. Atomically fsync companion workspace bundles FIRST so any persistence failure fails
+        //    closed BEFORE declaring the agent run succeeded (`P4H` Round-18 P2-2), then fsync
+        //    transcript.ndjson.zst, hooks.ndjson, proposal.json, workspace-<repo>.bundle, and
+        //    manifest.json on the host BEFORE returning to teardown!
+        let mut succeeded = succeeded;
+        let mut failure_bucket = failure_bucket;
+        let mut fault_code = fault_code;
+        let mut error_detail = error_detail;
+        let mut runner_failure = runner_failure;
+        if let Err(err) = write_companion_bundles_atomic(
+            &self.cfg.state_dir,
+            input.run_id,
+            &extracted_companion_bundles,
+        ) {
+            succeeded = false;
+            failure_bucket = Some(FailureBucket::RunnerFault);
+            fault_code = Some(FaultCode::StartFailed);
+            runner_failure = Some(RunnerFailureKind::StartFailed);
+            error_detail = Some(format!(
+                "failed to persist staged companion workspace bundles atomically: {err}"
+            ));
+            accepted_proposal = None;
+        }
         let proposal_bytes = accepted_proposal
             .as_ref()
             .and_then(|p| serde_json::to_vec_pretty(p).ok());
@@ -2926,11 +2959,6 @@ impl RunnerAgentRunExecutor {
             },
         )
         .ok();
-        let _ = write_companion_bundles_atomic(
-            &self.cfg.state_dir,
-            input.run_id,
-            &extracted_companion_bundles,
-        );
 
         let resolved_model = harness_result
             .model

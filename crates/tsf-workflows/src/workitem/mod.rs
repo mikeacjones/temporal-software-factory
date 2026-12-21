@@ -423,6 +423,8 @@ pub struct WorkItemCarryOverState {
 pub struct CompanionWorkItemState {
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     #[serde(default)]
     pub pr_number: Option<u64>,
     #[serde(default)]
@@ -492,6 +494,10 @@ pub struct WorkItemSignal {
     /// into the project's primary `workitem/<owner>/<primary>/issue/<n>` workflow (`#34`).
     #[serde(default)]
     pub source_repo: Option<String>,
+    /// Source Git host identifier (`"github"`, `"forgejo_local"`, etc.) when a multi-repo
+    /// `companion_working` webhook routes into the project's primary workflow (`P4H`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_git_host: Option<String>,
     /// Optional delivery receipt timestamp (`ms` since Unix epoch) forwarded by `WebhookProcessor`.
     #[serde(default)]
     pub received_at_ms: Option<i64>,
@@ -1268,16 +1274,110 @@ impl WorkItemWorkflow {
     }
 
     pub(crate) fn enqueue_companion_check(&mut self, check: PendingCheck) {
-        if let Some(existing) = self
-            .pending_companion_checks
-            .iter_mut()
-            .find(|c| c.target_owner == check.target_owner && c.target_repo == check.target_repo)
-        {
+        if let Some(existing) = self.pending_companion_checks.iter_mut().find(|c| {
+            companion_target_matches(
+                c.target_git_host.as_deref(),
+                c.target_owner.as_deref(),
+                c.target_repo.as_deref(),
+                check.target_git_host.as_deref(),
+                check.target_owner.as_deref(),
+                check.target_repo.as_deref(),
+            )
+        }) {
             *existing = check;
         } else {
             self.pending_companion_checks.push(check);
         }
     }
+
+    pub(crate) fn resolve_companion_state_key(
+        &self,
+        git_host: Option<&str>,
+        owner: &str,
+        repo: &str,
+    ) -> String {
+        let bare = format!("{owner}/{repo}");
+        if let Some(host) = git_host.map(str::trim).filter(|s| !s.is_empty()) {
+            let qualified = format!("{host}:{owner}/{repo}");
+            if self.companion_repos.contains_key(&qualified) {
+                return qualified;
+            }
+            if let Some(legacy) = self.companion_repos.get(&bare)
+                && legacy.git_host.as_deref().is_none_or(|h| h == host)
+            {
+                return bare;
+            }
+            qualified
+        } else {
+            if self.companion_repos.contains_key(&bare) {
+                return bare;
+            }
+            let matching: Vec<&String> = self
+                .companion_repos
+                .iter()
+                .filter(|(_, state)| {
+                    state.owner.eq_ignore_ascii_case(owner)
+                        && state.repo.eq_ignore_ascii_case(repo)
+                })
+                .map(|(k, _)| k)
+                .collect();
+            if matching.len() == 1 {
+                matching[0].clone()
+            } else {
+                bare
+            }
+        }
+    }
+
+    pub(crate) fn get_companion_repo(
+        &self,
+        git_host: Option<&str>,
+        owner: &str,
+        repo: &str,
+    ) -> Option<&CompanionWorkItemState> {
+        let key = self.resolve_companion_state_key(git_host, owner, repo);
+        self.companion_repos.get(&key)
+    }
+}
+
+pub(crate) fn companion_repo_state_key(git_host: Option<&str>, owner: &str, repo: &str) -> String {
+    if let Some(host) = git_host.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{host}:{owner}/{repo}")
+    } else {
+        format!("{owner}/{repo}")
+    }
+}
+
+pub(crate) fn companion_target_matches(
+    a_host: Option<&str>,
+    a_owner: Option<&str>,
+    a_repo: Option<&str>,
+    b_host: Option<&str>,
+    b_owner: Option<&str>,
+    b_repo: Option<&str>,
+) -> bool {
+    let owners_match = match (a_owner, b_owner) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    };
+    let repos_match = match (a_repo, b_repo) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    };
+    let hosts_match = match (
+        a_host.map(str::trim).filter(|s| !s.is_empty()),
+        b_host.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    };
+    owners_match && repos_match && hosts_match
+}
+
+impl WorkItemWorkflow {
 
     fn snapshot_state(&self, fallback_kind: WorkItemKind) -> WorkItemWorkflowSnapshot {
         let phase_label = if self.phase_label.is_empty() {

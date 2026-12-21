@@ -80,7 +80,7 @@ use crate::execution_plan::{
 };
 use crate::runner_common::{
     ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError,
-    MirrorRunSyncParams, companion_workspace_dir_name, ensure_egress_guard,
+    MirrorRunSyncParams, WorkingRepoKey, allocate_companion_workspace_dirs, ensure_egress_guard,
     exec_cancellable_params, find_delivery_branch_at_sha_for_host, load_companion_working_repos,
     load_companion_working_repos_excluding_host, load_project_working_repos,
     resolve_checkout_refspecs,
@@ -406,17 +406,14 @@ impl RunnerCheckRunExecutor {
         //    (falling back to paired `primary` `.tsf.toml` for zero-bot `public_release` clean-room Checks)
         //    plus `<base_sha>:.tsf.toml` policy floors (`#45`, `#46` AC 2).
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-        let repo_git_host = if let Some(raw_host) = input
+        let repo_git_host_res = if let Some(raw_host) = input
             .git_host
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            GitHostId::new(raw_host).map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                    "invalid explicit git_host '{raw_host}': {e}"
-                ))))
-            })?
+            GitHostId::new(raw_host)
+                .map_err(|e| format!("invalid explicit git_host '{raw_host}': {e}"))
         } else {
             resolve_workitem_repo_git_host_opt(
                 &self.cfg.state_dir,
@@ -425,9 +422,19 @@ impl RunnerCheckRunExecutor {
                 &input.owner,
                 &input.repo,
             )
-            .map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-            })?
+        };
+        let repo_git_host = match repo_git_host_res {
+            Ok(host) => host,
+            Err(detail) => {
+                let finished_at_ms = current_unix_ms();
+                return Ok(runner_failed_output(
+                    input.run_id,
+                    RunnerFailureKind::StartFailed,
+                    detail,
+                    started_at_ms,
+                    finished_at_ms,
+                ));
+            }
         };
         let public_release_ctx = resolve_public_release_project_context(
             &self.cfg.state_dir,
@@ -1382,6 +1389,24 @@ impl RunnerCheckRunExecutor {
                 &input.repo,
             )
         };
+        let allocated_companion_dirs = match allocate_companion_workspace_dirs(
+            &all_working_repos,
+            &repo_git_host,
+            &input.owner,
+            &input.repo,
+        ) {
+            Ok(dirs) => dirs,
+            Err(err) => {
+                let finished_at_ms = current_unix_ms();
+                return Ok(runner_failed_output(
+                    input.run_id,
+                    RunnerFailureKind::StartFailed,
+                    format!("failed to allocate unique companion workspace directories: {err}"),
+                    started_at_ms,
+                    finished_at_ms,
+                ));
+            }
+        };
         let mut companion_checkouts: Vec<CompanionCheckCheckout> = Vec::new();
         for comp in &companion_entries {
             let comp_git_host = comp.effective_git_host_id();
@@ -1428,13 +1453,27 @@ impl RunnerCheckRunExecutor {
             ) {
                 let modified_on_branch =
                     existing_tip.as_deref().is_some_and(|tip| tip != comp_base);
-                let comp_workspace_dir = companion_workspace_dir_name(
-                    &all_working_repos,
-                    &input.repo,
-                    &comp_git_host,
-                    &comp.owner,
-                    &comp.name,
-                );
+                let comp_workspace_dir = match allocated_companion_dirs
+                    .get(&WorkingRepoKey::new(&comp_git_host, &comp.owner, &comp.name))
+                    .cloned()
+                {
+                    Some(dir) => dir,
+                    None => {
+                        let finished_at_ms = current_unix_ms();
+                        return Ok(runner_failed_output(
+                            input.run_id,
+                            RunnerFailureKind::StartFailed,
+                            format!(
+                                "missing workspace directory allocation for companion {}/{}/{}",
+                                comp_git_host.as_str(),
+                                comp.owner,
+                                comp.name
+                            ),
+                            started_at_ms,
+                            finished_at_ms,
+                        ));
+                    }
+                };
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),

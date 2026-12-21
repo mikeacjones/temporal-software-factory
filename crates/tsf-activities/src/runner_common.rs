@@ -101,13 +101,139 @@ impl PersistedCompanionBundleMeta {
     }
 }
 
-/// Allocate a collision-free guest workspace directory name for a `companion_working` repository
-/// Allocate a collision-free guest workspace directory name for a `companion_working` repository
-/// across the COMPLETE Project working repository set (`P4H` Round-16/17 P1-1, P1-2).
+/// Canonical provider-qualified key identifying a working repository (case-insensitive on owner/repo).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkingRepoKey {
+    pub git_host: String,
+    pub owner_lower: String,
+    pub repo_lower: String,
+}
+
+impl WorkingRepoKey {
+    pub fn new(git_host: &GitHostId, owner: &str, repo: &str) -> Self {
+        Self {
+            git_host: git_host.as_str().to_string(),
+            owner_lower: owner.to_ascii_lowercase(),
+            repo_lower: repo.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Allocate deterministic, provably collision-free guest workspace directory names for all
+/// `companion_working` repositories in a Project across ALL original and generated names
+/// (`P4H` Round-18 P1-3).
 ///
-/// When multiple working repos share the same `comp_repo` name (either matching the primary repo
-/// OR two companions on different hosts/owners sharing a repo name like `org/lib`), disambiguates
-/// with `{git_host}-{owner}-{repo}` which is guaranteed unique by `ProjectsConfig::validate`.
+/// Guarantees:
+/// - Reserves `primary_repo` (case-insensitively) first so no companion ever collides with the primary checkout.
+/// - Assigns bare `<repo>` names only when uncontested across all working repos.
+/// - Disambiguates colliding companions as `{git_host}-{owner}-{repo}` and, if even that collides
+///   with an existing repository name (e.g., primary literally named `github-org-lib` alongside
+///   companions `github:org/lib` and `github:other/lib`), appends a deterministic 8-hex SHA-256
+///   suffix of `{git_host}\0{owner_lower}\0{repo_lower}` (and `-2`, `-3`, ... if ever needed).
+/// - Verifies strict case-insensitive uniqueness across primary + every allocated companion path.
+pub fn allocate_companion_workspace_dirs(
+    all_working_repos: &[ProjectRepoEntry],
+    primary_git_host: &GitHostId,
+    primary_owner: &str,
+    primary_repo: &str,
+) -> Result<std::collections::BTreeMap<WorkingRepoKey, String>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let primary_key = WorkingRepoKey::new(primary_git_host, primary_owner, primary_repo);
+    let mut normalized_repos: Vec<(WorkingRepoKey, String, String, String)> = Vec::new();
+    let mut seen_keys: BTreeSet<WorkingRepoKey> = BTreeSet::new();
+    for entry in all_working_repos {
+        let host = entry.effective_git_host_id();
+        let (owner, name) = entry
+            .effective_owner_and_name()
+            .map(|(o, n)| (o.to_string(), n.to_string()))
+            .unwrap_or_else(|| (entry.owner.clone(), entry.name.clone()));
+        let key = WorkingRepoKey::new(&host, &owner, &name);
+        if seen_keys.insert(key.clone()) {
+            normalized_repos.push((key, host.as_str().to_string(), owner, name));
+        }
+    }
+    if !seen_keys.contains(&primary_key) {
+        normalized_repos.push((
+            primary_key.clone(),
+            primary_git_host.as_str().to_string(),
+            primary_owner.to_string(),
+            primary_repo.to_string(),
+        ));
+    }
+
+    let mut bare_name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, _, name) in &normalized_repos {
+        *bare_name_counts
+            .entry(name.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+
+    let mut used_lower: BTreeSet<String> = BTreeSet::new();
+    used_lower.insert(primary_repo.to_ascii_lowercase());
+
+    let mut companions: Vec<(WorkingRepoKey, String, String, String)> = normalized_repos
+        .into_iter()
+        .filter(|(k, _, _, _)| *k != primary_key)
+        .collect();
+    companions.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut allocated: BTreeMap<WorkingRepoKey, String> = BTreeMap::new();
+    let mut needs_disambiguation: Vec<(WorkingRepoKey, String, String, String)> = Vec::new();
+
+    // Pass 1: Reserve uncontested bare companion names.
+    for item in companions {
+        let bare_lower = item.3.to_ascii_lowercase();
+        if bare_name_counts.get(&bare_lower).copied().unwrap_or(0) == 1
+            && !used_lower.contains(&bare_lower)
+        {
+            used_lower.insert(bare_lower);
+            allocated.insert(item.0, item.3);
+        } else {
+            needs_disambiguation.push(item);
+        }
+    }
+
+    // Pass 2: Allocate disambiguated names without colliding against primary, bare names, or
+    // other generated names.
+    for (key, host, owner, name) in needs_disambiguation {
+        let base = format!("{host}-{owner}-{name}");
+        let chosen = if !used_lower.contains(&base.to_ascii_lowercase()) {
+            base
+        } else {
+            let full_hex = tsf_policy::triage::sha256_hex(
+                format!("{host}\0{}\0{}", key.owner_lower, key.repo_lower).as_bytes(),
+            );
+            let short_hex = &full_hex[..8];
+            let mut candidate = format!("{base}-{short_hex}");
+            let mut suffix = 2usize;
+            while used_lower.contains(&candidate.to_ascii_lowercase()) {
+                candidate = format!("{base}-{short_hex}-{suffix}");
+                suffix += 1;
+            }
+            candidate
+        };
+        used_lower.insert(chosen.to_ascii_lowercase());
+        allocated.insert(key, chosen);
+    }
+
+    // Postcondition: verify strict case-insensitive uniqueness across primary + all companions.
+    let mut verify_set: BTreeSet<String> = BTreeSet::new();
+    verify_set.insert(primary_repo.to_ascii_lowercase());
+    for (k, dir) in &allocated {
+        if dir.trim().is_empty() || !verify_set.insert(dir.to_ascii_lowercase()) {
+            return Err(format!(
+                "workspace directory allocation collision for {}:{}/{} -> '{}'",
+                k.git_host, k.owner_lower, k.repo_lower, dir
+            ));
+        }
+    }
+
+    Ok(allocated)
+}
+
+/// Allocate a collision-free guest workspace directory name for a `companion_working` repository
+/// across the COMPLETE Project working repository set (`P4H` Round-16/17/18).
 pub fn companion_workspace_dir_name(
     all_working_repos: &[ProjectRepoEntry],
     primary_repo: &str,
@@ -115,24 +241,54 @@ pub fn companion_workspace_dir_name(
     comp_owner: &str,
     comp_repo: &str,
 ) -> String {
-    let matching_name_count = all_working_repos
-        .iter()
-        .filter(|r| {
-            r.effective_owner_and_name()
+    let primary_entry = all_working_repos.iter().find(|r| {
+        r.role == RepoRole::Primary
+            && r.effective_owner_and_name()
                 .map(|(_, n)| n)
                 .unwrap_or(r.name.as_str())
-                .eq_ignore_ascii_case(comp_repo)
+                .eq_ignore_ascii_case(primary_repo)
+    });
+    let (primary_host, primary_owner) = primary_entry
+        .map(|p| {
+            let owner = p
+                .effective_owner_and_name()
+                .map(|(o, _)| o.to_string())
+                .unwrap_or_else(|| p.owner.clone());
+            (p.effective_git_host_id(), owner)
         })
-        .count();
-    if matching_name_count > 1 || comp_repo.eq_ignore_ascii_case(primary_repo) {
-        format!("{}-{comp_owner}-{comp_repo}", comp_git_host.as_str())
-    } else {
-        comp_repo.to_string()
+        .unwrap_or_else(|| (GitHostId::github(), String::new()));
+
+    let mut repos_with_comp = all_working_repos.to_vec();
+    let comp_key = WorkingRepoKey::new(comp_git_host, comp_owner, comp_repo);
+    if !repos_with_comp.iter().any(|r| {
+        let (o, n) = r
+            .effective_owner_and_name()
+            .map(|(o, n)| (o.to_string(), n.to_string()))
+            .unwrap_or_else(|| (r.owner.clone(), r.name.clone()));
+        WorkingRepoKey::new(&r.effective_git_host_id(), &o, &n) == comp_key
+    }) {
+        repos_with_comp.push(ProjectRepoEntry {
+            owner: comp_owner.to_string(),
+            name: comp_repo.to_string(),
+            role: RepoRole::CompanionWorking,
+            git_host: Some(comp_git_host.as_str().to_string()),
+            repository: None,
+        });
     }
+
+    allocate_companion_workspace_dirs(
+        &repos_with_comp,
+        &primary_host,
+        &primary_owner,
+        primary_repo,
+    )
+    .ok()
+    .and_then(|mut map| map.remove(&comp_key))
+    .unwrap_or_else(|| format!("{}-{comp_owner}-{comp_repo}", comp_git_host.as_str()))
 }
 
 /// Allocate a collision-free bundle filename for a `companion_working` repository across the
-/// COMPLETE Project working repository set (`P4H` Round-16/17 P1-1, P1-2).
+/// COMPLETE Project working repository set (`P4H` Round-16/17/18).
 pub fn companion_bundle_filename(
     all_working_repos: &[ProjectRepoEntry],
     primary_repo: &str,
@@ -616,26 +772,52 @@ pub fn write_companion_bundles_atomic(
     Ok(())
 }
 
-/// Read persisted `companion-bundles.json` from `<state_dir>/runs/<run_id>/` (empty if absent).
+/// Read persisted `companion-bundles.json` from `<state_dir>/runs/<run_id>/`.
+///
+/// Returns `Ok(Vec::new())` ONLY when the metadata file does not exist (`ErrorKind::NotFound`).
+/// Any I/O error or malformed JSON / invalid entry fails closed (`Err`) so partial publication
+/// can never silently drop staged companion changes (`P4H` Round-18 P2-2).
 pub fn read_companion_bundles_meta(
     state_dir: &Path,
     run_id: RunId,
-) -> Vec<PersistedCompanionBundleMeta> {
+) -> Result<Vec<PersistedCompanionBundleMeta>, String> {
     let path = state_dir
         .join("runs")
         .join(run_id.to_string())
         .join(COMPANION_BUNDLES_META_FILENAME);
-    fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| {
-            v.as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(PersistedCompanionBundleMeta::from_json_value)
-                    .collect()
-            })
-        })
-        .unwrap_or_default()
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "failed to read companion bundle metadata '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "malformed JSON in companion bundle metadata '{}': {e}",
+            path.display()
+        )
+    })?;
+    let arr = parsed.as_array().ok_or_else(|| {
+        format!(
+            "companion bundle metadata '{}' must be a JSON array",
+            path.display()
+        )
+    })?;
+    let mut metas = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let meta = PersistedCompanionBundleMeta::from_json_value(item).ok_or_else(|| {
+            format!(
+                "malformed entry #{idx} in companion bundle metadata '{}'",
+                path.display()
+            )
+        })?;
+        metas.push(meta);
+    }
+    Ok(metas)
 }
 
 fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
@@ -1276,5 +1458,109 @@ pub async fn exec_cancellable_params(
         }
     } else {
         run_fut.await
+    }
+}
+
+#[cfg(test)]
+mod round18_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tempfile::TempDir;
+
+    #[test]
+    fn allocate_companion_workspace_dirs_prevents_primary_generated_name_collision() {
+        // Codex Round-18 P1-3 exact counterexample:
+        // Primary: `github:team/github-org-lib` -> bare dir `github-org-lib`
+        // Companion 1: `github:org/lib` -> duplicate bare name `lib`, generated `github-org-lib`
+        //              MUST NOT collide with primary!
+        // Companion 2: `github:other/lib` -> duplicate bare name `lib`, generated `github-other-lib`
+        let repos = vec![
+            ProjectRepoEntry {
+                owner: "team".into(),
+                name: "github-org-lib".into(),
+                role: RepoRole::Primary,
+                git_host: Some("github".into()),
+                repository: None,
+            },
+            ProjectRepoEntry {
+                owner: "org".into(),
+                name: "lib".into(),
+                role: RepoRole::CompanionWorking,
+                git_host: Some("github".into()),
+                repository: None,
+            },
+            ProjectRepoEntry {
+                owner: "other".into(),
+                name: "lib".into(),
+                role: RepoRole::CompanionWorking,
+                git_host: Some("github".into()),
+                repository: None,
+            },
+        ];
+
+        let dirs = allocate_companion_workspace_dirs(
+            &repos,
+            &GitHostId::github(),
+            "team",
+            "github-org-lib",
+        )
+        .expect("allocation must succeed without collisions");
+        assert_eq!(dirs.len(), 2);
+
+        let dir_org_lib = &dirs[&WorkingRepoKey::new(&GitHostId::github(), "org", "lib")];
+        let dir_other_lib = &dirs[&WorkingRepoKey::new(&GitHostId::github(), "other", "lib")];
+        assert_ne!(
+            dir_org_lib.to_ascii_lowercase(),
+            "github-org-lib",
+            "companion github:org/lib MUST NOT collide with primary dir 'github-org-lib'"
+        );
+        assert!(
+            dir_org_lib.starts_with("github-org-lib-"),
+            "expected deterministic hashed disambiguation, got '{dir_org_lib}'"
+        );
+        assert_eq!(dir_other_lib, "github-other-lib");
+
+        let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+        assert!(all_dirs.insert("github-org-lib".to_string()));
+        assert!(all_dirs.insert(dir_org_lib.to_ascii_lowercase()));
+        assert!(all_dirs.insert(dir_other_lib.to_ascii_lowercase()));
+
+        // Verify companion_workspace_dir_name & companion_bundle_filename agree identically.
+        assert_eq!(
+            companion_workspace_dir_name(&repos, "github-org-lib", &GitHostId::github(), "org", "lib"),
+            *dir_org_lib
+        );
+        assert_eq!(
+            companion_bundle_filename(&repos, "github-org-lib", &GitHostId::github(), "org", "lib"),
+            format!("workspace-{dir_org_lib}.bundle")
+        );
+    }
+
+    #[test]
+    fn read_companion_bundles_meta_fails_closed_on_malformed_json() {
+        let tmp = TempDir::new().unwrap();
+        let run_id = RunId::from_parts(1_700_000_000_999, 18);
+        // Absent metadata file is valid for single-repo runs.
+        assert!(
+            read_companion_bundles_meta(tmp.path(), run_id)
+                .unwrap()
+                .is_empty()
+        );
+        let run_dir = tmp.path().join("runs").join(run_id.to_string());
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join(COMPANION_BUNDLES_META_FILENAME), b"{corrupt json").unwrap();
+        let err = read_companion_bundles_meta(tmp.path(), run_id)
+            .expect_err("corrupt companion-bundles.json must fail closed");
+        assert!(err.contains("malformed JSON"), "unexpected err: {err}");
+
+        // Valid JSON array with malformed element also fails closed.
+        fs::write(
+            run_dir.join(COMPANION_BUNDLES_META_FILENAME),
+            br#"[{"owner":"org"}]"#,
+        )
+        .unwrap();
+        let err = read_companion_bundles_meta(tmp.path(), run_id)
+            .expect_err("incomplete entry in companion-bundles.json must fail closed");
+        assert!(err.contains("malformed entry #0"), "unexpected err: {err}");
     }
 }

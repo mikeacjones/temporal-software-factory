@@ -1355,6 +1355,7 @@ async fn p1_6_missing_git_host_and_missing_check_publisher_fail_closed_never_syn
                             tsf_workflows::scheduled::ScheduledPostMergeBaseCheckInput {
                                 owner: "mikeacjones".into(),
                                 repo: "shelfarr".into(),
+                                git_host: None,
                                 base_sha: "sha-p1-6-sched".into(),
                                 pool: RunnerPool::LinuxStandard,
                                 autonomy_mode: AutonomyMode::HumanMerge,

@@ -1216,12 +1216,20 @@ impl WebhookProcessor {
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
                 {
+                    let incoming_git_host = provider_resolver_id.unwrap_or("github");
                     let push_git_host = project
                         .repos
                         .iter()
                         .find(|r| {
-                            r.owner.eq_ignore_ascii_case(&push.source_owner)
+                            r.effective_git_host_id().as_str() == incoming_git_host
+                                && r.owner.eq_ignore_ascii_case(&push.source_owner)
                                 && r.name.eq_ignore_ascii_case(&push.source_repo_name)
+                        })
+                        .or_else(|| {
+                            project.repos.iter().find(|r| {
+                                r.owner.eq_ignore_ascii_case(&push.source_owner)
+                                    && r.name.eq_ignore_ascii_case(&push.source_repo_name)
+                            })
                         })
                         .or_else(|| project.primary_repo())
                         .map(|r| r.effective_git_host_id())
@@ -1243,6 +1251,7 @@ impl WebhookProcessor {
                             ScheduledPostMergeBaseCheckInput {
                                 owner: push.source_owner.clone(),
                                 repo: push.source_repo_name.clone(),
+                                git_host: Some(push_git_host.as_str().to_string()),
                                 base_sha: after_sha.to_string(),
                                 pool: default_pool,
                                 autonomy_mode: project.autonomy_mode,
@@ -1654,6 +1663,8 @@ impl WebhookProcessor {
                     } else {
                         routed.source_repo_name
                     }),
+                    source_git_host: (!is_primary_source)
+                        .then(|| provider_resolver_id.unwrap_or("github").to_string()),
                     received_at_ms: Some(delivery.received_at_ms),
                     has_tsf_explore_label: has_tsf_explore_label_opt,
                     has_tsf_intake_label: has_tsf_intake_label_opt,

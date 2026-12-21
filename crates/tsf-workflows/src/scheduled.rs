@@ -109,6 +109,8 @@ const fn default_human_merge() -> AutonomyMode {
 pub struct ScheduledPostMergeBaseCheckInput {
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub base_sha: String,
     #[serde(default = "default_linux_standard")]
     pub pool: RunnerPool,
@@ -335,7 +337,7 @@ async fn run_post_merge_check_child(
         task_kind: RunTaskKind::Check(RunCheckTaskInput {
             owner: base_chk.owner.clone(),
             repo: base_chk.repo.clone(),
-            git_host: None,
+            git_host: base_chk.git_host.clone(),
             head_sha: base_chk.base_sha.clone(),
             base_sha: None,
             pr_number: None,
@@ -399,7 +401,7 @@ async fn execute_post_merge_base_check(
                 project_id: trigger_input.project_id.clone(),
                 owner: Some(base_chk.owner.clone()),
                 repo: Some(base_chk.repo.clone()),
-                git_host: None,
+                git_host: base_chk.git_host.clone(),
                 commit_sha: Some(base_chk.base_sha.clone()),
                 base_sha: None,
                 task_kind: ExecutionPlanTaskKind::Check,
@@ -541,7 +543,7 @@ async fn execute_post_merge_base_check(
         project_id: trigger_input.project_id.clone(),
         owner: base_chk.owner,
         repo: base_chk.repo,
-        git_host: None,
+        git_host: base_chk.git_host,
         head_sha: base_chk.base_sha,
         base_sha: None,
         pr_number: None,
@@ -629,7 +631,7 @@ async fn execute_post_merge_base_check(
                 project_id: effects.project_id.clone(),
                 owner: effects.owner.clone(),
                 repo: effects.repo.clone(),
-                git_host: None,
+                git_host: effects.git_host.clone(),
                 head_sha: effects.head_sha.clone(),
                 external_id: persisted.external_id.clone(),
                 policy: persisted.policy,
