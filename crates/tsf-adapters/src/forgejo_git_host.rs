@@ -1,0 +1,917 @@
+//! Forgejo implementation of the narrow [`GitHost`] adapter seam (ADR-0020, Phase 4 Spec §2.7).
+//!
+//! Strictly separates [`AuthorityContext::Factory`] and [`AuthorityContext::Operator`] credentials
+//! via [`ForgejoClient`], isolates Forgejo refspecs (`refs/pull/<n>/head`, `refs/pull/<n>/merge`)
+//! strictly inside this adapter, generates canonical `{base_url}/{owner}/{repo}...` web URLs with
+//! zero hardcoded `github.com` references, and reports Forgejo's real native capability floor so
+//! `tsf_policy::protection::evaluate_protection_floor` **always refuses `autonomous_squash`
+//! fail-closed** while permitting explicitly acknowledged `human_merge`.
+
+use std::sync::Arc;
+
+use tsf_policy::config::{GitHostAdapterKind, MergeMethod};
+use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, VerificationTarget};
+use tsf_policy::protection::{NativeGuaranteeLevel, ProtectionIntent, ProtectionReport};
+use tsf_policy::trigger::{
+    AuthorityContext, BrakePublicationPolicy, CheckoutTarget, PublicationReceipt,
+};
+
+use crate::forgejo_client::{
+    ForgejoBranchProtectionPayload, ForgejoClient, ForgejoCreateCommitStatus,
+    ForgejoCreatePullRequest, ForgejoError, ForgejoMergeOutcome, ForgejoMergePullRequest,
+    ForgejoPullRequest, ForgejoUpdatePullRequest,
+};
+use crate::git_host::{
+    BoxGitHostFuture, BrakePublicationRequest, CheckoutSource, ConditionalMergeRequest, GitHost,
+    GitHostError, MergeReceipt, PullRequestMutation, PullRequestSnapshot, RepositorySnapshot,
+    ResolvedVerificationRevision,
+};
+use crate::time::current_unix_ms;
+
+/// Maximum Forgejo commit status description length (Forgejo enforces <= 255 chars).
+const FORGEJO_STATUS_DESC_MAX_CHARS: usize = 250;
+
+/// Production Forgejo [`GitHost`] adapter backed by [`ForgejoClient`].
+pub struct ForgejoGitHost {
+    host_id: GitHostId,
+    web_base_url: String,
+    client: Arc<ForgejoClient>,
+}
+
+impl ForgejoGitHost {
+    /// Construct a new [`ForgejoGitHost`] for `host_id` using `client.base_url()` as its
+    /// canonical web origin.
+    pub fn new(host_id: GitHostId, client: Arc<ForgejoClient>) -> Self {
+        let web_base_url = client.base_url().trim_end_matches('/').to_string();
+        Self {
+            host_id,
+            web_base_url,
+            client,
+        }
+    }
+
+    /// Override the canonical web origin used to synthesize `web_url` fields.
+    pub fn with_web_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.web_base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Adapter implementation kind backing this Git host.
+    pub const fn adapter_kind(&self) -> GitHostAdapterKind {
+        GitHostAdapterKind::Forgejo
+    }
+
+    /// Underlying [`ForgejoClient`].
+    pub fn client(&self) -> &Arc<ForgejoClient> {
+        &self.client
+    }
+
+    /// Pure Forgejo translation from provider-agnostic [`CheckoutTarget`] to provider-resolved
+    /// [`CheckoutSource`] refspecs.
+    ///
+    /// Forgejo's `refs/pull/<n>/head` and `refs/pull/<n>/merge` live exclusively inside this
+    /// adapter and never leak into `tsf-policy` or `tsf-workflows`.
+    pub fn checkout_refspec_for_target(
+        web_base_url: &str,
+        target: &CheckoutTarget,
+    ) -> Result<CheckoutSource, GitHostError> {
+        let base = web_base_url.trim_end_matches('/');
+        let repo_ref = target.repository();
+        let (owner, repo) = split_forgejo_repo(repo_ref)?;
+        let remote_url = format!("{base}/{owner}/{repo}.git");
+
+        match target {
+            CheckoutTarget::PullRequestHead {
+                pull_request,
+                expected_sha,
+            } => {
+                let pr_num = parse_forgejo_pr_number(pull_request)?;
+                let local_ref = format!("refs/tsf/pr/{pr_num}/head");
+                Ok(CheckoutSource {
+                    repository: repo_ref.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![format!("+refs/pull/{pr_num}/head:{local_ref}")],
+                    target_rev: expected_sha.clone().unwrap_or(local_ref),
+                    expected_sha: expected_sha.clone(),
+                })
+            }
+            CheckoutTarget::ProposedMerge {
+                pull_request,
+                expected_sha,
+            } => {
+                let pr_num = parse_forgejo_pr_number(pull_request)?;
+                let local_ref = format!("refs/tsf/pr/{pr_num}/merge");
+                Ok(CheckoutSource {
+                    repository: repo_ref.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![format!("+refs/pull/{pr_num}/merge:{local_ref}")],
+                    target_rev: expected_sha.clone().unwrap_or(local_ref),
+                    expected_sha: expected_sha.clone(),
+                })
+            }
+            CheckoutTarget::BaseBranch {
+                repository,
+                branch,
+                expected_sha,
+            } => {
+                let clean_branch = branch.trim();
+                if clean_branch.is_empty() {
+                    return Err(GitHostError::InvalidTarget(
+                        "CheckoutTarget::BaseBranch requires a non-empty branch name".into(),
+                    ));
+                }
+                let local_ref = format!("refs/remotes/origin/{clean_branch}");
+                Ok(CheckoutSource {
+                    repository: repository.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![format!("+refs/heads/{clean_branch}:{local_ref}")],
+                    target_rev: expected_sha.clone().unwrap_or(local_ref),
+                    expected_sha: expected_sha.clone(),
+                })
+            }
+            CheckoutTarget::CommitSha { repository, sha } => {
+                let clean_sha = sha.trim();
+                if clean_sha.is_empty() {
+                    return Err(GitHostError::InvalidTarget(
+                        "CheckoutTarget::CommitSha requires a non-empty commit SHA".into(),
+                    ));
+                }
+                Ok(CheckoutSource {
+                    repository: repository.clone(),
+                    remote_url,
+                    fetch_refspecs: vec![clean_sha.to_string()],
+                    target_rev: clean_sha.to_string(),
+                    expected_sha: Some(clean_sha.to_string()),
+                })
+            }
+        }
+    }
+
+    fn map_forgejo_error(err: ForgejoError) -> GitHostError {
+        match err {
+            ForgejoError::RateLimited {
+                retry_after_secs,
+                message,
+            } => GitHostError::RateLimited {
+                retry_after_secs,
+                message,
+            },
+            ForgejoError::Api {
+                status: 404,
+                message,
+            } => GitHostError::NotFound(message),
+            ForgejoError::Api {
+                status: 409 | 405,
+                message,
+            } => GitHostError::Conflict(message),
+            other => GitHostError::Provider(other.to_string()),
+        }
+    }
+
+    fn validate_repo_host(&self, target: &RepositoryRef) -> Result<(), GitHostError> {
+        if target.git_host != self.host_id {
+            return Err(GitHostError::InvalidTarget(format!(
+                "repository git_host '{}' does not match ForgejoGitHost '{}'",
+                target.git_host, self.host_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn snapshot_from_pr(
+        &self,
+        repo: &RepositoryRef,
+        pr: ForgejoPullRequest,
+    ) -> PullRequestSnapshot {
+        let pr_id = pr.number.to_string();
+        let web_url = if !pr.html_url.trim().is_empty() {
+            Some(pr.html_url)
+        } else {
+            Some(self.pull_request_web_url(&repo.repository, &pr_id))
+        };
+        let is_draft = is_forgejo_draft_pr(Some(pr.draft), &pr.title);
+        PullRequestSnapshot {
+            pull_request: PullRequestRef {
+                repository: repo.clone(),
+                pull_request_id: pr_id,
+                display_key: format!("#{}", pr.number),
+                web_url,
+            },
+            title: pr.title,
+            body: pr.body,
+            state: if pr.state.is_empty() {
+                "open".into()
+            } else {
+                pr.state
+            },
+            is_draft,
+            merged: pr.merged,
+            head_branch: pr.head.git_ref,
+            head_sha: pr.head.sha,
+            base_branch: pr.base.git_ref,
+            base_sha: pr.base.sha,
+            mergeable: pr.mergeable,
+        }
+    }
+}
+
+impl GitHost for ForgejoGitHost {
+    fn host_id(&self) -> &GitHostId {
+        &self.host_id
+    }
+
+    fn repository_web_url(&self, repository: &str) -> String {
+        format!("{}/{}", self.web_base_url, repository.trim_matches('/'))
+    }
+
+    fn pull_request_web_url(&self, repository: &str, pull_request_id: &str) -> String {
+        format!(
+            "{}/{}/pulls/{}",
+            self.web_base_url,
+            repository.trim_matches('/'),
+            pull_request_id.trim()
+        )
+    }
+
+    fn commit_web_url(&self, repository: &str, sha: &str) -> String {
+        format!(
+            "{}/{}/commit/{}",
+            self.web_base_url,
+            repository.trim_matches('/'),
+            sha.trim()
+        )
+    }
+
+    fn inspect<'a>(&'a self, target: &'a RepositoryRef) -> BoxGitHostFuture<'a, RepositorySnapshot> {
+        Box::pin(async move {
+            self.validate_repo_host(target)?;
+            let (owner, repo) = split_forgejo_repo(target)?;
+            let meta = self
+                .client
+                .get_repository(owner, repo, AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            let default_branch = if meta.default_branch.trim().is_empty() {
+                "main".to_string()
+            } else {
+                meta.default_branch
+            };
+            let head_sha = match self
+                .client
+                .get_branch(owner, repo, &default_branch, AuthorityContext::Factory)
+                .await
+            {
+                Ok(b) => Some(b.commit.id),
+                Err(ForgejoError::Api { status: 404, .. }) => None,
+                Err(e) => return Err(Self::map_forgejo_error(e)),
+            };
+            let web_url = if !meta.html_url.trim().is_empty() {
+                Some(meta.html_url)
+            } else {
+                Some(self.repository_web_url(&target.repository))
+            };
+            let clone_url = if !meta.clone_url.trim().is_empty() {
+                meta.clone_url
+            } else {
+                format!("{}/{owner}/{repo}.git", self.web_base_url)
+            };
+
+            Ok(RepositorySnapshot {
+                repository: RepositoryRef {
+                    git_host: target.git_host.clone(),
+                    repository: target.repository.clone(),
+                    web_url,
+                },
+                default_branch,
+                default_branch_head_sha: head_sha,
+                is_private: meta.private,
+                clone_url,
+            })
+        })
+    }
+
+    fn prepare_checkout<'a>(
+        &'a self,
+        target: &'a CheckoutTarget,
+    ) -> BoxGitHostFuture<'a, CheckoutSource> {
+        Box::pin(async move {
+            self.validate_repo_host(target.repository())?;
+            Self::checkout_refspec_for_target(&self.web_base_url, target)
+        })
+    }
+
+    fn resolve_verification_target<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+        mode: VerificationTarget,
+    ) -> BoxGitHostFuture<'a, ResolvedVerificationRevision> {
+        Box::pin(async move {
+            self.validate_repo_host(&target.repository)?;
+            let (owner, repo) = split_forgejo_repo(&target.repository)?;
+            let pr_num = parse_forgejo_pr_number(target)?;
+            let pr = self
+                .client
+                .get_pull_request(owner, repo, pr_num, AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+
+            let resolved_sha = match mode {
+                VerificationTarget::PullRequestHead => pr.head.sha.clone(),
+                VerificationTarget::BaseBranch => pr.base.sha.clone(),
+                VerificationTarget::ProposedMerge => {
+                    if pr.mergeable == Some(false) {
+                        return Err(GitHostError::Conflict(format!(
+                            "Forgejo PR #{pr_num} on {owner}/{repo} is not mergeable; proposed merge revision unavailable"
+                        )));
+                    }
+                    pr.merge_commit_sha
+                        .clone()
+                        .or_else(|| pr.merged_commit_sha.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            GitHostError::Conflict(format!(
+                                "Forgejo PR #{pr_num} on {owner}/{repo} has no computed merge commit SHA"
+                            ))
+                        })?
+                }
+            };
+
+            let mut pr_ref = target.clone();
+            if pr_ref.web_url.is_none() {
+                pr_ref.web_url = if !pr.html_url.trim().is_empty() {
+                    Some(pr.html_url)
+                } else {
+                    Some(self.pull_request_web_url(
+                        &target.repository.repository,
+                        &target.pull_request_id,
+                    ))
+                };
+            }
+
+            Ok(ResolvedVerificationRevision {
+                pull_request: pr_ref,
+                target: mode,
+                resolved_sha,
+                head_sha: pr.head.sha,
+                base_sha: pr.base.sha,
+                is_mergeable: pr.mergeable,
+            })
+        })
+    }
+
+    fn publish_brake<'a>(
+        &'a self,
+        req: &'a BrakePublicationRequest,
+    ) -> BoxGitHostFuture<'a, PublicationReceipt> {
+        Box::pin(async move {
+            self.validate_repo_host(&req.repository)?;
+            let now_ms = current_unix_ms();
+            if req.policy == BrakePublicationPolicy::LedgerOnly {
+                return Ok(PublicationReceipt {
+                    external_id: req.external_id.clone(),
+                    external_check_id: None,
+                    published_sha: req.head_sha.clone(),
+                    context_name: req.context_name.clone(),
+                    published_at_ms: now_ms,
+                });
+            }
+
+            let (owner, repo) = split_forgejo_repo(&req.repository)?;
+            let marker = brake_status_external_id_marker(&req.external_id);
+            let target_url = format!(
+                "{}#tsf-external-id={}",
+                self.commit_web_url(&req.repository.repository, &req.head_sha),
+                crate::forgejo_client::encode_path_segment(&req.external_id)
+            );
+
+            // Step 1: Reconcile existing commit statuses by deterministic `external_id` marker
+            // + context name BEFORE posting a new commit status (Spec §2.6).
+            let existing = self
+                .client
+                .list_commit_statuses(owner, repo, &req.head_sha, AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            if let Some(found) = existing.iter().find(|st| {
+                st.context == req.context_name
+                    && (st.description.contains(&marker) || st.target_url == target_url)
+            }) {
+                return Ok(PublicationReceipt {
+                    external_id: req.external_id.clone(),
+                    external_check_id: Some(found.id.to_string()),
+                    published_sha: req.head_sha.clone(),
+                    context_name: req.context_name.clone(),
+                    published_at_ms: now_ms,
+                });
+            }
+
+            // Step 2: Publish a new Forgejo commit status via Factory authority.
+            let description = format_brake_status_description(&req.external_id, &req.summary_title);
+            let payload = ForgejoCreateCommitStatus {
+                state: map_conclusion_to_forgejo_state(req.conclusion).to_string(),
+                context: req.context_name.clone(),
+                description,
+                target_url: Some(target_url),
+            };
+            let created = self
+                .client
+                .create_commit_status(
+                    owner,
+                    repo,
+                    &req.head_sha,
+                    &payload,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .map_err(Self::map_forgejo_error)?;
+
+            Ok(PublicationReceipt {
+                external_id: req.external_id.clone(),
+                external_check_id: Some(created.id.to_string()),
+                published_sha: req.head_sha.clone(),
+                context_name: req.context_name.clone(),
+                published_at_ms: now_ms,
+            })
+        })
+    }
+
+    fn reconcile_protections<'a>(
+        &'a self,
+        target: &'a RepositoryRef,
+        intent: &'a ProtectionIntent,
+        authority: AuthorityContext,
+    ) -> BoxGitHostFuture<'a, ProtectionReport> {
+        Box::pin(async move {
+            // Strict authority separation: Factory tokens NEVER reconcile repository protections.
+            if authority != AuthorityContext::Operator {
+                return Err(GitHostError::UnauthorizedAuthority {
+                    operation: "reconcile_protections",
+                    expected: AuthorityContext::Operator,
+                    actual: authority,
+                });
+            }
+
+            self.validate_repo_host(target)?;
+            let (owner, repo) = split_forgejo_repo(target)?;
+            let meta = self
+                .client
+                .get_repository(owner, repo, AuthorityContext::Operator)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            let default_branch = if meta.default_branch.trim().is_empty() {
+                "main".to_string()
+            } else {
+                meta.default_branch
+            };
+
+            let existing = self
+                .client
+                .list_branch_protections(owner, repo, AuthorityContext::Operator)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            let desired = ForgejoBranchProtectionPayload {
+                branch_name: default_branch.clone(),
+                rule_name: default_branch.clone(),
+                enable_push: !intent.default_branch_pr_only,
+                enable_status_check: !intent.required_check_contexts.is_empty(),
+                status_check_contexts: intent.required_check_contexts.iter().cloned().collect(),
+                required_approvals: intent.required_approving_review_count,
+                dismiss_stale_approvals: true,
+                block_on_rejected_reviews: true,
+                block_on_official_review_requests: true,
+                block_on_outdated_branch: false,
+                require_signed_commits: intent.require_signed_commits,
+            };
+
+            let reconciled = if let Some(found) = existing.iter().find(|bp| {
+                bp.effective_rule_name() == default_branch || bp.branch_name == default_branch
+            }) {
+                self.client
+                    .update_branch_protection(
+                        owner,
+                        repo,
+                        found.effective_rule_name(),
+                        &desired,
+                        AuthorityContext::Operator,
+                    )
+                    .await
+                    .map_err(Self::map_forgejo_error)?
+            } else {
+                self.client
+                    .create_branch_protection(owner, repo, &desired, AuthorityContext::Operator)
+                    .await
+                    .map_err(Self::map_forgejo_error)?
+            };
+
+            let branch_protection_verified =
+                !intent.default_branch_pr_only || !reconciled.enable_push;
+            let signed_commits_level = if !intent.require_signed_commits
+                || reconciled.require_signed_commits
+            {
+                NativeGuaranteeLevel::VerifiedNative
+            } else {
+                NativeGuaranteeLevel::SoftwareFallbackOnly
+            };
+
+            // CRITICAL PROTECTION FLOOR INVARIANT (ADR-0020, Spec §2.4, §2.7):
+            // Forgejo does NOT provide GitHub-App-pinned `integration_id` Check Run provenance
+            // (it uses generic commit statuses writable by any collaborator) and does NOT provide
+            // GitHub-equivalent native immutable releases/tags rulesets. Reporting these accurately
+            // as `SoftwareFallbackOnly` with `integration_id_verified = false` guarantees
+            // `tsf_policy::protection::evaluate_protection_floor` ALWAYS refuses `autonomous_squash`
+            // fail-closed while permitting explicitly acknowledged `human_merge`.
+            let mut diagnostics = vec![
+                "Forgejo commit statuses lack GitHub-App integration_id provenance pinning (integration_id_verified=false); autonomous_squash is ineligible".to_string(),
+                "Forgejo does not enforce GitHub-equivalent native immutable tags and immutable releases rulesets; software fallback only".to_string(),
+                "Forgejo branch protections do not enforce native review thread resolution; software fallback only".to_string(),
+            ];
+            if !branch_protection_verified {
+                diagnostics.push(format!(
+                    "Forgejo branch protection on '{default_branch}' still allows direct push (enable_push={})",
+                    reconciled.enable_push
+                ));
+            }
+
+            Ok(ProtectionReport {
+                default_branch_protection: if branch_protection_verified {
+                    NativeGuaranteeLevel::VerifiedNative
+                } else {
+                    NativeGuaranteeLevel::SoftwareFallbackOnly
+                },
+                required_checks: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                conditional_expected_sha_merge: NativeGuaranteeLevel::VerifiedNative,
+                immutable_tags: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                immutable_releases: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                signed_commits: signed_commits_level,
+                review_thread_resolution: NativeGuaranteeLevel::SoftwareFallbackOnly,
+                integration_id_verified: false,
+                diagnostics,
+            })
+        })
+    }
+
+    fn open_or_update_pr<'a>(
+        &'a self,
+        req: &'a PullRequestMutation,
+        authority: AuthorityContext,
+    ) -> BoxGitHostFuture<'a, PullRequestSnapshot> {
+        Box::pin(async move {
+            self.validate_repo_host(&req.repository)?;
+            let (owner, repo) = split_forgejo_repo(&req.repository)?;
+            let effective_title = format_forgejo_pr_title(&req.title, req.draft);
+
+            let pr = if let Some(existing_id) = req.existing_pull_request_id.as_deref() {
+                let pr_num = existing_id.parse::<u64>().map_err(|_| {
+                    GitHostError::InvalidTarget(format!(
+                        "invalid Forgejo pull request number '{existing_id}'"
+                    ))
+                })?;
+                self.client
+                    .update_pull_request(
+                        owner,
+                        repo,
+                        pr_num,
+                        &ForgejoUpdatePullRequest {
+                            title: Some(effective_title),
+                            body: Some(req.body.clone()),
+                            base: Some(req.base_branch.clone()),
+                            state: None,
+                        },
+                        authority,
+                    )
+                    .await
+                    .map_err(Self::map_forgejo_error)?
+            } else {
+                let open_prs = self
+                    .client
+                    .list_pull_requests(owner, repo, "open", authority)
+                    .await
+                    .map_err(Self::map_forgejo_error)?;
+                if let Some(existing) = open_prs
+                    .into_iter()
+                    .find(|p| p.head.git_ref == req.head_branch && p.base.git_ref == req.base_branch)
+                {
+                    self.client
+                        .update_pull_request(
+                            owner,
+                            repo,
+                            existing.number,
+                            &ForgejoUpdatePullRequest {
+                                title: Some(effective_title),
+                                body: Some(req.body.clone()),
+                                base: None,
+                                state: None,
+                            },
+                            authority,
+                        )
+                        .await
+                        .map_err(Self::map_forgejo_error)?
+                } else {
+                    self.client
+                        .create_pull_request(
+                            owner,
+                            repo,
+                            &ForgejoCreatePullRequest {
+                                title: effective_title,
+                                body: req.body.clone(),
+                                head: req.head_branch.clone(),
+                                base: req.base_branch.clone(),
+                            },
+                            authority,
+                        )
+                        .await
+                        .map_err(Self::map_forgejo_error)?
+                }
+            };
+
+            Ok(self.snapshot_from_pr(&req.repository, pr))
+        })
+    }
+
+    fn merge_pr<'a>(
+        &'a self,
+        req: &'a ConditionalMergeRequest,
+    ) -> BoxGitHostFuture<'a, MergeReceipt> {
+        Box::pin(async move {
+            self.validate_repo_host(&req.pull_request.repository)?;
+            let (owner, repo) = split_forgejo_repo(&req.pull_request.repository)?;
+            let pr_num = parse_forgejo_pr_number(&req.pull_request)?;
+            let expected_head_sha = validate_expected_head_sha(&req.expected_head_sha)?;
+            let method = match req.merge_method {
+                MergeMethod::Squash => "squash",
+                MergeMethod::Merge => "merge",
+                MergeMethod::Rebase => "rebase",
+            };
+            let merge_req = ForgejoMergePullRequest {
+                method: method.to_string(),
+                head_commit_id: expected_head_sha.to_string(),
+                merge_title_field: req.commit_title.clone(),
+                merge_message_field: req.commit_message.clone(),
+                force_merge: None,
+            };
+
+            let outcome = self
+                .client
+                .merge_pull_request(owner, repo, pr_num, &merge_req, req.authority)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+
+            match outcome {
+                ForgejoMergeOutcome::Merged { message } => {
+                    let pr_after = self
+                        .client
+                        .get_pull_request(owner, repo, pr_num, req.authority)
+                        .await
+                        .ok();
+                    let merge_commit_sha = pr_after.and_then(|p| {
+                        p.merged_commit_sha
+                            .or(p.merge_commit_sha)
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                    Ok(MergeReceipt {
+                        pull_request: req.pull_request.clone(),
+                        merged: true,
+                        merge_commit_sha,
+                        message,
+                        head_sha_mismatch: false,
+                        not_mergeable: false,
+                    })
+                }
+                ForgejoMergeOutcome::HeadShaMismatch { message } => Ok(MergeReceipt {
+                    pull_request: req.pull_request.clone(),
+                    merged: false,
+                    merge_commit_sha: None,
+                    message,
+                    head_sha_mismatch: true,
+                    not_mergeable: false,
+                }),
+                ForgejoMergeOutcome::NotMergeable { message } => Ok(MergeReceipt {
+                    pull_request: req.pull_request.clone(),
+                    merged: false,
+                    merge_commit_sha: None,
+                    message,
+                    head_sha_mismatch: false,
+                    not_mergeable: true,
+                }),
+            }
+        })
+    }
+}
+
+fn split_forgejo_repo(repo_ref: &RepositoryRef) -> Result<(&str, &str), GitHostError> {
+    repo_ref.owner_and_repo().ok_or_else(|| {
+        GitHostError::InvalidTarget(format!(
+            "Forgejo repository '{}' must be in '<owner>/<repo>' form",
+            repo_ref.repository
+        ))
+    })
+}
+
+fn parse_forgejo_pr_number(pr_ref: &PullRequestRef) -> Result<u64, GitHostError> {
+    pr_ref.pull_request_id.parse::<u64>().map_err(|_| {
+        GitHostError::InvalidTarget(format!(
+            "Forgejo pull_request_id '{}' must be a numeric PR number",
+            pr_ref.pull_request_id
+        ))
+    })
+}
+
+fn map_conclusion_to_forgejo_state(conclusion: CheckRunConclusion) -> &'static str {
+    match conclusion {
+        CheckRunConclusion::Success | CheckRunConclusion::Neutral => "success",
+        CheckRunConclusion::Failure => "failure",
+        CheckRunConclusion::ActionRequired => "warning",
+    }
+}
+
+pub(crate) fn brake_status_external_id_marker(external_id: &str) -> String {
+    format!("[tsf-id:{}]", external_id.trim())
+}
+
+fn format_brake_status_description(external_id: &str, summary_title: &str) -> String {
+    let marker = brake_status_external_id_marker(external_id);
+    let clean_title = summary_title.trim();
+    let full = if clean_title.is_empty() {
+        marker
+    } else {
+        format!("{marker} {clean_title}")
+    };
+    if full.chars().count() <= FORGEJO_STATUS_DESC_MAX_CHARS {
+        full
+    } else {
+        full.chars()
+            .take(FORGEJO_STATUS_DESC_MAX_CHARS)
+            .collect::<String>()
+    }
+}
+
+fn validate_expected_head_sha(raw: &str) -> Result<&str, GitHostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || !(trimmed.len() == 40 || trimmed.len() == 64)
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(GitHostError::InvalidTarget(format!(
+            "ConditionalMergeRequest.expected_head_sha '{raw}' must be a non-empty 40- or 64-character hex commit SHA"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// UTF-8-safe check for Forgejo draft/WIP PR title prefixes (`WIP:`, `WIP `, `[WIP]`).
+pub(crate) fn is_wip_title(title: &str) -> bool {
+    let trimmed = title.trim_start();
+    trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("wip:") || p.eq_ignore_ascii_case("wip "))
+        || trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("[wip]"))
+}
+
+/// Shared Forgejo draft PR predicate: `draft == Some(true)` OR a `WIP` title prefix
+/// (explicit `draft: Some(false)` never suppresses a `WIP:` title).
+pub(crate) fn is_forgejo_draft_pr(draft_field: Option<bool>, title: &str) -> bool {
+    draft_field == Some(true) || is_wip_title(title)
+}
+
+fn format_forgejo_pr_title(title: &str, draft: bool) -> String {
+    let trimmed = title.trim();
+    if draft {
+        if is_wip_title(trimmed) {
+            trimmed.to_string()
+        } else {
+            format!("WIP: {trimmed}")
+        }
+    } else if trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("wip:"))
+    {
+        trimmed[4..].trim_start().to_string()
+    } else if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[wip]"))
+    {
+        trimmed[5..].trim_start().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkout_refspecs_and_web_urls_contain_zero_github_hardcoding() {
+        let host_id = GitHostId::new("forgejo_local").unwrap();
+        let client = Arc::new(ForgejoClient::new("http://127.0.0.1:3000/").unwrap());
+        let host = ForgejoGitHost::new(host_id.clone(), client);
+
+        assert_eq!(host.adapter_kind(), GitHostAdapterKind::Forgejo);
+        assert_eq!(
+            host.repository_web_url("operator/demo"),
+            "http://127.0.0.1:3000/operator/demo"
+        );
+        assert_eq!(
+            host.pull_request_web_url("operator/demo", "7"),
+            "http://127.0.0.1:3000/operator/demo/pulls/7"
+        );
+        assert_eq!(
+            host.commit_web_url("operator/demo", "deadbeef"),
+            "http://127.0.0.1:3000/operator/demo/commit/deadbeef"
+        );
+
+        let repo_ref = RepositoryRef::new(host_id, "operator/demo", None).unwrap();
+        let pr_ref = PullRequestRef {
+            repository: repo_ref.clone(),
+            pull_request_id: "7".into(),
+            display_key: "#7".into(),
+            web_url: None,
+        };
+        let pr_head = ForgejoGitHost::checkout_refspec_for_target(
+            "http://127.0.0.1:3000",
+            &CheckoutTarget::PullRequestHead {
+                pull_request: pr_ref.clone(),
+                expected_sha: Some("aaaa".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(pr_head.remote_url, "http://127.0.0.1:3000/operator/demo.git");
+        assert_eq!(pr_head.fetch_refspecs, vec!["+refs/pull/7/head:refs/tsf/pr/7/head"]);
+        assert_eq!(pr_head.target_rev, "aaaa");
+
+        let proposed = ForgejoGitHost::checkout_refspec_for_target(
+            "http://127.0.0.1:3000",
+            &CheckoutTarget::ProposedMerge {
+                pull_request: pr_ref,
+                expected_sha: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            proposed.fetch_refspecs,
+            vec!["+refs/pull/7/merge:refs/tsf/pr/7/merge"]
+        );
+        assert_eq!(proposed.target_rev, "refs/tsf/pr/7/merge");
+    }
+
+    #[test]
+    fn draft_title_formatting_and_utf8_wip_predicate_are_safe() {
+        assert_eq!(format_forgejo_pr_title("Add feature", true), "WIP: Add feature");
+        assert_eq!(format_forgejo_pr_title("WIP: Add feature", true), "WIP: Add feature");
+        assert_eq!(format_forgejo_pr_title("WIP: Add feature", false), "Add feature");
+        assert_eq!(format_forgejo_pr_title("[WIP] Add feature", false), "Add feature");
+        assert_eq!(format_forgejo_pr_title("Add feature", false), "Add feature");
+
+        // Multibyte UTF-8 titles MUST NOT panic when checking prefix.
+        assert!(!is_forgejo_draft_pr(Some(false), "éé"));
+        assert!(!is_forgejo_draft_pr(None, "🚀 feat"));
+        assert_eq!(format_forgejo_pr_title("éé feat", false), "éé feat");
+        assert_eq!(format_forgejo_pr_title("🚀 feat", true), "WIP: 🚀 feat");
+
+        // Explicit draft=Some(false) must NOT suppress a WIP: title.
+        assert!(is_forgejo_draft_pr(Some(false), "WIP: still working"));
+        assert!(is_forgejo_draft_pr(Some(false), "[WIP] still working"));
+        assert!(is_forgejo_draft_pr(Some(true), "Ready looking title"));
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_git_host_and_invalid_expected_head_sha_fail_closed() {
+        let host = ForgejoGitHost::new(
+            GitHostId::new("forgejo_local").unwrap(),
+            Arc::new(ForgejoClient::new("http://127.0.0.1:1").unwrap()),
+        );
+        let wrong_repo = RepositoryRef::new(GitHostId::github(), "operator/demo", None).unwrap();
+        let err = host.inspect(&wrong_repo).await.unwrap_err();
+        assert!(matches!(err, GitHostError::InvalidTarget(_)));
+
+        let right_repo =
+            RepositoryRef::new(GitHostId::new("forgejo_local").unwrap(), "operator/demo", None)
+                .unwrap();
+        let pr_ref = PullRequestRef {
+            repository: right_repo,
+            pull_request_id: "1".into(),
+            display_key: "#1".into(),
+            web_url: None,
+        };
+        for bad_sha in ["", "   ", "not-a-sha", "abc123", " 0000000000000000000000000000000000000000"] {
+            let merge_err = host
+                .merge_pr(&ConditionalMergeRequest {
+                    pull_request: pr_ref.clone(),
+                    expected_head_sha: bad_sha.into(),
+                    merge_method: MergeMethod::Squash,
+                    commit_title: None,
+                    commit_message: None,
+                    authority: AuthorityContext::Operator,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(merge_err, GitHostError::InvalidTarget(_)),
+                "expected InvalidTarget for bad sha '{bad_sha}', got {merge_err:?}"
+            );
+        }
+    }
+}

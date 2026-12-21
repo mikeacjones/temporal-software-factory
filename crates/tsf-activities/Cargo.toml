@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 futures.workspace = true
+http.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
 temporalio-client.workspace = true
@@ -23,6 +24,7 @@ tsf-workflows.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 temporalio-sdk = { version = "1.4.0", features = ["testing"] }

@@ -9,12 +9,19 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use http::HeaderMap;
 use serde_json::Value;
 use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use thiserror::Error;
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::forgejo_client::ForgejoClient;
+use tsf_adapters::forgejo_webhook::{
+    FORGEJO_DELIVERY_HEADER, FORGEJO_EVENT_HEADER, ForgejoTrackerProjectBinding,
+    decode_and_route_forgejo_webhook_with_bindings, extract_forgejo_delivery_id,
+    extract_forgejo_event_type, extract_forgejo_signature, verify_forgejo_webhook_signature,
+};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::github::{
     GitHubError, HumanSurface, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
@@ -25,12 +32,16 @@ use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
 use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
+use tsf_policy::identity::{
+    GitHostId, TicketRef, WorkItemIdentity, format_workitem_workflow_id,
+};
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::public_release::SemverReleaseTag;
 use tsf_policy::readiness::{
     is_human_revert_commit_or_pr, is_retro_branch_or_pr, should_trigger_watermark_retro,
 };
 use tsf_policy::release_staging::{release_staging_workflow_id, resolve_target_release_version};
+use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
     RoutedWebhookDetail, RoutedWebhookDispatch, WebhookDropReason, WebhookRouteDecision,
@@ -385,6 +396,19 @@ pub struct IncomingWebhookDelivery {
     pub received_at_ms: i64,
 }
 
+/// Verified Forgejo webhook delivery ready for routing, deduplication, and Temporal dispatch
+/// (`P4H`, ADR-0020).
+#[derive(Debug, Clone)]
+pub struct IncomingForgejoWebhookDelivery {
+    pub git_host: GitHostId,
+    pub web_base_url: String,
+    pub delivery_id: String,
+    pub event_type: String,
+    pub payload: Value,
+    pub received_at_ms: i64,
+    pub tracker_bindings: Vec<ForgejoTrackerProjectBinding>,
+}
+
 /// Result of processing one verified webhook delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebhookProcessOutcome {
@@ -412,6 +436,15 @@ pub enum WebhookProcessOutcome {
 /// Errors encountered while processing a webhook delivery.
 #[derive(Debug, Error)]
 pub enum WebhookProcessError {
+    #[error("invalid webhook HMAC signature")]
+    InvalidSignature,
+
+    #[error("missing required webhook header '{header}'")]
+    MissingHeader { header: &'static str },
+
+    #[error("invalid webhook JSON payload: {0}")]
+    InvalidJson(String),
+
     #[error("projects registry load failed: {0}")]
     Projects(String),
 
@@ -487,6 +520,72 @@ impl BlockerDependencyResolver for LiveBlockerDependencyResolver {
                     .count_open_blockers(owner, repo, dep.number)
                     .await
                     .map_err(|e| format!("count_open_blockers(#{}): {e}", dep.number))?;
+                out.push(ResolvedBlockedDependent {
+                    issue_number: dep.number,
+                    issue_body_sha256: compute_issue_body_sha256(&dep.body),
+                    remaining_open_blockers,
+                });
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Live Forgejo-backed reverse-dependency resolver querying `/issues/{B}/blocks` and
+/// `/issues/{dep}/dependencies` (`P4H`, ADR-0020).
+pub struct ForgejoBlockerDependencyResolver {
+    client: Arc<ForgejoClient>,
+}
+
+impl ForgejoBlockerDependencyResolver {
+    pub fn new(client: Arc<ForgejoClient>) -> Self {
+        Self { client }
+    }
+}
+
+impl BlockerDependencyResolver for ForgejoBlockerDependencyResolver {
+    fn resolve_ready_dependents<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        blocker_issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ResolvedBlockedDependent>, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let dependents = self
+                .client
+                .list_issue_blocks(owner, repo, blocker_issue_number, AuthorityContext::Factory)
+                .await
+                .map_err(|e| format!("forgejo list_issue_blocks failed: {e}"))?;
+
+            let mut out = Vec::new();
+            for dep in dependents {
+                if !dep.state.eq_ignore_ascii_case("open") {
+                    continue;
+                }
+                if !dep
+                    .labels
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case("tsf:ready"))
+                {
+                    continue;
+                }
+                let blockers = self
+                    .client
+                    .list_issue_dependencies(owner, repo, dep.number, AuthorityContext::Factory)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "forgejo list_issue_dependencies failed for #{}: {e}",
+                            dep.number
+                        )
+                    })?;
+                let remaining_open_blockers = blockers
+                    .iter()
+                    .filter(|b| {
+                        b.state.eq_ignore_ascii_case("open") && b.number != blocker_issue_number
+                    })
+                    .count() as u32;
                 out.push(ResolvedBlockedDependent {
                     issue_number: dep.number,
                     issue_body_sha256: compute_issue_body_sha256(&dep.body),
@@ -607,7 +706,7 @@ impl WebhookProcessor {
         let owner = payload
             .get("repository")
             .and_then(|r| r.get("owner"))
-            .and_then(|o| o.get("login"))
+            .and_then(|o| o.get("login").or_else(|| o.get("username")))
             .and_then(Value::as_str)?;
         let repo = payload
             .get("repository")
@@ -626,7 +725,7 @@ impl WebhookProcessor {
         guard.has_webhook_delivery(delivery_guid)
     }
 
-    /// Deduplicate, route, prune expired (`> 7d`) rows, and dispatch one verified webhook delivery.
+    /// Deduplicate, route, prune expired (`> 7d`) rows, and dispatch one verified GitHub webhook delivery.
     pub async fn process_delivery(
         &self,
         delivery: IncomingWebhookDelivery,
@@ -646,6 +745,100 @@ impl WebhookProcessor {
             &self.operator_login,
             base_branch_override.as_deref(),
         )?;
+
+        self.process_routed_delivery(delivery, projects, decision)
+            .await
+    }
+
+    /// Verify Forgejo HMAC-SHA256 headers (`X-Forgejo-Signature` / `X-Gitea-Signature`), extract
+    /// `X-Forgejo-Delivery` & `X-Forgejo-Event`, decode via `decode_and_route_forgejo_webhook_with_bindings`,
+    /// and dispatch through the exact same shared deduplication + Temporal `WorkItemWorkflow` pipeline
+    /// (`P4H`, ADR-0020).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn process_verified_forgejo_http_delivery(
+        &self,
+        webhook_secret: &[u8],
+        headers: &HeaderMap,
+        raw_body: &[u8],
+        git_host: GitHostId,
+        web_base_url: String,
+        received_at_ms: i64,
+        tracker_bindings: Vec<ForgejoTrackerProjectBinding>,
+    ) -> Result<WebhookProcessOutcome, WebhookProcessError> {
+        let Some(signature) = extract_forgejo_signature(headers) else {
+            return Err(WebhookProcessError::InvalidSignature);
+        };
+        if !verify_forgejo_webhook_signature(webhook_secret, raw_body, &signature) {
+            return Err(WebhookProcessError::InvalidSignature);
+        }
+        let Some(delivery_id) = extract_forgejo_delivery_id(headers) else {
+            return Err(WebhookProcessError::MissingHeader {
+                header: FORGEJO_DELIVERY_HEADER,
+            });
+        };
+        let Some(event_type) = extract_forgejo_event_type(headers) else {
+            return Err(WebhookProcessError::MissingHeader {
+                header: FORGEJO_EVENT_HEADER,
+            });
+        };
+        let payload: Value = serde_json::from_slice(raw_body)
+            .map_err(|e| WebhookProcessError::InvalidJson(e.to_string()))?;
+
+        self.process_forgejo_delivery(IncomingForgejoWebhookDelivery {
+            git_host,
+            web_base_url,
+            delivery_id,
+            event_type,
+            payload,
+            received_at_ms,
+            tracker_bindings,
+        })
+        .await
+    }
+
+    /// Route, deduplicate, and dispatch one pre-authenticated Forgejo webhook delivery through the
+    /// shared provider-agnostic [`WebhookProcessor`] pipeline (`P4H`, ADR-0020).
+    pub async fn process_forgejo_delivery(
+        &self,
+        delivery: IncomingForgejoWebhookDelivery,
+    ) -> Result<WebhookProcessOutcome, WebhookProcessError> {
+        let projects = self
+            .projects
+            .load_projects()
+            .map_err(WebhookProcessError::Projects)?;
+
+        let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
+        let decision = decode_and_route_forgejo_webhook_with_bindings(
+            &delivery.git_host,
+            &delivery.web_base_url,
+            &delivery.event_type,
+            &delivery.delivery_id,
+            delivery.received_at_ms,
+            &delivery.payload,
+            &projects,
+            &delivery.tracker_bindings,
+            &self.operator_login,
+            base_branch_override.as_deref(),
+        )?;
+
+        let shared_delivery = IncomingWebhookDelivery {
+            delivery_guid: format!("{}:{}", delivery.git_host.as_str(), delivery.delivery_id),
+            owner_app: delivery.git_host.as_str().to_string(),
+            event_type: delivery.event_type,
+            payload: delivery.payload,
+            received_at_ms: delivery.received_at_ms,
+        };
+
+        self.process_routed_delivery(shared_delivery, projects, decision)
+            .await
+    }
+
+    async fn process_routed_delivery(
+        &self,
+        delivery: IncomingWebhookDelivery,
+        projects: ProjectsConfig,
+        decision: WebhookRouteDecision,
+    ) -> Result<WebhookProcessOutcome, WebhookProcessError> {
 
         let (repo_label, dispatched_workflow_id) = match &decision {
             WebhookRouteDecision::AcknowledgePing { .. } => ("_app".to_string(), None),
@@ -1075,11 +1268,15 @@ impl WebhookProcessor {
                 };
 
                 let by_human = routed.sender.as_deref().map(|s| !s.ends_with("[bot]"));
-                let is_issue_closed =
-                    routed.event_type == "issues" && routed.action.as_deref() == Some("closed");
+                let is_issue_closed = matches!(routed.detail, RoutedWebhookDetail::Issue { .. })
+                    && routed.action.as_deref() == Some("closed");
+                let is_issue_detail = matches!(routed.detail, RoutedWebhookDetail::Issue { .. });
+                let is_pr_detail = matches!(routed.detail, RoutedWebhookDetail::PullRequest { .. });
                 let is_primary_source = !routed.is_companion_source();
                 let owner_clone = routed.owner.clone();
                 let repo_clone = routed.repo.clone();
+                let source_owner_clone = routed.source_owner.clone();
+                let source_repo_clone = routed.source_repo_name.clone();
                 let project_id_clone = routed.project_id.clone();
                 let sender_clone = routed.sender.clone();
 
@@ -1180,8 +1377,9 @@ impl WebhookProcessor {
 
                 // Mark scheduled / intake ticket as triaged (`open` -> `ready`) when promoted to `tsf:ready`.
                 if is_primary_source
-                    && signal.event_type == "issues"
-                    && signal.label.as_deref() == Some("tsf:ready")
+                    && is_issue_detail
+                    && (signal.label.as_deref() == Some("tsf:ready")
+                        || (signal.label.is_none() && signal.has_tsf_ready_label == Some(true)))
                     && signal.action.as_deref() != Some("unlabeled")
                     && let Some(promoted_num) = issue_number
                 {
@@ -1250,7 +1448,7 @@ impl WebhookProcessor {
                 }
 
                 // Record merged primary `Delivery` PRs (excluding `tsf/retro-*` PRs) and check `1-in-10` Retro watermark.
-                let pr_merged = signal.event_type == "pull_request"
+                let pr_merged = is_pr_detail
                     && signal.action.as_deref() == Some("closed")
                     && delivery
                         .payload
@@ -1523,17 +1721,39 @@ impl WebhookProcessor {
                     && let Some(blocker_num) = issue_number
                 {
                     let reason = close_reason_opt.unwrap_or(BlockerCloseReason::Completed);
+                    let (dep_owner, dep_repo) =
+                        extract_repo_owner_and_name(&delivery.payload).unwrap_or_else(|| {
+                            (source_owner_clone.clone(), source_repo_clone.clone())
+                        });
                     match resolver
-                        .resolve_ready_dependents(&owner_clone, &repo_clone, blocker_num)
+                        .resolve_ready_dependents(&dep_owner, &dep_repo, blocker_num)
                         .await
                     {
                         Ok(dependents) => {
                             for dep in dependents {
-                                let dep_wf_id = workitem_issue_workflow_id(
-                                    &owner_clone,
-                                    &repo_clone,
-                                    dep.issue_number,
-                                );
+                                let dep_wf_id = project_entry
+                                    .and_then(|proj| {
+                                        let primary = proj.primary_repo()?;
+                                        let primary_ref = primary.to_repository_ref(None).ok()?;
+                                        let tracker_id = proj.effective_ticket_tracker_id();
+                                        format_workitem_workflow_id(&WorkItemIdentity::Ticket {
+                                            repository: primary_ref,
+                                            ticket: TicketRef {
+                                                tracker: tracker_id,
+                                                ticket_id: dep.issue_number.to_string(),
+                                                display_key: format!("#{}", dep.issue_number),
+                                                web_url: None,
+                                            },
+                                        })
+                                        .ok()
+                                    })
+                                    .unwrap_or_else(|| {
+                                        workitem_issue_workflow_id(
+                                            &owner_clone,
+                                            &repo_clone,
+                                            dep.issue_number,
+                                        )
+                                    });
                                 let dep_input = WorkItemWorkflowInput {
                                     workitem_id: dep_wf_id.clone(),
                                     project_id: project_id_clone.clone(),
@@ -2416,19 +2636,27 @@ impl WebhookReplayExecutor for GitHubWebhookReplayer {
     }
 }
 
-fn extract_repo_slug(payload: &Value) -> String {
+fn extract_repo_owner_and_name(payload: &Value) -> Option<(String, String)> {
     let owner = payload
         .get("repository")
         .and_then(|r| r.get("owner"))
-        .and_then(|o| o.get("login"))
-        .and_then(Value::as_str);
+        .and_then(|o| o.get("login").or_else(|| o.get("username")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
     let name = payload
         .get("repository")
         .and_then(|r| r.get("name"))
-        .and_then(Value::as_str);
-    match (owner, name) {
-        (Some(o), Some(n)) => format!("{o}/{n}"),
-        _ => "_unknown".to_string(),
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((owner.to_string(), name.to_string()))
+}
+
+fn extract_repo_slug(payload: &Value) -> String {
+    match extract_repo_owner_and_name(payload) {
+        Some((o, n)) => format!("{o}/{n}"),
+        None => "_unknown".to_string(),
     }
 }
 
@@ -2483,7 +2711,17 @@ pub fn should_signal_with_start(routed: &RoutedWebhookDispatch) -> bool {
                 return false;
             }
             if action == "labeled" {
-                return label.as_deref().is_some_and(is_enrolling_issue_label);
+                return match label.as_deref() {
+                    Some(lbl) => is_enrolling_issue_label(lbl),
+                    None => {
+                        *has_tsf_ready_label
+                            || *has_tsf_explore_label
+                            || *has_tsf_intake_label
+                            || *has_tsf_decompose_label
+                            || wayfinder_mode.is_some()
+                            || climb_name.is_some()
+                    }
+                };
             }
             // `opened` / `reopened`: enroll only when the issue already carries a factory trigger label.
             *has_tsf_ready_label

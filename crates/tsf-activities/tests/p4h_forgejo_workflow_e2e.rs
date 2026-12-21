@@ -1,0 +1,897 @@
+//! Phase 4 / P4H (`#135`) — End-to-End Live Forgejo 11 -> `WebhookProcessor` -> Real Temporal
+//! `WorkItemWorkflow` Conformance Suite.
+//!
+//! Proves that real signed HTTP webhooks emitted by a live disposable Forgejo 11 container flow
+//! through `WebhookProcessor::process_verified_forgejo_http_delivery` (HMAC verification,
+//! `RunsLedger` deduplication, `decode_and_route_forgejo_webhook_with_bindings`,
+//! `ForgejoBlockerDependencyResolver`) directly into the real production Temporal
+//! `WorkItemWorkflow` across BOTH `Forgejo + Forgejo` and hybrid `GitHub + Forgejo` projects,
+//! with zero provider-specific branches in `tsf-policy` or `tsf-workflows`.
+
+use std::net::TcpListener as StdTcpListener;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use temporalio_client::{ClientOptions, WorkflowQueryOptions};
+use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use tokio::task::LocalSet;
+use tsf_activities::OrchestratorActivitiesImpl;
+use tsf_activities::webhook::{
+    ForgejoBlockerDependencyResolver, StaticProjectsProvider, TemporalTriggerClient,
+    WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
+};
+use tsf_adapters::forgejo_client::{ForgejoClient, ForgejoIssueDependencyRef};
+use tsf_adapters::forgejo_webhook::{
+    ForgejoTrackerProjectBinding, extract_forgejo_event_type,
+};
+use tsf_adapters::ledger::RunsLedger;
+use tsf_policy::config::ProjectsConfig;
+use tsf_policy::identity::{GitHostId, TicketTrackerId};
+use tsf_policy::trigger::AuthorityContext;
+use tsf_policy::workitem::WorkItemKind;
+use tsf_workflows::workitem::{WorkItemWorkflow, WorkItemWorkflowSnapshot};
+use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
+
+const FORGEJO_IMAGE: &str = "codeberg.org/forgejo/forgejo:11";
+static CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct DisposableForgejo {
+    container_id: String,
+    base_url: String,
+    operator_user: String,
+    operator_token: String,
+    factory_user: String,
+    factory_token: String,
+    http: reqwest::Client,
+}
+
+impl Drop for DisposableForgejo {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.container_id])
+            .output();
+    }
+}
+
+impl DisposableForgejo {
+    async fn start() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("reqwest client");
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let container_name = format!("tsf-p4h-wf-forgejo-{}-{seq}", std::process::id());
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let output = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                &container_name,
+                "-p",
+                &format!("127.0.0.1:{port}:3000"),
+                "-e",
+                "FORGEJO__security__INSTALL_LOCK=true",
+                "-e",
+                "FORGEJO__database__DB_TYPE=sqlite3",
+                "-e",
+                &format!("FORGEJO__server__ROOT_URL={base_url}/"),
+                "-e",
+                "FORGEJO__server__HTTP_PORT=3000",
+                "-e",
+                "FORGEJO__service__DISABLE_REGISTRATION=true",
+                "-e",
+                "FORGEJO__webhook__ALLOWED_HOST_LIST=loopback,127.0.0.1,localhost",
+                FORGEJO_IMAGE,
+            ])
+            .output()
+            .expect("spawn disposable Forgejo container");
+
+        assert!(
+            output.status.success(),
+            "docker run Forgejo failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert!(!container_id.is_empty());
+
+        let mut harness = Self {
+            container_id,
+            base_url: base_url.clone(),
+            operator_user: "operator".to_string(),
+            operator_token: String::new(),
+            factory_user: "tsf-factory".to_string(),
+            factory_token: String::new(),
+            http,
+        };
+
+        let version_url = format!("{base_url}/api/v1/version");
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(resp) = harness.http.get(&version_url).send().await
+                && resp.status().is_success()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(ready, "Forgejo container did not become ready at {version_url}");
+
+        harness.exec_forgejo(&[
+            "admin",
+            "user",
+            "create",
+            "--username",
+            &harness.operator_user,
+            "--password",
+            "OperatorPass123!",
+            "--email",
+            "operator@example.test",
+            "--admin",
+            "--must-change-password=false",
+        ]);
+        harness.operator_token = harness
+            .exec_forgejo(&[
+                "admin",
+                "user",
+                "generate-access-token",
+                "--username",
+                &harness.operator_user,
+                "--token-name",
+                "tsf-operator-token",
+                "--scopes",
+                "all",
+                "--raw",
+            ])
+            .lines()
+            .last()
+            .expect("operator token line")
+            .trim()
+            .to_string();
+
+        harness.exec_forgejo(&[
+            "admin",
+            "user",
+            "create",
+            "--username",
+            &harness.factory_user,
+            "--password",
+            "FactoryPass123!",
+            "--email",
+            "factory@example.test",
+            "--must-change-password=false",
+        ]);
+        harness.factory_token = harness
+            .exec_forgejo(&[
+                "admin",
+                "user",
+                "generate-access-token",
+                "--username",
+                &harness.factory_user,
+                "--token-name",
+                "tsf-factory-token",
+                "--scopes",
+                "write:repository,write:issue,write:user",
+                "--raw",
+            ])
+            .lines()
+            .last()
+            .expect("factory token line")
+            .trim()
+            .to_string();
+
+        harness.start_loopback_webhook_capture();
+        harness
+    }
+
+    fn exec_forgejo(&self, args: &[&str]) -> String {
+        let mut cmd = Command::new("docker");
+        cmd.args(["exec", "-u", "git", &self.container_id, "forgejo"]);
+        cmd.args(args);
+        let out = cmd.output().expect("docker exec forgejo");
+        assert!(
+            out.status.success(),
+            "forgejo {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn client(&self) -> Arc<ForgejoClient> {
+        Arc::new(
+            ForgejoClient::new(&self.base_url)
+                .expect("ForgejoClient")
+                .with_factory_token(&self.factory_token)
+                .with_operator_token(&self.operator_token),
+        )
+    }
+
+    async fn create_repo(&self, repo_name: &str) {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/user/repos", self.base_url))
+            .header("Authorization", format!("token {}", self.operator_token))
+            .json(&json!({
+                "name": repo_name,
+                "auto_init": true,
+                "default_branch": "main",
+                "private": true
+            }))
+            .send()
+            .await
+            .expect("create Forgejo repo");
+        assert!(resp.status().is_success(), "create repo failed: {}", resp.status());
+
+        let collab = self
+            .http
+            .put(format!(
+                "{}/api/v1/repos/{}/{repo_name}/collaborators/{}",
+                self.base_url, self.operator_user, self.factory_user
+            ))
+            .header("Authorization", format!("token {}", self.operator_token))
+            .json(&json!({ "permission": "write" }))
+            .send()
+            .await
+            .expect("add collaborator");
+        assert!(collab.status().is_success());
+    }
+
+    async fn create_webhook(&self, repo_name: &str, secret: &str) {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/repos/{}/{repo_name}/hooks",
+                self.base_url, self.operator_user
+            ))
+            .header("Authorization", format!("token {}", self.operator_token))
+            .json(&json!({
+                "type": "forgejo",
+                "active": true,
+                "events": ["issues", "issue_comment", "pull_request", "push"],
+                "config": {
+                    "url": "http://127.0.0.1:18080/webhook",
+                    "content_type": "json",
+                    "secret": secret
+                }
+            }))
+            .send()
+            .await
+            .expect("create webhook");
+        assert!(resp.status().is_success(), "create webhook failed: {}", resp.status());
+    }
+
+    async fn create_issue(&self, repo_name: &str, title: &str, body: &str) -> u64 {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/repos/{}/{repo_name}/issues",
+                self.base_url, self.operator_user
+            ))
+            .header("Authorization", format!("token {}", self.operator_token))
+            .json(&json!({ "title": title, "body": body }))
+            .send()
+            .await
+            .expect("create issue");
+        assert!(resp.status().is_success());
+        let val: Value = resp.json().await.expect("issue json");
+        val["number"].as_u64().expect("issue number")
+    }
+
+    async fn close_issue(&self, repo_name: &str, index: u64) {
+        let resp = self
+            .http
+            .patch(format!(
+                "{}/api/v1/repos/{}/{repo_name}/issues/{index}",
+                self.base_url, self.operator_user
+            ))
+            .header("Authorization", format!("token {}", self.operator_token))
+            .json(&json!({ "state": "closed" }))
+            .send()
+            .await
+            .expect("close issue");
+        assert!(resp.status().is_success(), "close issue failed: {}", resp.status());
+    }
+
+    fn start_loopback_webhook_capture(&self) {
+        let script = r#"#!/bin/sh
+f="/tmp/hook-$$-$(date +%s%N).http"
+cl=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$f"
+  clean=$(printf '%s' "$line" | tr -d '\r')
+  [ -z "$clean" ] && break
+  case "$clean" in
+    [Cc]ontent-[Ll]ength:*) cl=$(printf '%s' "${clean#*:}" | tr -d ' ') ;;
+  esac
+done
+if [ "$cl" -gt 0 ]; then
+  dd bs=1 count="$cl" 2>/dev/null >> "$f"
+fi
+mv "$f" "${f%.http}.done"
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+"#;
+        let setup = Command::new("docker")
+            .args([
+                "exec",
+                &self.container_id,
+                "sh",
+                "-c",
+                &format!("cat <<'EOF' > /tmp/capture.sh\n{script}EOF\nchmod +x /tmp/capture.sh"),
+            ])
+            .output()
+            .expect("install webhook capture script");
+        assert!(setup.status.success());
+        let start = Command::new("docker")
+            .args([
+                "exec",
+                "-d",
+                &self.container_id,
+                "nc",
+                "-lk",
+                "-s",
+                "127.0.0.1",
+                "-p",
+                "18080",
+                "-e",
+                "/tmp/capture.sh",
+            ])
+            .output()
+            .expect("start nc webhook capture");
+        assert!(start.status.success());
+    }
+
+    fn read_captured_webhooks(&self) -> Vec<(HeaderMap, Vec<u8>)> {
+        let list = Command::new("docker")
+            .args([
+                "exec",
+                &self.container_id,
+                "sh",
+                "-c",
+                "ls -1 /tmp/hook-*.done 2>/dev/null || true",
+            ])
+            .output()
+            .expect("list hooks");
+        let mut out = Vec::new();
+        for file in String::from_utf8_lossy(&list.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let raw = Command::new("docker")
+                .args(["exec", &self.container_id, "cat", file])
+                .output()
+                .expect("cat hook")
+                .stdout;
+            if let Some((headers, body)) = parse_raw_http_request(&raw) {
+                out.push((headers, body));
+            }
+        }
+        out
+    }
+
+    async fn wait_for_webhook<F>(&self, mut pred: F) -> (HeaderMap, Vec<u8>)
+    where
+        F: FnMut(&HeaderMap, &Value) -> bool,
+    {
+        for _ in 0..80 {
+            for (headers, body) in self.read_captured_webhooks() {
+                if let Ok(val) = serde_json::from_slice::<Value>(&body)
+                    && pred(&headers, &val)
+                {
+                    return (headers, body);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("timed out waiting for matching live Forgejo webhook delivery");
+    }
+}
+
+fn parse_raw_http_request(raw: &[u8]) -> Option<(HeaderMap, Vec<u8>)> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)))?;
+    let header_bytes = &raw[..split.0];
+    let body = raw[split.0 + split.1..].to_vec();
+    let header_str = std::str::from_utf8(header_bytes).ok()?;
+    let mut headers = HeaderMap::new();
+    for line in header_str.lines().skip(1) {
+        let clean = line.trim_end_matches('\r');
+        if let Some((name, val)) = clean.split_once(':')
+            && let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(name.trim().as_bytes()),
+                HeaderValue::from_str(val.trim()),
+            )
+        {
+            headers.insert(hn, hv);
+        }
+    }
+    Some((headers, body))
+}
+
+async fn query_workitem_snapshot(
+    client: &temporalio_client::Client,
+    workflow_id: &str,
+) -> WorkItemWorkflowSnapshot {
+    let handle = client.get_workflow_handle::<WorkItemWorkflow>(workflow_id.to_string());
+    for _ in 0..40 {
+        if let Ok(snap) = handle
+            .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+            .await
+        {
+            return snap;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    handle
+        .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+        .await
+        .expect("query WorkItemWorkflow::snapshot")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_forgejo_webhooks_drive_real_workitem_workflow_and_blocker_wakeups_across_same_provider_and_hybrid()
+{
+    let forgejo = DisposableForgejo::start().await;
+    let client = forgejo.client();
+    let webhook_secret = b"p4h-live-temporal-e2e-secret";
+
+    // 1. Create two real repositories on live Forgejo 11:
+    //    - `operator/forgejo-app`: Forgejo + Forgejo project
+    //    - `operator/hybrid-tickets`: GitHub (github_com:mikeacjones/code-repo) + Forgejo Ticket tracker
+    forgejo.create_repo("forgejo-app").await;
+    forgejo
+        .create_webhook("forgejo-app", std::str::from_utf8(webhook_secret).unwrap())
+        .await;
+    forgejo.create_repo("hybrid-tickets").await;
+    forgejo
+        .create_webhook(
+            "hybrid-tickets",
+            std::str::from_utf8(webhook_secret).unwrap(),
+        )
+        .await;
+
+    // 2. Start a real ephemeral Temporal server running the production `WorkItemWorkflow`.
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal dev server");
+    let temporal_client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).expect("Temporal runtime");
+
+    let worker_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<WorkItemWorkflow>()
+        .expect("register WorkItemWorkflow")
+        .register_activities(OrchestratorActivitiesImpl::default())
+        .build();
+    let mut worker =
+        Worker::new(&runtime, temporal_client.clone(), worker_opts).expect("build Temporal worker");
+    let worker_shutdown = worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    let worker_task = local.spawn_local(async move {
+        let _ = worker.run().await;
+    });
+
+    let test_result = local
+        .run_until(async {
+            let tmp = TempDir::new().expect("tempdir");
+            let ledger = Arc::new(Mutex::new(
+                RunsLedger::open(tmp.path().join("runs.db")).expect("open RunsLedger"),
+            ));
+            let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "forgejo-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "operator"
+name = "forgejo-app"
+role = "primary"
+
+[[projects]]
+project_id = "hybrid-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[[projects.repos]]
+git_host = "github"
+owner = "mikeacjones"
+name = "code-repo"
+role = "primary"
+"#;
+            let projects = ProjectsConfig::from_toml_str(projects_toml).expect("parse projects");
+            let trigger_client = Arc::new(
+                TemporalTriggerClient::new(temporal_client.clone())
+                    .with_timing(WorkflowTimingConfig::fast_test()),
+            );
+            let processor = WebhookProcessor::new(
+                Arc::clone(&ledger),
+                Arc::new(StaticProjectsProvider::new(projects)),
+                trigger_client,
+            )
+            .with_operator_login("operator")
+            .with_dependency_resolver(Arc::new(ForgejoBlockerDependencyResolver::new(Arc::clone(
+                &client,
+            ))));
+
+            let forgejo_host = GitHostId::new("forgejo_local").unwrap();
+            let hybrid_bindings = vec![ForgejoTrackerProjectBinding {
+                tracker_id: TicketTrackerId::new("forgejo_local").unwrap(),
+                tracker_repository: "operator/hybrid-tickets".to_string(),
+                project_id: "hybrid-proj".to_string(),
+            }];
+
+            // =========================================================================
+            // PART A: Forgejo + Forgejo (HMAC rejection, signal_with_start, dedupe, blocker wakeup)
+            // =========================================================================
+            let blocker_num = forgejo
+                .create_issue("forgejo-app", "Blocker issue", "Unblocks dependent ticket.")
+                .await;
+            let ready_ids = client
+                .ensure_label_ids(
+                    "operator",
+                    "forgejo-app",
+                    &["tsf:ready".to_string()],
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("ensure tsf:ready");
+            client
+                .add_issue_labels(
+                    "operator",
+                    "forgejo-app",
+                    blocker_num,
+                    &ready_ids,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("label blocker tsf:ready");
+
+            let (hdr_blocker, body_blocker) = forgejo
+                .wait_for_webhook(|h, v| {
+                    extract_forgejo_event_type(h).as_deref() == Some("issues")
+                        && v["repository"]["name"].as_str() == Some("forgejo-app")
+                        && v["issue"]["number"].as_u64() == Some(blocker_num)
+                        && matches!(v["action"].as_str(), Some("labeled" | "label_updated"))
+                })
+                .await;
+
+            // 1. Tampered HMAC signature fails closed BEFORE touching ledger or Temporal.
+            let mut bad_headers = hdr_blocker.clone();
+            bad_headers.insert(
+                HeaderName::from_static("x-forgejo-signature"),
+                HeaderValue::from_static(
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                ),
+            );
+            let bad_err = processor
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &bad_headers,
+                    &body_blocker,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_000,
+                    hybrid_bindings.clone(),
+                )
+                .await
+                .expect_err("tampered signature must fail closed");
+            assert!(matches!(bad_err, WebhookProcessError::InvalidSignature));
+
+            // 2. Authentic Forgejo HTTP delivery starts the real WorkItemWorkflow.
+            let expected_blocker_wf = format!(
+                "workitem/v2/ticket/forgejo_local/forgejo_local/operator%2Fforgejo-app/{blocker_num}"
+            );
+            let outcome1 = processor
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_blocker,
+                    &body_blocker,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_100,
+                    hybrid_bindings.clone(),
+                )
+                .await
+                .expect("valid Forgejo webhook dispatches");
+            assert_eq!(
+                outcome1,
+                WebhookProcessOutcome::Dispatched {
+                    workflow_id: expected_blocker_wf.clone(),
+                    workitem_kind: WorkItemKind::Delivery,
+                }
+            );
+            let snap1 = query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
+            assert_eq!(snap1.workitem_id, expected_blocker_wf);
+            assert_eq!(snap1.received_signals, 1);
+
+            // 3. Replaying the exact same Forgejo HTTP delivery short-circuits as Duplicate
+            //    and proves Temporal WorkItemWorkflow received ZERO duplicate signals.
+            let dup_outcome = processor
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_blocker,
+                    &body_blocker,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_200,
+                    hybrid_bindings.clone(),
+                )
+                .await
+                .expect("duplicate delivery returns Duplicate");
+            assert_eq!(dup_outcome, WebhookProcessOutcome::Duplicate);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let snap1_after_dup =
+                query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
+            assert_eq!(
+                snap1_after_dup.received_signals, 1,
+                "duplicate Forgejo HTTP delivery must NOT re-signal Temporal WorkItemWorkflow"
+            );
+
+            // 4. Native Forgejo reverse-dependency wakeup on `issues.closed`:
+            //    Dependent `#2` (`tsf:ready`) is blocked by `#1`. Closing `#1` wakes up `#2`!
+            let dep_num = forgejo
+                .create_issue("forgejo-app", "Dependent issue", "Waits on blocker #1.")
+                .await;
+            client
+                .add_issue_labels(
+                    "operator",
+                    "forgejo-app",
+                    dep_num,
+                    &ready_ids,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("label dependent tsf:ready");
+            client
+                .add_issue_dependency(
+                    "operator",
+                    "forgejo-app",
+                    dep_num,
+                    ForgejoIssueDependencyRef {
+                        owner: "operator",
+                        repo: "forgejo-app",
+                        index: blocker_num,
+                    },
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("link Forgejo native dependency");
+
+            forgejo.close_issue("forgejo-app", blocker_num).await;
+            let (hdr_closed, body_closed) = forgejo
+                .wait_for_webhook(|h, v| {
+                    extract_forgejo_event_type(h).as_deref() == Some("issues")
+                        && v["repository"]["name"].as_str() == Some("forgejo-app")
+                        && v["issue"]["number"].as_u64() == Some(blocker_num)
+                        && v["action"].as_str() == Some("closed")
+                })
+                .await;
+
+            let closed_outcome = processor
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_closed,
+                    &body_closed,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_300,
+                    hybrid_bindings.clone(),
+                )
+                .await
+                .expect("issues.closed dispatches and wakes dependent");
+            assert_eq!(
+                closed_outcome,
+                WebhookProcessOutcome::Dispatched {
+                    workflow_id: expected_blocker_wf.clone(),
+                    workitem_kind: WorkItemKind::Delivery,
+                }
+            );
+
+            let expected_dep_wf = format!(
+                "workitem/v2/ticket/forgejo_local/forgejo_local/operator%2Fforgejo-app/{dep_num}"
+            );
+            let dep_snap = query_workitem_snapshot(&temporal_client, &expected_dep_wf).await;
+            assert_eq!(dep_snap.workitem_id, expected_dep_wf);
+            assert_eq!(dep_snap.received_signals, 1);
+            assert!(
+                dep_snap
+                    .last_delivery_id
+                    .as_deref()
+                    .is_some_and(|id| id.ends_with(&format!(":unblock-{dep_num}"))),
+                "expected blocker_closed wakeup delivery ID, got {:?}",
+                dep_snap.last_delivery_id
+            );
+
+            // =========================================================================
+            // PART B: Hybrid GitHub Git host + Forgejo Ticket tracker -> WorkItemWorkflow
+            // =========================================================================
+            let hyb_blocker = forgejo
+                .create_issue("hybrid-tickets", "Hybrid blocker", "Blocks hybrid ticket.")
+                .await;
+            let hyb_dep = forgejo
+                .create_issue(
+                    "hybrid-tickets",
+                    "Hybrid dependent",
+                    "Lives on Forgejo, code lives on GitHub.",
+                )
+                .await;
+            let hyb_ready_ids = client
+                .ensure_label_ids(
+                    "operator",
+                    "hybrid-tickets",
+                    &["tsf:ready".to_string()],
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("ensure hybrid tsf:ready");
+            client
+                .add_issue_labels(
+                    "operator",
+                    "hybrid-tickets",
+                    hyb_blocker,
+                    &hyb_ready_ids,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("label hyb_blocker");
+            client
+                .add_issue_labels(
+                    "operator",
+                    "hybrid-tickets",
+                    hyb_dep,
+                    &hyb_ready_ids,
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("label hyb_dep");
+            client
+                .add_issue_dependency(
+                    "operator",
+                    "hybrid-tickets",
+                    hyb_dep,
+                    ForgejoIssueDependencyRef {
+                        owner: "operator",
+                        repo: "hybrid-tickets",
+                        index: hyb_blocker,
+                    },
+                    AuthorityContext::Factory,
+                )
+                .await
+                .expect("link hybrid dependency");
+
+            let (hdr_hyb_open, body_hyb_open) = forgejo
+                .wait_for_webhook(|h, v| {
+                    extract_forgejo_event_type(h).as_deref() == Some("issues")
+                        && v["repository"]["name"].as_str() == Some("hybrid-tickets")
+                        && v["issue"]["number"].as_u64() == Some(hyb_blocker)
+                        && matches!(v["action"].as_str(), Some("labeled" | "label_updated"))
+                })
+                .await;
+
+            let expected_hyb_blocker_wf = format!(
+                "workitem/v2/ticket/github/forgejo_local/mikeacjones%2Fcode-repo/{hyb_blocker}"
+            );
+            let hyb_open_outcome = processor
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_hyb_open,
+                    &body_hyb_open,
+                    forgejo_host.clone(),
+                    forgejo.base_url.clone(),
+                    1_700_000_000_400,
+                    hybrid_bindings.clone(),
+                )
+                .await
+                .expect("hybrid Forgejo issue routes to canonical GitHub+Forgejo workflow");
+            assert_eq!(
+                hyb_open_outcome,
+                WebhookProcessOutcome::Dispatched {
+                    workflow_id: expected_hyb_blocker_wf.clone(),
+                    workitem_kind: WorkItemKind::Delivery,
+                }
+            );
+            let hyb_blocker_snap =
+                query_workitem_snapshot(&temporal_client, &expected_hyb_blocker_wf).await;
+            assert_eq!(hyb_blocker_snap.workitem_id, expected_hyb_blocker_wf);
+            assert_eq!(hyb_blocker_snap.received_signals, 1);
+
+            forgejo.close_issue("hybrid-tickets", hyb_blocker).await;
+            let (hdr_hyb_closed, body_hyb_closed) = forgejo
+                .wait_for_webhook(|h, v| {
+                    extract_forgejo_event_type(h).as_deref() == Some("issues")
+                        && v["repository"]["name"].as_str() == Some("hybrid-tickets")
+                        && v["issue"]["number"].as_u64() == Some(hyb_blocker)
+                        && v["action"].as_str() == Some("closed")
+                })
+                .await;
+
+            let hyb_closed_outcome = processor
+                .process_verified_forgejo_http_delivery(
+                    webhook_secret,
+                    &hdr_hyb_closed,
+                    &body_hyb_closed,
+                    forgejo_host,
+                    forgejo.base_url.clone(),
+                    1_700_000_000_500,
+                    hybrid_bindings,
+                )
+                .await
+                .expect("hybrid blocker close wakes dependent WorkItemWorkflow");
+            assert_eq!(
+                hyb_closed_outcome,
+                WebhookProcessOutcome::Dispatched {
+                    workflow_id: expected_hyb_blocker_wf,
+                    workitem_kind: WorkItemKind::Delivery,
+                }
+            );
+
+            let expected_hyb_dep_wf = format!(
+                "workitem/v2/ticket/github/forgejo_local/mikeacjones%2Fcode-repo/{hyb_dep}"
+            );
+            let hyb_dep_snap =
+                query_workitem_snapshot(&temporal_client, &expected_hyb_dep_wf).await;
+            assert_eq!(hyb_dep_snap.workitem_id, expected_hyb_dep_wf);
+            assert_eq!(hyb_dep_snap.received_signals, 1);
+            assert!(
+                hyb_dep_snap
+                    .last_delivery_id
+                    .as_deref()
+                    .is_some_and(|id| id.ends_with(&format!(":unblock-{hyb_dep}"))),
+                "expected hybrid blocker_closed wakeup delivery ID, got {:?}",
+                hyb_dep_snap.last_delivery_id
+            );
+
+            worker_shutdown();
+            let _ = worker_task.await;
+            Ok::<(), String>(())
+        })
+        .await;
+
+    env.shutdown().await.expect("shutdown ephemeral Temporal server");
+    test_result.expect("P4H live Forgejo -> Temporal WorkItemWorkflow E2E");
+}
