@@ -2858,6 +2858,8 @@ pub fn parameterized_neutral_host_config(
         },
         git_hosts: BTreeMap::new(),
         ticket_trackers: BTreeMap::new(),
+        capacity_groups: Vec::new(),
+        runner_platforms: Vec::new(),
         observability: ObservabilityHostConfig {
             ops_repo: ops_repo_val.into(),
             desktop_notifications: true,

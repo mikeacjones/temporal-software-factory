@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CapacityHostConfig, RunnerPool};
+use crate::config::{
+    CapacityHostConfig, HostConfig, MAX_MACOS_SLOTS, RunnerAdapterKind, RunnerPool,
+};
 use crate::id::RunId;
 
 /// Default total machine RAM budget on the M4 Max Mac Studio (`128 GiB`).
@@ -104,8 +106,18 @@ pub enum CliSlotKind {
     Codex,
 }
 
-/// Machine-level capacity budget enforced by `CapacityCoordinatorWorkflow`.
+/// Per-capacity-group budget enforced under the unified 128 GiB host RAM ceiling
+/// (Spec §3.1, ADR-0021).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityGroupBudget {
+    pub memory_mib: u32,
+    pub max_concurrent_runs: u32,
+    #[serde(default)]
+    pub is_macos_guest: bool,
+}
+
+/// Machine-level capacity budget enforced by `CapacityCoordinatorWorkflow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityBudget {
     #[serde(default = "default_total_ram_gib")]
     pub total_ram_gib: u32,
@@ -127,6 +139,10 @@ pub struct CapacityBudget {
     pub trusted_macos_release_slots: u32,
     #[serde(default = "default_trusted_macos_release_ram_gib")]
     pub trusted_macos_release_ram_gib: u32,
+    /// Host-owned named capacity groups sharing the unified `(total_ram_gib - host_reserve_gib) * 1024`
+    /// memory ceiling (`studio-linux`, `studio-linux-vm`, `studio-macos`, etc., Spec §3.1, ADR-0021).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capacity_groups: BTreeMap<String, CapacityGroupBudget>,
 }
 
 const fn default_total_ram_gib() -> u32 {
@@ -173,6 +189,7 @@ impl Default for CapacityBudget {
             max_concurrent_codex: DEFAULT_MAX_CONCURRENT_CODEX,
             trusted_macos_release_slots: DEFAULT_TRUSTED_MACOS_RELEASE_SLOTS,
             trusted_macos_release_ram_gib: DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB,
+            capacity_groups: BTreeMap::new(),
         }
     }
 }
@@ -190,7 +207,39 @@ impl From<&CapacityHostConfig> for CapacityBudget {
             max_concurrent_codex: cfg.max_concurrent_codex,
             trusted_macos_release_slots: DEFAULT_TRUSTED_MACOS_RELEASE_SLOTS,
             trusted_macos_release_ram_gib: DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB,
+            capacity_groups: BTreeMap::new(),
         }
+    }
+}
+
+impl From<&HostConfig> for CapacityBudget {
+    fn from(host: &HostConfig) -> Self {
+        let mut budget = Self::from(&host.capacity);
+        let macos_group_ids: BTreeSet<String> = host
+            .effective_runner_platforms()
+            .into_iter()
+            .filter(|p| p.adapter == RunnerAdapterKind::TartMacos)
+            .map(|p| p.capacity_group)
+            .collect();
+
+        for group in host.effective_capacity_groups() {
+            let is_macos_guest =
+                macos_group_ids.contains(&group.id) || group.id == "studio-macos";
+            let max_concurrent_runs = if is_macos_guest {
+                group.max_concurrent_runs.min(MAX_MACOS_SLOTS)
+            } else {
+                group.max_concurrent_runs
+            };
+            budget.capacity_groups.insert(
+                group.id,
+                CapacityGroupBudget {
+                    memory_mib: group.memory_mib,
+                    max_concurrent_runs,
+                    is_macos_guest,
+                },
+            );
+        }
+        budget
     }
 }
 
@@ -220,6 +269,13 @@ pub struct LeaseRequest {
     /// (`max_concurrent = 1`, charged against total host RAM, `0` CLI slots consumed, ADR-0015).
     #[serde(default)]
     pub trusted_macos_release: bool,
+    /// Optional Phase 4 capacity group ID (e.g. `"studio-linux"`, `"studio-linux-vm"`,
+    /// `"studio-macos"`). `None` preserves legacy pool admission semantics (Spec §3.1, ADR-0021).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_group: Option<String>,
+    /// Optional explicit memory request in MiB (used with `ResolvedExecutionPlan`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
 }
 
 const fn default_max_project_workitems() -> u32 {
@@ -246,6 +302,12 @@ pub struct GrantedLease {
     pub maintenance_barrier: bool,
     #[serde(default)]
     pub trusted_macos_release: bool,
+    /// Admitted Phase 4 capacity group ID (`None` for legacy pool leases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_group: Option<String>,
+    /// Admitted memory allocation in MiB (`None` for legacy pool leases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
 }
 
 /// Deterministic provider-fallback routing override recorded on [`CapacityAdmissionState`] (`#74`).
@@ -287,7 +349,7 @@ impl CapacityAdmissionState {
     }
 
     pub fn budget(&self) -> CapacityBudget {
-        self.budget
+        self.budget.clone()
     }
 
     pub fn set_budget(&mut self, budget: CapacityBudget) {
@@ -430,12 +492,92 @@ impl CapacityAdmissionState {
         None
     }
 
+    /// Usable host RAM ceiling in MiB (`(total_ram_gib - host_reserve_gib) * 1024`).
+    pub fn usable_ram_mib(&self) -> u32 {
+        self.budget
+            .total_ram_gib
+            .saturating_sub(self.budget.host_reserve_gib)
+            .saturating_mul(1024)
+    }
+
+    /// Total memory currently held across ALL active leases (all capacity groups + legacy pools +
+    /// `trusted_macos_release`), in MiB.
+    pub fn used_total_ram_mib(&self) -> u32 {
+        self.active.values().map(lease_memory_mib).sum()
+    }
+
+    /// Total memory currently held within a specific capacity group (in MiB).
+    /// Legacy leases without an explicit `capacity_group` map onto `"studio-linux"` / `"studio-macos"`.
+    pub fn used_group_memory_mib(&self, group_id: &str) -> u32 {
+        self.active
+            .values()
+            .filter(|l| effective_lease_group(l) == Some(group_id))
+            .map(lease_memory_mib)
+            .sum()
+    }
+
+    /// Active concurrent run count within a specific capacity group.
+    pub fn active_group_count(&self, group_id: &str) -> u32 {
+        self.active
+            .values()
+            .filter(|l| effective_lease_group(l) == Some(group_id))
+            .count() as u32
+    }
+
+    /// Total active macOS guest VM leases across both legacy `MacosXcode` and `is_macos_guest`
+    /// capacity groups (bounded by Apple's `MAX_MACOS_SLOTS = 2` EULA cap; excludes `studio-linux-vm`).
+    pub fn active_macos_guest_count(&self) -> u32 {
+        self.active
+            .values()
+            .filter(|l| self.is_macos_guest_lease(l))
+            .count() as u32
+    }
+
+    fn is_macos_guest_lease(&self, lease: &GrantedLease) -> bool {
+        if lease.trusted_macos_release || lease.maintenance_barrier {
+            return false;
+        }
+        if let Some(group_id) = lease.capacity_group.as_deref() {
+            if let Some(group_budget) = self.budget.capacity_groups.get(group_id) {
+                return group_budget.is_macos_guest;
+            }
+            return group_id == "studio-macos";
+        }
+        lease.pool == RunnerPool::MacosXcode
+    }
+
+    fn resolve_group_budget(&self, group_id: &str) -> Option<CapacityGroupBudget> {
+        if let Some(budget) = self.budget.capacity_groups.get(group_id) {
+            return Some(*budget);
+        }
+        match group_id {
+            "studio-linux" => Some(CapacityGroupBudget {
+                memory_mib: self.budget.linux_pool_gib.saturating_mul(1024),
+                max_concurrent_runs: u32::MAX,
+                is_macos_guest: false,
+            }),
+            "studio-macos" => Some(CapacityGroupBudget {
+                memory_mib: self
+                    .budget
+                    .macos_slot_gib
+                    .saturating_mul(self.budget.macos_slots)
+                    .saturating_mul(1024),
+                max_concurrent_runs: self.budget.macos_slots.min(MAX_MACOS_SLOTS),
+                is_macos_guest: true,
+            }),
+            _ => None,
+        }
+    }
+
     /// Total Linux pool RAM currently held (GiB).
     pub fn used_linux_gib(&self) -> u32 {
         self.active
             .values()
             .filter(|l| {
                 !l.trusted_macos_release
+                    && l.capacity_group
+                        .as_deref()
+                        .is_none_or(|g| g == "studio-linux")
                     && matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy)
             })
             .map(|l| l.ram_gib)
@@ -449,6 +591,9 @@ impl CapacityAdmissionState {
             .filter(|l| {
                 !l.maintenance_barrier
                     && !l.trusted_macos_release
+                    && l.capacity_group
+                        .as_deref()
+                        .is_none_or(|g| g == "studio-linux")
                     && matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy)
             })
             .count()
@@ -458,17 +603,14 @@ impl CapacityAdmissionState {
     pub fn used_macos_gib(&self) -> u32 {
         self.active
             .values()
-            .filter(|l| !l.trusted_macos_release && l.pool == RunnerPool::MacosXcode)
+            .filter(|l| self.is_macos_guest_lease(l))
             .map(|l| l.ram_gib)
             .sum()
     }
 
     /// Number of active macOS Runner VM leases.
     pub fn active_macos_count(&self) -> u32 {
-        self.active
-            .values()
-            .filter(|l| !l.trusted_macos_release && l.pool == RunnerPool::MacosXcode)
-            .count() as u32
+        self.active_macos_guest_count()
     }
 
     /// Total trusted host-side macOS release RAM currently held (GiB, ADR-0015).
@@ -556,6 +698,8 @@ impl CapacityAdmissionState {
             priority: existing.priority,
             maintenance_barrier: existing.maintenance_barrier,
             trusted_macos_release: existing.trusted_macos_release,
+            capacity_group: existing.capacity_group,
+            memory_mib: existing.memory_mib,
         });
         Err(true)
     }
@@ -608,6 +752,8 @@ impl CapacityAdmissionState {
         // requests cannot starve a blocked higher-priority request (e.g., 8 GiB jumping ahead of P1 16 GiB).
         let mut linux_blocked_at: Option<LeasePriority> = None;
         let mut macos_blocked_at: Option<LeasePriority> = None;
+        let mut total_ram_blocked_at: Option<LeasePriority> = None;
+        let mut group_blocked_at: BTreeMap<String, LeasePriority> = BTreeMap::new();
         let mut trusted_release_blocked_at: Option<LeasePriority> = None;
         let mut agy_blocked_at: Option<LeasePriority> = None;
         let mut claude_blocked_at: Option<LeasePriority> = None;
@@ -619,9 +765,9 @@ impl CapacityAdmissionState {
         for entry in entries {
             let req = &entry.request;
             let is_trusted_release = req.trusted_macos_release;
-            let is_linux = !is_trusted_release
-                && matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
-            let is_macos = !is_trusted_release && req.pool == RunnerPool::MacosXcode;
+            let req_group = effective_request_group(req);
+            let is_linux = !is_trusted_release && req_group == Some("studio-linux");
+            let is_macos = !is_trusted_release && self.is_macos_guest_request(req);
             let is_base_check = is_post_merge_base_check_workitem(req.workitem_id.as_deref());
             let effective_slot = if is_trusted_release {
                 None
@@ -641,9 +787,16 @@ impl CapacityAdmissionState {
                     .is_some_and(|&p| p < req.priority)
             };
 
+            let group_starved = req_group
+                .and_then(|g| group_blocked_at.get(g))
+                .is_some_and(|&p| p < req.priority);
+
             // Check if a strictly higher-priority request already blocked this resource domain.
             let starved_by_higher_priority =
-                (is_linux && linux_blocked_at.is_some_and(|p| p < req.priority))
+                (!req.maintenance_barrier
+                    && total_ram_blocked_at.is_some_and(|p| p < req.priority))
+                    || group_starved
+                    || (is_linux && linux_blocked_at.is_some_and(|p| p < req.priority))
                     || (is_macos && macos_blocked_at.is_some_and(|p| p < req.priority))
                     || (is_trusted_release
                         && trusted_release_blocked_at.is_some_and(|p| p < req.priority))
@@ -661,7 +814,10 @@ impl CapacityAdmissionState {
             }
 
             match self.check_admission(req, effective_slot) {
-                AdmissionCheck::Admit { ram_gib } => {
+                AdmissionCheck::Admit {
+                    ram_gib,
+                    memory_mib,
+                } => {
                     let lease = GrantedLease {
                         run_id: req.run_id,
                         pool: req.pool,
@@ -677,21 +833,54 @@ impl CapacityAdmissionState {
                         priority: req.priority,
                         maintenance_barrier: req.maintenance_barrier,
                         trusted_macos_release: is_trusted_release,
+                        capacity_group: req.capacity_group.clone(),
+                        memory_mib: if req.capacity_group.is_some() || req.memory_mib.is_some() {
+                            Some(memory_mib)
+                        } else {
+                            None
+                        },
                     };
                     self.active.insert(lease.run_id, lease.clone());
                     granted.push(lease);
                 }
                 AdmissionCheck::Blocked(reason) => {
                     match reason {
-                        BlockReason::LinuxPool | BlockReason::TotalRam => {
+                        BlockReason::LinuxPool => {
+                            linux_blocked_at.get_or_insert(req.priority);
+                            group_blocked_at
+                                .entry("studio-linux".to_string())
+                                .or_insert(req.priority);
+                        }
+                        BlockReason::TotalRam => {
+                            total_ram_blocked_at.get_or_insert(req.priority);
                             if is_trusted_release {
                                 trusted_release_blocked_at.get_or_insert(req.priority);
-                            } else {
+                            } else if is_linux {
                                 linux_blocked_at.get_or_insert(req.priority);
+                            } else if is_macos {
+                                macos_blocked_at.get_or_insert(req.priority);
                             }
+                            if let Some(g) = req_group {
+                                group_blocked_at
+                                    .entry(g.to_string())
+                                    .or_insert(req.priority);
+                            }
+                        }
+                        BlockReason::CapacityGroup(group_id) => {
+                            if group_id == "studio-linux" {
+                                linux_blocked_at.get_or_insert(req.priority);
+                            } else if is_macos {
+                                macos_blocked_at.get_or_insert(req.priority);
+                            }
+                            group_blocked_at.entry(group_id).or_insert(req.priority);
                         }
                         BlockReason::MacosPool => {
                             macos_blocked_at.get_or_insert(req.priority);
+                            if let Some(g) = req_group {
+                                group_blocked_at
+                                    .entry(g.to_string())
+                                    .or_insert(req.priority);
+                            }
                         }
                         BlockReason::TrustedMacosReleasePool => {
                             trusted_release_blocked_at.get_or_insert(req.priority);
@@ -728,15 +917,29 @@ impl CapacityAdmissionState {
         granted
     }
 
+    fn is_macos_guest_request(&self, req: &LeaseRequest) -> bool {
+        if req.trusted_macos_release || req.maintenance_barrier {
+            return false;
+        }
+        if let Some(group_id) = req.capacity_group.as_deref() {
+            if let Some(group_budget) = self.budget.capacity_groups.get(group_id) {
+                return group_budget.is_macos_guest;
+            }
+            return group_id == "studio-macos";
+        }
+        req.pool == RunnerPool::MacosXcode
+    }
+
     fn check_admission(
         &self,
         req: &LeaseRequest,
         effective_cli_slot: Option<CliSlotKind>,
     ) -> AdmissionCheck {
+        let req_group = effective_request_group(req);
+        let is_linux_shared_pool = !req.trusted_macos_release && req_group == Some("studio-linux");
+
         // Active maintenance barrier holds exclusive access over Linux pool until released.
-        let is_linux = !req.trusted_macos_release
-            && matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
-        if is_linux && self.active.values().any(|l| l.maintenance_barrier) {
+        if is_linux_shared_pool && self.active.values().any(|l| l.maintenance_barrier) {
             return AdmissionCheck::Blocked(BlockReason::LinuxPool);
         }
 
@@ -744,28 +947,30 @@ impl CapacityAdmissionState {
             if self.active_linux_count() > 0 {
                 return AdmissionCheck::Blocked(BlockReason::MaintenanceBarrier);
             }
-            return AdmissionCheck::Admit { ram_gib: 0 };
+            return AdmissionCheck::Admit {
+                ram_gib: 0,
+                memory_mib: 0,
+            };
         }
 
         // Dedicated `trusted_macos_release` host signing pool (`max_concurrent = 1`,
-        // charged against machine total RAM alongside Tart VMs, `0` CLI slots consumed, ADR-0015).
+        // charged against unified 128 GiB host RAM alongside all runner groups, `0` CLI slots, ADR-0015).
         if req.trusted_macos_release {
             if self.active_trusted_macos_release_count() >= self.budget.trusted_macos_release_slots
             {
                 return AdmissionCheck::Blocked(BlockReason::TrustedMacosReleasePool);
             }
             let ram_gib = self.budget.trusted_macos_release_ram_gib;
-            let total_after = self
-                .budget
-                .host_reserve_gib
-                .saturating_add(self.used_linux_gib())
-                .saturating_add(self.used_macos_gib())
-                .saturating_add(self.used_trusted_macos_release_gib())
-                .saturating_add(ram_gib);
-            if total_after > self.budget.total_ram_gib {
+            let memory_mib = req
+                .memory_mib
+                .unwrap_or_else(|| ram_gib.saturating_mul(1024));
+            if self.used_total_ram_mib().saturating_add(memory_mib) > self.usable_ram_mib() {
                 return AdmissionCheck::Blocked(BlockReason::TotalRam);
             }
-            return AdmissionCheck::Admit { ram_gib };
+            return AdmissionCheck::Admit {
+                ram_gib: memory_mib.div_ceil(1024),
+                memory_mib,
+            };
         }
 
         // Scheduled `post-merge-base-check` maintenance checks are serialized to at most 1
@@ -776,32 +981,87 @@ impl CapacityAdmissionState {
             return AdmissionCheck::Blocked(BlockReason::ProjectBaseCheckCap);
         }
 
-        let ram_gib = match req.pool {
+        let default_ram_gib = match req.pool {
             RunnerPool::MacosXcode => self.budget.macos_slot_gib,
             other => pool_ram_gib(other),
         };
+        let memory_mib = req
+            .memory_mib
+            .unwrap_or_else(|| default_ram_gib.saturating_mul(1024));
+        let ram_gib = memory_mib.div_ceil(1024);
 
-        // 1. Pool-specific RAM/slot ceiling
-        if is_linux {
-            if self.used_linux_gib().saturating_add(ram_gib) > self.budget.linux_pool_gib {
+        // 1. Capacity-group or legacy pool-specific RAM & concurrency ceiling.
+        if let Some(group_id) = req.capacity_group.as_deref() {
+            let Some(group_budget) = self.resolve_group_budget(group_id) else {
+                // Unknown/unconfigured capacity group fails closed.
+                return AdmissionCheck::Blocked(BlockReason::CapacityGroup(group_id.to_string()));
+            };
+            let max_runs = if group_budget.is_macos_guest {
+                group_budget.max_concurrent_runs.min(MAX_MACOS_SLOTS)
+            } else {
+                group_budget.max_concurrent_runs
+            };
+            if self.active_group_count(group_id) >= max_runs
+                || self
+                    .used_group_memory_mib(group_id)
+                    .saturating_add(memory_mib)
+                    > group_budget.memory_mib
+            {
+                return AdmissionCheck::Blocked(BlockReason::CapacityGroup(group_id.to_string()));
+            }
+            if group_budget.is_macos_guest && self.active_macos_guest_count() >= MAX_MACOS_SLOTS {
+                return AdmissionCheck::Blocked(BlockReason::MacosPool);
+            }
+        } else if is_linux_shared_pool {
+            if let Some(group_budget) = self.budget.capacity_groups.get("studio-linux") {
+                if self.active_group_count("studio-linux") >= group_budget.max_concurrent_runs
+                    || self
+                        .used_group_memory_mib("studio-linux")
+                        .saturating_add(memory_mib)
+                        > group_budget.memory_mib
+                {
+                    return AdmissionCheck::Blocked(BlockReason::LinuxPool);
+                }
+            } else if self
+                .used_group_memory_mib("studio-linux")
+                .saturating_add(memory_mib)
+                > self.budget.linux_pool_gib.saturating_mul(1024)
+            {
                 return AdmissionCheck::Blocked(BlockReason::LinuxPool);
             }
-        } else if self.active_macos_count() >= self.budget.macos_slots
-            || self.used_macos_gib().saturating_add(ram_gib)
-                > self.budget.macos_slot_gib.saturating_mul(self.budget.macos_slots)
-        {
-            return AdmissionCheck::Blocked(BlockReason::MacosPool);
+        } else {
+            let macos_max_slots = self
+                .budget
+                .capacity_groups
+                .get("studio-macos")
+                .map(|g| g.max_concurrent_runs)
+                .unwrap_or(self.budget.macos_slots)
+                .min(MAX_MACOS_SLOTS);
+            let macos_max_mib = self
+                .budget
+                .capacity_groups
+                .get("studio-macos")
+                .map(|g| g.memory_mib)
+                .unwrap_or_else(|| {
+                    self.budget
+                        .macos_slot_gib
+                        .saturating_mul(self.budget.macos_slots)
+                        .saturating_mul(1024)
+                });
+            if self.active_macos_guest_count() >= macos_max_slots
+                || self
+                    .used_group_memory_mib("studio-macos")
+                    .saturating_add(memory_mib)
+                    > macos_max_mib
+            {
+                return AdmissionCheck::Blocked(BlockReason::MacosPool);
+            }
         }
 
-        // 2. Machine-wide total RAM ceiling (`host_reserve + linux + macos + trusted_release <= total_ram_gib`)
-        let total_after = self
-            .budget
-            .host_reserve_gib
-            .saturating_add(self.used_linux_gib())
-            .saturating_add(self.used_macos_gib())
-            .saturating_add(self.used_trusted_macos_release_gib())
-            .saturating_add(ram_gib);
-        if total_after > self.budget.total_ram_gib {
+        // 2. Unified machine-wide 128 GiB RAM ceiling:
+        //    all active allocations combined (studio-linux + studio-linux-vm + studio-macos +
+        //    trusted_macos_release) MUST fit within `(total_ram_gib - host_reserve_gib) * 1024`.
+        if self.used_total_ram_mib().saturating_add(memory_mib) > self.usable_ram_mib() {
             return AdmissionCheck::Blocked(BlockReason::TotalRam);
         }
 
@@ -835,18 +1095,54 @@ impl CapacityAdmissionState {
             }
         }
 
-        AdmissionCheck::Admit { ram_gib }
+        AdmissionCheck::Admit {
+            ram_gib,
+            memory_mib,
+        }
+    }
+}
+
+fn lease_memory_mib(lease: &GrantedLease) -> u32 {
+    lease
+        .memory_mib
+        .unwrap_or_else(|| lease.ram_gib.saturating_mul(1024))
+}
+
+fn effective_lease_group(lease: &GrantedLease) -> Option<&str> {
+    if lease.trusted_macos_release || lease.maintenance_barrier {
+        return None;
+    }
+    if let Some(group) = lease.capacity_group.as_deref() {
+        return Some(group);
+    }
+    match lease.pool {
+        RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy => Some("studio-linux"),
+        RunnerPool::MacosXcode => Some("studio-macos"),
+    }
+}
+
+fn effective_request_group(req: &LeaseRequest) -> Option<&str> {
+    if req.trusted_macos_release || req.maintenance_barrier {
+        return None;
+    }
+    if let Some(group) = req.capacity_group.as_deref() {
+        return Some(group);
+    }
+    match req.pool {
+        RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy => Some("studio-linux"),
+        RunnerPool::MacosXcode => Some("studio-macos"),
     }
 }
 
 enum AdmissionCheck {
-    Admit { ram_gib: u32 },
+    Admit { ram_gib: u32, memory_mib: u32 },
     Blocked(BlockReason),
 }
 
 enum BlockReason {
     LinuxPool,
     MacosPool,
+    CapacityGroup(String),
     TrustedMacosReleasePool,
     TotalRam,
     AgyCap,

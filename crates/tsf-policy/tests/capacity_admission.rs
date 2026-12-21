@@ -28,6 +28,8 @@ fn req(
         priority,
         maintenance_barrier: false,
         trusted_macos_release: false,
+        capacity_group: None,
+        memory_mib: None,
     }
 }
 
@@ -452,4 +454,111 @@ fn cli_fallback_override_and_swap_enforce_claude_cap_without_occupying_agy_slots
     assert_eq!(g4[0].cli_slot, Some(CliSlotKind::Agy));
     assert_eq!(state.used_agy_slots(), 1);
     assert_eq!(state.used_claude_slots(), 1);
+}
+
+#[test]
+fn unified_128_gib_resource_group_admission_decouples_linux_vm_from_macos_eula_cap() {
+    use std::collections::BTreeMap;
+    use tsf_policy::capacity::CapacityGroupBudget;
+
+    // 128 GiB total, 32 GiB host reserve -> 96 GiB (98304 MiB) unified ceiling across ALL groups!
+    let mut groups = BTreeMap::new();
+    groups.insert(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 6,
+            is_macos_guest: false,
+        },
+    );
+    groups.insert(
+        "studio-linux-vm".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 12 * 1024,
+            max_concurrent_runs: 1,
+            is_macos_guest: false,
+        },
+    );
+    groups.insert(
+        "studio-macos".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 2,
+            is_macos_guest: true,
+        },
+    );
+
+    let budget = CapacityBudget {
+        macos_slots: 2,
+        capacity_groups: groups,
+        ..CapacityBudget::default()
+    };
+    let mut state = CapacityAdmissionState::new(budget);
+
+    // 1. Admit 2 x macOS VMs (2 x 24 GiB = 48 GiB) saturating Apple's 2-VM macOS guest EULA cap.
+    for i in 1..=2u128 {
+        let mut r = req(i, RunnerPool::MacosXcode, None, &format!("mac-{i}"), Some(&format!("w-{i}")), LeasePriority::P1);
+        r.capacity_group = Some("studio-macos".into());
+        r.memory_mib = Some(24 * 1024);
+        state.enqueue(r);
+    }
+    // 3rd macOS VM MUST be blocked by Apple's 2-VM EULA cap.
+    let mut mac3 = req(3, RunnerPool::MacosXcode, None, "mac-3", Some("w-3"), LeasePriority::P1);
+    mac3.capacity_group = Some("studio-macos".into());
+    mac3.memory_mib = Some(24 * 1024);
+    state.enqueue(mac3);
+
+    // 2. Simultaneously admit 1 x studio-linux-vm (12288 MiB, max_concurrent_runs = 1) —
+    //    MUST admit despite 2 active macOS VMs because Linux VM is decoupled from Apple's macOS SLA!
+    let mut lvm1 = req(4, RunnerPool::LinuxHeavy, None, "shelfarr", Some("wi-vm1"), LeasePriority::P1);
+    lvm1.capacity_group = Some("studio-linux-vm".into());
+    lvm1.memory_mib = Some(12 * 1024);
+    state.enqueue(lvm1);
+
+    // 2nd studio-linux-vm MUST wait behind studio-linux-vm max_concurrent_runs = 1.
+    let mut lvm2 = req(5, RunnerPool::LinuxHeavy, None, "shelfarr-2", Some("wi-vm2"), LeasePriority::P1);
+    lvm2.capacity_group = Some("studio-linux-vm".into());
+    lvm2.memory_mib = Some(12 * 1024);
+    state.enqueue(lvm2);
+
+    // 3. Admit studio-linux runs up to the unified 96 GiB ceiling:
+    //    Currently 48 GiB (macos) + 12 GiB (linux-vm) = 60 GiB -> 36 GiB remaining!
+    //    So 2 x 16 GiB (32 GiB -> total 92 GiB) admit, and a 3rd 8 GiB (total 100 GiB > 96 GiB) MUST block on TotalRam!
+    for i in 6..=7u128 {
+        let mut r = req(i, RunnerPool::LinuxHeavy, None, &format!("lin-{i}"), Some(&format!("wl-{i}")), LeasePriority::P1);
+        r.capacity_group = Some("studio-linux".into());
+        r.memory_mib = Some(16 * 1024);
+        state.enqueue(r);
+    }
+    let mut over_unified = req(8, RunnerPool::LinuxStandard, None, "lin-8", Some("wl-8"), LeasePriority::P1);
+    over_unified.capacity_group = Some("studio-linux".into());
+    over_unified.memory_mib = Some(8 * 1024);
+    state.enqueue(over_unified);
+
+    let granted = state.admit_ready(false);
+    let granted_ids: Vec<RunId> = granted.iter().map(|g| g.run_id).collect();
+    assert_eq!(
+        granted_ids,
+        vec![run_id(1), run_id(2), run_id(4), run_id(6), run_id(7)]
+    );
+    assert_eq!(state.active_macos_guest_count(), 2);
+    assert_eq!(state.active_group_count("studio-linux-vm"), 1);
+    assert_eq!(state.used_total_ram_mib(), (48 + 12 + 32) * 1024);
+    assert!(state.used_total_ram_mib() <= state.usable_ram_mib());
+
+    // 4. Trusted macOS release (16 GiB) also shares the 96 GiB unified ceiling (92 + 16 = 108 > 96 -> blocked!).
+    let mut rel = req(9, RunnerPool::MacosXcode, None, "rel-proj", Some("rel-1"), LeasePriority::P1);
+    rel.trusted_macos_release = true;
+    state.enqueue(rel);
+    assert!(state.admit_ready(false).is_empty());
+
+    // Releasing one 16 GiB studio-linux lease frees 16 GiB (92 - 16 = 76 GiB), allowing run 8 (8 GiB -> 84 GiB)
+    // and then releasing the other 16 GiB allows trusted_macos_release (16 GiB)!
+    assert!(state.release(run_id(6)));
+    let next1 = state.admit_ready(false);
+    assert!(next1.iter().any(|g| g.run_id == run_id(8)));
+
+    assert!(state.release(run_id(7)));
+    let next2 = state.admit_ready(false);
+    assert!(next2.iter().any(|g| g.run_id == run_id(9) && g.trusted_macos_release));
 }

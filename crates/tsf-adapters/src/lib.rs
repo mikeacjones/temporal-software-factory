@@ -39,6 +39,7 @@ pub mod process;
 pub mod prune;
 pub mod reaper;
 pub mod runner;
+pub mod runner_backend;
 pub mod session_runtime;
 pub mod signing;
 pub mod skills_pack;

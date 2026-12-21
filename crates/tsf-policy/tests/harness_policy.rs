@@ -638,6 +638,8 @@ fn codex_astra_medium_v1_routing_replaces_claude_and_enforces_slot_rebind() {
             priority: prio,
             maintenance_barrier: false,
             trusted_macos_release: false,
+            capacity_group: None,
+            memory_mib: None,
         });
     }
     let admitted = state.admit_ready(false);

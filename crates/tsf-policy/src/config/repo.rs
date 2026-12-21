@@ -6,14 +6,19 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, HOST_MAX_TIMEOUT_MINUTES, ProjectEntry, ScheduledTicketPolicy};
+use crate::execution_plan::{
+    ResourceTier, RunnerArch, RunnerCapability, RunnerOs, RunnerRequirements,
+    portable_requirements_from_v1_pool, portable_requirements_from_v1_runner,
+};
 
-/// Repository-owned `.tsf.toml` v1 configuration (working repositories only;
-/// never placed in `public_release` repositories, ADR-0011).
+/// Repository-owned `.tsf.toml` v1/v2 configuration (working repositories only;
+/// never placed in `public_release` repositories, ADR-0011, ADR-0021).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
     pub version: u32,
     pub runner: RunnerConfig,
+    #[serde(default)]
     pub git: GitConfig,
     #[serde(default)]
     pub preflight: Option<PreflightConfig>,
@@ -21,6 +26,10 @@ pub struct RepoConfig {
     pub simulator: Option<SimulatorConfig>,
     #[serde(default)]
     pub checks: Vec<CheckStepConfig>,
+    /// Ordered Check groups supported in `.tsf.toml` `version = 2` (Spec §3.2, ADR-0021).
+    /// Each group runs atomically on one admitted Runner as a single Run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_groups: Vec<CheckGroupConfig>,
     #[serde(default)]
     pub adversarial: Option<AdversarialConfig>,
     #[serde(default)]
@@ -116,7 +125,23 @@ impl RunnerCache {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
+    /// Legacy v1 pool identifier (`linux-standard`, `linux-heavy`, `macos-xcode`).
+    /// Required in `.tsf.toml` `version = 1`; synthesized automatically from portable
+    /// requirements (`os`, `resources`) when omitted in `version = 2`.
+    #[serde(default)]
     pub pool: RunnerPool,
+    /// Portable target OS (`version = 2`, Spec §3.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<RunnerOs>,
+    /// Portable target CPU architecture (`version = 2`, Spec §3.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<RunnerArch>,
+    /// Portable resource tier (`version = 2`, Spec §3.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceTier>,
+    /// Portable host-verified capability slugs (`version = 2`, Spec §3.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
     pub timeout_minutes: u32,
     #[serde(default)]
     pub caches: Vec<RunnerCache>,
@@ -195,6 +220,16 @@ pub struct GitConfig {
     pub merge_method: MergeMethod,
 }
 
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            base_branch: "main".to_string(),
+            branch_prefix: "tsf/".to_string(),
+            merge_method: MergeMethod::Rebase,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreflightConfig {
@@ -238,6 +273,78 @@ pub struct CheckStepConfig {
     pub name: String,
     pub tier: CheckTier,
     pub cmd: String,
+}
+
+/// Ordered Check group declared under `[[check_groups]]` in `.tsf.toml` `version = 2`
+/// (Spec §3.2, ADR-0021). Repositories never declare arbitrary container/VM images here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckGroupConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<RunnerOs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<RunnerArch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Optional controlled credential-free cold-cache dependency preparation commands
+    /// executed under verified LAN/host-loopback egress blocking before checks (Spec §3.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prep_commands: Vec<String>,
+    pub checks: Vec<CheckStepConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts_on_failure: Vec<String>,
+}
+
+impl CheckGroupConfig {
+    /// Resolve portable [`RunnerRequirements`] for this Check group by merging its overrides
+    /// with the repository's base `[runner]` configuration.
+    pub fn effective_requirements(&self, base_runner: &RunnerConfig) -> RunnerRequirements {
+        let os = self.os.or(base_runner.os).unwrap_or(
+            if base_runner.pool == RunnerPool::MacosXcode {
+                RunnerOs::Macos
+            } else {
+                RunnerOs::Linux
+            },
+        );
+        let arch = self.arch.or(base_runner.arch).map(|a| a.as_str().to_string()).or_else(|| {
+            if os == RunnerOs::Macos {
+                Some(RunnerArch::Arm64.as_str().to_string())
+            } else {
+                None
+            }
+        });
+        let resources = self.resources.or(base_runner.resources).unwrap_or(match (os, base_runner.pool) {
+            (RunnerOs::Macos, _) => ResourceTier::MacosSlot,
+            (_, RunnerPool::LinuxHeavy) => ResourceTier::Heavy,
+            _ => ResourceTier::Standard,
+        });
+        let raw_caps = if !self.requires.is_empty() {
+            &self.requires
+        } else {
+            &base_runner.requires
+        };
+        let mut requires: BTreeSet<RunnerCapability> = raw_caps
+            .iter()
+            .map(|c| RunnerCapability(c.clone()))
+            .collect();
+        if requires.is_empty() {
+            requires.insert(RunnerCapability(os.as_str().to_string()));
+            if os == RunnerOs::Macos && base_runner.pool == RunnerPool::MacosXcode {
+                requires.insert(RunnerCapability("xcode".to_string()));
+            }
+        }
+        RunnerRequirements {
+            os: os.as_str().to_string(),
+            arch,
+            resources,
+            requires,
+            timeout_minutes: base_runner.timeout_minutes,
+            caches: base_runner.caches.iter().copied().collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -522,18 +629,40 @@ fn default_perf_max_diff_lines() -> u32 {
 }
 
 impl RepoConfig {
-    /// Parse and validate `.tsf.toml` v1 content.
+    /// Parse and validate `.tsf.toml` v1 or v2 content.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(input)?;
+        let mut cfg: Self = toml::from_str(input)?;
+        let raw_val: toml::Value = toml::from_str(input)?;
+        let pool_explicit = raw_val
+            .get("runner")
+            .and_then(|r| r.get("pool"))
+            .is_some();
+        let git_explicit = raw_val.get("git").is_some();
+
+        if cfg.version == 1 {
+            if !pool_explicit {
+                return Err(ConfigError::validation(
+                    "runner.pool is required in .tsf.toml version = 1",
+                ));
+            }
+            if !git_explicit {
+                return Err(ConfigError::validation(
+                    "[git] section is required in .tsf.toml version = 1",
+                ));
+            }
+        } else if cfg.version == 2 && !pool_explicit {
+            cfg.runner.pool = synthesize_v2_legacy_pool(cfg.runner.os, cfg.runner.resources);
+        }
+
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Validate standalone `.tsf.toml` v1 invariants (including the host 40m ceiling).
+    /// Validate standalone `.tsf.toml` v1 or v2 invariants (including the host 40m ceiling).
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.version != 1 {
+        if self.version != 1 && self.version != 2 {
             return Err(ConfigError::validation(format!(
-                "unsupported .tsf.toml version {}; expected 1",
+                "unsupported .tsf.toml version {}; expected 1 or 2",
                 self.version
             )));
         }
@@ -560,32 +689,112 @@ impl RepoConfig {
             ));
         }
 
-        if let Some(sim) = &self.simulator
-            && !sim.devices.is_empty()
-            && self.runner.pool != RunnerPool::MacosXcode
-        {
-            return Err(ConfigError::validation(
-                "simulator.devices requires runner.pool = \"macos-xcode\"",
-            ));
-        }
-
-        if self.checks.is_empty() {
-            return Err(ConfigError::validation(
-                "[[checks]] must contain at least one Check Brake step",
-            ));
-        }
-        let mut seen_checks = BTreeSet::new();
-        for check in &self.checks {
-            if check.name.trim().is_empty() || check.cmd.trim().is_empty() {
+        if self.version == 1 {
+            if !self.check_groups.is_empty() {
                 return Err(ConfigError::validation(
-                    "each [[checks]] entry requires non-empty name and cmd",
+                    "[[check_groups]] requires .tsf.toml version = 2",
                 ));
             }
-            if !seen_checks.insert(check.name.as_str()) {
-                return Err(ConfigError::validation(format!(
-                    "duplicate [[checks]] name '{}'",
-                    check.name
-                )));
+            if self.runner.os.is_some()
+                || self.runner.arch.is_some()
+                || self.runner.resources.is_some()
+                || !self.runner.requires.is_empty()
+            {
+                return Err(ConfigError::validation(
+                    "portable [runner] fields (os, arch, resources, requires) require .tsf.toml version = 2",
+                ));
+            }
+            if let Some(sim) = &self.simulator
+                && !sim.devices.is_empty()
+                && self.runner.pool != RunnerPool::MacosXcode
+            {
+                return Err(ConfigError::validation(
+                    "simulator.devices requires runner.pool = \"macos-xcode\"",
+                ));
+            }
+            if self.checks.is_empty() {
+                return Err(ConfigError::validation(
+                    "[[checks]] must contain at least one Check Brake step",
+                ));
+            }
+            validate_check_steps("[[checks]]", &self.checks)?;
+        } else {
+            // version == 2
+            for cap in &self.runner.requires {
+                RunnerCapability::new(cap.as_str()).map_err(|e| {
+                    ConfigError::validation(format!(
+                        "runner.requires contains invalid capability '{cap}': {e}"
+                    ))
+                })?;
+            }
+            let effective_os = self.runner.os.unwrap_or_else(|| {
+                if self.runner.pool == RunnerPool::MacosXcode {
+                    RunnerOs::Macos
+                } else {
+                    RunnerOs::Linux
+                }
+            });
+            if let Some(sim) = &self.simulator
+                && !sim.devices.is_empty()
+                && effective_os != RunnerOs::Macos
+            {
+                return Err(ConfigError::validation(
+                    "simulator.devices requires a macOS runner (os = \"macos\")",
+                ));
+            }
+            if self.check_groups.is_empty() && self.checks.is_empty() {
+                return Err(ConfigError::validation(
+                    ".tsf.toml version = 2 requires at least one [[check_groups]] (or [[checks]]) entry",
+                ));
+            }
+            if !self.checks.is_empty() {
+                validate_check_steps("[[checks]]", &self.checks)?;
+            }
+            let mut seen_groups = BTreeSet::new();
+            for group in &self.check_groups {
+                if group.name.trim().is_empty() {
+                    return Err(ConfigError::validation(
+                        "each [[check_groups]] entry requires a non-empty name",
+                    ));
+                }
+                if !seen_groups.insert(group.name.as_str()) {
+                    return Err(ConfigError::validation(format!(
+                        "duplicate [[check_groups]] name '{}'",
+                        group.name
+                    )));
+                }
+                for cap in &group.requires {
+                    RunnerCapability::new(cap.as_str()).map_err(|e| {
+                        ConfigError::validation(format!(
+                            "check_groups '{}' has invalid capability '{cap}': {e}",
+                            group.name
+                        ))
+                    })?;
+                }
+                for prep in &group.prep_commands {
+                    if prep.trim().is_empty() {
+                        return Err(ConfigError::validation(format!(
+                            "check_groups '{}' prep_commands entries must not be empty",
+                            group.name
+                        )));
+                    }
+                }
+                for glob in &group.artifacts_on_failure {
+                    crate::mcp::validate_glob_pattern(glob).map_err(|reason| {
+                        ConfigError::validation(format!(
+                            "check_groups '{}' artifacts_on_failure invalid glob '{glob}': {reason}",
+                            group.name
+                        ))
+                    })?;
+                }
+                if group.checks.is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "check_groups '{}' must contain at least one check",
+                        group.name
+                    )));
+                }
+                let ctx = format!("check_groups '{}'", group.name);
+                validate_check_steps(&ctx, &group.checks)?;
             }
         }
 
@@ -800,6 +1009,148 @@ impl RepoConfig {
             None => project_policy,
         }
     }
+
+    /// Return ordered Check groups for this repository (Spec §3.2, ADR-0021).
+    ///
+    /// - `.tsf.toml` `version = 1` maps losslessly to a single `"default"` Check group via
+    ///   [`portable_requirements_from_v1_pool`].
+    /// - `.tsf.toml` `version = 2` returns declared `[[check_groups]]` in order, or maps flat
+    ///   `[[checks]]` to a single `"default"` Check group if `[[check_groups]]` is omitted.
+    pub fn effective_check_groups(&self) -> Vec<CheckGroupConfig> {
+        if self.version == 1 {
+            let req = portable_requirements_from_v1_pool(self.runner.pool);
+            return vec![CheckGroupConfig {
+                name: "default".to_string(),
+                os: RunnerOs::from_str(&req.os).ok(),
+                arch: req
+                    .arch
+                    .as_deref()
+                    .and_then(|a| RunnerArch::from_str(a).ok()),
+                resources: Some(req.resources),
+                requires: req.requires.into_iter().map(|c| c.0).collect(),
+                prep_commands: Vec::new(),
+                checks: self.checks.clone(),
+                artifacts_on_failure: Vec::new(),
+            }];
+        }
+
+        if !self.check_groups.is_empty() {
+            return self.check_groups.clone();
+        }
+
+        let req = self.effective_runner_requirements(None);
+        vec![CheckGroupConfig {
+            name: "default".to_string(),
+            os: RunnerOs::from_str(&req.os).ok(),
+            arch: req
+                .arch
+                .as_deref()
+                .and_then(|a| RunnerArch::from_str(a).ok()),
+            resources: Some(req.resources),
+            requires: req.requires.into_iter().map(|c| c.0).collect(),
+            prep_commands: Vec::new(),
+            checks: self.checks.clone(),
+            artifacts_on_failure: Vec::new(),
+        }]
+    }
+
+    /// Resolve portable [`RunnerRequirements`] for the repository (or an optional `task_name`
+    /// override from `runner.task_pools`), working uniformly across `.tsf.toml` v1 and v2.
+    pub fn effective_runner_requirements(&self, task_name: Option<&str>) -> RunnerRequirements {
+        if self.version == 1 {
+            let mapped = portable_requirements_from_v1_runner(&self.runner);
+            return match task_name {
+                Some(task) => mapped.for_task(task).clone(),
+                None => mapped.default,
+            };
+        }
+
+        if let Some(task) = task_name
+            && let Some(&pool) = self.runner.task_pools.get(task)
+        {
+            let mut req = portable_requirements_from_v1_pool(pool);
+            req.timeout_minutes = self.runner.timeout_minutes;
+            req.caches = self.runner.caches.iter().copied().collect();
+            return req;
+        }
+
+        let os = self.runner.os.unwrap_or(
+            if self.runner.pool == RunnerPool::MacosXcode {
+                RunnerOs::Macos
+            } else {
+                RunnerOs::Linux
+            },
+        );
+        let arch = self
+            .runner
+            .arch
+            .map(|a| a.as_str().to_string())
+            .or_else(|| {
+                if os == RunnerOs::Macos {
+                    Some(RunnerArch::Arm64.as_str().to_string())
+                } else {
+                    None
+                }
+            });
+        let resources = self
+            .runner
+            .resources
+            .unwrap_or(match (os, self.runner.pool) {
+                (RunnerOs::Macos, _) => ResourceTier::MacosSlot,
+                (_, RunnerPool::LinuxHeavy) => ResourceTier::Heavy,
+                _ => ResourceTier::Standard,
+            });
+        let mut requires: BTreeSet<RunnerCapability> = self
+            .runner
+            .requires
+            .iter()
+            .map(|c| RunnerCapability(c.clone()))
+            .collect();
+        if requires.is_empty() {
+            requires.insert(RunnerCapability(os.as_str().to_string()));
+            if os == RunnerOs::Macos && self.runner.pool == RunnerPool::MacosXcode {
+                requires.insert(RunnerCapability("xcode".to_string()));
+            }
+        }
+
+        RunnerRequirements {
+            os: os.as_str().to_string(),
+            arch,
+            resources,
+            requires,
+            timeout_minutes: self.runner.timeout_minutes,
+            caches: self.runner.caches.iter().copied().collect(),
+        }
+    }
+}
+
+fn synthesize_v2_legacy_pool(
+    os: Option<RunnerOs>,
+    resources: Option<ResourceTier>,
+) -> RunnerPool {
+    match (os, resources) {
+        (Some(RunnerOs::Macos), _) | (_, Some(ResourceTier::MacosSlot)) => RunnerPool::MacosXcode,
+        (_, Some(ResourceTier::Heavy)) => RunnerPool::LinuxHeavy,
+        _ => RunnerPool::LinuxStandard,
+    }
+}
+
+fn validate_check_steps(context: &str, checks: &[CheckStepConfig]) -> Result<(), ConfigError> {
+    let mut seen_checks = BTreeSet::new();
+    for check in checks {
+        if check.name.trim().is_empty() || check.cmd.trim().is_empty() {
+            return Err(ConfigError::validation(format!(
+                "each {context} check entry requires non-empty name and cmd"
+            )));
+        }
+        if !seen_checks.insert(check.name.as_str()) {
+            return Err(ConfigError::validation(format!(
+                "duplicate {context} check name '{}'",
+                check.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_upstream_watch_config(

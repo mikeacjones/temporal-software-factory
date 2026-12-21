@@ -8,10 +8,14 @@ mod repo;
 
 pub use error::ConfigError;
 pub use host::{
-    CapacityHostConfig, GitHostAdapterKind, GitHostConfig, GitHubAppConfig, GitHubHostConfig,
+    CapacityGroupConfig, CapacityHostConfig, DEFAULT_LEGACY_LINUX_PLATFORM_IMAGE,
+    GitHostAdapterKind, GitHostConfig, GitHubAppConfig, GitHubHostConfig,
     HOST_MAX_TIMEOUT_MINUTES, HostConfig, IngressHostConfig, MAX_MACOS_SLOTS,
-    ObservabilityHostConfig, SigningHostConfig, TemporalHostConfig, TicketTrackerAdapterKind,
-    TicketTrackerConfig,
+    ObservabilityHostConfig, RunnerAdapterKind, RunnerPlatformConfig, SigningHostConfig,
+    TemporalHostConfig, TicketTrackerAdapterKind, TicketTrackerConfig,
+};
+pub use crate::execution_plan::{
+    ResourceTier, RunnerArch, RunnerOs, RunnerRequirements,
 };
 pub use projects::{
     AmbiguousRepoError, AppleSigningMode, AutonomyMode, ProjectCiConfig, ProjectEntry,
@@ -20,10 +24,10 @@ pub use projects::{
     ScheduledTicketPolicy,
 };
 pub use repo::{
-    AdversarialConfig, AdversarialProbeMode, CheckStepConfig, CheckTier, ClimbConfig,
-    ClimbDirection, EvidenceConfig, GitConfig, MergeMethod, PerfDirection, PerfGuardConfig,
-    PerfGuardMode, PerfOptimizeConfig, PreflightConfig, RepoConfig, RunnerCache, RunnerConfig,
-    RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig, SimulatorDeviceConfig,
-    TriageConfig, UpstreamSourceConfig, UpstreamWatchConfig, UpstreamWatchSource, VersionBumpKind,
-    WatchBootstrapMode, repo_config_json_schema,
+    AdversarialConfig, AdversarialProbeMode, CheckGroupConfig, CheckStepConfig, CheckTier,
+    ClimbConfig, ClimbDirection, EvidenceConfig, GitConfig, MergeMethod, PerfDirection,
+    PerfGuardConfig, PerfGuardMode, PerfOptimizeConfig, PreflightConfig, RepoConfig, RunnerCache,
+    RunnerConfig, RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig,
+    SimulatorDeviceConfig, TriageConfig, UpstreamSourceConfig, UpstreamWatchConfig,
+    UpstreamWatchSource, VersionBumpKind, WatchBootstrapMode, repo_config_json_schema,
 };

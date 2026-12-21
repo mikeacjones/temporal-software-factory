@@ -907,6 +907,8 @@ fn p4a_runner_pool_capacity_and_docker_user_egress_guard_characterization() {
             priority: LeasePriority::P1,
             maintenance_barrier: false,
             trusted_macos_release: false,
+            capacity_group: None,
+            memory_mib: None,
         });
     }
     let admitted_linux = state_1vm.admit_ready(false);
@@ -929,6 +931,8 @@ fn p4a_runner_pool_capacity_and_docker_user_egress_guard_characterization() {
             priority: LeasePriority::P1,
             maintenance_barrier: false,
             trusted_macos_release: false,
+            capacity_group: None,
+            memory_mib: None,
         });
     }
     let admitted_mac_1 = state_1vm.admit_ready(false);

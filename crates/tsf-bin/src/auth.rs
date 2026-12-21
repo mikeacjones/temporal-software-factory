@@ -1077,6 +1077,8 @@ pub fn default_host_config() -> HostConfig {
         },
         git_hosts: BTreeMap::new(),
         ticket_trackers: BTreeMap::new(),
+        capacity_groups: Vec::new(),
+        runner_platforms: Vec::new(),
         observability: ObservabilityHostConfig {
             ops_repo: "mikeacjones/temporal-software-factory".into(),
             desktop_notifications: true,

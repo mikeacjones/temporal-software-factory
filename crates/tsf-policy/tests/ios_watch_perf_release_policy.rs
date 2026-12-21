@@ -665,6 +665,8 @@ fn capacity_trusted_macos_release_enforces_single_concurrency_ram_charge_and_zer
             priority: LeasePriority::P2,
             maintenance_barrier: false,
             trusted_macos_release: true,
+            capacity_group: None,
+            memory_mib: None,
         });
     }
     let admitted = state.admit_ready(false);

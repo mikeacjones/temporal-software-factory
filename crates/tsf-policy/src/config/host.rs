@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
+use crate::execution_plan::{
+    CapacityGroupId, PlatformId, RunnerArch, RunnerCapability, RunnerIsolationProfile, RunnerOs,
+};
 use crate::identity::{DEFAULT_GIT_HOST_ID, DEFAULT_TICKET_TRACKER_ID, GitHostId, TicketTrackerId};
 use crate::skills::LspPluginsConfig;
 
@@ -29,6 +32,12 @@ pub struct HostConfig {
     pub git_hosts: BTreeMap<String, GitHostConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ticket_trackers: BTreeMap<String, TicketTrackerConfig>,
+    /// Host-owned capacity groups sharing the unified 128 GiB memory ceiling (Spec §3.1, ADR-0021).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capacity_groups: Vec<CapacityGroupConfig>,
+    /// Host-owned Runner Execution platform registry (Spec §3.1, ADR-0021).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_platforms: Vec<RunnerPlatformConfig>,
     pub observability: ObservabilityHostConfig,
     /// Host-owned allowlist of `lspServers`-only Claude plugins permitted inside
     /// non-cold Runners (Spec §4.5, ADR-0018). Exclusively sourced from `host.toml`
@@ -91,6 +100,61 @@ pub struct TicketTrackerConfig {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_account: Option<String>,
+}
+
+/// Default OrbStack Linux Runner image synthesized when `[[runner_platforms]]` is omitted
+/// from a legacy Phase 1–3 `host.toml`.
+pub const DEFAULT_LEGACY_LINUX_PLATFORM_IMAGE: &str = "tsf-linux-runner:spike";
+
+/// Host-owned resource capacity group configured under `[[capacity_groups]]` in `host.toml`
+/// (Spec §3.1, ADR-0021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityGroupConfig {
+    pub id: String,
+    pub memory_mib: u32,
+    pub max_concurrent_runs: u32,
+}
+
+/// Supported Runner Execution platform adapter kinds configured under `[[runner_platforms]]`
+/// (Spec §3.1, ADR-0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerAdapterKind {
+    Docker,
+    TartMacos,
+    TartLinux,
+}
+
+impl RunnerAdapterKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::TartMacos => "tart_macos",
+            Self::TartLinux => "tart_linux",
+        }
+    }
+}
+
+/// Host-owned Execution platform entry configured under `[[runner_platforms]]` in `host.toml`
+/// (Spec §3.1, ADR-0021). Repositories never specify arbitrary container/VM image names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerPlatformConfig {
+    pub id: PlatformId,
+    pub adapter: RunnerAdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_image: Option<String>,
+    pub capacity_group: String,
+    pub os: RunnerOs,
+    pub arch: RunnerArch,
+    pub isolation: RunnerIsolationProfile,
+    #[serde(default)]
+    pub capabilities: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +303,12 @@ impl HostConfig {
         self.github.validate()?;
         validate_git_hosts(&self.git_hosts)?;
         validate_ticket_trackers(&self.ticket_trackers)?;
+        validate_capacity_groups_and_platforms(
+            &self.capacity,
+            &self.capacity_groups,
+            &self.runner_platforms,
+            &self.effective_capacity_groups(),
+        )?;
         self.observability.validate()?;
         if let Some(lsp) = &self.lsp_plugins {
             lsp.validate().map_err(ConfigError::validation)?;
@@ -297,6 +367,214 @@ impl HostConfig {
         }
         out
     }
+
+    /// Return effective host capacity groups, synthesizing backward-compatible default
+    /// `"studio-linux"` and `"studio-macos"` groups when `[[capacity_groups]]` is omitted
+    /// from a legacy Phase 1–3 `host.toml` (Spec §3.1, ADR-0021).
+    pub fn effective_capacity_groups(&self) -> Vec<CapacityGroupConfig> {
+        if !self.capacity_groups.is_empty() {
+            return self.capacity_groups.clone();
+        }
+        let mut groups = vec![CapacityGroupConfig {
+            id: "studio-linux".to_string(),
+            memory_mib: self.capacity.linux_pool_gib.saturating_mul(1024),
+            max_concurrent_runs: (self.capacity.linux_pool_gib / 8).max(1),
+        }];
+        if self.capacity.macos_slots > 0 {
+            groups.push(CapacityGroupConfig {
+                id: "studio-macos".to_string(),
+                memory_mib: self
+                    .capacity
+                    .macos_slot_gib
+                    .saturating_mul(self.capacity.macos_slots)
+                    .saturating_mul(1024),
+                max_concurrent_runs: self.capacity.macos_slots.min(MAX_MACOS_SLOTS),
+            });
+        }
+        groups
+    }
+
+    /// Return effective host-owned Runner Execution platforms, synthesizing backward-compatible
+    /// `"studio-linux-base"` and `"studio-macos-xcode"` entries when `[[runner_platforms]]` is
+    /// omitted from a legacy Phase 1–3 `host.toml` (Spec §3.1, ADR-0021).
+    pub fn effective_runner_platforms(&self) -> Vec<RunnerPlatformConfig> {
+        if !self.runner_platforms.is_empty() {
+            return self.runner_platforms.clone();
+        }
+        let mut platforms = vec![RunnerPlatformConfig {
+            id: PlatformId("studio-linux-base".to_string()),
+            adapter: RunnerAdapterKind::Docker,
+            runtime: Some("orbstack".to_string()),
+            image: Some(DEFAULT_LEGACY_LINUX_PLATFORM_IMAGE.to_string()),
+            base_image: None,
+            capacity_group: "studio-linux".to_string(),
+            os: RunnerOs::Linux,
+            arch: RunnerArch::Arm64,
+            isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+            capabilities: BTreeSet::from([
+                "arm64".to_string(),
+                "linux".to_string(),
+                "python3".to_string(),
+                "rust".to_string(),
+                "zig".to_string(),
+            ]),
+        }];
+        if self.capacity.macos_slots > 0 {
+            platforms.push(RunnerPlatformConfig {
+                id: PlatformId("studio-macos-xcode".to_string()),
+                adapter: RunnerAdapterKind::TartMacos,
+                runtime: None,
+                image: None,
+                base_image: Some(self.capacity.tart_base_image.clone()),
+                capacity_group: "studio-macos".to_string(),
+                os: RunnerOs::Macos,
+                arch: RunnerArch::Arm64,
+                isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+                capabilities: BTreeSet::from([
+                    "arm64".to_string(),
+                    "ios-simulator".to_string(),
+                    "macos".to_string(),
+                    "xcode".to_string(),
+                ]),
+            });
+        }
+        platforms
+    }
+}
+
+fn validate_capacity_groups_and_platforms(
+    capacity: &CapacityHostConfig,
+    capacity_groups: &[CapacityGroupConfig],
+    runner_platforms: &[RunnerPlatformConfig],
+    effective_groups: &[CapacityGroupConfig],
+) -> Result<(), ConfigError> {
+    let usable_ram_mib = capacity
+        .total_ram_gib
+        .saturating_sub(capacity.host_reserve_gib)
+        .saturating_mul(1024);
+
+    let mut seen_groups: BTreeMap<&str, &CapacityGroupConfig> = BTreeMap::new();
+    for group in capacity_groups {
+        CapacityGroupId::new(group.id.as_str()).map_err(|e| {
+            ConfigError::validation(format!("invalid capacity_groups id '{}': {e}", group.id))
+        })?;
+        if seen_groups.insert(group.id.as_str(), group).is_some() {
+            return Err(ConfigError::validation(format!(
+                "duplicate [[capacity_groups]] id '{}'",
+                group.id
+            )));
+        }
+        if group.memory_mib == 0 {
+            return Err(ConfigError::validation(format!(
+                "capacity_groups '{}' memory_mib must be > 0",
+                group.id
+            )));
+        }
+        if group.memory_mib > usable_ram_mib {
+            return Err(ConfigError::validation(format!(
+                "capacity_groups '{}' memory_mib={} exceeds usable host RAM ceiling {} MiB ((total_ram_gib={} - host_reserve_gib={}) * 1024)",
+                group.id,
+                group.memory_mib,
+                usable_ram_mib,
+                capacity.total_ram_gib,
+                capacity.host_reserve_gib
+            )));
+        }
+        if group.max_concurrent_runs == 0 {
+            return Err(ConfigError::validation(format!(
+                "capacity_groups '{}' max_concurrent_runs must be >= 1",
+                group.id
+            )));
+        }
+    }
+
+    let known_groups: BTreeMap<&str, &CapacityGroupConfig> = if capacity_groups.is_empty() {
+        effective_groups
+            .iter()
+            .map(|g| (g.id.as_str(), g))
+            .collect()
+    } else {
+        seen_groups
+    };
+
+    let mut seen_platforms = BTreeSet::new();
+    for platform in runner_platforms {
+        platform.id.validate().map_err(|e| {
+            ConfigError::validation(format!(
+                "invalid [[runner_platforms]] id '{}': {e}",
+                platform.id
+            ))
+        })?;
+        if !seen_platforms.insert(platform.id.as_str()) {
+            return Err(ConfigError::validation(format!(
+                "duplicate [[runner_platforms]] id '{}'",
+                platform.id
+            )));
+        }
+
+        let Some(group) = known_groups.get(platform.capacity_group.as_str()) else {
+            return Err(ConfigError::validation(format!(
+                "runner_platforms '{}' references unknown capacity_group '{}'",
+                platform.id, platform.capacity_group
+            )));
+        };
+
+        match platform.adapter {
+            RunnerAdapterKind::Docker => {
+                if platform
+                    .image
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' with adapter = \"docker\" requires a non-empty image",
+                        platform.id
+                    )));
+                }
+            }
+            RunnerAdapterKind::TartMacos => {
+                if platform
+                    .base_image
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' with adapter = \"tart_macos\" requires a non-empty base_image",
+                        platform.id
+                    )));
+                }
+                if group.max_concurrent_runs > MAX_MACOS_SLOTS {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' (tart_macos) capacity_group '{}' max_concurrent_runs={} exceeds Apple macOS guest EULA hard ceiling {}",
+                        platform.id, group.id, group.max_concurrent_runs, MAX_MACOS_SLOTS
+                    )));
+                }
+            }
+            RunnerAdapterKind::TartLinux => {
+                if platform
+                    .base_image
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' with adapter = \"tart_linux\" requires a non-empty base_image",
+                        platform.id
+                    )));
+                }
+            }
+        }
+
+        for cap in &platform.capabilities {
+            RunnerCapability::new(cap.as_str()).map_err(|e| {
+                ConfigError::validation(format!(
+                    "runner_platforms '{}' has invalid capability '{cap}': {e}",
+                    platform.id
+                ))
+            })?;
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_provider_url(section: &str, id: &str, url: &str) -> Result<(), ConfigError> {

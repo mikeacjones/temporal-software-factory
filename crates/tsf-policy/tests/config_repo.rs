@@ -274,3 +274,123 @@ cmd = "cargo test"
 
     assert!(RepoConfig::from_toml_str(&base_toml(r#"merge_method = "fast_forward""#)).is_err());
 }
+
+#[test]
+fn repo_config_v2_parses_check_groups_maps_v1_losslessly_and_rejects_arbitrary_images() {
+    use tsf_policy::config::{ResourceTier, RunnerOs};
+
+    // 1. Version 1 maps losslessly to a single "default" check group via portable_requirements_from_v1_pool.
+    let v1 = RepoConfig::from_toml_str(FULL_REPO_TOML).expect("v1 parses");
+    let v1_groups = v1.effective_check_groups();
+    assert_eq!(v1_groups.len(), 1);
+    assert_eq!(v1_groups[0].name, "default");
+    assert_eq!(v1_groups[0].os, Some(RunnerOs::Linux));
+    assert_eq!(v1_groups[0].resources, Some(ResourceTier::Standard));
+    assert_eq!(v1_groups[0].checks.len(), 1);
+    let v1_req = v1.effective_runner_requirements(Some("scout"));
+    assert_eq!(v1_req.os, "linux");
+    assert_eq!(v1_req.timeout_minutes, 25);
+
+    // 2. Version 2 parses Spec §3.2 shelfarr multi-group config (with prep_commands and without [git] or runner.pool).
+    let v2_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "heavy"
+requires = ["rust", "python3", "node22"]
+timeout_minutes = 35
+caches = ["cargo", "npm"]
+
+[[check_groups]]
+name = "rust-and-web"
+os = "linux"
+resources = "heavy"
+requires = ["rust", "python3", "node22"]
+prep_commands = ["cd web && npm ci --offline || npm ci"]
+checks = [
+  { name = "web-build", tier = "hermetic", cmd = "cd web && npm run typecheck && npm run build" },
+  { name = "rust-checks", tier = "hermetic", cmd = "cargo test --workspace --locked" }
+]
+
+[[check_groups]]
+name = "playwright-e2e"
+os = "linux"
+resources = "heavy"
+requires = ["rust", "node22", "playwright-chromium"]
+checks = [
+  { name = "e2e", tier = "host", cmd = "cd web && npm run test:e2e" }
+]
+artifacts_on_failure = ["web/test-results/**", "web/playwright-report/**"]
+
+[[check_groups]]
+name = "container-verify"
+os = "linux"
+resources = "heavy"
+requires = ["docker-build", "docker-run", "container-verify"]
+checks = [
+  { name = "docker-verify", tier = "host", cmd = "docker buildx build --load -t shelfarr:ci . && ./scripts/verify-container.sh shelfarr:ci" }
+]
+"#;
+    let v2 = RepoConfig::from_toml_str(v2_toml).expect("v2 parses cleanly");
+    assert_eq!(v2.version, 2);
+    assert_eq!(v2.runner.pool, RunnerPool::LinuxHeavy);
+    let groups = v2.effective_check_groups();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].name, "rust-and-web");
+    assert_eq!(groups[0].prep_commands.len(), 1);
+    assert_eq!(groups[1].name, "playwright-e2e");
+    assert_eq!(groups[1].artifacts_on_failure.len(), 2);
+    assert_eq!(groups[2].name, "container-verify");
+    let req = v2.effective_runner_requirements(None);
+    assert_eq!(req.os, "linux");
+    assert_eq!(req.resources, ResourceTier::Heavy);
+    assert_eq!(req.timeout_minutes, 35);
+    assert!(req.requires.iter().any(|c| c.as_str() == "node22"));
+
+    // 3. Repositories NEVER specify arbitrary Docker/VM image names (deny_unknown_fields).
+    let with_runner_image = v2_toml.replace(
+        "os = \"linux\"\nresources = \"heavy\"",
+        "os = \"linux\"\nimage = \"evil/runner:latest\"\nresources = \"heavy\"",
+    );
+    assert!(matches!(
+        RepoConfig::from_toml_str(&with_runner_image),
+        Err(ConfigError::Parse(_))
+    ));
+
+    let with_group_base_image = v2_toml.replace(
+        "name = \"container-verify\"",
+        "name = \"container-verify\"\nbase_image = \"evil/vm:latest\"",
+    );
+    assert!(matches!(
+        RepoConfig::from_toml_str(&with_group_base_image),
+        Err(ConfigError::Parse(_))
+    ));
+
+    // 4. Version 1 rejects [[check_groups]] and omitted runner.pool; Version 2 rejects duplicate group names & invalid caps.
+    let v1_with_groups = format!(
+        "{FULL_REPO_TOML}\n[[check_groups]]\nname = \"g1\"\nchecks = [{{ name = \"c1\", tier = \"hermetic\", cmd = \"true\" }}]\n"
+    );
+    assert!(matches!(
+        RepoConfig::from_toml_str(&v1_with_groups),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let v1_missing_pool = FULL_REPO_TOML.replacen("pool = \"linux-standard\"\n", "", 1);
+    assert!(matches!(
+        RepoConfig::from_toml_str(&v1_missing_pool),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let dup_group = v2_toml.replace("name = \"playwright-e2e\"", "name = \"rust-and-web\"");
+    assert!(matches!(
+        RepoConfig::from_toml_str(&dup_group),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let bad_cap = v2_toml.replace("\"node22\"", "\"BAD CAP!\"");
+    assert!(matches!(
+        RepoConfig::from_toml_str(&bad_cap),
+        Err(ConfigError::Validation(_))
+    ));
+}

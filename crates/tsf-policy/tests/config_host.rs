@@ -232,3 +232,139 @@ base_url = "ftp://forgejo.local"
     ));
 }
 
+#[test]
+fn host_config_capacity_groups_and_runner_platforms_parse_validate_and_synthesize_defaults() {
+    use tsf_policy::config::{RunnerAdapterKind, RunnerArch, RunnerOs};
+    use tsf_policy::execution_plan::RunnerIsolationProfile;
+
+    // 1. Legacy host.toml without [[capacity_groups]] or [[runner_platforms]] synthesizes defaults.
+    let legacy = HostConfig::from_toml_str(VALID_HOST_TOML).expect("legacy host.toml parses");
+    assert!(legacy.capacity_groups.is_empty());
+    assert!(legacy.runner_platforms.is_empty());
+    let eff_groups = legacy.effective_capacity_groups();
+    assert_eq!(eff_groups.len(), 2);
+    assert_eq!(eff_groups[0].id, "studio-linux");
+    assert_eq!(eff_groups[0].memory_mib, 48 * 1024);
+    assert_eq!(eff_groups[0].max_concurrent_runs, 6);
+    assert_eq!(eff_groups[1].id, "studio-macos");
+    assert_eq!(eff_groups[1].memory_mib, 24 * 1024);
+    assert_eq!(eff_groups[1].max_concurrent_runs, 1);
+
+    let eff_platforms = legacy.effective_runner_platforms();
+    assert_eq!(eff_platforms.len(), 2);
+    assert_eq!(eff_platforms[0].id.as_str(), "studio-linux-base");
+    assert_eq!(eff_platforms[0].adapter, RunnerAdapterKind::Docker);
+    assert_eq!(eff_platforms[1].id.as_str(), "studio-macos-xcode");
+    assert_eq!(eff_platforms[1].adapter, RunnerAdapterKind::TartMacos);
+
+    // 2. Full Spec §3.1 host.toml with 3 capacity groups & 4 runner platforms parses cleanly.
+    let spec_3_1 = format!(
+        r#"{VALID_HOST_TOML}
+[[capacity_groups]]
+id = "studio-linux"
+memory_mib = 49152
+max_concurrent_runs = 6
+
+[[capacity_groups]]
+id = "studio-linux-vm"
+memory_mib = 12288
+max_concurrent_runs = 3
+
+[[capacity_groups]]
+id = "studio-macos"
+memory_mib = 49152
+max_concurrent_runs = 2
+
+[[runner_platforms]]
+id = "studio-linux-base"
+adapter = "docker"
+runtime = "orbstack"
+image = "tsf-linux-runner@sha256:1111"
+capacity_group = "studio-linux"
+os = "linux"
+arch = "arm64"
+isolation = "container_egress_guarded"
+capabilities = ["linux", "arm64", "rust", "zig", "python3"]
+
+[[runner_platforms]]
+id = "studio-linux-web"
+adapter = "docker"
+runtime = "orbstack"
+image = "tsf-linux-web-runner@sha256:2222"
+capacity_group = "studio-linux"
+os = "linux"
+arch = "arm64"
+isolation = "container_egress_guarded"
+capabilities = ["linux", "arm64", "rust", "zig", "python3", "node22", "playwright-chromium"]
+
+[[runner_platforms]]
+id = "studio-linux-container-vm"
+adapter = "tart_linux"
+base_image = "tsf-linux-docker-arm64@sha256:3333"
+capacity_group = "studio-linux-vm"
+os = "linux"
+arch = "arm64"
+isolation = "disposable_vm_softnet"
+capabilities = ["linux", "arm64", "docker-build", "docker-run", "container-verify"]
+
+[[runner_platforms]]
+id = "studio-macos-xcode"
+adapter = "tart_macos"
+base_image = "tsf-macos-xcode-27.2"
+capacity_group = "studio-macos"
+os = "macos"
+arch = "arm64"
+isolation = "disposable_vm_softnet"
+capabilities = ["macos", "arm64", "xcode", "ios-simulator"]
+"#
+    );
+    let parsed = HostConfig::from_toml_str(&spec_3_1).expect("Spec §3.1 host.toml parses");
+    assert_eq!(parsed.effective_capacity_groups().len(), 3);
+    assert_eq!(parsed.effective_runner_platforms().len(), 4);
+    assert_eq!(parsed.runner_platforms[1].os, RunnerOs::Linux);
+    assert_eq!(parsed.runner_platforms[1].arch, RunnerArch::Arm64);
+    assert_eq!(
+        parsed.runner_platforms[2].isolation,
+        RunnerIsolationProfile::DisposableVmSoftnet
+    );
+
+    // 3. Apple 2-VM EULA hard cap enforced for tart_macos group (while tart_linux allowed > 2 above!).
+    let bad_macos_cap = spec_3_1.replace(
+        "id = \"studio-macos\"\nmemory_mib = 49152\nmax_concurrent_runs = 2",
+        "id = \"studio-macos\"\nmemory_mib = 49152\nmax_concurrent_runs = 3",
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&bad_macos_cap),
+        Err(ConfigError::Validation(_))
+    ));
+
+    // 4. Unknown capacity_group, duplicate IDs, missing image/base_image, and memory_mib overflow fail closed.
+    let unknown_group = spec_3_1.replace(
+        "capacity_group = \"studio-linux-vm\"",
+        "capacity_group = \"missing-group\"",
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&unknown_group),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let missing_docker_image = spec_3_1.replace("image = \"tsf-linux-runner@sha256:1111\"\n", "");
+    assert!(matches!(
+        HostConfig::from_toml_str(&missing_docker_image),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let missing_tart_base =
+        spec_3_1.replace("\nbase_image = \"tsf-macos-xcode-27.2\"\n", "\n");
+    assert!(matches!(
+        HostConfig::from_toml_str(&missing_tart_base),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let overflow_group_ram = spec_3_1.replace("memory_mib = 12288", "memory_mib = 100000");
+    assert!(matches!(
+        HostConfig::from_toml_str(&overflow_group_ram),
+        Err(ConfigError::Validation(_))
+    ));
+}
+

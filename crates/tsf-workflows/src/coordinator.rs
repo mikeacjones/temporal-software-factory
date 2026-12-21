@@ -92,6 +92,8 @@ impl ActiveLease {
             priority: self.priority,
             maintenance_barrier: self.maintenance_barrier,
             trusted_macos_release: self.trusted_macos_release,
+            capacity_group: None,
+            memory_mib: None,
         }
     }
 }

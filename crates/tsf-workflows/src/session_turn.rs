@@ -330,6 +330,8 @@ impl InteractiveTurnWorkflow {
                 priority: LeasePriority::P3,
                 maintenance_barrier: false,
                 trusted_macos_release: false,
+                capacity_group: None,
+                memory_mib: None,
             },
             target_workflow_id: owner_workflow_id,
         };

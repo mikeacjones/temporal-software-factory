@@ -367,6 +367,8 @@ async fn run_archive_and_upload_under_lease(
             priority: LeasePriority::P3,
             maintenance_barrier: false,
             trusted_macos_release: true,
+            capacity_group: None,
+            memory_mib: None,
         },
         target_workflow_id,
     };

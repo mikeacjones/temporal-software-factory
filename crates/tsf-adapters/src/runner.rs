@@ -92,6 +92,22 @@ pub enum RunnerError {
         timeout: Duration,
     },
 
+    #[error(
+        "stale execution plan: platform_revision expected '{expected_platform_rev}' got '{live_platform_rev}', image_revision expected '{expected_image_rev}' got '{live_image_rev}'"
+    )]
+    StaleExecutionPlan {
+        expected_platform_rev: String,
+        live_platform_rev: String,
+        expected_image_rev: String,
+        live_image_rev: String,
+    },
+
+    #[error("runner execution cancelled: {reason}")]
+    Cancelled { reason: String },
+
+    #[error("runner preflight verification failed: {reason}")]
+    VerificationFailed { reason: String },
+
     #[error("runner I/O error: {0}")]
     Io(#[from] std::io::Error),
 

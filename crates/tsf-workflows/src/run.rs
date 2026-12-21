@@ -654,6 +654,8 @@ impl RunWorkflow {
                         priority: req.priority,
                         maintenance_barrier: false,
                         trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}
@@ -792,6 +794,8 @@ impl RunWorkflow {
                         priority: req.priority,
                         maintenance_barrier: false,
                         trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}
@@ -949,6 +953,8 @@ impl RunWorkflow {
                         priority: req.priority,
                         maintenance_barrier: false,
                         trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}
@@ -1070,6 +1076,8 @@ impl RunWorkflow {
                         priority: req.priority,
                         maintenance_barrier: false,
                         trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, rebind_req).await {
                         LeaseAcquireOutcome::Acquired => {
@@ -1356,6 +1364,8 @@ impl RunWorkflow {
                         priority: LeasePriority::P4,
                         maintenance_barrier: true,
                         trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}
