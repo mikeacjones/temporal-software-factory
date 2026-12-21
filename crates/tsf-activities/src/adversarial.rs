@@ -63,8 +63,9 @@ use crate::check::{DEFAULT_FREE_SSD_FLOOR_GIB, RUNNER_HEARTBEAT_INTERVAL};
 use crate::runner_common::{
     CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     ensure_egress_guard, exec_cancellable_params, load_companion_working_repos,
-    resolve_checkout_refspecs, resolve_companion_mirror_state, resolve_pr_head_refspecs,
-    sync_bare_mirror_for_run, write_initial_active_run_lease,
+    resolve_checkout_refspecs, resolve_companion_mirror_state_for_host, resolve_pr_head_refspecs,
+    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
+    write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -272,7 +273,16 @@ impl RunnerAdversarialStage1Executor {
             }
         }
 
-        // 3. Sync bare mirror so both `base_sha` and `head_sha` are present locally.
+        // 3. Sync provider-qualified bare mirror so both `base_sha` and `head_sha` are present locally.
+        let repo_git_host = resolve_repo_git_host_for_slug(
+            &self.cfg.state_dir,
+            Some(&input.project_id),
+            &input.owner,
+            &input.repo,
+        )
+        .map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+        })?;
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
         let effective_refspecs = resolve_checkout_refspecs(
             input.checkout_target.as_ref(),
@@ -281,15 +291,18 @@ impl RunnerAdversarialStage1Executor {
         );
         if self.cfg.sync_mirror_before_checkout {
             for target_sha in [&input.head_sha, &input.base_sha] {
-                let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                    state_dir: &self.cfg.state_dir,
-                    github_client: self.cfg.github_client.as_ref(),
-                    git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                    owner: &input.owner,
-                    repo: &input.repo,
-                    target_sha,
-                    extra_refspecs: &effective_refspecs,
-                })
+                let sync_res = sync_bare_mirror_for_run_with_host(
+                    MirrorRunSyncParams {
+                        state_dir: &self.cfg.state_dir,
+                        github_client: self.cfg.github_client.as_ref(),
+                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                        owner: &input.owner,
+                        repo: &input.repo,
+                        target_sha,
+                        extra_refspecs: &effective_refspecs,
+                    },
+                    Some(&repo_git_host),
+                )
                 .await?;
                 if let Err(err) = sync_res {
                     return Ok(adv_runner_failed(
@@ -304,7 +317,7 @@ impl RunnerAdversarialStage1Executor {
         }
 
         let mirror_dir = mirrors
-            .repo_mirror_path(&input.owner, &input.repo)
+            .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
             .map_err(|e| {
                 ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
                     "invalid repository identifier: {e}"
@@ -313,13 +326,20 @@ impl RunnerAdversarialStage1Executor {
 
         // 4. Load `base_sha:.tsf.toml` and `head_sha:.tsf.toml` and evaluate base-anchored floors (`#46` AC 2).
         let base_repo_cfg = mirrors
-            .read_blob(&input.owner, &input.repo, &input.base_sha, ".tsf.toml")
+            .read_blob_for_host(
+                &repo_git_host,
+                &input.owner,
+                &input.repo,
+                &input.base_sha,
+                ".tsf.toml",
+            )
             .ok()
             .flatten()
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| RepoConfig::from_toml_str(&s).ok());
 
-        let raw_head_toml = match mirrors.read_blob(
+        let raw_head_toml = match mirrors.read_blob_for_host(
+            &repo_git_host,
             &input.owner,
             &input.repo,
             &input.head_sha,
@@ -642,10 +662,11 @@ impl RunnerAdversarialStage1Executor {
                 remote_url: None,
             };
             let mirrors_clone = mirrors.clone();
+            let repo_git_host_clone = repo_git_host.clone();
             let tar_bytes = tokio::task::spawn_blocking(move || {
                 let mut buf = Vec::new();
                 mirrors_clone
-                    .stream_checkout_tar(&checkout_req, &mut buf)
+                    .stream_checkout_tar_for_host(&repo_git_host_clone, &checkout_req, &mut buf)
                     .map(|_| buf)
             })
             .await
@@ -1378,9 +1399,18 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| pr.base_sha.clone());
 
+            let repo_git_host = resolve_repo_git_host_for_slug(
+                &self.state_dir,
+                Some(&input.project_id),
+                &input.owner,
+                &input.repo,
+            )
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?;
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
-                .repo_mirror_path(&input.owner, &input.repo)
+                .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("invalid repository identifier: {e}"),
@@ -1391,7 +1421,9 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 || !git_commit_exists(&mirror_dir, &head_sha)
                 || !git_commit_exists(&mirror_dir, &base_sha);
             if needs_sync
-                && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
+                && (self.github_app_client.is_some()
+                    || self.git_remote_base_url.is_some()
+                    || repo_git_host != tsf_policy::identity::GitHostId::github())
             {
                 let extra = resolve_pr_head_refspecs(
                     &input.owner,
@@ -1400,15 +1432,18 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                     Some(head_sha.clone()),
                     self.git_remote_base_url.as_deref(),
                 );
-                let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                    state_dir: &self.state_dir,
-                    github_client: self.github_app_client.as_ref(),
-                    git_remote_base_url: self.git_remote_base_url.as_deref(),
-                    owner: &input.owner,
-                    repo: &input.repo,
-                    target_sha: &head_sha,
-                    extra_refspecs: &extra,
-                })
+                let _ = sync_bare_mirror_for_run_with_host(
+                    MirrorRunSyncParams {
+                        state_dir: &self.state_dir,
+                        github_client: self.github_app_client.as_ref(),
+                        git_remote_base_url: self.git_remote_base_url.as_deref(),
+                        owner: &input.owner,
+                        repo: &input.repo,
+                        target_sha: &head_sha,
+                        extra_refspecs: &extra,
+                    },
+                    Some(&repo_git_host),
+                )
                 .await;
             }
 
@@ -1420,9 +1455,13 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             let mut ui_globs = Vec::new();
             let mut effective_pool = input.pool;
             for rev in [&base_sha, &head_sha] {
-                if let Ok(Some(bytes)) =
-                    mirrors.read_blob(&input.owner, &input.repo, rev, ".tsf.toml")
-                    && let Ok(raw) = String::from_utf8(bytes)
+                if let Ok(Some(bytes)) = mirrors.read_blob_for_host(
+                    &repo_git_host,
+                    &input.owner,
+                    &input.repo,
+                    rev,
+                    ".tsf.toml",
+                ) && let Ok(raw) = String::from_utf8(bytes)
                     && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
                 {
                     effective_pool = cfg.runner.pool;
@@ -1442,16 +1481,23 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 &input.owner,
                 &input.repo,
             ) {
-                if self.github_app_client.is_some() || self.git_remote_base_url.is_some() {
-                    let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                        state_dir: &self.state_dir,
-                        github_client: self.github_app_client.as_ref(),
-                        git_remote_base_url: self.git_remote_base_url.as_deref(),
-                        owner: &comp.owner,
-                        repo: &comp.name,
-                        target_sha: "HEAD",
-                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
-                    })
+                let comp_host = comp.effective_git_host_id();
+                if self.github_app_client.is_some()
+                    || self.git_remote_base_url.is_some()
+                    || comp_host != tsf_policy::identity::GitHostId::github()
+                {
+                    let _ = sync_bare_mirror_for_run_with_host(
+                        MirrorRunSyncParams {
+                            state_dir: &self.state_dir,
+                            github_client: self.github_app_client.as_ref(),
+                            git_remote_base_url: self.git_remote_base_url.as_deref(),
+                            owner: &comp.owner,
+                            repo: &comp.name,
+                            target_sha: "HEAD",
+                            extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                        },
+                        Some(&comp_host),
+                    )
                     .await;
                 }
                 if let Ok(CompanionMirrorState {
@@ -1459,13 +1505,15 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                     base_sha: comp_base,
                     existing_delivery_tip: Some(_),
                     ..
-                }) = resolve_companion_mirror_state(
+                }) = resolve_companion_mirror_state_for_host(
                     &mirrors,
+                    &comp_host,
                     &comp.owner,
                     &comp.name,
                     Some(&pr.head_ref),
                 ) && comp_head != comp_base
-                    && let Ok(comp_mirror) = mirrors.repo_mirror_path(&comp.owner, &comp.name)
+                    && let Ok(comp_mirror) =
+                        mirrors.repo_mirror_path_for_host(&comp_host, &comp.owner, &comp.name)
                 {
                     for p in read_git_changed_paths(&comp_mirror, &comp_base, &comp_head) {
                         changed_paths.push(format!("{}/{p}", comp.name));

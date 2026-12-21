@@ -715,6 +715,118 @@ impl GitHost for GitHubGitHost {
             }
         })
     }
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        repository: &'a RepositoryRef,
+        head_branch: &'a str,
+    ) -> BoxGitHostFuture<'a, Option<PullRequestSnapshot>> {
+        Box::pin(async move {
+            let (owner, repo) = split_github_repo(repository)?;
+            let found = HumanSurface::find_open_pr_for_branch(
+                self.app_client.as_ref(),
+                owner,
+                repo,
+                head_branch,
+            )
+            .await
+            .map_err(Self::map_github_error)?;
+            Ok(found.map(|pr| PullRequestSnapshot {
+                pull_request: PullRequestRef {
+                    repository: repository.clone(),
+                    pull_request_id: pr.number.to_string(),
+                    display_key: format!("#{}", pr.number),
+                    web_url: pr
+                        .html_url
+                        .or_else(|| Some(self.pull_request_web_url(&repository.repository, &pr.number.to_string()))),
+                },
+                title: pr.title,
+                body: pr.body,
+                state: "open".to_string(),
+                is_draft: pr.draft,
+                merged: false,
+                head_branch: pr.head_ref,
+                head_sha: pr.head_sha,
+                base_branch: pr.base_ref,
+                base_sha: pr.base_sha,
+                mergeable: None,
+                labels: Vec::new(),
+                author_login: String::new(),
+                author_is_bot: false,
+            }))
+        })
+    }
+
+    fn publish_pr_discussion_update<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+        kind: &'a crate::ticket_tracker::TicketUpdateKind,
+        authority: AuthorityContext,
+    ) -> BoxGitHostFuture<'a, PublicationReceipt> {
+        Box::pin(async move {
+            use crate::ticket_tracker::TicketUpdateKind;
+            if authority != AuthorityContext::Factory {
+                return Err(GitHostError::UnauthorizedAuthority {
+                    operation: "publish_pr_discussion_update",
+                    expected: AuthorityContext::Factory,
+                    actual: authority,
+                });
+            }
+            let (owner, repo) = split_github_repo(&target.repository)?;
+            let pr_num = parse_github_pr_number(target)?;
+            let external_id = match kind {
+                TicketUpdateKind::PinnedStatusComment { workitem_id, body } => {
+                    let cid = HumanSurface::upsert_pinned_status_comment(
+                        self.app_client.as_ref(),
+                        owner,
+                        repo,
+                        pr_num,
+                        workitem_id,
+                        body,
+                    )
+                    .await
+                    .map_err(Self::map_github_error)?;
+                    cid.to_string()
+                }
+                TicketUpdateKind::Comment { body } => {
+                    let cid = HumanSurface::create_comment(
+                        self.app_client.as_ref(),
+                        owner,
+                        repo,
+                        pr_num,
+                        body,
+                    )
+                    .await
+                    .map_err(Self::map_github_error)?;
+                    cid.to_string()
+                }
+                TicketUpdateKind::AddLabels { labels } => {
+                    HumanSurface::add_labels(self.app_client.as_ref(), owner, repo, pr_num, labels)
+                        .await
+                        .map_err(Self::map_github_error)?;
+                    format!("labels-add:{pr_num}")
+                }
+                TicketUpdateKind::RemoveLabel { label } => {
+                    HumanSurface::remove_label(self.app_client.as_ref(), owner, repo, pr_num, label)
+                        .await
+                        .map_err(Self::map_github_error)?;
+                    format!("label-remove:{pr_num}")
+                }
+                TicketUpdateKind::Close { .. } => {
+                    return Err(GitHostError::UnsupportedCapability(
+                        "closing standalone PRs via discussion update is unsupported".into(),
+                    ));
+                }
+            };
+            Ok(PublicationReceipt {
+                external_id: external_id.clone(),
+                external_check_id: Some(external_id),
+                published_sha: String::new(),
+                context_name: "pr-discussion".to_string(),
+                published_at_ms: crate::time::current_unix_ms(),
+            })
+        })
+    }
 }
 
 fn split_github_repo(repo_ref: &RepositoryRef) -> Result<(&str, &str), GitHostError> {

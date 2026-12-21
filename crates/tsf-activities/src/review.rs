@@ -175,6 +175,15 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 has_non_github,
                 self.github.is_some(),
             )?;
+            // P1-2 (Round 9): Resolve the reviewed repository's OWN GitHostId so direct
+            // companion PR reviews never cross providers!
+            let reviewed_git_host = resolve_repo_git_host_for_slug(
+                &self.state_dir,
+                Some(&input.project_id),
+                &input.owner,
+                &input.repo,
+            )
+            .unwrap_or_else(|_| bindings.primary_git_host.clone());
 
             let (
                 pr_number,
@@ -190,17 +199,17 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 pr_author_is_bot,
                 pr_body,
                 pr_labels,
-            ) = if bindings.primary_git_host != GitHostId::github() {
-                let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+            ) = if reviewed_git_host != GitHostId::github() {
+                let host = self.git_hosts.get(&reviewed_git_host).ok_or_else(|| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
                         "git host '{}' not configured for FetchReviewContext on project '{}'",
-                        bindings.primary_git_host, input.project_id
+                        reviewed_git_host, input.project_id
                     ))))
                 })?;
                 let repo_slug = format!("{}/{}", input.owner, input.repo);
                 let pr_ref = PullRequestRef {
                     repository: RepositoryRef {
-                        git_host: bindings.primary_git_host.clone(),
+                        git_host: reviewed_git_host.clone(),
                         repository: repo_slug.clone(),
                         web_url: Some(host.repository_web_url(&repo_slug)),
                     },
@@ -270,7 +279,7 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             // Ensure bare mirror has both `base_sha` and `head_sha` when remote sync is available.
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
-                .repo_mirror_path_for_host(&bindings.primary_git_host, &input.owner, &input.repo)
+                .repo_mirror_path_for_host(&reviewed_git_host, &input.owner, &input.repo)
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("invalid repository identifier: {e}"),
@@ -282,7 +291,7 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             if needs_sync
                 && (self.github_app_client.is_some()
                     || self.git_remote_base_url.is_some()
-                    || bindings.primary_git_host != GitHostId::github())
+                    || reviewed_git_host != GitHostId::github())
             {
                 let extra = resolve_pr_head_refspecs(
                     &input.owner,
@@ -301,7 +310,7 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                         target_sha: &head_sha,
                         extra_refspecs: &extra,
                     },
-                    Some(&bindings.primary_git_host),
+                    Some(&reviewed_git_host),
                 )
                 .await;
             }
@@ -637,13 +646,146 @@ impl LiveReviewEffectsPublisher {
             has_non_github,
             self.github.is_some(),
         )?;
-        // Standalone PR (`input.issue_number.is_none()`): preserve PR identity on `primary_git_host`.
+        // P1-2 & P1-7 (Round 9): Resolve the reviewed repository's own GitHostId so companion
+        // PR reviews target the companion's host, and route standalone PR discussion directly
+        // through `GitHost::publish_pr_discussion_update` without fabricating a TicketTrackerId.
+        let reviewed_git_host = resolve_repo_git_host_for_slug(
+            &self.state_dir,
+            Some(&input.project_id),
+            &input.owner,
+            &input.repo,
+        )
+        .unwrap_or_else(|_| bindings.primary_git_host.clone());
+        bindings.primary_git_host = reviewed_git_host;
         if input.issue_number.is_none() || input.workitem_id.contains("/pr/") {
-            bindings.tracker_id = TicketTrackerId::new(bindings.primary_git_host.as_str())
-                .unwrap_or_else(|_| TicketTrackerId::github());
-            bindings.tracker_repo_slug = format!("{}/{}", input.owner, input.repo);
+            bindings.standalone_pr_mode = true;
         }
         Ok(bindings)
+    }
+
+    async fn publish_standalone_pr_discussion(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        kind: TicketUpdateKind,
+    ) -> Result<u64, ActivityError> {
+        let host_id = &bindings.primary_git_host;
+        if let Some(host) = self.git_hosts.get(host_id) {
+            let repo_slug = format!("{owner}/{repo}");
+            let pr_ref = PullRequestRef {
+                repository: RepositoryRef {
+                    git_host: host_id.clone(),
+                    repository: repo_slug.clone(),
+                    web_url: Some(host.repository_web_url(&repo_slug)),
+                },
+                pull_request_id: pr_number.to_string(),
+                display_key: format!("#{pr_number}"),
+                web_url: Some(host.pull_request_web_url(&repo_slug, &pr_number.to_string())),
+            };
+            let receipt = host
+                .publish_pr_discussion_update(&pr_ref, &kind, AuthorityContext::Factory)
+                .await
+                .map_err(|err| {
+                    git_host_error_to_activity_error("publish_pr_discussion_update(review)", err)
+                })?;
+            return Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| receipt.external_id.parse::<u64>().ok())
+                .unwrap_or(0));
+        }
+        if *host_id == GitHostId::github()
+            && let Some(gh) = &self.github
+        {
+            return match kind {
+                TicketUpdateKind::PinnedStatusComment { workitem_id, body } => gh
+                    .upsert_pinned_status_comment(owner, repo, pr_number, &workitem_id, &body)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("upsert_pinned_status_comment", err)
+                    }),
+                TicketUpdateKind::Comment { body } => gh
+                    .create_comment(owner, repo, pr_number, &body)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("create_comment", err)),
+                TicketUpdateKind::AddLabels { labels } => {
+                    gh.add_labels(owner, repo, pr_number, &labels)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    Ok(0)
+                }
+                TicketUpdateKind::RemoveLabel { label } => {
+                    gh.remove_label(owner, repo, pr_number, &label)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("remove_label", err))?;
+                    Ok(0)
+                }
+                TicketUpdateKind::Close { .. } => Ok(0),
+            };
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(format!(
+                "git host '{}' not configured for standalone PR review discussion",
+                host_id
+            )),
+        )))
+    }
+
+    async fn resolve_pr_head_branch_for_host(
+        &self,
+        host_id: &GitHostId,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Option<String> {
+        if *host_id != GitHostId::github() {
+            let host = self.git_hosts.get(host_id)?;
+            let slug = format!("{owner}/{repo}");
+            let pr_ref = PullRequestRef {
+                repository: RepositoryRef {
+                    git_host: host_id.clone(),
+                    repository: slug.clone(),
+                    web_url: Some(host.repository_web_url(&slug)),
+                },
+                pull_request_id: pr_number.to_string(),
+                display_key: format!("#{pr_number}"),
+                web_url: Some(host.pull_request_web_url(&slug, &pr_number.to_string())),
+            };
+            host.get_pull_request(&pr_ref)
+                .await
+                .ok()
+                .map(|s| s.head_branch)
+                .filter(|b| !b.is_empty())
+        } else {
+            let gh = self.github.as_ref()?;
+            gh.get_pull_request(owner, repo, pr_number)
+                .await
+                .ok()
+                .map(|p| p.head_ref)
+                .filter(|b| !b.is_empty())
+        }
+    }
+
+    async fn handoff_pr_for_host(
+        &self,
+        host_id: &GitHostId,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        operator_login: &str,
+    ) -> Result<(bool, bool), ActivityError> {
+        let mut synthetic = ResolvedProjectProviderBindings {
+            tracker_id: TicketTrackerId::github(),
+            tracker_repo_slug: format!("{owner}/{repo}"),
+            primary_git_host: host_id.clone(),
+            standalone_pr_mode: true,
+        };
+        synthetic.primary_git_host = host_id.clone();
+        self.handoff_draft_pr_to_human_reviewer(&synthetic, owner, repo, pr_number, operator_login)
+            .await
     }
 
     async fn publish_automated_review_brake(
@@ -742,6 +884,20 @@ impl LiveReviewEffectsPublisher {
         workitem_id: &str,
         body: &str,
     ) -> Result<u64, ActivityError> {
+        if bindings.standalone_pr_mode {
+            return self
+                .publish_standalone_pr_discussion(
+                    bindings,
+                    owner,
+                    repo,
+                    target_num,
+                    TicketUpdateKind::PinnedStatusComment {
+                        workitem_id: workitem_id.to_string(),
+                        body: body.to_string(),
+                    },
+                )
+                .await;
+        }
         if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
             let (repository, ticket) = Self::ticket_refs(bindings, target_num);
             let receipt = tracker
@@ -790,6 +946,19 @@ impl LiveReviewEffectsPublisher {
         target_num: u64,
         body: &str,
     ) -> Result<u64, ActivityError> {
+        if bindings.standalone_pr_mode {
+            return self
+                .publish_standalone_pr_discussion(
+                    bindings,
+                    owner,
+                    repo,
+                    target_num,
+                    TicketUpdateKind::Comment {
+                        body: body.to_string(),
+                    },
+                )
+                .await;
+        }
         if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
             let (repository, ticket) = Self::ticket_refs(bindings, target_num);
             let receipt = tracker
@@ -835,6 +1004,20 @@ impl LiveReviewEffectsPublisher {
         target_num: u64,
         labels: &[String],
     ) -> Result<(), ActivityError> {
+        if bindings.standalone_pr_mode {
+            return self
+                .publish_standalone_pr_discussion(
+                    bindings,
+                    owner,
+                    repo,
+                    target_num,
+                    TicketUpdateKind::AddLabels {
+                        labels: labels.to_vec(),
+                    },
+                )
+                .await
+                .map(|_| ());
+        }
         if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
             let (repository, ticket) = Self::ticket_refs(bindings, target_num);
             tracker
@@ -1276,18 +1459,77 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         &input.repo,
                     );
                     if !companion_entries.is_empty()
-                        && bindings.primary_git_host == GitHostId::github()
-                        && let Some(gh) = &self.github
-                        && let Ok(primary_pr) = gh
-                            .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                        && let Some(primary_head_ref) = self
+                            .resolve_pr_head_branch_for_host(
+                                &bindings.primary_git_host,
+                                &input.owner,
+                                &input.repo,
+                                input.pr_number,
+                            )
                             .await
                     {
                         for comp in companion_entries {
+                            let comp_host = comp.effective_git_host_id();
+                            if comp_host != GitHostId::github() {
+                                let Some(host) = self.git_hosts.get(&comp_host) else {
+                                    continue;
+                                };
+                                let comp_slug = format!("{}/{}", comp.owner, comp.name);
+                                let comp_repo_ref = RepositoryRef {
+                                    git_host: comp_host.clone(),
+                                    repository: comp_slug.clone(),
+                                    web_url: Some(host.repository_web_url(&comp_slug)),
+                                };
+                                let Ok(Some(comp_pr)) = host
+                                    .find_open_pr_for_branch(&comp_repo_ref, &primary_head_ref)
+                                    .await
+                                else {
+                                    continue;
+                                };
+                                if !comp_pr.head_sha.is_empty() {
+                                    let _ = host
+                                        .publish_brake(&BrakePublicationRequest {
+                                            external_id: format!(
+                                                "tsf-review-{}-{}",
+                                                input.run_id, comp_pr.head_sha
+                                            ),
+                                            repository: comp_repo_ref,
+                                            head_sha: comp_pr.head_sha.clone(),
+                                            context_name: AUTOMATED_REVIEW_CHECK_NAME.into(),
+                                            conclusion,
+                                            summary_title: title.clone(),
+                                            summary_markdown: summary.clone(),
+                                            details_text: (!findings_fts.is_empty())
+                                                .then_some(findings_fts.clone()),
+                                            policy: BrakePublicationPolicy::PullRequest,
+                                        })
+                                        .await;
+                                }
+                                if *handoff_to_human_review
+                                    && blocking_count == 0
+                                    && let Ok(comp_pr_num) =
+                                        comp_pr.pull_request.pull_request_id.parse::<u64>()
+                                {
+                                    let _ = self
+                                        .handoff_pr_for_host(
+                                            &comp_host,
+                                            &comp.owner,
+                                            &comp.name,
+                                            comp_pr_num,
+                                            operator_login,
+                                        )
+                                        .await;
+                                }
+                                continue;
+                            }
+                            let Some(gh) = &self.github else {
+                                continue;
+                            };
                             let Ok(Some(comp_pr)) = gh
                                 .find_open_pr_for_branch(
                                     &comp.owner,
                                     &comp.name,
-                                    &primary_pr.head_ref,
+                                    &primary_head_ref,
                                 )
                                 .await
                             else {
@@ -1447,24 +1689,54 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         &input.repo,
                     );
                     if !companion_entries.is_empty()
-                        && bindings.primary_git_host == GitHostId::github()
-                        && let Some(gh) = &self.github
-                        && let Ok(primary_pr) = gh
-                            .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                        && let Some(primary_head_ref) = self
+                            .resolve_pr_head_branch_for_host(
+                                &bindings.primary_git_host,
+                                &input.owner,
+                                &input.repo,
+                                input.pr_number,
+                            )
                             .await
                     {
                         for comp in companion_entries {
-                            if let Ok(Some(comp_pr)) = gh
-                                .find_open_pr_for_branch(
-                                    &comp.owner,
-                                    &comp.name,
-                                    &primary_pr.head_ref,
-                                )
-                                .await
+                            let comp_host = comp.effective_git_host_id();
+                            if comp_host != GitHostId::github() {
+                                if let Some(host) = self.git_hosts.get(&comp_host) {
+                                    let comp_slug = format!("{}/{}", comp.owner, comp.name);
+                                    let comp_repo_ref = RepositoryRef {
+                                        git_host: comp_host.clone(),
+                                        repository: comp_slug.clone(),
+                                        web_url: Some(host.repository_web_url(&comp_slug)),
+                                    };
+                                    if let Ok(Some(comp_pr)) = host
+                                        .find_open_pr_for_branch(&comp_repo_ref, &primary_head_ref)
+                                        .await
+                                        && let Ok(comp_pr_num) =
+                                            comp_pr.pull_request.pull_request_id.parse::<u64>()
+                                    {
+                                        let _ = self
+                                            .handoff_pr_for_host(
+                                                &comp_host,
+                                                &comp.owner,
+                                                &comp.name,
+                                                comp_pr_num,
+                                                operator_login,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            } else if let Some(gh) = &self.github
+                                && let Ok(Some(comp_pr)) = gh
+                                    .find_open_pr_for_branch(
+                                        &comp.owner,
+                                        &comp.name,
+                                        &primary_head_ref,
+                                    )
+                                    .await
                             {
                                 let _ = self
-                                    .handoff_draft_pr_to_human_reviewer(
-                                        &bindings,
+                                    .handoff_pr_for_host(
+                                        &comp_host,
                                         &comp.owner,
                                         &comp.name,
                                         comp_pr.number,

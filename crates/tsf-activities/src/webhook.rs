@@ -741,12 +741,14 @@ impl WebhookProcessor {
 
     fn resolve_repo_workflow_defaults(
         &self,
+        git_host: &GitHostId,
         owner: &str,
         repo: &str,
     ) -> (RunnerPool, String, String) {
         if let Some(sd) = &self.state_dir {
             let mirrors = BareMirrorStore::in_state_dir(sd);
-            if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml")
+            if let Ok(Some(bytes)) =
+                mirrors.read_blob_for_host(git_host, owner, repo, "HEAD", ".tsf.toml")
                 && let Ok(raw) = String::from_utf8(bytes)
                 && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
             {
@@ -756,7 +758,7 @@ impl WebhookProcessor {
         (RunnerPool::LinuxStandard, "main".into(), "tsf/".into())
     }
 
-    fn lookup_mirror_base_branch(&self, payload: &Value) -> Option<String> {
+    fn lookup_mirror_base_branch(&self, git_host: &GitHostId, payload: &Value) -> Option<String> {
         let sd = self.state_dir.as_ref()?;
         let owner = payload
             .get("repository")
@@ -768,7 +770,9 @@ impl WebhookProcessor {
             .and_then(|r| r.get("name"))
             .and_then(Value::as_str)?;
         let mirrors = BareMirrorStore::in_state_dir(sd);
-        let bytes = mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml").ok()??;
+        let bytes = mirrors
+            .read_blob_for_host(git_host, owner, repo, "HEAD", ".tsf.toml")
+            .ok()??;
         let raw = String::from_utf8(bytes).ok()?;
         let cfg = RepoConfig::from_toml_str(&raw).ok()?;
         Some(cfg.git.base_branch)
@@ -790,7 +794,8 @@ impl WebhookProcessor {
             .load_projects()
             .map_err(WebhookProcessError::Projects)?;
 
-        let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
+        let base_branch_override =
+            self.lookup_mirror_base_branch(&GitHostId::github(), &delivery.payload);
         let decision = decode_and_route_github_webhook(
             &delivery.event_type,
             &delivery.delivery_guid,
@@ -938,7 +943,8 @@ impl WebhookProcessor {
             None
         };
 
-        let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
+        let base_branch_override =
+            self.lookup_mirror_base_branch(&delivery.git_host, &delivery.payload);
 
         // Serialize Forgejo `issues` deliveries across read -> route -> Temporal dispatch ->
         // label-history commit (P1-1 & P2-2):
@@ -1210,7 +1216,18 @@ impl WebhookProcessor {
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
                 {
+                    let push_git_host = project
+                        .repos
+                        .iter()
+                        .find(|r| {
+                            r.owner.eq_ignore_ascii_case(&push.source_owner)
+                                && r.name.eq_ignore_ascii_case(&push.source_repo_name)
+                        })
+                        .or_else(|| project.primary_repo())
+                        .map(|r| r.effective_git_host_id())
+                        .unwrap_or_else(GitHostId::github);
                     let (default_pool, _, _) = self.resolve_repo_workflow_defaults(
+                        &push_git_host,
                         &push.source_owner,
                         &push.source_repo_name,
                     );
@@ -1539,8 +1556,12 @@ impl WebhookProcessor {
                 let project_id_clone = routed.project_id.clone();
                 let sender_clone = routed.sender.clone();
 
-                let (default_pool, base_branch, branch_prefix) =
-                    self.resolve_repo_workflow_defaults(&routed.owner, &routed.repo);
+                let routed_git_host = project_entry
+                    .and_then(|p| p.primary_repo())
+                    .map(|r| r.effective_git_host_id())
+                    .unwrap_or_else(GitHostId::github);
+                let (default_pool, base_branch, branch_prefix) = self
+                    .resolve_repo_workflow_defaults(&routed_git_host, &routed.owner, &routed.repo);
 
                 let input = WorkItemWorkflowInput {
                     workitem_id: workflow_id.clone(),
@@ -2346,16 +2367,32 @@ impl WebhookProcessor {
             }
         };
 
+        let primary_host = primary.effective_git_host_id();
         let (_, base_branch, _) =
-            self.resolve_repo_workflow_defaults(&primary.owner, &primary.name);
+            self.resolve_repo_workflow_defaults(&primary_host, &primary.owner, &primary.name);
         let source_sha = match mirrors
-            .resolve_commit_sha(
+            .resolve_commit_sha_for_host(
+                &primary_host,
                 &primary.owner,
                 &primary.name,
                 &format!("refs/heads/{base_branch}"),
             )
-            .or_else(|_| mirrors.resolve_commit_sha(&primary.owner, &primary.name, "refs/heads/main"))
-            .or_else(|_| mirrors.resolve_commit_sha(&primary.owner, &primary.name, "HEAD"))
+            .or_else(|_| {
+                mirrors.resolve_commit_sha_for_host(
+                    &primary_host,
+                    &primary.owner,
+                    &primary.name,
+                    "refs/heads/main",
+                )
+            })
+            .or_else(|_| {
+                mirrors.resolve_commit_sha_for_host(
+                    &primary_host,
+                    &primary.owner,
+                    &primary.name,
+                    "HEAD",
+                )
+            })
         {
             Ok(sha) => sha,
             Err(e) => {

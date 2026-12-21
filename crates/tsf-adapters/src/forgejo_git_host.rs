@@ -737,23 +737,117 @@ impl GitHost for ForgejoGitHost {
 
             let mut review_requested = false;
             let reviewer = reviewer_login.trim();
-            if !reviewer.is_empty()
-                && self
-                    .client
-                    .request_pull_request_reviewers(
-                        owner,
-                        repo,
-                        pr_num,
-                        std::slice::from_ref(&reviewer.to_string()),
-                        AuthorityContext::Factory,
-                    )
-                    .await
-                    .is_ok()
-            {
-                review_requested = true;
+            if !reviewer.is_empty() {
+                let already_requested = pr.requested_reviewers.iter().any(|u| {
+                    u.effective_login().eq_ignore_ascii_case(reviewer)
+                });
+                let is_pr_author = pr
+                    .user
+                    .as_ref()
+                    .is_some_and(|u| u.effective_login().eq_ignore_ascii_case(reviewer));
+                if !already_requested && !is_pr_author {
+                    match self
+                        .client
+                        .request_pull_request_reviewers(
+                            owner,
+                            repo,
+                            pr_num,
+                            std::slice::from_ref(&reviewer.to_string()),
+                            AuthorityContext::Factory,
+                        )
+                        .await
+                    {
+                        Ok(()) => review_requested = true,
+                        Err(ForgejoError::Api { status: 422, .. }) => {
+                            // Forgejo rejects self-review / duplicate review requests with 422;
+                            // treat only 422 as benign while propagating retryable/server/auth errors.
+                            review_requested = false;
+                        }
+                        Err(err) => return Err(Self::map_forgejo_error(err)),
+                    }
+                }
             }
 
             Ok((undrafted, review_requested))
+        })
+    }
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        repository: &'a RepositoryRef,
+        head_branch: &'a str,
+    ) -> BoxGitHostFuture<'a, Option<PullRequestSnapshot>> {
+        Box::pin(async move {
+            self.validate_repo_host(repository)?;
+            let (owner, repo) = split_forgejo_repo(repository)?;
+            let open_prs = self
+                .client
+                .list_pull_requests(owner, repo, "open", AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            let matched = open_prs
+                .into_iter()
+                .find(|pr| pr.head.git_ref == head_branch && pr.head.is_same_repo(owner, repo));
+            Ok(matched.map(|pr| self.snapshot_from_pr(repository, pr)))
+        })
+    }
+
+    fn publish_pr_discussion_update<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+        kind: &'a crate::ticket_tracker::TicketUpdateKind,
+        authority: AuthorityContext,
+    ) -> BoxGitHostFuture<'a, PublicationReceipt> {
+        Box::pin(async move {
+            self.validate_repo_host(&target.repository)?;
+            let (owner, repo) = split_forgejo_repo(&target.repository)?;
+            let pr_num = parse_forgejo_pr_number(target)?;
+            let tracker_id = tsf_policy::identity::TicketTrackerId::new(self.host_id.as_str())
+                .unwrap_or_else(|_| tsf_policy::identity::TicketTrackerId::github());
+            let ticket_adapter = crate::forgejo_ticket_tracker::ForgejoTicketTracker::new(
+                tracker_id.clone(),
+                Arc::clone(&self.client),
+            )
+            .with_git_host_id(self.host_id.clone());
+            let ticket_ref = tsf_policy::identity::TicketRef {
+                tracker: tracker_id,
+                ticket_id: format!("{owner}/{repo}#{pr_num}"),
+                display_key: format!("#{pr_num}"),
+                web_url: target.web_url.clone(),
+            };
+            let update = crate::ticket_tracker::TicketUpdate {
+                repository: target.repository.clone(),
+                ticket: ticket_ref,
+                kind: kind.clone(),
+                authority,
+            };
+            crate::ticket_tracker::TicketTracker::publish_update(&ticket_adapter, &update)
+                .await
+                .map_err(|err| match err {
+                    crate::ticket_tracker::TicketTrackerError::RateLimited {
+                        retry_after_secs,
+                        message,
+                    } => GitHostError::RateLimited {
+                        retry_after_secs,
+                        message,
+                    },
+                    crate::ticket_tracker::TicketTrackerError::NotFound(m) => {
+                        GitHostError::NotFound(m)
+                    }
+                    crate::ticket_tracker::TicketTrackerError::InvalidTarget(m) => {
+                        GitHostError::InvalidTarget(m)
+                    }
+                    crate::ticket_tracker::TicketTrackerError::UnauthorizedAuthority {
+                        operation,
+                        expected,
+                        actual,
+                    } => GitHostError::UnauthorizedAuthority {
+                        operation,
+                        expected,
+                        actual,
+                    },
+                    other => GitHostError::Provider(other.to_string()),
+                })
         })
     }
 

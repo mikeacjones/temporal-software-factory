@@ -1868,6 +1868,19 @@ role = "primary"
     .await;
     let step_b_num: u64 = tracker_out.step_b.ticket_id.parse().unwrap();
 
+    // Round-9 P1-5: Verify `GitHubTicketTracker::list_open_tickets` enumerates open GitHub
+    // tickets cleanly so production multi-provider scheduled Explore has zero GitHub regression!
+    let open_gh_tickets = gh_tracker
+        .list_open_tickets(&repo_ref)
+        .await
+        .expect("GitHubTicketTracker::list_open_tickets must succeed");
+    assert!(
+        open_gh_tickets
+            .iter()
+            .any(|t| t.ticket.display_key == format!("#{step_b_num}")),
+        "expected Step B (#{step_b_num}) in GitHubTicketTracker::list_open_tickets, got {open_gh_tickets:?}"
+    );
+
     // 7. Webhook decoding -> route_normalized_trigger (legacy workflow ID on blocked Step B!) -> WorkItemState
     let issue_payload = json!({
         "action": "labeled",

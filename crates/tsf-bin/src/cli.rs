@@ -1288,8 +1288,9 @@ fn build_webhook_replayer(
     if host_cfg.github.apps.is_empty() {
         return None;
     }
-    let kc = Arc::new(FactoryKeychain::in_dir(state_dir));
-    let gh = Arc::new(GitHubAppClient::new(host_cfg.github.apps, kc).ok()?);
+    let kc: Arc<dyn tsf_adapters::keychain::SecretStore> =
+        Arc::new(FactoryKeychain::in_dir(state_dir));
+    let gh = Arc::new(GitHubAppClient::new(host_cfg.github.apps.clone(), Arc::clone(&kc)).ok()?);
     let ledger = Arc::new(Mutex::new(
         RunsLedger::open(state_dir.join("runs-ledger.db")).ok()?,
     ));
@@ -1307,13 +1308,68 @@ fn build_webhook_replayer(
     let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
         Arc::clone(&gh_surface),
     ));
-    let processor = Arc::new(
-        WebhookProcessor::new(ledger, projects, trigger_client)
-            .with_dependency_resolver(resolver)
-            .with_github_surface(gh_surface)
-            .with_schedule_reconciler(sched_reconciler)
-            .with_state_dir(state_dir.to_path_buf()),
-    );
+    let mut processor_builder = WebhookProcessor::new(ledger, projects, trigger_client)
+        .with_dependency_resolver(resolver)
+        .with_github_surface(gh_surface)
+        .with_schedule_reconciler(sched_reconciler)
+        .with_state_dir(state_dir.to_path_buf());
+
+    // P1-1 (Round 9): Share Forgejo TicketTracker & blocker dependency resolver registration
+    // with live ingress so scheduled GitHub webhook replay recovers hybrid PR merge ticket
+    // closures durably!
+    let mut tracker_provider_configs: std::collections::BTreeMap<
+        String,
+        (Option<String>, Option<String>),
+    > = std::collections::BTreeMap::new();
+    for (id, cfg) in &host_cfg.ticket_trackers {
+        if cfg.adapter == tsf_policy::config::TicketTrackerAdapterKind::Forgejo {
+            tracker_provider_configs.insert(
+                id.clone(),
+                (cfg.base_url.clone(), cfg.credential_account.clone()),
+            );
+        }
+    }
+    for (id, cfg) in &host_cfg.git_hosts {
+        if cfg.adapter == tsf_policy::config::GitHostAdapterKind::Forgejo {
+            tracker_provider_configs
+                .entry(id.clone())
+                .or_insert_with(|| (cfg.base_url.clone(), cfg.credential_account.clone()));
+        }
+    }
+    for (provider_id, (base_url_opt, cred_acct_opt)) in tracker_provider_configs {
+        let Some(base_url) = base_url_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let token_acct = cred_acct_opt
+            .clone()
+            .unwrap_or_else(|| format!("forgejo-factory-token-{provider_id}"));
+        if let Ok(token_bytes) = kc.read_secret(&token_acct)
+            && let Ok(token) = std::str::from_utf8(&token_bytes)
+            && !token.trim().is_empty()
+            && let Ok(fclient) = tsf_adapters::forgejo_client::ForgejoClient::new(base_url)
+        {
+            let fclient = Arc::new(fclient.with_factory_token(token.trim()));
+            if let Ok(tracker_id) = tsf_policy::identity::TicketTrackerId::new(&provider_id) {
+                processor_builder = processor_builder.with_ticket_tracker(Arc::new(
+                    tsf_adapters::forgejo_ticket_tracker::ForgejoTicketTracker::new(
+                        tracker_id,
+                        Arc::clone(&fclient),
+                    ),
+                ));
+            }
+            processor_builder = processor_builder.with_provider_dependency_resolver(
+                provider_id,
+                Arc::new(
+                    tsf_activities::webhook::ForgejoBlockerDependencyResolver::new(fclient),
+                ),
+            );
+        }
+    }
+    let processor = Arc::new(processor_builder);
     let mut replayer = GitHubWebhookReplayer::new(gh, processor);
     if let Some(sink) = ops_sink {
         replayer = replayer.with_ops_sink(sink);

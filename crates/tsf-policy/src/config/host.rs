@@ -321,6 +321,7 @@ impl HostConfig {
         self.github.validate()?;
         validate_git_hosts(&self.git_hosts)?;
         validate_ticket_trackers(&self.ticket_trackers)?;
+        validate_provider_id_equivalence(&self.git_hosts, &self.ticket_trackers)?;
         validate_capacity_groups_and_platforms(
             &self.capacity,
             &self.capacity_groups,
@@ -666,6 +667,43 @@ fn validate_ticket_trackers(
             return Err(ConfigError::validation(
                 "ticket_trackers.github must use adapter = \"github\"",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_provider_id_equivalence(
+    git_hosts: &BTreeMap<String, GitHostConfig>,
+    ticket_trackers: &BTreeMap<String, TicketTrackerConfig>,
+) -> Result<(), ConfigError> {
+    for (id, gh_cfg) in git_hosts {
+        let Some(tt_cfg) = ticket_trackers.get(id) else {
+            continue;
+        };
+        let adapters_match = matches!(
+            (gh_cfg.adapter, tt_cfg.adapter),
+            (GitHostAdapterKind::Github, TicketTrackerAdapterKind::Github)
+                | (
+                    GitHostAdapterKind::Forgejo,
+                    TicketTrackerAdapterKind::Forgejo
+                )
+        );
+        if !adapters_match {
+            return Err(ConfigError::validation(format!(
+                "provider id '{id}' is defined in both [git_hosts.{id}] ({:?}) and [ticket_trackers.{id}] ({:?}) with incompatible adapters; assign distinct provider IDs for distinct services",
+                gh_cfg.adapter, tt_cfg.adapter
+            )));
+        }
+        let norm_url = |u: Option<&String>| -> Option<String> {
+            u.map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        };
+        let gh_url = norm_url(gh_cfg.base_url.as_ref());
+        let tt_url = norm_url(tt_cfg.base_url.as_ref());
+        if gh_url != tt_url {
+            return Err(ConfigError::validation(format!(
+                "provider id '{id}' is defined in both [git_hosts.{id}] (base_url={gh_url:?}) and [ticket_trackers.{id}] (base_url={tt_url:?}) with different endpoints; assign distinct provider IDs for separate provider instances"
+            )));
         }
     }
     Ok(())

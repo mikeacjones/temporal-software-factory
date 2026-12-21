@@ -234,6 +234,8 @@ pub struct ForgejoPullRequest {
     pub user: Option<ForgejoUser>,
     #[serde(default)]
     pub labels: Vec<ForgejoLabel>,
+    #[serde(default)]
+    pub requested_reviewers: Vec<ForgejoUser>,
 }
 
 /// Request body for `POST /api/v1/repos/{owner}/{repo}/pulls`.

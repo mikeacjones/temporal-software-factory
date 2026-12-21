@@ -30,7 +30,9 @@ use tsf_adapters::ticket_tracker::{
 };
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig};
-use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef, TicketTrackerId};
+use tsf_policy::identity::{
+    GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId,
+};
 use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, validate_code_change_against_contract,
@@ -114,6 +116,7 @@ pub(crate) struct ResolvedProjectProviderBindings {
     pub(crate) tracker_id: TicketTrackerId,
     pub(crate) tracker_repo_slug: String,
     pub(crate) primary_git_host: GitHostId,
+    pub(crate) standalone_pr_mode: bool,
 }
 
 /// Resolve authoritative per-project Git host and Ticket tracker bindings from
@@ -171,6 +174,7 @@ pub(crate) fn resolve_project_provider_bindings(
             tracker_id,
             tracker_repo_slug,
             primary_git_host,
+            standalone_pr_mode: false,
         });
     }
 
@@ -187,6 +191,7 @@ pub(crate) fn resolve_project_provider_bindings(
         tracker_id: TicketTrackerId::github(),
         tracker_repo_slug: format!("{owner}/{repo}"),
         primary_git_host: GitHostId::github(),
+        standalone_pr_mode: false,
     })
 }
 
@@ -802,6 +807,77 @@ impl LiveImplementEffectsPublisher {
         (repo_ref, ticket_ref)
     }
 
+    async fn publish_standalone_pr_discussion(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        kind: TicketUpdateKind,
+    ) -> Result<u64, ActivityError> {
+        let host_id = &bindings.primary_git_host;
+        if let Some(host) = self.git_hosts.get(host_id) {
+            let repo_slug = format!("{owner}/{repo}");
+            let pr_ref = PullRequestRef {
+                repository: RepositoryRef {
+                    git_host: host_id.clone(),
+                    repository: repo_slug.clone(),
+                    web_url: Some(host.repository_web_url(&repo_slug)),
+                },
+                pull_request_id: pr_number.to_string(),
+                display_key: format!("#{pr_number}"),
+                web_url: Some(host.pull_request_web_url(&repo_slug, &pr_number.to_string())),
+            };
+            let receipt = host
+                .publish_pr_discussion_update(&pr_ref, &kind, AuthorityContext::Factory)
+                .await
+                .map_err(|err| {
+                    git_host_error_to_activity_error("publish_pr_discussion_update", err)
+                })?;
+            return Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok())
+                .or_else(|| receipt.external_id.parse::<u64>().ok())
+                .unwrap_or(0));
+        }
+        if *host_id == GitHostId::github()
+            && let Some(gh) = &self.github
+        {
+            return match kind {
+                TicketUpdateKind::AddLabels { labels } => {
+                    gh.add_labels(owner, repo, pr_number, &labels)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    Ok(0)
+                }
+                TicketUpdateKind::RemoveLabel { label } => {
+                    gh.remove_label(owner, repo, pr_number, &label)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("remove_label", err))?;
+                    Ok(0)
+                }
+                TicketUpdateKind::Comment { body } => gh
+                    .create_comment(owner, repo, pr_number, &body)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("create_comment", err)),
+                TicketUpdateKind::PinnedStatusComment { workitem_id, body } => gh
+                    .upsert_pinned_status_comment(owner, repo, pr_number, &workitem_id, &body)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("upsert_pinned_status_comment", err)
+                    }),
+                TicketUpdateKind::Close { .. } => Ok(0),
+            };
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(format!(
+                "git host '{}' is not configured for standalone PR discussion update (refusing cross-provider fallback)",
+                host_id
+            )),
+        )))
+    }
+
     async fn ticket_add_labels(
         &self,
         bindings: &ResolvedProjectProviderBindings,
@@ -810,6 +886,20 @@ impl LiveImplementEffectsPublisher {
         issue_number: u64,
         labels: &[String],
     ) -> Result<(), ActivityError> {
+        if bindings.standalone_pr_mode {
+            return self
+                .publish_standalone_pr_discussion(
+                    bindings,
+                    owner,
+                    repo,
+                    issue_number,
+                    TicketUpdateKind::AddLabels {
+                        labels: labels.to_vec(),
+                    },
+                )
+                .await
+                .map(|_| ());
+        }
         if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
             let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
             tracker
@@ -848,6 +938,20 @@ impl LiveImplementEffectsPublisher {
         issue_number: u64,
         label: &str,
     ) -> Result<(), ActivityError> {
+        if bindings.standalone_pr_mode {
+            return self
+                .publish_standalone_pr_discussion(
+                    bindings,
+                    owner,
+                    repo,
+                    issue_number,
+                    TicketUpdateKind::RemoveLabel {
+                        label: label.to_string(),
+                    },
+                )
+                .await
+                .map(|_| ());
+        }
         if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
             let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
             tracker
@@ -886,6 +990,20 @@ impl LiveImplementEffectsPublisher {
         issue_number: u64,
         body: &str,
     ) -> Result<(), ActivityError> {
+        if bindings.standalone_pr_mode {
+            return self
+                .publish_standalone_pr_discussion(
+                    bindings,
+                    owner,
+                    repo,
+                    issue_number,
+                    TicketUpdateKind::Comment {
+                        body: body.to_string(),
+                    },
+                )
+                .await
+                .map(|_| ());
+        }
         if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
             let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
             tracker
@@ -926,6 +1044,20 @@ impl LiveImplementEffectsPublisher {
         workitem_id: &str,
         body: &str,
     ) -> Result<u64, ActivityError> {
+        if bindings.standalone_pr_mode {
+            return self
+                .publish_standalone_pr_discussion(
+                    bindings,
+                    owner,
+                    repo,
+                    issue_number,
+                    TicketUpdateKind::PinnedStatusComment {
+                        workitem_id: workitem_id.to_string(),
+                        body: body.to_string(),
+                    },
+                )
+                .await;
+        }
         if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
             let (repository, ticket) = Self::ticket_update_refs(bindings, issue_number);
             let receipt = tracker
@@ -1182,15 +1314,13 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
     > {
         Box::pin(async move {
             let mut bindings = self.resolve_bindings(&input)?;
-            // P1-8: Standalone PR Rework (`workitem/.../pr/<n>`) carries the PR number on
-            // `primary_git_host` in `input.issue_number`, NOT an issue number on a separate
-            // Ticket tracker. Preserve standalone PR identity so GitHub PR #7 NEVER mutates
-            // unrelated Forgejo ticket #7!
+            // P1-7 (Round 9): Standalone PR Rework (`workitem/.../pr/<n>`) carries the PR number
+            // on `primary_git_host` in `input.issue_number`, NOT an issue number on a Ticket
+            // tracker. Route discussion updates strictly through `GitHost::publish_pr_discussion_update`
+            // (never fabricating a TicketTrackerId from primary_git_host)!
             let is_standalone_pr_workitem = input.workitem_id.contains("/pr/");
             if is_standalone_pr_workitem {
-                bindings.tracker_id = TicketTrackerId::new(bindings.primary_git_host.as_str())
-                    .unwrap_or_else(|_| TicketTrackerId::github());
-                bindings.tracker_repo_slug = format!("{}/{}", input.owner, input.repo);
+                bindings.standalone_pr_mode = true;
             }
             let effective_role = match &input.effect {
                 ImplementEffectKind::CodeChange { task_role, .. } => task_role.or(input.task_role),
@@ -2218,14 +2348,37 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     )),
                                 ))
                             })?;
-                            let snap = host
-                                .open_or_update_pr(
+                            let repo_ref = RepositoryRef {
+                                git_host: target_git_host.clone(),
+                                repository: target_slug.clone(),
+                                web_url: Some(host.repository_web_url(&target_slug)),
+                            };
+                            // P1-6 (Round 9): Standalone Forgejo PR Rework MUST preserve the
+                            // existing human-authored PR title, description, and draft/ready state
+                            // (never overwriting it with a synthetic ticket title/body/WIP/marker)!
+                            let snap = if target.is_primary
+                                && is_standalone_pr_workitem
+                                && let Some(existing_num) = pr_number_hint
+                            {
+                                let pr_ref = PullRequestRef {
+                                    repository: repo_ref,
+                                    pull_request_id: existing_num.to_string(),
+                                    display_key: format!("#{existing_num}"),
+                                    web_url: Some(host.pull_request_web_url(
+                                        &target_slug,
+                                        &existing_num.to_string(),
+                                    )),
+                                };
+                                host.get_pull_request(&pr_ref).await.map_err(|err| {
+                                    git_host_error_to_activity_error(
+                                        "get_pull_request(standalone_rework)",
+                                        err,
+                                    )
+                                })?
+                            } else {
+                                host.open_or_update_pr(
                                     &PullRequestMutation {
-                                        repository: RepositoryRef {
-                                            git_host: target_git_host.clone(),
-                                            repository: target_slug.clone(),
-                                            web_url: Some(host.repository_web_url(&target_slug)),
-                                        },
+                                        repository: repo_ref,
                                         base_branch: target.base_branch.clone(),
                                         head_branch: branch_name.clone(),
                                         title: effective_proposal.pr_title.clone(),
@@ -2240,7 +2393,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .await
                                 .map_err(|err| {
                                     git_host_error_to_activity_error("open_or_update_pr", err)
-                                })?;
+                                })?
+                            };
                             let pr_num = snap
                                 .pull_request
                                 .pull_request_id

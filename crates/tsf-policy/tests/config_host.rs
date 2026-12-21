@@ -399,3 +399,37 @@ capabilities = ["macos", "arm64", "xcode", "ios-simulator"]
     ));
 }
 
+#[test]
+fn host_config_rejects_same_provider_id_with_conflicting_base_url_or_adapter() {
+    let diff_urls = format!(
+        r#"{VALID_HOST_TOML}
+[git_hosts.shared_id]
+adapter = "forgejo"
+base_url = "https://git-a.example.test"
+
+[ticket_trackers.shared_id]
+adapter = "forgejo"
+base_url = "https://git-b.example.test"
+"#
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&diff_urls),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let diff_adapters = format!(
+        r#"{VALID_HOST_TOML}
+[git_hosts.mixed_id]
+adapter = "github"
+
+[ticket_trackers.mixed_id]
+adapter = "forgejo"
+base_url = "https://forgejo.example.test"
+"#
+    );
+    assert!(matches!(
+        HostConfig::from_toml_str(&diff_adapters),
+        Err(ConfigError::Validation(_))
+    ));
+}
+

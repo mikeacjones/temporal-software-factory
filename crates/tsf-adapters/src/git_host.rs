@@ -254,6 +254,40 @@ pub trait GitHost: Send + Sync {
         Box::pin(async { Ok((false, false)) })
     }
 
+    /// Find an open pull request in `repository` whose head branch matches `head_branch`
+    /// (`P4H` P1-2, multi-repo companion PR review propagation).
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        repository: &'a RepositoryRef,
+        _head_branch: &'a str,
+    ) -> BoxGitHostFuture<'a, Option<PullRequestSnapshot>> {
+        let host = self.host_id().clone();
+        let repo = repository.repository.clone();
+        Box::pin(async move {
+            Err(GitHostError::UnsupportedCapability(format!(
+                "git host '{host}' does not implement find_open_pr_for_branch({repo})"
+            )))
+        })
+    }
+
+    /// Publish a standalone pull-request discussion update (comment, pinned status, labels)
+    /// directly onto the Git host that owns `target`, independent of the Project's Ticket tracker
+    /// (`P4H` P1-7, ADR-0020).
+    fn publish_pr_discussion_update<'a>(
+        &'a self,
+        target: &'a PullRequestRef,
+        _kind: &'a crate::ticket_tracker::TicketUpdateKind,
+        _authority: AuthorityContext,
+    ) -> BoxGitHostFuture<'a, PublicationReceipt> {
+        let host = self.host_id().clone();
+        let pr_id = target.pull_request_id.clone();
+        Box::pin(async move {
+            Err(GitHostError::UnsupportedCapability(format!(
+                "git host '{host}' does not implement publish_pr_discussion_update(#{pr_id})"
+            )))
+        })
+    }
+
     /// Conditionally merge a pull request enforcing `req.expected_head_sha`.
     fn merge_pr<'a>(
         &'a self,

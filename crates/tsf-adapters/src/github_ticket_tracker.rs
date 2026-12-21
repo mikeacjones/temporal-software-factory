@@ -556,6 +556,67 @@ impl TicketTracker for GitHubTicketTracker {
         })
     }
 
+    fn list_open_tickets<'a>(
+        &'a self,
+        repository: &'a RepositoryRef,
+    ) -> BoxTicketTrackerFuture<'a, Vec<TicketSnapshot>> {
+        Box::pin(async move {
+            let (owner, repo) = repository
+                .repository
+                .split_once('/')
+                .filter(|(o, r)| !o.trim().is_empty() && !r.trim().is_empty() && !r.contains('/'))
+                .ok_or_else(|| {
+                    TicketTrackerError::InvalidTarget(format!(
+                        "invalid repository '{}': expected 'owner/repo'",
+                        repository.repository
+                    ))
+                })?;
+            let issues = HumanSurface::list_repo_issues_detailed(self.app_client.as_ref(), owner, repo)
+                .await
+                .map_err(Self::map_github_error)?;
+            let mut out = Vec::new();
+            for issue in issues {
+                if !issue.state.eq_ignore_ascii_case("open") {
+                    continue;
+                }
+                let raw_comments = HumanSurface::list_issue_comments(
+                    self.app_client.as_ref(),
+                    owner,
+                    repo,
+                    issue.number,
+                )
+                .await
+                .map_err(Self::map_github_error)?;
+                let comments = raw_comments
+                    .into_iter()
+                    .map(|c| TicketCommentSnapshot {
+                        comment_id: c.id.to_string(),
+                        author: c.author,
+                        is_bot: c.is_bot,
+                        body: c.body,
+                    })
+                    .collect();
+                let num_str = issue.number.to_string();
+                out.push(TicketSnapshot {
+                    ticket: TicketRef {
+                        tracker: self.tracker_id.clone(),
+                        ticket_id: format!("{owner}/{repo}#{num_str}"),
+                        display_key: format!("#{num_str}"),
+                        web_url: Some(self.ticket_web_url(&repository.repository, &num_str)),
+                    },
+                    repository: Some(repository.clone()),
+                    title: issue.title,
+                    body: issue.body,
+                    state: issue.state,
+                    labels: issue.labels,
+                    comments,
+                    open_blocker_count: None,
+                });
+            }
+            Ok(out)
+        })
+    }
+
     fn publish_update<'a>(
         &'a self,
         update: &'a TicketUpdate,

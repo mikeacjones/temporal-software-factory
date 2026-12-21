@@ -1370,6 +1370,10 @@ desktop_notifications = false
                 rev_out.undrafted,
                 "handoff_to_human_review MUST undraft WIP: Forgejo PR"
             );
+            assert!(
+                rev_out.review_requested,
+                "handoff_to_human_review MUST request reviewer 'operator' on live Forgejo PR"
+            );
             let pr_after_handoff = client
                 .get_pull_request("operator", "forgejo-app", fj_pr.number, AuthorityContext::Factory)
                 .await
@@ -1379,6 +1383,246 @@ desktop_notifications = false
                 "Forgejo PR MUST be undrafted after human review handoff, got title='{}' draft={}",
                 pr_after_handoff.title,
                 pr_after_handoff.draft
+            );
+            assert!(
+                pr_after_handoff
+                    .requested_reviewers
+                    .iter()
+                    .any(|u| u.effective_login().eq_ignore_ascii_case("operator")),
+                "Forgejo PR MUST list 'operator' in requested_reviewers, got {:?}",
+                pr_after_handoff.requested_reviewers
+            );
+
+            // Round-9 P1-7: Decoupled Forgejo Git host (`forgejo_code`) + separate Ticket tracker
+            // (`forgejo_tickets`, with NO tracker named `forgejo_code`) MUST publish standalone PR
+            // discussion updates directly via `GitHost::publish_pr_discussion_update`!
+            let decoupled_dir = TempDir::new().expect("decoupled tempdir");
+            std::fs::write(
+                decoupled_dir.path().join("projects.toml"),
+                r#"
+version = 1
+
+[[projects]]
+project_id = "decoupled-proj"
+enabled = true
+autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_tickets"
+
+[[projects.repos]]
+git_host = "forgejo_code"
+owner = "operator"
+name = "forgejo-app"
+role = "primary"
+"#,
+            )
+            .expect("write decoupled projects.toml");
+            let mut decoupled_git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>> = BTreeMap::new();
+            let code_host_id = GitHostId::new("forgejo_code").unwrap();
+            decoupled_git_hosts.insert(
+                code_host_id.clone(),
+                Arc::new(ForgejoGitHost::new(code_host_id, Arc::clone(&client))),
+            );
+            let decoupled_pub = LiveImplementEffectsPublisher::new_multi_provider(
+                decoupled_dir.path().to_path_buf(),
+                Arc::clone(&ledger),
+                None,
+                Arc::new(FactoryKeychain::in_dir(decoupled_dir.path())),
+                "unused".into(),
+                "TSF".into(),
+                "tsf@example.test".into(),
+                None,
+                None,
+                None,
+                decoupled_git_hosts,
+                BTreeMap::new(),
+            );
+            let decoupled_out = decoupled_pub
+                .publish_implement_effects(PublishImplementEffectsInput {
+                    run_id: RunId::from_parts(1_700_000_000_172, 44),
+                    workitem_id: format!(
+                        "workitem/v2/pr/forgejo_code/operator%2Fforgejo-app/{}",
+                        fj_pr.number
+                    ),
+                    project_id: "decoupled-proj".into(),
+                    owner: "operator".into(),
+                    repo: "forgejo-app".into(),
+                    issue_number: fj_pr.number,
+                    epoch_id: 1,
+                    pool: RunnerPool::LinuxStandard,
+                    task_role: None,
+                    harness: None,
+                    model: None,
+                    duration_ms: 1,
+                    started_at_ms: 1,
+                    finished_at_ms: 2,
+                    usage: UsageStats::default(),
+                    effect: ImplementEffectKind::OperatorPaused {
+                        pr_number: Some(fj_pr.number),
+                    },
+                })
+                .await
+                .expect("standalone Forgejo PR discussion MUST succeed via GitHost even when git_host != ticket_tracker");
+            assert!(
+                decoupled_out.pinned_comment_id.is_some(),
+                "standalone Forgejo PR discussion update must publish pinned status via GitHost"
+            );
+
+            // Round-9 P1-5: Verify production-style `ticket_trackers` registry containing
+            // `TicketTrackerId::github()` routes scheduled Explore via `TicketTracker::list_open_tickets`
+            // (paired with Matrix 1 conformance testing `GitHubTicketTracker::list_open_tickets` directly)!
+            struct StubRegisteredGithubTracker;
+            impl TicketTracker for StubRegisteredGithubTracker {
+                fn tracker_id(&self) -> &TicketTrackerId {
+                    static ID: std::sync::OnceLock<TicketTrackerId> = std::sync::OnceLock::new();
+                    ID.get_or_init(TicketTrackerId::github)
+                }
+                fn ticket_web_url(&self, repository: &str, ticket_id: &str) -> String {
+                    format!("https://github.com/{repository}/issues/{ticket_id}")
+                }
+                fn read<'a>(
+                    &'a self,
+                    ticket: &'a TicketRef,
+                ) -> BoxTicketTrackerFuture<'a, TicketSnapshot> {
+                    let ticket = ticket.clone();
+                    Box::pin(async move {
+                        Ok(TicketSnapshot {
+                            ticket,
+                            repository: None,
+                            title: "Scheduled GitHub Intake".into(),
+                            body: "GitHub intake body".into(),
+                            state: "open".into(),
+                            labels: vec!["tsf:intake".into()],
+                            comments: Vec::new(),
+                            open_blocker_count: Some(0),
+                        })
+                    })
+                }
+                fn reconcile_plan<'a>(
+                    &'a self,
+                    _plan: &'a AuthorizedTicketPlan,
+                ) -> BoxTicketTrackerFuture<'a, PlanReceipt> {
+                    Box::pin(async { Err(TicketTrackerError::Configuration("unused".into())) })
+                }
+                fn reconcile_dependencies<'a>(
+                    &'a self,
+                    _parent: &'a TicketRef,
+                ) -> BoxTicketTrackerFuture<'a, DependencySnapshot> {
+                    Box::pin(async { Err(TicketTrackerError::Configuration("unused".into())) })
+                }
+                fn publish_update<'a>(
+                    &'a self,
+                    _update: &'a TicketUpdate,
+                ) -> BoxTicketTrackerFuture<'a, tsf_policy::trigger::PublicationReceipt> {
+                    Box::pin(async { Err(TicketTrackerError::Configuration("unused".into())) })
+                }
+                fn list_open_tickets<'a>(
+                    &'a self,
+                    repository: &'a tsf_policy::identity::RepositoryRef,
+                ) -> BoxTicketTrackerFuture<'a, Vec<TicketSnapshot>> {
+                    let repo_clone = repository.clone();
+                    Box::pin(async move {
+                        Ok(vec![TicketSnapshot {
+                            ticket: TicketRef {
+                                tracker: TicketTrackerId::github(),
+                                ticket_id: format!("{}#55", repo_clone.repository),
+                                display_key: "#55".into(),
+                                web_url: Some(format!(
+                                    "https://github.com/{}/issues/55",
+                                    repo_clone.repository
+                                )),
+                            },
+                            repository: Some(repo_clone),
+                            title: "Scheduled GitHub Intake".into(),
+                            body: "GitHub intake body".into(),
+                            state: "open".into(),
+                            labels: vec!["tsf:intake".into()],
+                            comments: Vec::new(),
+                            open_blocker_count: Some(0),
+                        }])
+                    })
+                }
+            }
+            let gh_sched_dir = TempDir::new().expect("gh sched tempdir");
+            std::fs::write(
+                gh_sched_dir.path().join("projects.toml"),
+                r#"
+version = 1
+
+[[projects]]
+project_id = "gh-sched-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "gh-app"
+role = "primary"
+"#,
+            )
+            .expect("write gh sched projects.toml");
+            // Seed a tiny bare mirror with HEAD so `fetch_explore_context` resolves base_sha cleanly.
+            let gh_mirror_path = BareMirrorStore::in_state_dir(gh_sched_dir.path())
+                .repo_mirror_path("mikeacjones", "gh-app")
+                .unwrap();
+            std::fs::create_dir_all(gh_mirror_path.parent().unwrap()).unwrap();
+            let tmp_src = TempDir::new().unwrap();
+            let _ = Command::new("git").args(["init", "-b", "main"]).current_dir(tmp_src.path()).output();
+            std::fs::write(tmp_src.path().join("README.md"), "hi\n").unwrap();
+            let _ = Command::new("git").args(["add", "."]).current_dir(tmp_src.path()).output();
+            let _ = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-m", "init"])
+                .current_dir(tmp_src.path())
+                .output();
+            let _ = Command::new("git")
+                .args(["clone", "--bare", tmp_src.path().to_str().unwrap(), gh_mirror_path.to_str().unwrap()])
+                .output();
+
+            let mut gh_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>> = BTreeMap::new();
+            gh_trackers.insert(
+                TicketTrackerId::github(),
+                Arc::new(StubRegisteredGithubTracker),
+            );
+            let gh_explore_fetcher = LiveExploreContextFetcher::new_multi_provider(
+                gh_sched_dir.path().to_path_buf(),
+                Arc::clone(&ledger),
+                None,
+                BTreeMap::new(),
+                gh_trackers,
+            );
+            let gh_sched_out = gh_explore_fetcher
+                .fetch_scheduled_explore_target(
+                    tsf_workflows::activities::FetchScheduledExploreTargetInput {
+                        run_id: RunId::from_parts(1_700_000_000_173, 55),
+                        project_id: "gh-sched-proj".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "gh-app".into(),
+                        schedule_name: "nightly-gh".into(),
+                        prompt_file: String::new(),
+                        pool: RunnerPool::LinuxStandard,
+                        schedule_ticket_policy: None,
+                        manual_trigger: true,
+                        now_ms: 1_700_000_000_173,
+                    },
+                )
+                .await
+                .expect("production-style GitHubTicketTracker scheduled Explore must succeed");
+            assert_eq!(
+                gh_sched_out.target_issue_number,
+                Some(55),
+                "registered GitHub TicketTracker::list_open_tickets MUST select GitHub tsf:intake issue #55"
             );
 
             // Round-8 P1-7: Verify multi-provider `LiveReworkContextFetcher::new_multi_provider`

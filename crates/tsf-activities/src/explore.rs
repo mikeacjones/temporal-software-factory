@@ -798,6 +798,7 @@ impl LiveExploreEffectsPublisher {
                 tracker_id: TicketTrackerId::github(),
                 tracker_repo_slug: format!("{}/{}", input.owner, input.repo),
                 primary_git_host: GitHostId::github(),
+                standalone_pr_mode: false,
             })
         } else {
             Err(ActivityError::Application(Box::new(
