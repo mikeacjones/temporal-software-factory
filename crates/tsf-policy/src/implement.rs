@@ -349,6 +349,53 @@ pub fn render_draft_pr_body(
     )
 }
 
+/// Render a Draft PR description that emits `Closes #<n>` strictly when `same_provider_and_repo`
+/// is `true` (same provider AND same repository slug), and otherwise emits a canonical non-closing
+/// `Tracks ...` reference so hybrid or cross-repo PRs NEVER close unrelated issues on the working
+/// Git host (`P4H` P1-7, ADR-0020).
+pub fn render_draft_pr_body_for_tracker(
+    issue_number: u64,
+    same_provider_and_repo: bool,
+    tracker_repo: &str,
+    tracker_web_url: Option<&str>,
+    proposal: &CodeChangeProposal,
+    artifact_url_rewrites: &BTreeMap<String, String>,
+    sibling_prs: &[(String, u64, String)],
+) -> String {
+    let summary = rewrite_tsf_artifact_links(proposal.summary_md.trim(), artifact_url_rewrites);
+    let evidence = rewrite_tsf_artifact_links(proposal.evidence_md.trim(), artifact_url_rewrites);
+    let merge_danger =
+        rewrite_tsf_artifact_links(proposal.merge_danger_md.trim(), artifact_url_rewrites);
+
+    let issue_link_line = if same_provider_and_repo {
+        format!("Closes #{issue_number}")
+    } else if let Some(url) = tracker_web_url.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("Tracks [{tracker_repo}#{issue_number}]({url})")
+    } else {
+        format!("Tracks {tracker_repo}#{issue_number}")
+    };
+
+    let mut sibling_section = String::new();
+    if !sibling_prs.is_empty() {
+        sibling_section.push_str("\n## Coordinated Pull Requests\n\n");
+        for (repo_slug, pr_num, pr_url) in sibling_prs {
+            if pr_url.trim().is_empty() {
+                let _ = writeln!(&mut sibling_section, "- `{repo_slug}` PR #{pr_num}");
+            } else {
+                let _ = writeln!(
+                    &mut sibling_section,
+                    "- [`{repo_slug}` #{pr_num}]({})",
+                    pr_url.trim()
+                );
+            }
+        }
+    }
+
+    format!(
+        "<!-- tsf-workitem: issue/{issue_number} -->\n{issue_link_line}\n\n## Summary\n\n{summary}\n\n## Evidence\n\n{evidence}\n\n## Merge Danger\n\n{merge_danger}\n{sibling_section}"
+    )
+}
+
 /// Render a structured silent Draft PR body for a `1..N` working-repository Project (`#34` AC 3):
 /// - Embeds `<!-- tsf-workitem: issue/<n> -->` on all coordinated PRs so webhook events route to
 ///   `workitem/<owner>/<primary>/issue/<n>`.

@@ -40,7 +40,7 @@ use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCheckInput, PromptCommentInput, PromptDiscoveryInput,
     PromptPacketInput, append_standalone_pr_screenshots_body, build_delivery_branch_name,
     build_implement_prompt_packet_with_checks, is_bot_status_comment, render_clarification_comment,
-    render_coordinated_draft_pr_body, render_draft_pr_body,
+    render_coordinated_draft_pr_body, render_draft_pr_body_for_tracker,
 };
 use tsf_policy::mcp::{
     AgentTaskRole, NeedsClarificationProposal, RunProposal, validate_required_screenshots,
@@ -57,7 +57,10 @@ use crate::runner_common::{
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
-fn ticket_tracker_error_to_activity_error(op: &str, err: TicketTrackerError) -> ActivityError {
+pub(crate) fn ticket_tracker_error_to_activity_error(
+    op: &str,
+    err: TicketTrackerError,
+) -> ActivityError {
     match err {
         TicketTrackerError::RateLimited {
             retry_after_secs,
@@ -81,7 +84,7 @@ fn ticket_tracker_error_to_activity_error(op: &str, err: TicketTrackerError) -> 
     }
 }
 
-fn git_host_error_to_activity_error(op: &str, err: GitHostError) -> ActivityError {
+pub(crate) fn git_host_error_to_activity_error(op: &str, err: GitHostError) -> ActivityError {
     match err {
         GitHostError::RateLimited {
             retry_after_secs,
@@ -107,16 +110,16 @@ fn git_host_error_to_activity_error(op: &str, err: GitHostError) -> ActivityErro
     }
 }
 
-struct ResolvedProjectProviderBindings {
-    tracker_id: TicketTrackerId,
-    tracker_repo_slug: String,
-    primary_git_host: GitHostId,
+pub(crate) struct ResolvedProjectProviderBindings {
+    pub(crate) tracker_id: TicketTrackerId,
+    pub(crate) tracker_repo_slug: String,
+    pub(crate) primary_git_host: GitHostId,
 }
 
 /// Resolve authoritative per-project Git host and Ticket tracker bindings from
 /// `<state_dir>/projects.toml`, failing closed when `projects.toml` is present on disk (or when
 /// non-GitHub providers are configured) and the project is missing, corrupt, or disabled (`P4H` P1-2).
-fn resolve_project_provider_bindings(
+pub(crate) fn resolve_project_provider_bindings(
     state_dir: &Path,
     project_id: &str,
     owner: &str,
@@ -162,10 +165,7 @@ fn resolve_project_provider_bindings(
             .map(|r| r.effective_git_host_id())
             .unwrap_or_else(GitHostId::github);
         let tracker_repo_slug = project
-            .ticket_tracker_repository
-            .clone()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .effective_ticket_tracker_repository()
             .unwrap_or_else(|| format!("{owner}/{repo}"));
         return Ok(ResolvedProjectProviderBindings {
             tracker_id,
@@ -435,6 +435,9 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
             let base_sha = match remote_base_sha {
                 Some(sha) => sha,
                 None => {
+                    // P2-3: Resolve non-default branches strictly via `refs/heads/<branch>`
+                    // (or `refs/remotes/origin/<branch>`) so a same-named tag cannot satisfy a
+                    // missing branch lookup!
                     let exact = mirrors
                         .resolve_commit_sha(
                             &input.owner,
@@ -442,7 +445,11 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                             &format!("refs/heads/{}", input.base_branch),
                         )
                         .or_else(|_| {
-                            mirrors.resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
+                            mirrors.resolve_commit_sha(
+                                &input.owner,
+                                &input.repo,
+                                &format!("refs/remotes/origin/{}", input.base_branch),
+                            )
                         });
                     let resolved = if is_default_branch_match {
                         exact.or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
@@ -541,7 +548,31 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                 };
                 (existing_pr.map(|p| p.number), existing_head_sha)
             } else {
-                (None, None)
+                // P2-1: Resolve any existing remote delivery branch head SHA on non-GitHub
+                // Git hosts via `ls-remote` so follow-up pushes receive the real push lease.
+                let existing_head = match crate::runner_common::resolve_non_github_repo_remote_and_auth_for_host(
+                    &self.state_dir,
+                    &input.owner,
+                    &input.repo,
+                    Some(&primary_git_host),
+                ) {
+                    Ok(Some((_, base_url, auth))) => {
+                        let remote_url = format!(
+                            "{}/{}/{}.git",
+                            base_url.trim_end_matches('/'),
+                            input.owner,
+                            input.repo
+                        );
+                        let mirror_path = mirrors
+                            .repo_mirror_path_for_host(&primary_git_host, &input.owner, &input.repo)
+                            .unwrap_or_else(|_| self.state_dir.clone());
+                        ls_remote_branch_sha(&mirror_path, &remote_url, &branch_name, &auth)
+                            .ok()
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                (None, existing_head)
             };
 
             let mut broker_commits = Vec::new();
@@ -1129,7 +1160,17 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
         Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let bindings = self.resolve_bindings(&input)?;
+            let mut bindings = self.resolve_bindings(&input)?;
+            // P1-8: Standalone PR Rework (`workitem/.../pr/<n>`) carries the PR number on
+            // `primary_git_host` in `input.issue_number`, NOT an issue number on a separate
+            // Ticket tracker. Preserve standalone PR identity so GitHub PR #7 NEVER mutates
+            // unrelated Forgejo ticket #7!
+            let is_standalone_pr_workitem = input.workitem_id.contains("/pr/");
+            if is_standalone_pr_workitem {
+                bindings.tracker_id = TicketTrackerId::new(bindings.primary_git_host.as_str())
+                    .unwrap_or_else(|_| TicketTrackerId::github());
+                bindings.tracker_repo_slug = format!("{}/{}", input.owner, input.repo);
+            }
             let effective_role = match &input.effect {
                 ImplementEffectKind::CodeChange { task_role, .. } => task_role.or(input.task_role),
                 ImplementEffectKind::ReworkCapReached { .. } => Some(AgentTaskRole::Rework),
@@ -1380,8 +1421,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     let mut force_human_merge = false;
                     let mut all_cumulative_paths: Vec<String> = Vec::new();
                     for target in &targets {
+                        let target_git_host = self.resolve_repo_git_host(
+                            &input.project_id,
+                            &target.owner,
+                            &target.repo,
+                            &bindings.primary_git_host,
+                        );
                         let t_mirror_path = mirrors
-                            .repo_mirror_path(&target.owner, &target.repo)
+                            .repo_mirror_path_for_host(&target_git_host, &target.owner, &target.repo)
                             .map_err(|e| {
                             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                                 format!("invalid repo mirror path: {e}"),
@@ -1879,7 +1926,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             )
                             .await?;
                         let t_mirror_path = mirrors
-                            .repo_mirror_path(&target.owner, &target.repo)
+                            .repo_mirror_path_for_host(&target_git_host, &target.owner, &target.repo)
                             .map_err(|e| {
                             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                                 format!("invalid repo mirror path: {e}"),
@@ -2088,13 +2135,34 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         );
 
                         // 4. Open silent Draft PR idempotently (`draft: true`, `requested_reviewers: []`).
+                        //    P1-7: Emit `Closes #N` ONLY when the ticket tracker provider AND
+                        //    repository match the PR's Git host & repository; otherwise link
+                        //    `Tracks <tracker_repo>#<N>` so merging never closes unrelated issues!
                         let empty_rewrites = BTreeMap::new();
                         let target_slug = format!("{}/{}", target.owner, target.repo);
+                        let same_provider_and_repo = bindings.tracker_id.as_str()
+                            == target_git_host.as_str()
+                            && bindings
+                                .tracker_repo_slug
+                                .eq_ignore_ascii_case(&target_slug);
+                        let tracker_web_url = self
+                            .ticket_trackers
+                            .get(&bindings.tracker_id)
+                            .map(|t| {
+                                t.ticket_web_url(
+                                    &bindings.tracker_repo_slug,
+                                    &input.issue_number.to_string(),
+                                )
+                            });
                         let initial_body = if target.is_primary {
-                            render_draft_pr_body(
+                            render_draft_pr_body_for_tracker(
                                 input.issue_number,
+                                same_provider_and_repo,
+                                &bindings.tracker_repo_slug,
+                                tracker_web_url.as_deref(),
                                 &effective_proposal,
                                 &empty_rewrites,
+                                &[],
                             )
                         } else {
                             render_coordinated_draft_pr_body(
@@ -2211,6 +2279,28 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         let artifacts_dir = run_dir.join("artifacts");
                         if artifacts_dir.exists() {
                             for pub_repo in &mut published_repos {
+                                let pub_git_host = self.resolve_repo_git_host(
+                                    &input.project_id,
+                                    &pub_repo.owner,
+                                    &pub_repo.repo,
+                                    &bindings.primary_git_host,
+                                );
+                                // P2-2: For non-GitHub Git hosts, generate raw artifact URLs from
+                                // the provider's web base (`{repo_web_url}/raw/branch`) instead of
+                                // defaulting to `https://raw.githubusercontent.com`.
+                                let effective_raw_url_base = self.raw_artifact_url_base.clone().or_else(|| {
+                                    if pub_git_host != GitHostId::github() {
+                                        let slug = format!("{}/{}", pub_repo.owner, pub_repo.repo);
+                                        self.git_hosts.get(&pub_git_host).map(|h| {
+                                            format!(
+                                                "{}/raw/branch",
+                                                h.repository_web_url(&slug).trim_end_matches('/')
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                });
                                 let art_res = publish_staged_artifacts_branch(
                                     &ArtifactBranchPublishRequest {
                                         mirror_path: pub_repo.mirror_path.clone(),
@@ -2224,7 +2314,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                         committer_name: self.committer_name.clone(),
                                         committer_email: self.committer_email.clone(),
                                         timestamp_secs: manifest_ts_secs,
-                                        raw_url_base: self.raw_artifact_url_base.clone(),
+                                        raw_url_base: effective_raw_url_base,
                                     },
                                     &signer,
                                 )
@@ -2259,6 +2349,24 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     for (idx, pub_repo) in published_repos.iter_mut().enumerate() {
                         if is_coordinated || !pub_repo.url_rewrites.is_empty() {
                             let target_slug = format!("{}/{}", pub_repo.owner, pub_repo.repo);
+                            let pub_git_host = self.resolve_repo_git_host(
+                                &input.project_id,
+                                &pub_repo.owner,
+                                &pub_repo.repo,
+                                &bindings.primary_git_host,
+                            );
+                            let same_provider_and_repo = bindings.tracker_id.as_str()
+                                == pub_git_host.as_str()
+                                && bindings
+                                    .tracker_repo_slug
+                                    .eq_ignore_ascii_case(&target_slug);
+                            let tracker_web_url =
+                                self.ticket_trackers.get(&bindings.tracker_id).map(|t| {
+                                    t.ticket_web_url(
+                                        &bindings.tracker_repo_slug,
+                                        &input.issue_number.to_string(),
+                                    )
+                                });
                             let sibling_prs: Vec<(String, u64, String)> = all_pr_tuples
                                 .iter()
                                 .filter(|(i, _, _, _)| *i != idx)
@@ -2273,7 +2381,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     &effective_proposal,
                                     &pub_repo.url_rewrites,
                                 )
-                            } else if is_coordinated || !pub_repo.is_primary {
+                            } else if is_coordinated && !pub_repo.is_primary {
                                 render_coordinated_draft_pr_body(
                                     input.issue_number,
                                     &primary_slug,
@@ -2283,10 +2391,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     &sibling_prs,
                                 )
                             } else {
-                                render_draft_pr_body(
+                                render_draft_pr_body_for_tracker(
                                     input.issue_number,
+                                    same_provider_and_repo,
+                                    &bindings.tracker_repo_slug,
+                                    tracker_web_url.as_deref(),
                                     &effective_proposal,
                                     &pub_repo.url_rewrites,
+                                    &sibling_prs,
                                 )
                             };
                             let pub_git_host = self.resolve_repo_git_host(

@@ -22,7 +22,7 @@ use tsf_activities::release_staging::{
     OrchestratorReleaseStagingConfig, OrchestratorReleaseStagingExecutor,
 };
 use tsf_activities::review::{
-    LiveReviewContextFetcher, LiveReviewEffectsPublisher, ReviewPublisherConfig,
+    LiveReviewContextFetcher, LiveReviewEffectsPublisher,
 };
 use tsf_activities::upstream_watch::{LiveUpstreamWatchConfig, LiveUpstreamWatchExecutor};
 use tsf_activities::webhook::{
@@ -904,8 +904,13 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             }
             orch_impl = orch_impl
                 .with_review_context_fetcher(Arc::new(
-                    LiveReviewContextFetcher::new(state_dir.clone(), Arc::clone(&human_surface))
-                        .with_github_app_client(Arc::clone(&gh)),
+                    LiveReviewContextFetcher::new_multi_provider(
+                        state_dir.clone(),
+                        Some(Arc::clone(&human_surface)),
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
+                    )
+                    .with_github_app_client(Arc::clone(&gh)),
                 ))
                 .with_adversarial_stage2_context_fetcher(Arc::new(
                     tsf_activities::adversarial::LiveAdversarialStage2ContextFetcher::new(
@@ -931,14 +936,16 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     }
                     exec
                 }))
-                .with_review_publisher(Arc::new(LiveReviewEffectsPublisher::new(
-                    ReviewPublisherConfig {
-                        state_dir: state_dir.clone(),
-                        ledger: Arc::clone(&ledger),
-                        github: Arc::clone(&human_surface),
-                        ops_sink: ops_sink.clone(),
-                    },
-                )));
+                .with_review_publisher(Arc::new(
+                    LiveReviewEffectsPublisher::new_multi_provider(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        Some(Arc::clone(&human_surface)),
+                        ops_sink.clone(),
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
+                    ),
+                ));
 
             let trigger_client: Arc<dyn tsf_activities::webhook::WebhookTriggerClient> =
                 Arc::new(
@@ -954,19 +961,21 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     ticket_trackers_registry.clone(),
                 )))
                 .with_explore_context_fetcher(Arc::new(
-                    tsf_activities::explore::LiveExploreContextFetcher::new(
+                    tsf_activities::explore::LiveExploreContextFetcher::new_multi_provider(
                         state_dir.clone(),
                         Arc::clone(&ledger),
-                        Arc::clone(&human_surface),
+                        Some(Arc::clone(&human_surface)),
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
                     ),
                 ))
                 .with_explore_publisher(Arc::new(
-                    tsf_activities::explore::LiveExploreEffectsPublisher::new(
-                        tsf_activities::explore::ExplorePublisherConfig {
-                            ledger: Arc::clone(&ledger),
-                            github: Arc::clone(&human_surface),
-                            ops_sink: ops_sink.clone(),
-                        },
+                    tsf_activities::explore::LiveExploreEffectsPublisher::new_multi_provider(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        Some(Arc::clone(&human_surface)),
+                        ops_sink.clone(),
+                        ticket_trackers_registry.clone(),
                     ),
                 ))
                 .with_decompose_executor(Arc::new({
@@ -1131,15 +1140,50 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                 }));
             }
         } else if !git_hosts_registry.is_empty() || !ticket_trackers_registry.is_empty() {
-            orch_impl = orch_impl.with_context_fetcher(Arc::new(
-                LiveWorkItemContextFetcher::new_multi_provider(
+            orch_impl = orch_impl
+                .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new_multi_provider(
                     state_dir.clone(),
                     Arc::clone(&ledger),
                     None,
                     git_hosts_registry.clone(),
                     ticket_trackers_registry.clone(),
-                ),
-            ));
+                )))
+                .with_explore_context_fetcher(Arc::new(
+                    tsf_activities::explore::LiveExploreContextFetcher::new_multi_provider(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        None,
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
+                    ),
+                ))
+                .with_explore_publisher(Arc::new(
+                    tsf_activities::explore::LiveExploreEffectsPublisher::new_multi_provider(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        None,
+                        ops_sink.clone(),
+                        ticket_trackers_registry.clone(),
+                    ),
+                ))
+                .with_review_context_fetcher(Arc::new(
+                    LiveReviewContextFetcher::new_multi_provider(
+                        state_dir.clone(),
+                        None,
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
+                    ),
+                ))
+                .with_review_publisher(Arc::new(
+                    LiveReviewEffectsPublisher::new_multi_provider(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        None,
+                        ops_sink.clone(),
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
+                    ),
+                ));
             if let Some(hc) = &host_cfg {
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(
                     LiveImplementEffectsPublisher::new_multi_provider(

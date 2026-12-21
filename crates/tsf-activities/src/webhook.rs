@@ -29,12 +29,14 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::github_webhook::decode_and_route_github_webhook;
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
+use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
 use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::identity::{
-    GitHostId, TicketRef, WorkItemIdentity, format_workitem_workflow_id,
+    GitHostId, RepositoryRef, TicketRef, TicketTrackerId, WorkItemIdentity,
+    format_workitem_workflow_id,
 };
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::public_release::SemverReleaseTag;
@@ -625,7 +627,9 @@ pub struct WebhookProcessor {
     trigger_client: Arc<dyn WebhookTriggerClient>,
     dependency_resolver: Option<Arc<dyn BlockerDependencyResolver>>,
     provider_dependency_resolvers: BTreeMap<String, Arc<dyn BlockerDependencyResolver>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
     forgejo_endpoints: BTreeMap<String, ForgejoWebhookEndpoint>,
+    forgejo_issue_dispatch_lock: tokio::sync::Mutex<()>,
     schedule_reconciler: Option<Arc<dyn ProjectScheduleReconciler>>,
     github: Option<Arc<dyn HumanSurface>>,
     operator_login: String,
@@ -645,13 +649,23 @@ impl WebhookProcessor {
             trigger_client,
             dependency_resolver: None,
             provider_dependency_resolvers: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
             forgejo_endpoints: BTreeMap::new(),
+            forgejo_issue_dispatch_lock: tokio::sync::Mutex::new(()),
             schedule_reconciler: None,
             github: None,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
             state_dir: None,
             circuit_breaker: None,
         }
+    }
+
+    /// Register an authoritative [`TicketTracker`] adapter so hybrid PR merges reconcile and
+    /// close the external authoritative ticket (`P4H` P1-7, ADR-0020).
+    pub fn with_ticket_tracker(mut self, tracker: Arc<dyn TicketTracker>) -> Self {
+        self.ticket_trackers
+            .insert(tracker.tracker_id().clone(), tracker);
+        self
     }
 
     pub fn with_github_surface(mut self, github: Arc<dyn HumanSurface>) -> Self {
@@ -848,9 +862,10 @@ impl WebhookProcessor {
             .load_projects()
             .map_err(WebhookProcessError::Projects)?;
 
-        // Derive hybrid Ticket tracker bindings dynamically from `projects.toml`
-        // (`ticket_tracker_repository`) strictly scoped to the incoming provider (`delivery.git_host`)
-        // so Forgejo A webhooks can never bind to Forgejo B projects (P1-1).
+        // Derive hybrid Ticket tracker bindings dynamically from `projects.toml` using the shared
+        // `effective_ticket_tracker_repository()` resolver strictly scoped to `delivery.git_host`
+        // so both explicit and default-slug hybrid Projects bind without cross-provider leakage
+        // (`P4H` P1-1 & P1-4).
         let mut effective_bindings: Vec<ForgejoTrackerProjectBinding> = delivery
             .tracker_bindings
             .iter()
@@ -865,21 +880,25 @@ impl WebhookProcessor {
             if tracker_id.as_str() != delivery.git_host.as_str() {
                 continue;
             }
-            if let Some(tracker_repo) = proj
-                .ticket_tracker_repository
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let primary_is_same_host_and_repo = proj.primary_repo().is_some_and(|r| {
+                r.effective_git_host_id().as_str() == tracker_id.as_str()
+                    && proj
+                        .effective_ticket_tracker_repository()
+                        .is_some_and(|tr| tr.eq_ignore_ascii_case(&r.canonical_repository()))
+            });
+            if primary_is_same_host_and_repo {
+                continue;
+            }
+            if let Some(tracker_repo) = proj.effective_ticket_tracker_repository() {
                 let already_present = effective_bindings.iter().any(|b| {
                     b.project_id == proj.project_id
                         && b.tracker_id == tracker_id
-                        && b.tracker_repository.eq_ignore_ascii_case(tracker_repo)
+                        && b.tracker_repository.eq_ignore_ascii_case(&tracker_repo)
                 });
                 if !already_present {
                     effective_bindings.push(ForgejoTrackerProjectBinding {
                         tracker_id,
-                        tracker_repository: tracker_repo.to_string(),
+                        tracker_repository: tracker_repo,
                         project_id: proj.project_id.clone(),
                     });
                 }
@@ -921,10 +940,17 @@ impl WebhookProcessor {
 
         let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
 
-        // Atomically serialize duplicate check, previous-label read, synchronous routing,
-        // delivery GUID claim, and timestamp-guarded label history update under `self.ledger`
-        // so concurrent Forgejo deliveries for the same issue cannot race and synthesize duplicate
-        // `tsf:ready` triggers (P2-2).
+        // Serialize Forgejo `issues` deliveries across read -> route -> Temporal dispatch ->
+        // label-history commit (P1-1 & P2-2):
+        // - Concurrent deliveries cannot race and double-synthesize `tsf:ready`.
+        // - Transient Temporal dispatch failure NEVER advances `forgejo_issue_labels`, so
+        //   redelivery computes the exact same trigger-label transition!
+        let _forgejo_issue_guard = if issue_label_tracking.is_some() {
+            Some(self.forgejo_issue_dispatch_lock.lock().await)
+        } else {
+            None
+        };
+
         let (claimed, decision) = {
             let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
             let cutoff_ms = delivery
@@ -972,18 +998,6 @@ impl WebhookProcessor {
                     received_at_ms: delivery.received_at_ms,
                     dispatched_workflow_id,
                 })?;
-                if inserted
-                    && let Some((ref repo_slug, issue_num, ref current_labels)) =
-                        issue_label_tracking
-                {
-                    let _ = guard.upsert_forgejo_issue_labels(
-                        &provider_id,
-                        repo_slug,
-                        issue_num,
-                        current_labels,
-                        delivery.received_at_ms,
-                    );
-                }
                 (inserted, Some(decision))
             }
         };
@@ -1003,14 +1017,31 @@ impl WebhookProcessor {
 
         // Do NOT run GitHub-only UI echo deduplication against Forgejo deliveries (prevents
         // cross-provider suppression when repositories/numbers overlap across providers).
-        self.process_claimed_routed_delivery(
-            shared_delivery,
-            projects,
-            decision,
-            None,
-            Some(&provider_id),
-        )
-        .await
+        let outcome = self
+            .process_claimed_routed_delivery(
+                shared_delivery,
+                projects,
+                decision,
+                None,
+                Some(&provider_id),
+            )
+            .await?;
+
+        // Commit the observed Forgejo issue label set ONLY AFTER Temporal dispatch succeeds (P1-1).
+        if outcome != WebhookProcessOutcome::Duplicate
+            && let Some((repo_slug, issue_num, current_labels)) = issue_label_tracking
+        {
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            let _ = guard.upsert_forgejo_issue_labels(
+                &provider_id,
+                &repo_slug,
+                issue_num,
+                &current_labels,
+                delivery.received_at_ms,
+            );
+        }
+
+        Ok(outcome)
     }
 
     async fn process_routed_delivery(
@@ -1125,24 +1156,16 @@ impl WebhookProcessor {
                     .projects
                     .iter()
                     .find(|p| p.project_id == push.project_id)
+                    && let Some(reason) = project.protection_floor_admission_error()
                 {
-                    let has_non_github_working = project.working_repos().iter().any(|r| {
-                        r.effective_git_host_id() != GitHostId::github()
+                    tracing::warn!(
+                        project_id = %push.project_id,
+                        reason = %reason,
+                        "refusing BaseBranchPush dispatch fail-closed"
+                    );
+                    return Ok(WebhookProcessOutcome::Dropped {
+                        reason: WebhookDropReason::UnenrolledOrPausedRepo,
                     });
-                    if has_non_github_working
-                        && (project.autonomy_mode == AutonomyMode::AutonomousSquash
-                            || !project.operator_acknowledged_protection_limitations)
-                    {
-                        tracing::warn!(
-                            project_id = %push.project_id,
-                            autonomy_mode = ?project.autonomy_mode,
-                            acknowledged = project.operator_acknowledged_protection_limitations,
-                            "refusing BaseBranchPush dispatch for non-GitHub Project without acknowledged human_merge protection floor (ADR-0020)"
-                        );
-                        return Ok(WebhookProcessOutcome::Dropped {
-                            reason: WebhookDropReason::UnenrolledOrPausedRepo,
-                        });
-                    }
                 }
                 let is_human_revert =
                     is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
@@ -1247,6 +1270,22 @@ impl WebhookProcessor {
                 })
             }
             WebhookRouteDecision::Dispatch(routed) => {
+                let project_entry = projects
+                    .projects
+                    .iter()
+                    .find(|p| p.project_id == routed.project_id);
+                if let Some(proj) = project_entry
+                    && let Some(reason) = proj.protection_floor_admission_error()
+                {
+                    tracing::warn!(
+                        project_id = %proj.project_id,
+                        reason = %reason,
+                        "refusing Dispatch (including /tsf stage-release) fail-closed"
+                    );
+                    return Ok(WebhookProcessOutcome::Dropped {
+                        reason: WebhookDropReason::UnenrolledOrPausedRepo,
+                    });
+                }
                 if let RoutedWebhookDetail::IssueComment {
                     issue_number,
                     slash_command: Some(SlashCommand::StageRelease { version_spec }),
@@ -1268,30 +1307,6 @@ impl WebhookProcessor {
                 let enroll_via_signal_with_start = should_signal_with_start(&routed);
                 let workflow_id = routed.workflow_id.clone();
                 let workitem_kind = routed.workitem_kind;
-                let project_entry = projects
-                    .projects
-                    .iter()
-                    .find(|p| p.project_id == routed.project_id);
-                if let Some(proj) = project_entry {
-                    let has_non_github_working = proj
-                        .working_repos()
-                        .iter()
-                        .any(|r| r.effective_git_host_id() != GitHostId::github());
-                    if has_non_github_working
-                        && (proj.autonomy_mode == AutonomyMode::AutonomousSquash
-                            || !proj.operator_acknowledged_protection_limitations)
-                    {
-                        tracing::warn!(
-                            project_id = %proj.project_id,
-                            autonomy_mode = ?proj.autonomy_mode,
-                            acknowledged = proj.operator_acknowledged_protection_limitations,
-                            "refusing WorkItem dispatch for non-GitHub Project without acknowledged human_merge protection floor (ADR-0020)"
-                        );
-                        return Ok(WebhookProcessOutcome::Dropped {
-                            reason: WebhookDropReason::UnenrolledOrPausedRepo,
-                        });
-                    }
-                }
                 let autonomy_mode = project_entry
                     .map(|p| p.autonomy_mode)
                     .unwrap_or(AutonomyMode::HumanMerge);
@@ -1823,6 +1838,66 @@ impl WebhookProcessor {
                         }
                     }
                 };
+
+                // P1-7: When a primary PR merges on a hybrid or separate-ticket-repo Project,
+                // the PR intentionally omits local `Closes #N`; reconcile and close the
+                // authoritative Ticket tracker item here when registered on `WebhookProcessor`.
+                if pr_merged
+                    && is_primary_source
+                    && !is_human_revert_pr
+                    && !is_retro_pr
+                    && let Some(merged_issue_num) = issue_number
+                    && let Some(proj) = project_entry
+                {
+                    let tracker_id = proj.effective_ticket_tracker_id();
+                    let primary_host = proj
+                        .primary_repo()
+                        .map(|r| r.effective_git_host_id())
+                        .unwrap_or_else(GitHostId::github);
+                    let tracker_repo = proj
+                        .effective_ticket_tracker_repository()
+                        .unwrap_or_else(|| format!("{owner_clone}/{repo_clone}"));
+                    let same_provider_and_repo = tracker_id.as_str() == primary_host.as_str()
+                        && tracker_repo.eq_ignore_ascii_case(&format!("{owner_clone}/{repo_clone}"));
+                    if !same_provider_and_repo
+                        && let Some(tracker) = self.ticket_trackers.get(&tracker_id)
+                    {
+                        let repo_ref = RepositoryRef {
+                            git_host: GitHostId::new(tracker_id.as_str())
+                                .unwrap_or_else(|_| primary_host.clone()),
+                            repository: tracker_repo.clone(),
+                            web_url: None,
+                        };
+                        let ticket_ref = TicketRef {
+                            tracker: tracker_id.clone(),
+                            ticket_id: format!("{tracker_repo}#{merged_issue_num}"),
+                            display_key: format!("#{merged_issue_num}"),
+                            web_url: None,
+                        };
+                        if let Err(err) = tracker
+                            .publish_update(&TicketUpdate {
+                                repository: repo_ref,
+                                ticket: ticket_ref,
+                                kind: TicketUpdateKind::Close {
+                                    reason: Some(format!(
+                                        "merged PR #{} in {owner_clone}/{repo_clone}",
+                                        pr_number.unwrap_or(0)
+                                    )),
+                                },
+                                authority: AuthorityContext::Factory,
+                            })
+                            .await
+                        {
+                            tracing::warn!(
+                                project_id = %proj.project_id,
+                                tracker = %tracker_id,
+                                ticket = %format!("{tracker_repo}#{merged_issue_num}"),
+                                error = %err,
+                                "failed to close external authoritative ticket after hybrid PR merge"
+                            );
+                        }
+                    }
+                }
 
                 // Notify active parent Feature Request `WorkItemWorkflow`(s) when a linked child
                 // PR merges onto the repository's default branch with a valid `merge_commit_sha`

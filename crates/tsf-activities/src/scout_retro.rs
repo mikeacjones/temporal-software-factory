@@ -796,6 +796,21 @@ impl ScoutRetroExecutor for LiveScoutRetroExecutor {
                 });
             }
 
+            if let Some(reason) = project.protection_floor_admission_error() {
+                return Ok(FetchScoutContextOutput {
+                    skip_reason: Some(reason),
+                    base_branch: "main".into(),
+                    base_sha: String::new(),
+                    pool: input.pool,
+                    timeout_minutes: project.max_timeout_minutes,
+                    effective_ticket_policy: ScheduledTicketPolicy::Intake,
+                    max_project_workitems: project.max_concurrent_workitems,
+                    previous_cursor_json: None,
+                    system_prompt: String::new(),
+                    prompt_packet_md: String::new(),
+                });
+            }
+
             if !project.schedules_enabled && !input.manual_trigger {
                 return Ok(FetchScoutContextOutput {
                     skip_reason: Some(format!(

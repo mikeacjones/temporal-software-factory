@@ -174,6 +174,17 @@ pub trait GitHost: Send + Sync {
     /// Provider-generated canonical web URL for a commit SHA.
     fn commit_web_url(&self, repository: &str, sha: &str) -> String;
 
+    /// Provider-generated raw file URL on a branch (used for staged PR screenshot artifact links
+    /// without hardcoding `raw.githubusercontent.com` for non-GitHub Git hosts, `P4H` P2-2).
+    fn raw_blob_url(&self, repository: &str, branch: &str, path: &str) -> String {
+        format!(
+            "{}/raw/branch/{}/{}",
+            self.repository_web_url(repository).trim_end_matches('/'),
+            branch.trim_start_matches('/'),
+            path.trim_start_matches('/')
+        )
+    }
+
     /// Inspect repository metadata, default branch, and default-branch HEAD commit SHA.
     fn inspect<'a>(&'a self, target: &'a RepositoryRef) -> BoxGitHostFuture<'a, RepositorySnapshot>;
 

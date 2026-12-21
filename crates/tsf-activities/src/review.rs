@@ -12,12 +12,17 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_host::{BrakePublicationRequest, GitHost};
 use tsf_adapters::git_mirror::{BareMirrorStore, git_commit_exists};
 use tsf_adapters::github::{CreateCheckRunRequest, GitHubAppClient, HumanSurface, OpsFaultReport};
 use tsf_adapters::github_review::{InlinePullRequestReviewComment, SubmitPullRequestReviewRequest};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
+use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::identity::{
+    GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId, VerificationTarget,
+};
 use tsf_policy::implement::{
     CLARIFICATION_MARKER_PREFIX, PromptCommentInput, is_bot_status_comment,
 };
@@ -28,6 +33,7 @@ use tsf_policy::review::{
     evaluate_review_verdict_conclusion, is_bot_blocking_thread, is_bot_judgement_call_thread,
     render_inline_review_comments, render_pull_request_review_body,
 };
+use tsf_policy::trigger::{AuthorityContext, BrakePublicationPolicy};
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
     ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
@@ -36,9 +42,13 @@ use tsf_workflows::activities::{
     PublishReviewEffectsInput, PublishReviewEffectsOutput, ReviewEffectKind,
 };
 
+use crate::implement::{
+    ResolvedProjectProviderBindings, git_host_error_to_activity_error,
+    resolve_project_provider_bindings, ticket_tracker_error_to_activity_error,
+};
 use crate::runner_common::{
     CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
-    resolve_companion_mirror_state, resolve_pr_head_refspecs, sync_bare_mirror_for_run,
+    resolve_companion_mirror_state, resolve_pr_head_refspecs, sync_bare_mirror_for_run_with_host,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -85,18 +95,40 @@ pub trait ReviewEffectsPublisher: Send + Sync {
 /// `.tsf.toml` diffs from the host bare mirror (`#32` AC 1).
 pub struct LiveReviewContextFetcher {
     state_dir: PathBuf,
-    github: Arc<dyn HumanSurface>,
+    github: Option<Arc<dyn HumanSurface>>,
     github_app_client: Option<Arc<GitHubAppClient>>,
     git_remote_base_url: Option<String>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveReviewContextFetcher {
     pub fn new(state_dir: PathBuf, github: Arc<dyn HumanSurface>) -> Self {
         Self {
             state_dir,
+            github: Some(github),
+            github_app_client: None,
+            git_remote_base_url: None,
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
+        }
+    }
+
+    /// Multi-provider [`LiveReviewContextFetcher`] supporting GitHub, Forgejo, and hybrid
+    /// Projects independently (`P4H` P1-6, ADR-0020).
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        github: Option<Arc<dyn HumanSurface>>,
+        git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir,
             github,
             github_app_client: None,
             git_remote_base_url: None,
+            git_hosts,
+            ticket_trackers,
         }
     }
 
@@ -109,6 +141,19 @@ impl LiveReviewContextFetcher {
         self.git_remote_base_url = Some(url.into());
         self
     }
+
+    pub fn with_git_hosts(mut self, git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>) -> Self {
+        self.git_hosts.extend(git_hosts);
+        self
+    }
+
+    pub fn with_ticket_trackers(
+        mut self,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        self.ticket_trackers.extend(ticket_trackers);
+        self
+    }
 }
 
 impl ReviewContextFetcher for LiveReviewContextFetcher {
@@ -118,27 +163,117 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
     ) -> Pin<Box<dyn Future<Output = Result<FetchReviewContextOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let pr = self
-                .github
-                .get_pull_request(&input.owner, &input.repo, input.pr_number)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+            let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+                || self
+                    .ticket_trackers
+                    .keys()
+                    .any(|k| *k != TicketTrackerId::github());
+            let bindings = resolve_project_provider_bindings(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.github.is_some(),
+            )?;
+
+            let (
+                pr_number,
+                pr_node_id,
+                pr_title,
+                pr_state,
+                pr_draft,
+                pr_head_ref,
+                pr_head_sha,
+                pr_base_ref,
+                pr_base_sha,
+                pr_author_login,
+                pr_author_is_bot,
+                pr_body,
+                pr_labels,
+            ) = if bindings.primary_git_host != GitHostId::github() {
+                let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "git host '{}' not configured for FetchReviewContext on project '{}'",
+                        bindings.primary_git_host, input.project_id
+                    ))))
+                })?;
+                let repo_slug = format!("{}/{}", input.owner, input.repo);
+                let pr_ref = PullRequestRef {
+                    repository: RepositoryRef {
+                        git_host: bindings.primary_git_host.clone(),
+                        repository: repo_slug.clone(),
+                        web_url: Some(host.repository_web_url(&repo_slug)),
+                    },
+                    pull_request_id: input.pr_number.to_string(),
+                    display_key: format!("#{}", input.pr_number),
+                    web_url: Some(
+                        host.pull_request_web_url(&repo_slug, &input.pr_number.to_string()),
+                    ),
+                };
+                let resolved = host
+                    .resolve_verification_target(&pr_ref, VerificationTarget::PullRequestHead)
+                    .await
+                    .map_err(|err| {
+                        git_host_error_to_activity_error("resolve_verification_target(review)", err)
+                    })?;
+                (
+                    input.pr_number,
+                    format!("pr-{}", input.pr_number),
+                    format!("PR #{}", input.pr_number),
+                    "open".to_string(),
+                    false,
+                    format!("pr-{}", input.pr_number),
+                    resolved.head_sha,
+                    "main".to_string(),
+                    resolved.base_sha,
+                    String::new(),
+                    false,
+                    String::new(),
+                    Vec::<String>::new(),
+                )
+            } else {
+                let gh = self.github.as_ref().ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        "GitHub client not configured for FetchReviewContext",
+                    )))
+                })?;
+                let pr = gh
+                    .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+                (
+                    pr.number,
+                    pr.node_id,
+                    pr.title,
+                    pr.state,
+                    pr.draft,
+                    pr.head_ref,
+                    pr.head_sha,
+                    pr.base_ref,
+                    pr.base_sha,
+                    pr.author_login,
+                    pr.author_is_bot,
+                    pr.body,
+                    pr.labels,
+                )
+            };
 
             let head_sha = input
                 .head_sha_hint
                 .clone()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| pr.head_sha.clone());
+                .unwrap_or(pr_head_sha);
             let base_sha = input
                 .base_sha_hint
                 .clone()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| pr.base_sha.clone());
+                .unwrap_or(pr_base_sha);
 
             // Ensure bare mirror has both `base_sha` and `head_sha` when remote sync is available.
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
-                .repo_mirror_path(&input.owner, &input.repo)
+                .repo_mirror_path_for_host(&bindings.primary_git_host, &input.owner, &input.repo)
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("invalid repository identifier: {e}"),
@@ -148,24 +283,29 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 || !git_commit_exists(&mirror_dir, &head_sha)
                 || !git_commit_exists(&mirror_dir, &base_sha);
             if needs_sync
-                && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
+                && (self.github_app_client.is_some()
+                    || self.git_remote_base_url.is_some()
+                    || bindings.primary_git_host != GitHostId::github())
             {
                 let extra = resolve_pr_head_refspecs(
                     &input.owner,
                     &input.repo,
-                    pr.number,
+                    pr_number,
                     Some(head_sha.clone()),
                     self.git_remote_base_url.as_deref(),
                 );
-                let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                    state_dir: &self.state_dir,
-                    github_client: self.github_app_client.as_ref(),
-                    git_remote_base_url: self.git_remote_base_url.as_deref(),
-                    owner: &input.owner,
-                    repo: &input.repo,
-                    target_sha: &head_sha,
-                    extra_refspecs: &extra,
-                })
+                let _ = sync_bare_mirror_for_run_with_host(
+                    MirrorRunSyncParams {
+                        state_dir: &self.state_dir,
+                        github_client: self.github_app_client.as_ref(),
+                        git_remote_base_url: self.git_remote_base_url.as_deref(),
+                        owner: &input.owner,
+                        repo: &input.repo,
+                        target_sha: &head_sha,
+                        extra_refspecs: &extra,
+                    },
+                    Some(&bindings.primary_git_host),
+                )
                 .await;
             }
 
@@ -179,16 +319,23 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 &input.owner,
                 &input.repo,
             ) {
-                if self.github_app_client.is_some() || self.git_remote_base_url.is_some() {
-                    let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                        state_dir: &self.state_dir,
-                        github_client: self.github_app_client.as_ref(),
-                        git_remote_base_url: self.git_remote_base_url.as_deref(),
-                        owner: &comp.owner,
-                        repo: &comp.name,
-                        target_sha: "HEAD",
-                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
-                    })
+                let comp_host = comp.effective_git_host_id();
+                if self.github_app_client.is_some()
+                    || self.git_remote_base_url.is_some()
+                    || comp_host != GitHostId::github()
+                {
+                    let _ = sync_bare_mirror_for_run_with_host(
+                        MirrorRunSyncParams {
+                            state_dir: &self.state_dir,
+                            github_client: self.github_app_client.as_ref(),
+                            git_remote_base_url: self.git_remote_base_url.as_deref(),
+                            owner: &comp.owner,
+                            repo: &comp.name,
+                            target_sha: "HEAD",
+                            extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                        },
+                        Some(&comp_host),
+                    )
                     .await;
                 }
                 if let Ok(CompanionMirrorState {
@@ -200,9 +347,10 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                     &mirrors,
                     &comp.owner,
                     &comp.name,
-                    Some(&pr.head_ref),
+                    Some(&pr_head_ref),
                 ) && comp_head != comp_base
-                    && let Ok(comp_mirror) = mirrors.repo_mirror_path(&comp.owner, &comp.name)
+                    && let Ok(comp_mirror) =
+                        mirrors.repo_mirror_path_for_host(&comp_host, &comp.owner, &comp.name)
                 {
                     let (comp_paths, _) = inspect_mirror_diff(&comp_mirror, &comp_base, &comp_head);
                     for p in comp_paths {
@@ -213,22 +361,65 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
 
             // Cold barrier: NEVER query RunsLedger discoveries, ci_health, or prior_attempts,
             // NEVER fetch prior PR review threads, and NEVER pass agent-authored PR prose!
+            // Route ticket reads strictly to the Project's authoritative TicketTracker (`P4H` P1-6).
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
                 (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
-                    let issue = self
-                        .github
-                        .get_issue(&input.owner, &input.repo, issue_num)
-                        .await
-                        .map_err(|err| github_error_to_activity_error("get_issue", err))?;
-                    let gh_comments = self
-                        .github
-                        .list_issue_comments(&input.owner, &input.repo, issue_num)
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("list_issue_comments", err)
+                    let (issue_title, issue_body, prompt_comments) = if let Some(tracker) =
+                        self.ticket_trackers.get(&bindings.tracker_id)
+                    {
+                        let ticket_ref = TicketRef {
+                            tracker: bindings.tracker_id.clone(),
+                            ticket_id: format!("{}#{issue_num}", bindings.tracker_repo_slug),
+                            display_key: format!("#{issue_num}"),
+                            web_url: None,
+                        };
+                        let snap = tracker.read(&ticket_ref).await.map_err(|err| {
+                            ticket_tracker_error_to_activity_error("read(review)", err)
                         })?;
+                        let comments = snap
+                            .comments
+                            .into_iter()
+                            .map(|c| PromptCommentInput {
+                                id: c.comment_id.parse::<u64>().unwrap_or(0),
+                                author: c.author,
+                                is_bot: c.is_bot,
+                                body: c.body,
+                            })
+                            .collect::<Vec<_>>();
+                        (snap.title, snap.body, comments)
+                    } else if bindings.tracker_id == TicketTrackerId::github()
+                        && let Some(gh) = &self.github
+                    {
+                        let issue = gh
+                            .get_issue(&input.owner, &input.repo, issue_num)
+                            .await
+                            .map_err(|err| github_error_to_activity_error("get_issue", err))?;
+                        let gh_comments = gh
+                            .list_issue_comments(&input.owner, &input.repo, issue_num)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("list_issue_comments", err)
+                            })?;
+                        let comments = gh_comments
+                            .into_iter()
+                            .map(|c| PromptCommentInput {
+                                id: c.id,
+                                author: c.author,
+                                is_bot: c.is_bot,
+                                body: c.body,
+                            })
+                            .collect::<Vec<_>>();
+                        (issue.title, issue.body, comments)
+                    } else {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "ticket tracker '{}' not configured for FetchReviewContext on project '{}'",
+                                bindings.tracker_id, input.project_id
+                            )),
+                        )));
+                    };
 
-                    let human_broker_comments: Vec<BrokerContextItemDto> = gh_comments
+                    let human_broker_comments: Vec<BrokerContextItemDto> = prompt_comments
                         .iter()
                         .filter(|c| {
                             !c.is_bot
@@ -251,21 +442,11 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                         })
                         .collect();
 
-                    let prompt_comments: Vec<PromptCommentInput> = gh_comments
-                        .into_iter()
-                        .map(|c| PromptCommentInput {
-                            id: c.id,
-                            author: c.author,
-                            is_bot: c.is_bot,
-                            body: c.body,
-                        })
-                        .collect();
-
                     (
                         ColdReviewOrigin::Delivery {
                             issue_number: issue_num,
-                            issue_title: issue.title,
-                            issue_body: issue.body,
+                            issue_title,
+                            issue_body,
                             comments: prompt_comments,
                         },
                         human_broker_comments,
@@ -273,11 +454,11 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 }
                 _ => (
                     ColdReviewOrigin::StandalonePr {
-                        pr_number: pr.number,
-                        pr_title: pr.title.clone(),
-                        pr_author: pr.author_login.clone(),
-                        pr_author_is_bot: pr.author_is_bot,
-                        pr_body: pr.body.clone(),
+                        pr_number,
+                        pr_title: pr_title.clone(),
+                        pr_author: pr_author_login,
+                        pr_author_is_bot,
+                        pr_body,
                     },
                     Vec::new(),
                 ),
@@ -286,28 +467,28 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             let packet = build_cold_review_prompt_packet(&ColdReviewPromptInput {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
-                pr_number: pr.number,
-                base_branch: pr.base_ref.clone(),
+                pr_number,
+                base_branch: pr_base_ref.clone(),
                 base_sha: base_sha.clone(),
-                head_branch: pr.head_ref.clone(),
+                head_branch: pr_head_ref.clone(),
                 head_sha: head_sha.clone(),
                 origin,
                 changed_paths: changed_paths.clone(),
                 tsf_toml_diff,
             });
 
-            let has_tsf_review_label = pr.labels.iter().any(|l| l == "tsf:review");
+            let has_tsf_review_label = pr_labels.iter().any(|l| l == "tsf:review");
 
             Ok(FetchReviewContextOutput {
-                pr_number: pr.number,
-                pr_node_id: pr.node_id,
-                pr_title: pr.title,
-                pr_state: pr.state,
-                pr_is_draft: pr.draft,
+                pr_number,
+                pr_node_id,
+                pr_title,
+                pr_state,
+                pr_is_draft: pr_draft,
                 has_tsf_review_label,
-                head_branch: pr.head_ref,
+                head_branch: pr_head_ref,
                 head_sha,
-                base_branch: pr.base_ref,
+                base_branch: pr_base_ref,
                 base_sha,
                 changed_paths,
                 has_tsf_toml_diff: packet.has_tsf_toml_diff,
@@ -332,8 +513,10 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
     ) -> Pin<Box<dyn Future<Output = Result<FetchOpenReviewThreadsOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let raw_threads = self
-                .github
+            let Some(gh) = &self.github else {
+                return Ok(FetchOpenReviewThreadsOutput::default());
+            };
+            let raw_threads = gh
                 .fetch_pull_request_review_threads(&input.owner, &input.repo, input.pr_number)
                 .await
                 .map_err(|err| {
@@ -375,38 +558,333 @@ pub struct ReviewPublisherConfig {
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
-/// Production retryable `PublishReviewEffects` executor (`#32` AC 2 & AC 3).
+/// Production retryable `PublishReviewEffects` executor (`#32` AC 2 & AC 3, `P4H` P1-6).
 pub struct LiveReviewEffectsPublisher {
-    cfg: ReviewPublisherConfig,
+    state_dir: PathBuf,
+    ledger: Arc<Mutex<RunsLedger>>,
+    github: Option<Arc<dyn HumanSurface>>,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveReviewEffectsPublisher {
     pub fn new(cfg: ReviewPublisherConfig) -> Self {
-        Self { cfg }
+        Self {
+            state_dir: cfg.state_dir,
+            ledger: cfg.ledger,
+            github: Some(cfg.github),
+            ops_sink: cfg.ops_sink,
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
+        }
+    }
+
+    /// Construct a multi-provider [`LiveReviewEffectsPublisher`] serving GitHub, Forgejo, and
+    /// hybrid Projects independently — publishing `tsf/automated-review` via `GitHost::publish_brake`
+    /// on non-GitHub Git hosts (`P4H` P1-6, ADR-0020).
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Option<Arc<dyn HumanSurface>>,
+        ops_sink: Option<Arc<dyn OpsAlertSink>>,
+        git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
+            github,
+            ops_sink,
+            git_hosts,
+            ticket_trackers,
+        }
+    }
+
+    pub fn with_git_hosts(mut self, git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>) -> Self {
+        self.git_hosts.extend(git_hosts);
+        self
+    }
+
+    pub fn with_ticket_trackers(
+        mut self,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        self.ticket_trackers.extend(ticket_trackers);
+        self
+    }
+
+    fn resolve_bindings(
+        &self,
+        input: &PublishReviewEffectsInput,
+    ) -> Result<ResolvedProjectProviderBindings, ActivityError> {
+        let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+            || self
+                .ticket_trackers
+                .keys()
+                .any(|k| *k != TicketTrackerId::github());
+        let mut bindings = resolve_project_provider_bindings(
+            &self.state_dir,
+            &input.project_id,
+            &input.owner,
+            &input.repo,
+            has_non_github,
+            self.github.is_some(),
+        )?;
+        // Standalone PR (`input.issue_number.is_none()`): preserve PR identity on `primary_git_host`.
+        if input.issue_number.is_none() || input.workitem_id.contains("/pr/") {
+            bindings.tracker_id = TicketTrackerId::new(bindings.primary_git_host.as_str())
+                .unwrap_or_else(|_| TicketTrackerId::github());
+            bindings.tracker_repo_slug = format!("{}/{}", input.owner, input.repo);
+        }
+        Ok(bindings)
+    }
+
+    async fn publish_automated_review_brake(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        input: &PublishReviewEffectsInput,
+        conclusion: CheckRunConclusion,
+        title: String,
+        summary: String,
+        details_text: Option<String>,
+    ) -> Result<u64, ActivityError> {
+        if bindings.primary_git_host != GitHostId::github() {
+            let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "git host '{}' not configured for publish_brake(tsf/automated-review)",
+                    bindings.primary_git_host
+                ))))
+            })?;
+            let repo_slug = format!("{}/{}", input.owner, input.repo);
+            let receipt = host
+                .publish_brake(&BrakePublicationRequest {
+                    external_id: format!("tsf-review-{}-{}", input.run_id, input.head_sha),
+                    repository: RepositoryRef {
+                        git_host: bindings.primary_git_host.clone(),
+                        repository: repo_slug.clone(),
+                        web_url: Some(host.repository_web_url(&repo_slug)),
+                    },
+                    head_sha: input.head_sha.clone(),
+                    context_name: AUTOMATED_REVIEW_CHECK_NAME.into(),
+                    conclusion,
+                    summary_title: title,
+                    summary_markdown: summary,
+                    details_text,
+                    policy: BrakePublicationPolicy::PullRequest,
+                })
+                .await
+                .map_err(|err| {
+                    git_host_error_to_activity_error("publish_brake(automated-review)", err)
+                })?;
+            return Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0));
+        }
+        let gh = self.github.as_ref().ok_or_else(|| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                "GitHub client not configured for create_check_run(automated-review)",
+            )))
+        })?;
+        let check_resp = gh
+            .create_check_run(
+                &input.owner,
+                &input.repo,
+                &CreateCheckRunRequest {
+                    name: AUTOMATED_REVIEW_CHECK_NAME.into(),
+                    head_sha: input.head_sha.clone(),
+                    status: "completed".into(),
+                    conclusion: Some(conclusion),
+                    external_id: Some(input.run_id.to_string()),
+                    output_title: title,
+                    output_summary: summary,
+                    output_text: details_text,
+                },
+            )
+            .await
+            .map_err(|err| github_error_to_activity_error("create_check_run", err))?;
+        Ok(check_resp.id)
+    }
+
+    fn ticket_refs(
+        bindings: &ResolvedProjectProviderBindings,
+        issue_number: u64,
+    ) -> (RepositoryRef, TicketRef) {
+        let repository = RepositoryRef {
+            git_host: GitHostId::new(bindings.tracker_id.as_str())
+                .unwrap_or_else(|_| bindings.primary_git_host.clone()),
+            repository: bindings.tracker_repo_slug.clone(),
+            web_url: None,
+        };
+        let ticket = TicketRef {
+            tracker: bindings.tracker_id.clone(),
+            ticket_id: format!("{}#{issue_number}", bindings.tracker_repo_slug),
+            display_key: format!("#{issue_number}"),
+            web_url: None,
+        };
+        (repository, ticket)
+    }
+
+    async fn review_upsert_pinned_status(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        target_num: u64,
+        workitem_id: &str,
+        body: &str,
+    ) -> Result<u64, ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_refs(bindings, target_num);
+            let receipt = tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::PinnedStatusComment {
+                        workitem_id: workitem_id.to_string(),
+                        body: body.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map_err(|err| {
+                    ticket_tracker_error_to_activity_error("upsert_pinned_status(review)", err)
+                })?;
+            return Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0));
+        }
+        if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            return gh
+                .upsert_pinned_status_comment(owner, repo, target_num, workitem_id, body)
+                .await
+                .map_err(|err| {
+                    github_error_to_activity_error("upsert_pinned_status_comment", err)
+                });
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(format!(
+                "ticket tracker '{}' not configured for review pinned status",
+                bindings.tracker_id
+            )),
+        )))
+    }
+
+    async fn review_create_comment(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        target_num: u64,
+        body: &str,
+    ) -> Result<u64, ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_refs(bindings, target_num);
+            let receipt = tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::Comment {
+                        body: body.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map_err(|err| {
+                    ticket_tracker_error_to_activity_error("create_comment(review)", err)
+                })?;
+            return Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0));
+        }
+        if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            return gh
+                .create_comment(owner, repo, target_num, body)
+                .await
+                .map_err(|err| github_error_to_activity_error("create_comment", err));
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(format!(
+                "ticket tracker '{}' not configured for review create_comment",
+                bindings.tracker_id
+            )),
+        )))
+    }
+
+    async fn review_add_labels(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        target_num: u64,
+        labels: &[String],
+    ) -> Result<(), ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_refs(bindings, target_num);
+            tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::AddLabels {
+                        labels: labels.to_vec(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| ticket_tracker_error_to_activity_error("add_labels(review)", err))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.add_labels(owner, repo, target_num, labels)
+                .await
+                .map_err(|err| github_error_to_activity_error("add_labels", err))
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' not configured for review add_labels",
+                    bindings.tracker_id
+                )),
+            )))
+        }
     }
 
     async fn handoff_draft_pr_to_human_reviewer(
         &self,
+        bindings: &ResolvedProjectProviderBindings,
         owner: &str,
         repo: &str,
         pr_number: u64,
         operator_login: &str,
     ) -> Result<(bool, bool), ActivityError> {
-        let pr = self
-            .cfg
-            .github
+        if bindings.primary_git_host != GitHostId::github() {
+            // Non-GitHub Git host (e.g. Forgejo): handoff status is communicated via the
+            // authoritative Ticket tracker pinned status + published `tsf/automated-review` status.
+            return Ok((false, false));
+        }
+        let gh = self.github.as_ref().ok_or_else(|| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                "GitHub client not configured for handoff_draft_pr_to_human_reviewer",
+            )))
+        })?;
+        let pr = gh
             .get_pull_request(owner, repo, pr_number)
             .await
             .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
 
         let mut undrafted = false;
         if pr.draft {
-            // CRITICAL ORDERING INVARIANT (Spec §2.1 #3, ADR-0009, #32 AC 3):
-            // GraphQL `markPullRequestReadyForReview` MUST complete strictly BEFORE
-            // REST `POST .../requested_reviewers` so GitHub sends exactly 1 notification!
-            self.cfg
-                .github
-                .mark_pull_request_ready_for_review(owner, repo, &pr.node_id)
+            gh.mark_pull_request_ready_for_review(owner, repo, &pr.node_id)
                 .await
                 .map_err(|err| {
                     github_error_to_activity_error("mark_pull_request_ready_for_review", err)
@@ -422,18 +900,16 @@ impl LiveReviewEffectsPublisher {
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case(reviewer))
         {
-            self.cfg
-                .github
-                .request_pull_request_reviewers(
-                    owner,
-                    repo,
-                    pr_number,
-                    std::slice::from_ref(&reviewer.to_string()),
-                )
-                .await
-                .map_err(|err| {
-                    github_error_to_activity_error("request_pull_request_reviewers", err)
-                })?;
+            gh.request_pull_request_reviewers(
+                owner,
+                repo,
+                pr_number,
+                std::slice::from_ref(&reviewer.to_string()),
+            )
+            .await
+            .map_err(|err| {
+                github_error_to_activity_error("request_pull_request_reviewers", err)
+            })?;
             review_requested = true;
         }
 
@@ -461,7 +937,7 @@ impl LiveReviewEffectsPublisher {
         let run_id_str = input.run_id.to_string();
         let repo_slug = format!("{}/{}", input.owner, input.repo);
 
-        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
         let already_recorded_findings =
             guard
                 .get_run(&run_id_str)
@@ -550,6 +1026,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
     ) -> Pin<Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let bindings = self.resolve_bindings(&input)?;
             let comment_target = input.issue_number.unwrap_or(input.pr_number);
             let short_sha = &input.head_sha[..input.head_sha.len().min(12)];
 
@@ -630,27 +1107,18 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         &finding_events,
                     )?;
 
-                    // 2. Publish `tsf/automated-review` GitHub Check Run (`success` iff `blocking.is_empty()`).
-                    let check_resp = self
-                        .cfg
-                        .github
-                        .create_check_run(
-                            &input.owner,
-                            &input.repo,
-                            &CreateCheckRunRequest {
-                                name: AUTOMATED_REVIEW_CHECK_NAME.into(),
-                                head_sha: input.head_sha.clone(),
-                                status: "completed".into(),
-                                conclusion: Some(conclusion),
-                                external_id: Some(input.run_id.to_string()),
-                                output_title: title.clone(),
-                                output_summary: summary.clone(),
-                                output_text: (!findings_fts.is_empty())
-                                    .then_some(findings_fts.clone()),
-                            },
+                    // 2. Publish `tsf/automated-review` Brake via `GitHost::publish_brake` (Forgejo)
+                    //    or GitHub Check Run (`success` iff `blocking.is_empty()`).
+                    let check_run_id = self
+                        .publish_automated_review_brake(
+                            &bindings,
+                            &input,
+                            conclusion,
+                            title.clone(),
+                            summary.clone(),
+                            (!findings_fts.is_empty()).then_some(findings_fts.clone()),
                         )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("create_check_run", err))?;
+                        .await?;
 
                     // 3. Post anchored PR review comments with `event: "COMMENT"` (deduplicated by `run_id`),
                     //    scoping findings to `(input.owner, input.repo)` when multi-repo findings exist.
@@ -683,19 +1151,60 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     let mut review_id = None;
                     if !inline_comments.is_empty() {
                         let run_id_str = input.run_id.to_string();
-                        let existing_reviews = self
-                            .cfg
-                            .github
-                            .list_pull_request_reviews(&input.owner, &input.repo, input.pr_number)
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("list_pull_request_reviews", err)
-                            })?;
-                        if let Some(found) = existing_reviews
-                            .into_iter()
-                            .find(|r| contains_review_run_marker(&r.body, &run_id_str))
+                        if bindings.primary_git_host == GitHostId::github()
+                            && let Some(gh) = &self.github
                         {
-                            review_id = Some(found.id);
+                            let existing_reviews = gh
+                                .list_pull_request_reviews(
+                                    &input.owner,
+                                    &input.repo,
+                                    input.pr_number,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error("list_pull_request_reviews", err)
+                                })?;
+                            if let Some(found) = existing_reviews
+                                .into_iter()
+                                .find(|r| contains_review_run_marker(&r.body, &run_id_str))
+                            {
+                                review_id = Some(found.id);
+                            } else {
+                                let body = render_pull_request_review_body(
+                                    &run_id_str,
+                                    input.pr_number,
+                                    &input.head_sha,
+                                    &primary_verdict,
+                                );
+                                let comments = inline_comments
+                                    .into_iter()
+                                    .map(|c| InlinePullRequestReviewComment {
+                                        path: c.path,
+                                        start_line: c.start_line,
+                                        line: c.line,
+                                        body: c.body,
+                                    })
+                                    .collect();
+                                let created_id = gh
+                                    .submit_pull_request_review(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.pr_number,
+                                        &SubmitPullRequestReviewRequest {
+                                            commit_id: input.head_sha.clone(),
+                                            body,
+                                            comments,
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        github_error_to_activity_error(
+                                            "submit_pull_request_review",
+                                            err,
+                                        )
+                                    })?;
+                                review_id = Some(created_id);
+                            }
                         } else {
                             let body = render_pull_request_review_body(
                                 &run_id_str,
@@ -703,36 +1212,16 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 &input.head_sha,
                                 &primary_verdict,
                             );
-                            let comments = inline_comments
-                                .into_iter()
-                                .map(|c| InlinePullRequestReviewComment {
-                                    path: c.path,
-                                    start_line: c.start_line,
-                                    line: c.line,
-                                    body: c.body,
-                                })
-                                .collect();
-                            let created_id = self
-                                .cfg
-                                .github
-                                .submit_pull_request_review(
+                            let cid = self
+                                .review_create_comment(
+                                    &bindings,
                                     &input.owner,
                                     &input.repo,
-                                    input.pr_number,
-                                    &SubmitPullRequestReviewRequest {
-                                        commit_id: input.head_sha.clone(),
-                                        body,
-                                        comments,
-                                    },
+                                    comment_target,
+                                    &body,
                                 )
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error(
-                                        "submit_pull_request_review",
-                                        err,
-                                    )
-                                })?;
-                            review_id = Some(created_id);
+                                .await?;
+                            review_id = Some(cid);
                         }
                     }
 
@@ -741,6 +1230,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     let (undrafted, review_requested) =
                         if *handoff_to_human_review && blocking_count == 0 {
                             self.handoff_draft_pr_to_human_reviewer(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.pr_number,
@@ -754,22 +1244,20 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     // 4b. Propagate `tsf/automated-review`, companion-scoped inline comments, and
                     //     undraft-before-request-review across coordinated `companion_working` PRs (`#34` AC 3).
                     let companion_entries = load_companion_working_repos(
-                        &self.cfg.state_dir,
+                        &self.state_dir,
                         &input.project_id,
                         &input.owner,
                         &input.repo,
                     );
                     if !companion_entries.is_empty()
-                        && let Ok(primary_pr) = self
-                            .cfg
-                            .github
+                        && bindings.primary_git_host == GitHostId::github()
+                        && let Some(gh) = &self.github
+                        && let Ok(primary_pr) = gh
                             .get_pull_request(&input.owner, &input.repo, input.pr_number)
                             .await
                     {
                         for comp in companion_entries {
-                            let Ok(Some(comp_pr)) = self
-                                .cfg
-                                .github
+                            let Ok(Some(comp_pr)) = gh
                                 .find_open_pr_for_branch(
                                     &comp.owner,
                                     &comp.name,
@@ -780,9 +1268,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 continue;
                             };
                             if !comp_pr.head_sha.is_empty() {
-                                let _ = self
-                                    .cfg
-                                    .github
+                                let _ = gh
                                     .create_check_run(
                                         &comp.owner,
                                         &comp.name,
@@ -841,9 +1327,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                             body: c.body,
                                         })
                                         .collect();
-                                    let _ = self
-                                        .cfg
-                                        .github
+                                    let _ = gh
                                         .submit_pull_request_review(
                                             &comp.owner,
                                             &comp.name,
@@ -860,6 +1344,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             if *handoff_to_human_review && blocking_count == 0 {
                                 let _ = self
                                     .handoff_draft_pr_to_human_reviewer(
+                                        &bindings,
                                         &comp.owner,
                                         &comp.name,
                                         comp_pr.number,
@@ -894,23 +1379,19 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     };
 
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .review_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             comment_target,
                             &input.workitem_id,
                             &pinned_body,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     Ok(PublishReviewEffectsOutput {
                         run_id: input.run_id,
-                        check_run_id: Some(check_resp.id),
+                        check_run_id: Some(check_run_id),
                         conclusion: Some(conclusion),
                         review_id,
                         undrafted,
@@ -925,6 +1406,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                 } => {
                     let (undrafted, review_requested) = self
                         .handoff_draft_pr_to_human_reviewer(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.pr_number,
@@ -933,22 +1415,20 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         .await?;
 
                     let companion_entries = load_companion_working_repos(
-                        &self.cfg.state_dir,
+                        &self.state_dir,
                         &input.project_id,
                         &input.owner,
                         &input.repo,
                     );
                     if !companion_entries.is_empty()
-                        && let Ok(primary_pr) = self
-                            .cfg
-                            .github
+                        && bindings.primary_git_host == GitHostId::github()
+                        && let Some(gh) = &self.github
+                        && let Ok(primary_pr) = gh
                             .get_pull_request(&input.owner, &input.repo, input.pr_number)
                             .await
                     {
                         for comp in companion_entries {
-                            if let Ok(Some(comp_pr)) = self
-                                .cfg
-                                .github
+                            if let Ok(Some(comp_pr)) = gh
                                 .find_open_pr_for_branch(
                                     &comp.owner,
                                     &comp.name,
@@ -958,6 +1438,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             {
                                 let _ = self
                                     .handoff_draft_pr_to_human_reviewer(
+                                        &bindings,
                                         &comp.owner,
                                         &comp.name,
                                         comp_pr.number,
@@ -979,19 +1460,15 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         input.workitem_id, input.pr_number
                     );
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .review_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             comment_target,
                             &input.workitem_id,
                             &pinned_body,
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     Ok(PublishReviewEffectsOutput {
                         run_id: input.run_id,
@@ -1012,30 +1489,20 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     let summary = format!(
                         "`{AUTOMATED_REVIEW_CHECK_NAME}` skipped by `@{operator_login}` (`human_merge`): {reason}"
                     );
-                    let check_resp = self
-                        .cfg
-                        .github
-                        .create_check_run(
-                            &input.owner,
-                            &input.repo,
-                            &CreateCheckRunRequest {
-                                name: AUTOMATED_REVIEW_CHECK_NAME.into(),
-                                head_sha: input.head_sha.clone(),
-                                status: "completed".into(),
-                                conclusion: Some(CheckRunConclusion::Neutral),
-                                external_id: Some(input.run_id.to_string()),
-                                output_title: format!(
-                                    "{AUTOMATED_REVIEW_CHECK_NAME} skipped by operator"
-                                ),
-                                output_summary: summary.clone(),
-                                output_text: None,
-                            },
+                    let check_run_id = self
+                        .publish_automated_review_brake(
+                            &bindings,
+                            &input,
+                            CheckRunConclusion::Neutral,
+                            format!("{AUTOMATED_REVIEW_CHECK_NAME} skipped by operator"),
+                            summary.clone(),
+                            None,
                         )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("create_check_run", err))?;
+                        .await?;
 
                     let (undrafted, review_requested) = if *handoff_to_human_review {
                         self.handoff_draft_pr_to_human_reviewer(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.pr_number,
@@ -1047,9 +1514,8 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     };
 
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .review_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             comment_target,
@@ -1059,14 +1525,11 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 input.workitem_id, input.pr_number
                             ),
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     Ok(PublishReviewEffectsOutput {
                         run_id: input.run_id,
-                        check_run_id: Some(check_resp.id),
+                        check_run_id: Some(check_run_id),
                         conclusion: Some(CheckRunConclusion::Neutral),
                         review_id: None,
                         undrafted,
@@ -1084,11 +1547,14 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         input.pr_number
                     );
                     let cid = self
-                        .cfg
-                        .github
-                        .create_comment(&input.owner, &input.repo, comment_target, &msg)
-                        .await
-                        .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                        .review_create_comment(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            &msg,
+                        )
+                        .await?;
 
                     Ok(PublishReviewEffectsOutput {
                         run_id: input.run_id,
@@ -1119,17 +1585,19 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     } else {
                         vec!["tsf:paused-quota".into()]
                     };
-                    self.cfg
-                        .github
-                        .add_labels(&input.owner, &input.repo, comment_target, &labels)
-                        .await
-                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    self.review_add_labels(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        comment_target,
+                        &labels,
+                    )
+                    .await?;
 
                     if *escalate_needs_human {
                         let _ = self
-                            .cfg
-                            .github
-                            .create_comment(
+                            .review_create_comment(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 comment_target,
@@ -1137,15 +1605,13 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                     "@{operator_login} `{AUTOMATED_REVIEW_CHECK_NAME}` halted on `QuotaExhausted`: {reason}"
                                 ),
                             )
-                            .await
-                            .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                            .await?;
                     }
 
                     let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .review_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             comment_target,
@@ -1155,10 +1621,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 input.workitem_id, input.pr_number
                             ),
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     Ok(PublishReviewEffectsOutput {
                         run_id: input.run_id,
@@ -1193,41 +1656,34 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     .check_run_conclusion
                     .unwrap_or(CheckRunConclusion::ActionRequired);
 
-                    let check_resp = self
-                        .cfg
-                        .github
-                        .create_check_run(
-                            &input.owner,
-                            &input.repo,
-                            &CreateCheckRunRequest {
-                                name: AUTOMATED_REVIEW_CHECK_NAME.into(),
-                                head_sha: input.head_sha.clone(),
-                                status: "completed".into(),
-                                conclusion: Some(conclusion),
-                                external_id: Some(input.run_id.to_string()),
-                                output_title: format!(
-                                    "{AUTOMATED_REVIEW_CHECK_NAME} halted ({})",
-                                    fault_code.as_str()
-                                ),
-                                output_summary: message.clone(),
-                                output_text: None,
-                            },
+                    let check_run_id = self
+                        .publish_automated_review_brake(
+                            &bindings,
+                            &input,
+                            conclusion,
+                            format!(
+                                "{AUTOMATED_REVIEW_CHECK_NAME} halted ({})",
+                                fault_code.as_str()
+                            ),
+                            message.clone(),
+                            None,
                         )
-                        .await
-                        .map_err(|err| github_error_to_activity_error("create_check_run", err))?;
+                        .await?;
 
                     if !add_labels.is_empty() {
-                        self.cfg
-                            .github
-                            .add_labels(&input.owner, &input.repo, comment_target, add_labels)
-                            .await
-                            .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                        self.review_add_labels(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            add_labels,
+                        )
+                        .await?;
                     }
                     if *loud_escalation {
                         let _ = self
-                            .cfg
-                            .github
-                            .create_comment(
+                            .review_create_comment(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 comment_target,
@@ -1236,10 +1692,9 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                     fault_code.as_str()
                                 ),
                             )
-                            .await
-                            .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                            .await?;
                     }
-                    if *trigger_global_ops && let Some(sink) = &self.cfg.ops_sink {
+                    if *trigger_global_ops && let Some(sink) = &self.ops_sink {
                         let _ = sink
                             .report_ops_fault(OpsFaultReport {
                                 fault_code: *fault_code,
@@ -1254,9 +1709,8 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     }
 
                     let pinned_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .review_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             comment_target,
@@ -1268,14 +1722,11 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 fault_code.as_str()
                             ),
                         )
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("upsert_pinned_status_comment", err)
-                        })?;
+                        .await?;
 
                     Ok(PublishReviewEffectsOutput {
                         run_id: input.run_id,
-                        check_run_id: Some(check_resp.id),
+                        check_run_id: Some(check_run_id),
                         conclusion: Some(conclusion),
                         review_id: None,
                         undrafted: false,
@@ -1300,6 +1751,9 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
         Box::pin(async move {
             let short_sha = &input.head_sha[..input.head_sha.len().min(12)];
             let mut out = ApplyJudgementCallDispositionsOutput::default();
+            let Some(gh) = &self.github else {
+                return Ok(out);
+            };
 
             for disp in &input.dispositions {
                 let tid = disp.thread_id.trim();
@@ -1312,9 +1766,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             "**[Cross-model arbiter — accepted]** {}",
                             disp.reply.trim()
                         );
-                        self.cfg
-                            .github
-                            .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                        gh.reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
                             .await
                             .map_err(|err| {
                                 github_error_to_activity_error(
@@ -1322,9 +1774,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                     err,
                                 )
                             })?;
-                        self.cfg
-                            .github
-                            .resolve_pull_request_review_thread(&input.owner, &input.repo, tid)
+                        gh.resolve_pull_request_review_thread(&input.owner, &input.repo, tid)
                             .await
                             .map_err(|err| {
                                 github_error_to_activity_error(
@@ -1339,9 +1789,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             "**[Cross-model arbiter — triggering rework]** {}",
                             disp.reply.trim()
                         );
-                        self.cfg
-                            .github
-                            .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                        gh.reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
                             .await
                             .map_err(|err| {
                                 github_error_to_activity_error(
@@ -1362,9 +1810,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             "{prefix}**[Cross-model arbiter — needs human decision]** {}",
                             disp.reply.trim()
                         );
-                        self.cfg
-                            .github
-                            .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                        gh.reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
                             .await
                             .map_err(|err| {
                                 github_error_to_activity_error(
@@ -1385,16 +1831,12 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                 let body = format!(
                     "Superseded by clean automated review on `{short_sha}` (`0` blocking defects)."
                 );
-                self.cfg
-                    .github
-                    .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                gh.reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
                     .await
                     .map_err(|err| {
                         github_error_to_activity_error("reply_pull_request_review_thread", err)
                     })?;
-                self.cfg
-                    .github
-                    .resolve_pull_request_review_thread(&input.owner, &input.repo, tid)
+                gh.resolve_pull_request_review_thread(&input.owner, &input.repo, tid)
                     .await
                     .map_err(|err| {
                         github_error_to_activity_error("resolve_pull_request_review_thread", err)

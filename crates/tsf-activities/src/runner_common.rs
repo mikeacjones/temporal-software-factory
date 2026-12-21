@@ -379,56 +379,90 @@ pub(crate) fn resolve_checkout_refspecs(
 /// Resolve a repository's configured non-GitHub `GitHost` clone base URL and scoped HTTP token
 /// from `<state_dir>/projects.toml`, `<state_dir>/host.toml`, and `FactoryKeychain::in_dir(state_dir)`.
 ///
-/// Returns `Ok(None)` when the repository is bound to GitHub (or not enrolled in `projects.toml`),
-/// `Ok(Some(...))` when bound to a configured Forgejo `GitHost`, and `Err(...)` fail-closed if
-/// bound to a non-GitHub `GitHost` whose `host.toml` entry is missing or malformed (so non-GitHub
-/// repositories NEVER silently fall back to `https://github.com/...`).
-pub(crate) fn resolve_non_github_repo_remote_and_auth(
+/// Accepts an optional provider-qualified `git_host_hint` (`P4H` P1-2):
+/// - If `projects.toml` exists on disk and cannot be read/parsed, fails closed (`Err`) instead of
+///   silently falling back to GitHub.
+/// - When `git_host_hint` is `Some(host)` and `*host != GitHostId::github()`, verifies the repo is
+///   enrolled under `*host` and resolves strictly from `host.toml` for `*host` (eliminating
+///   cross-provider slug ambiguity).
+pub(crate) fn resolve_non_github_repo_remote_and_auth_for_host(
     state_dir: &Path,
     owner: &str,
     repo: &str,
+    git_host_hint: Option<&GitHostId>,
 ) -> Result<Option<(GitHostId, String, GitAuth)>, String> {
     let projects_path = state_dir.join("projects.toml");
-    let Ok(projects_raw) = fs::read_to_string(&projects_path) else {
-        return Ok(None);
+    let projects_cfg = if projects_path.exists() {
+        let projects_raw = fs::read_to_string(&projects_path).map_err(|e| {
+            format!("failed to read '{}': {e}", projects_path.display())
+        })?;
+        Some(ProjectsConfig::from_toml_str(&projects_raw).map_err(|e| {
+            format!("invalid projects.toml '{}': {e}", projects_path.display())
+        })?)
+    } else {
+        None
     };
-    let Ok(projects_cfg) = ProjectsConfig::from_toml_str(&projects_raw) else {
-        return Ok(None);
-    };
-    let mut matched_hosts: Vec<GitHostId> = Vec::new();
-    for proj in &projects_cfg.projects {
-        if !proj.enabled {
-            continue;
+
+    let host_id = if let Some(hint) = git_host_hint {
+        if *hint == GitHostId::github() {
+            return Ok(None);
         }
-        for entry in &proj.repos {
-            let slug_matches = entry
-                .effective_owner_and_name()
-                .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
-                .unwrap_or_else(|| {
-                    entry.owner.eq_ignore_ascii_case(owner) && entry.name.eq_ignore_ascii_case(repo)
-                });
-            if slug_matches {
-                let host_id = entry.effective_git_host_id();
-                if !matched_hosts.contains(&host_id) {
-                    matched_hosts.push(host_id);
+        if let Some(cfg) = &projects_cfg {
+            let enrolled = cfg.projects.iter().any(|p| {
+                p.enabled
+                    && p.resolve_repo_for_host(Some(hint), owner, repo)
+                        .ok()
+                        .flatten()
+                        .is_some()
+            });
+            if !enrolled {
+                return Err(format!(
+                    "repository {owner}/{repo} on git_host '{hint}' is not enrolled or enabled in projects.toml"
+                ));
+            }
+        }
+        hint.clone()
+    } else {
+        let Some(cfg) = projects_cfg else {
+            return Ok(None);
+        };
+        let mut matched_hosts: Vec<GitHostId> = Vec::new();
+        for proj in &cfg.projects {
+            if !proj.enabled {
+                continue;
+            }
+            for entry in &proj.repos {
+                let slug_matches = entry
+                    .effective_owner_and_name()
+                    .map(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(repo))
+                    .unwrap_or_else(|| {
+                        entry.owner.eq_ignore_ascii_case(owner)
+                            && entry.name.eq_ignore_ascii_case(repo)
+                    });
+                if slug_matches {
+                    let h = entry.effective_git_host_id();
+                    if !matched_hosts.contains(&h) {
+                        matched_hosts.push(h);
+                    }
                 }
             }
         }
-    }
-    if matched_hosts.is_empty() {
-        return Ok(None);
-    }
-    if matched_hosts.len() > 1 {
-        let hosts: Vec<&str> = matched_hosts.iter().map(|h| h.as_str()).collect();
-        return Err(format!(
-            "ambiguous git_host bindings for {owner}/{repo} in projects.toml: {}",
-            hosts.join(", ")
-        ));
-    }
-    let host_id = matched_hosts.into_iter().next().unwrap();
-    if host_id == GitHostId::github() {
-        return Ok(None);
-    }
+        if matched_hosts.is_empty() {
+            return Ok(None);
+        }
+        if matched_hosts.len() > 1 {
+            let hosts: Vec<&str> = matched_hosts.iter().map(|h| h.as_str()).collect();
+            return Err(format!(
+                "ambiguous git_host bindings for {owner}/{repo} in projects.toml: {}",
+                hosts.join(", ")
+            ));
+        }
+        let h = matched_hosts.into_iter().next().unwrap();
+        if h == GitHostId::github() {
+            return Ok(None);
+        }
+        h
+    };
 
     let host_path = state_dir.join("host.toml");
     let host_raw = fs::read_to_string(&host_path).map_err(|e| {
@@ -444,7 +478,10 @@ pub(crate) fn resolve_non_github_repo_remote_and_auth(
         )
     })?;
     let gh_cfg = host_cfg.git_hosts.get(host_id.as_str()).ok_or_else(|| {
-        format!("non-GitHub git_host '{host_id}' is not configured in '{}'", host_path.display())
+        format!(
+            "non-GitHub git_host '{host_id}' is not configured in '{}'",
+            host_path.display()
+        )
     })?;
     if gh_cfg.adapter != GitHostAdapterKind::Forgejo {
         return Err(format!(
@@ -457,9 +494,7 @@ pub(crate) fn resolve_non_github_repo_remote_and_auth(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!("Forgejo git_host '{host_id}' is missing base_url in host.toml")
-        })?
+        .ok_or_else(|| format!("Forgejo git_host '{host_id}' is missing base_url in host.toml"))?
         .trim_end_matches('/')
         .to_string();
 
@@ -478,6 +513,14 @@ pub(crate) fn resolve_non_github_repo_remote_and_auth(
         .unwrap_or(GitAuth::None);
 
     Ok(Some((host_id, base_url, auth)))
+}
+
+pub(crate) fn resolve_non_github_repo_remote_and_auth(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<(GitHostId, String, GitAuth)>, String> {
+    resolve_non_github_repo_remote_and_auth_for_host(state_dir, owner, repo, None)
 }
 
 /// Resolve GitHub PR-head fetch refspecs exclusively through [`GitHubGitHost::checkout_refspec_for_target`].
@@ -520,17 +563,35 @@ pub struct MirrorRunSyncParams<'a> {
 pub async fn sync_bare_mirror_for_run(
     params: MirrorRunSyncParams<'_>,
 ) -> Result<Result<(), String>, ActivityError> {
+    sync_bare_mirror_for_run_with_host(params, None).await
+}
+
+/// Provider-qualified variant of [`sync_bare_mirror_for_run`] using provider-namespaced bare
+/// mirrors (`mirrors/_hosts/<git_host>/<owner>__<repo>.git` for non-GitHub hosts, `P4H` P1-2).
+pub async fn sync_bare_mirror_for_run_with_host(
+    params: MirrorRunSyncParams<'_>,
+    git_host_hint: Option<&GitHostId>,
+) -> Result<Result<(), String>, ActivityError> {
     let mirrors = BareMirrorStore::in_state_dir(params.state_dir);
-    let non_github_remote =
-        match resolve_non_github_repo_remote_and_auth(params.state_dir, params.owner, params.repo) {
-            Ok(v) => v,
-            Err(msg) => {
-                if params.git_remote_base_url.is_none() {
-                    return Ok(Err(msg));
-                }
-                None
+    let non_github_remote = match resolve_non_github_repo_remote_and_auth_for_host(
+        params.state_dir,
+        params.owner,
+        params.repo,
+        git_host_hint,
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            if params.git_remote_base_url.is_none() {
+                return Ok(Err(msg));
             }
-        };
+            None
+        }
+    };
+    let effective_git_host = non_github_remote
+        .as_ref()
+        .map(|(h, _, _)| h.clone())
+        .or_else(|| git_host_hint.cloned())
+        .unwrap_or_else(GitHostId::github);
     let (remote_url, auth) = match (params.git_remote_base_url, non_github_remote) {
         (Some(base), Some((_, _, non_gh_auth))) => {
             let trimmed = base.trim_end_matches('/');
@@ -586,18 +647,22 @@ pub async fn sync_bare_mirror_for_run(
         target_rev,
     };
 
-    let mirror_path_for_fallback = mirrors.repo_mirror_path(params.owner, params.repo).ok();
+    let mirror_path_for_fallback = mirrors
+        .repo_mirror_path_for_host(&effective_git_host, params.owner, params.repo)
+        .ok();
     let target_sha_owned = params.target_sha.to_string();
     let owner_owned = params.owner.to_string();
     let repo_owned = params.repo.to_string();
 
-    let sync_res = tokio::task::spawn_blocking(move || mirrors.sync_repo(&sync_req))
-        .await
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                "mirror sync task panicked: {e}"
-            ))))
-        })?;
+    let sync_res = tokio::task::spawn_blocking(move || {
+        mirrors.sync_repo_for_host(&effective_git_host, &sync_req)
+    })
+    .await
+    .map_err(|e| {
+        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+            "mirror sync task panicked: {e}"
+        ))))
+    })?;
 
     match sync_res {
         Ok(_) => Ok(Ok(())),

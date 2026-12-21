@@ -5,6 +5,7 @@
 //! zero remote git URL, and zero SSH commit signing keys, so `Explore` physically cannot
 //! push branches or close human/public tickets.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -13,9 +14,11 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_host::GitHost;
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{HumanSurface, OpsFaultReport};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
+use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, ScheduledTicketPolicy};
 use tsf_policy::explore::{
@@ -24,10 +27,12 @@ use tsf_policy::explore::{
     has_explore_run_marker, parse_explore_report_marker, render_explore_comment,
 };
 use tsf_policy::fault::FaultCode;
+use tsf_policy::identity::{GitHostId, RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, is_bot_status_comment,
 };
 use tsf_policy::mcp::ExploreOutcome;
+use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::wayfinder::WAYFINDER_MAP_LABEL;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 use tsf_workflows::activities::{
@@ -36,6 +41,10 @@ use tsf_workflows::activities::{
     FetchScheduledExploreTargetOutput, PublishExploreEffectsInput, PublishExploreEffectsOutput,
 };
 
+use crate::implement::{
+    ResolvedProjectProviderBindings, git_host_error_to_activity_error,
+    resolve_project_provider_bindings, ticket_tracker_error_to_activity_error,
+};
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
 /// Injectable execution seam for `OrchestratorActivities::fetch_explore_context`.
@@ -90,7 +99,9 @@ pub trait ExploreEffectsPublisher: Send + Sync {
 pub struct LiveExploreContextFetcher {
     state_dir: PathBuf,
     ledger: Arc<Mutex<RunsLedger>>,
-    github: Arc<dyn HumanSurface>,
+    github: Option<Arc<dyn HumanSurface>>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveExploreContextFetcher {
@@ -102,7 +113,27 @@ impl LiveExploreContextFetcher {
         Self {
             state_dir,
             ledger,
+            github: Some(github),
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
+        }
+    }
+
+    /// Multi-provider [`LiveExploreContextFetcher`] supporting GitHub, Forgejo, and hybrid
+    /// Projects independently (`P4H` P1-5, ADR-0020).
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Option<Arc<dyn HumanSurface>>,
+        git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
             github,
+            git_hosts,
+            ticket_trackers,
         }
     }
 }
@@ -120,23 +151,82 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 input.operator_login.clone()
             };
 
-            let issue = self
-                .github
-                .get_issue(&input.owner, &input.repo, input.issue_number)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_issue(explore)", err))?;
+            let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+                || self
+                    .ticket_trackers
+                    .keys()
+                    .any(|k| *k != TicketTrackerId::github());
+            let bindings = resolve_project_provider_bindings(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.github.is_some(),
+            )?;
 
-            let gh_comments = self
-                .github
-                .list_issue_comments(&input.owner, &input.repo, input.issue_number)
-                .await
-                .map_err(|err| {
-                    github_error_to_activity_error("list_issue_comments(explore)", err)
-                })?;
+            let (issue_title, issue_body, issue_labels, prompt_comments): (
+                String,
+                String,
+                Vec<String>,
+                Vec<PromptCommentInput>,
+            ) = if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+                let ticket_ref = TicketRef {
+                    tracker: bindings.tracker_id.clone(),
+                    ticket_id: format!("{}#{}", bindings.tracker_repo_slug, input.issue_number),
+                    display_key: format!("#{}", input.issue_number),
+                    web_url: None,
+                };
+                let snap = tracker
+                    .read(&ticket_ref)
+                    .await
+                    .map_err(|err| ticket_tracker_error_to_activity_error("read(explore)", err))?;
+                let comments = snap
+                    .comments
+                    .into_iter()
+                    .map(|c| PromptCommentInput {
+                        id: c.comment_id.parse::<u64>().unwrap_or(0),
+                        author: c.author,
+                        is_bot: c.is_bot,
+                        body: c.body,
+                    })
+                    .collect();
+                (snap.title, snap.body, snap.labels, comments)
+            } else if bindings.tracker_id == TicketTrackerId::github()
+                && let Some(gh) = &self.github
+            {
+                let issue = gh
+                    .get_issue(&input.owner, &input.repo, input.issue_number)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("get_issue(explore)", err))?;
+                let gh_comments = gh
+                    .list_issue_comments(&input.owner, &input.repo, input.issue_number)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("list_issue_comments(explore)", err)
+                    })?;
+                let comments = gh_comments
+                    .into_iter()
+                    .map(|c| PromptCommentInput {
+                        id: c.id,
+                        author: c.author,
+                        is_bot: c.is_bot,
+                        body: c.body,
+                    })
+                    .collect();
+                (issue.title, issue.body, issue.labels, comments)
+            } else {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "ticket tracker '{}' is not configured for Explore on project '{}' (refusing cross-provider fallback)",
+                        bindings.tracker_id, input.project_id
+                    )),
+                )));
+            };
 
-            let has_tsf_intake_label = issue.labels.iter().any(|l| l == "tsf:intake");
-            let has_tsf_ready_label = issue.labels.iter().any(|l| l == "tsf:ready");
-            let has_tsf_explore_label = issue.labels.iter().any(|l| l == "tsf:explore");
+            let has_tsf_intake_label = issue_labels.iter().any(|l| l == "tsf:intake");
+            let has_tsf_ready_label = issue_labels.iter().any(|l| l == "tsf:ready");
+            let has_tsf_explore_label = issue_labels.iter().any(|l| l == "tsf:explore");
 
             let now_ms = current_unix_ms();
             let discoveries: Vec<PromptDiscoveryInput> = {
@@ -163,7 +253,7 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                     .collect()
             };
 
-            let broker_issue_comments: Vec<BrokerContextItemDto> = gh_comments
+            let broker_issue_comments: Vec<BrokerContextItemDto> = prompt_comments
                 .iter()
                 .filter(|c| !c.is_bot && !is_bot_status_comment(&c.body))
                 .map(|c| {
@@ -181,28 +271,68 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 })
                 .collect();
 
-            let base_sha = match self
-                .github
-                .get_branch_sha(&input.owner, &input.repo, &input.base_branch)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_branch_sha(explore)", err))?
-            {
+            let mut is_default_branch_match = true;
+            let remote_base_sha: Option<String> =
+                if bindings.primary_git_host == GitHostId::github()
+                    && let Some(gh) = &self.github
+                {
+                    gh.get_branch_sha(&input.owner, &input.repo, &input.base_branch)
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("get_branch_sha(explore)", err)
+                        })?
+                } else if let Some(host) = self.git_hosts.get(&bindings.primary_git_host) {
+                    let repo_ref = RepositoryRef {
+                        git_host: bindings.primary_git_host.clone(),
+                        repository: format!("{}/{}", input.owner, input.repo),
+                        web_url: None,
+                    };
+                    let snap = host
+                        .inspect(&repo_ref)
+                        .await
+                        .map_err(|err| git_host_error_to_activity_error("inspect(explore)", err))?;
+                    if snap.default_branch == input.base_branch {
+                        snap.default_branch_head_sha
+                    } else {
+                        is_default_branch_match = false;
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            let base_sha = match remote_base_sha {
                 Some(sha) => sha,
                 None => {
                     let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-                    mirrors
-                        .resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
-                        .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
-                        .map_err(|e| {
-                            ActivityError::Application(Box::new(
-                                ApplicationFailure::builder(format!(
-                                    "unable to resolve base branch '{}' for {}/{}: {e}",
-                                    input.base_branch, input.owner, input.repo
-                                ))
-                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                                .build(),
+                    let exact = mirrors
+                        .resolve_commit_sha(
+                            &input.owner,
+                            &input.repo,
+                            &format!("refs/heads/{}", input.base_branch),
+                        )
+                        .or_else(|_| {
+                            mirrors.resolve_commit_sha(
+                                &input.owner,
+                                &input.repo,
+                                &format!("refs/remotes/origin/{}", input.base_branch),
+                            )
+                        });
+                    let resolved = if is_default_branch_match {
+                        exact.or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
+                    } else {
+                        exact
+                    };
+                    resolved.map_err(|e| {
+                        ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(format!(
+                                "unable to resolve base branch '{}' for {}/{}: {e}",
+                                input.base_branch, input.owner, input.repo
                             ))
-                        })?
+                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                            .build(),
+                        ))
+                    })?
                 }
             };
 
@@ -210,21 +340,13 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
                 issue_number: input.issue_number,
-                title: issue.title.clone(),
-                body: issue.body,
+                title: issue_title.clone(),
+                body: issue_body,
                 base_branch: input.base_branch.clone(),
                 base_sha: base_sha.clone(),
                 mode: input.mode,
                 operator_login,
-                comments: gh_comments
-                    .into_iter()
-                    .map(|c| PromptCommentInput {
-                        id: c.id,
-                        author: c.author,
-                        is_bot: c.is_bot,
-                        body: c.body,
-                    })
-                    .collect(),
+                comments: prompt_comments,
                 discoveries,
             });
 
@@ -239,7 +361,7 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
 
             Ok(FetchExploreContextOutput {
                 issue_number: input.issue_number,
-                issue_title: issue.title,
+                issue_title,
                 issue_body_sha256: packet.issue_body_sha256,
                 has_tsf_intake_label,
                 has_tsf_ready_label,
@@ -335,6 +457,19 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                     context: None,
                 });
             }
+            if let Some(reason) = project.protection_floor_admission_error() {
+                return Ok(FetchScheduledExploreTargetOutput {
+                    skip_reason: Some(reason),
+                    target_issue_number: None,
+                    explore_auto_ready: false,
+                    autonomy_mode: project.autonomy_mode,
+                    pool: input.pool,
+                    timeout_minutes: project.max_timeout_minutes,
+                    max_project_workitems: project.max_concurrent_workitems,
+                    operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                    context: None,
+                });
+            }
 
             {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
@@ -390,8 +525,23 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 prompt_addon = p_str;
             }
 
-            let mut open_issues = self
-                .github
+            let Some(gh) = &self.github else {
+                return Ok(FetchScheduledExploreTargetOutput {
+                    skip_reason: Some(format!(
+                        "scheduled Explore target listing requires GitHub surface for project '{}'",
+                        project.project_id
+                    )),
+                    target_issue_number: None,
+                    explore_auto_ready: false,
+                    autonomy_mode: project.autonomy_mode,
+                    pool,
+                    timeout_minutes,
+                    max_project_workitems: project.max_concurrent_workitems,
+                    operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                    context: None,
+                });
+            };
+            let mut open_issues = gh
                 .list_repo_issues_detailed(&input.owner, &input.repo)
                 .await
                 .map_err(|err| {
@@ -414,8 +564,7 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 if !is_intake_or_explore || is_blocked_or_paused {
                     continue;
                 }
-                let comments = self
-                    .github
+                let comments = gh
                     .list_issue_comments(&input.owner, &input.repo, cand.number)
                     .await
                     .map_err(|err| {
@@ -498,14 +647,295 @@ pub struct ExplorePublisherConfig {
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
-/// Production retryable `PublishExploreEffects` executor on `orchestrator` (`#47`).
+/// Production retryable `PublishExploreEffects` executor on `orchestrator` (`#47`, `P4H` P1-5).
 pub struct LiveExploreEffectsPublisher {
-    cfg: ExplorePublisherConfig,
+    state_dir: Option<PathBuf>,
+    ledger: Arc<Mutex<RunsLedger>>,
+    github: Option<Arc<dyn HumanSurface>>,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveExploreEffectsPublisher {
     pub fn new(cfg: ExplorePublisherConfig) -> Self {
-        Self { cfg }
+        Self {
+            state_dir: None,
+            ledger: cfg.ledger,
+            github: Some(cfg.github),
+            ops_sink: cfg.ops_sink,
+            ticket_trackers: BTreeMap::new(),
+        }
+    }
+
+    /// Construct a multi-provider [`LiveExploreEffectsPublisher`] serving GitHub, Forgejo, and
+    /// hybrid Projects independently (`P4H` P1-5, ADR-0020).
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Option<Arc<dyn HumanSurface>>,
+        ops_sink: Option<Arc<dyn OpsAlertSink>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir: Some(state_dir),
+            ledger,
+            github,
+            ops_sink,
+            ticket_trackers,
+        }
+    }
+
+    fn resolve_bindings(
+        &self,
+        input: &PublishExploreEffectsInput,
+    ) -> Result<ResolvedProjectProviderBindings, ActivityError> {
+        let has_non_github = self
+            .ticket_trackers
+            .keys()
+            .any(|k| *k != TicketTrackerId::github());
+        if let Some(sd) = &self.state_dir {
+            resolve_project_provider_bindings(
+                sd,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.github.is_some(),
+            )
+        } else if !has_non_github && self.github.is_some() {
+            Ok(ResolvedProjectProviderBindings {
+                tracker_id: TicketTrackerId::github(),
+                tracker_repo_slug: format!("{}/{}", input.owner, input.repo),
+                primary_git_host: GitHostId::github(),
+            })
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "Explore publisher requires state_dir for multi-provider project '{}'",
+                    input.project_id
+                )),
+            )))
+        }
+    }
+
+    fn ticket_refs(
+        bindings: &ResolvedProjectProviderBindings,
+        issue_number: u64,
+    ) -> (RepositoryRef, TicketRef) {
+        let repository = RepositoryRef {
+            git_host: GitHostId::new(bindings.tracker_id.as_str())
+                .unwrap_or_else(|_| bindings.primary_git_host.clone()),
+            repository: bindings.tracker_repo_slug.clone(),
+            web_url: None,
+        };
+        let ticket = TicketRef {
+            tracker: bindings.tracker_id.clone(),
+            ticket_id: format!("{}#{issue_number}", bindings.tracker_repo_slug),
+            display_key: format!("#{issue_number}"),
+            web_url: None,
+        };
+        (repository, ticket)
+    }
+
+    async fn find_existing_explore_comment_id(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        run_id_str: &str,
+    ) -> Option<u64> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (_, ticket) = Self::ticket_refs(bindings, issue_number);
+            return tracker.read(&ticket).await.ok().and_then(|snap| {
+                snap.comments
+                    .into_iter()
+                    .find(|c| has_explore_run_marker(&c.body, run_id_str))
+                    .and_then(|c| c.comment_id.parse::<u64>().ok())
+            });
+        }
+        if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            return gh
+                .list_issue_comments(owner, repo, issue_number)
+                .await
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|c| has_explore_run_marker(&c.body, run_id_str))
+                        .map(|c| c.id)
+                });
+        }
+        None
+    }
+
+    async fn ticket_create_comment(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        body: &str,
+    ) -> Result<u64, ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_refs(bindings, issue_number);
+            let receipt = tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::Comment {
+                        body: body.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map_err(|err| {
+                    ticket_tracker_error_to_activity_error("create_comment(explore)", err)
+                })?;
+            Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.create_comment(owner, repo, issue_number, body)
+                .await
+                .map_err(|err| github_error_to_activity_error("create_comment(explore)", err))
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' not configured for Explore create_comment",
+                    bindings.tracker_id
+                )),
+            )))
+        }
+    }
+
+    async fn ticket_add_labels(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        labels: &[String],
+    ) -> Result<(), ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_refs(bindings, issue_number);
+            tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::AddLabels {
+                        labels: labels.to_vec(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| ticket_tracker_error_to_activity_error("add_labels(explore)", err))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.add_labels(owner, repo, issue_number, labels)
+                .await
+                .map_err(|err| github_error_to_activity_error("add_labels(explore)", err))
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' not configured for Explore add_labels",
+                    bindings.tracker_id
+                )),
+            )))
+        }
+    }
+
+    async fn ticket_remove_label(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        label: &str,
+    ) -> Result<(), ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_refs(bindings, issue_number);
+            tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::RemoveLabel {
+                        label: label.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map(|_| ())
+                .map_err(|err| ticket_tracker_error_to_activity_error("remove_label(explore)", err))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.remove_label(owner, repo, issue_number, label)
+                .await
+                .map_err(|err| github_error_to_activity_error("remove_label(explore)", err))
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' not configured for Explore remove_label",
+                    bindings.tracker_id
+                )),
+            )))
+        }
+    }
+
+    async fn ticket_upsert_pinned_status(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        workitem_id: &str,
+        body: &str,
+    ) -> Result<u64, ActivityError> {
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let (repository, ticket) = Self::ticket_refs(bindings, issue_number);
+            let receipt = tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind: TicketUpdateKind::PinnedStatusComment {
+                        workitem_id: workitem_id.to_string(),
+                        body: body.to_string(),
+                    },
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map_err(|err| {
+                    ticket_tracker_error_to_activity_error("upsert_pinned_status(explore)", err)
+                })?;
+            Ok(receipt
+                .external_check_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0))
+        } else if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.github
+        {
+            gh.upsert_pinned_status_comment(owner, repo, issue_number, workitem_id, body)
+                .await
+                .map_err(|err| {
+                    github_error_to_activity_error("upsert_pinned_status(explore)", err)
+                })
+        } else {
+            Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "ticket tracker '{}' not configured for Explore pinned status",
+                    bindings.tracker_id
+                )),
+            )))
+        }
     }
 
     fn record_ledger_run_and_event(
@@ -529,7 +959,7 @@ impl LiveExploreEffectsPublisher {
         };
         let run_id_str = input.run_id.to_string();
         let repo_slug = format!("{}/{}", input.owner, input.repo);
-        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
 
         let existing_event_id = guard.get_run(&run_id_str).ok().flatten().and_then(|det| {
             det.events
@@ -613,6 +1043,7 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
         Box<dyn Future<Output = Result<PublishExploreEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let bindings = self.resolve_bindings(&input)?;
             let run_id_str = input.run_id.to_string();
 
             match &input.effect {
@@ -641,16 +1072,14 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
 
                     // 1. Idempotently post the Explore findings / VerificationContract comment.
                     let existing_comment_id = self
-                        .cfg
-                        .github
-                        .list_issue_comments(&input.owner, &input.repo, input.issue_number)
-                        .await
-                        .ok()
-                        .and_then(|list| {
-                            list.into_iter()
-                                .find(|c| has_explore_run_marker(&c.body, &run_id_str))
-                                .map(|c| c.id)
-                        });
+                        .find_existing_explore_comment_id(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &run_id_str,
+                        )
+                        .await;
 
                     let comment_id = match existing_comment_id {
                         Some(cid) => Some(cid),
@@ -668,43 +1097,31 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                                 promoted_to_ready: plan.promote_intake_to_ready,
                             });
                             let cid = self
-                                .cfg
-                                .github
-                                .create_comment(
+                                .ticket_create_comment(
+                                    &bindings,
                                     &input.owner,
                                     &input.repo,
                                     input.issue_number,
                                     &comment_md,
                                 )
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error("create_comment(explore)", err)
-                                })?;
+                                .await?;
                             Some(cid)
                         }
                     };
 
                     // 2. Apply label mutations (NEVER closing the issue!).
                     if plan.promote_intake_to_ready {
-                        self.cfg
-                            .github
-                            .add_labels(
-                                &input.owner,
-                                &input.repo,
-                                input.issue_number,
-                                &["tsf:ready".into()],
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error(
-                                    "add_labels(explore tsf:ready)",
-                                    err,
-                                )
-                            })?;
+                        self.ticket_add_labels(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &["tsf:ready".into()],
+                        )
+                        .await?;
                         let _ = self
-                            .cfg
-                            .github
-                            .remove_label(
+                            .ticket_remove_label(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -713,25 +1130,17 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                             .await;
                     }
                     if plan.route_to_wayfinder {
-                        self.cfg
-                            .github
-                            .add_labels(
-                                &input.owner,
-                                &input.repo,
-                                input.issue_number,
-                                &[WAYFINDER_MAP_LABEL.into()],
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error(
-                                    "add_labels(explore wayfinder:map)",
-                                    err,
-                                )
-                            })?;
+                        self.ticket_add_labels(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &[WAYFINDER_MAP_LABEL.into()],
+                        )
+                        .await?;
                         let _ = self
-                            .cfg
-                            .github
-                            .remove_label(
+                            .ticket_remove_label(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -739,9 +1148,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                             )
                             .await;
                         let _ = self
-                            .cfg
-                            .github
-                            .remove_label(
+                            .ticket_remove_label(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -750,25 +1158,17 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                             .await;
                     }
                     if plan.route_to_decompose {
-                        self.cfg
-                            .github
-                            .add_labels(
-                                &input.owner,
-                                &input.repo,
-                                input.issue_number,
-                                &["tsf:decompose".into()],
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error(
-                                    "add_labels(explore tsf:decompose)",
-                                    err,
-                                )
-                            })?;
+                        self.ticket_add_labels(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &["tsf:decompose".into()],
+                        )
+                        .await?;
                         let _ = self
-                            .cfg
-                            .github
-                            .remove_label(
+                            .ticket_remove_label(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -776,9 +1176,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                             )
                             .await;
                         let _ = self
-                            .cfg
-                            .github
-                            .remove_label(
+                            .ticket_remove_label(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -787,21 +1186,14 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                             .await;
                     }
                     if plan.apply_needs_human {
-                        self.cfg
-                            .github
-                            .add_labels(
-                                &input.owner,
-                                &input.repo,
-                                input.issue_number,
-                                &["needs-human".into()],
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error(
-                                    "add_labels(explore needs-human)",
-                                    err,
-                                )
-                            })?;
+                        self.ticket_add_labels(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &["needs-human".into()],
+                        )
+                        .await?;
                     }
 
                     // 3. Quietly update the single pinned status comment.
@@ -836,9 +1228,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                         ),
                     };
                     let pinned_comment_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
@@ -891,9 +1282,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                         "`Explore` (`{run_id_str}`) paused on `QuotaExhausted` (resets at `{reset_utc}`): {reason}"
                     );
                     let pinned_comment_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
@@ -905,9 +1295,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                     let mut comment_id = None;
                     if *escalate_needs_human {
                         let _ = self
-                            .cfg
-                            .github
-                            .add_labels(
+                            .ticket_add_labels(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -915,9 +1304,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                             )
                             .await;
                         comment_id = self
-                            .cfg
-                            .github
-                            .create_comment(
+                            .ticket_create_comment(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -962,17 +1350,20 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                 } => {
                     if !add_labels.is_empty() {
                         let _ = self
-                            .cfg
-                            .github
-                            .add_labels(&input.owner, &input.repo, input.issue_number, add_labels)
+                            .ticket_add_labels(
+                                &bindings,
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                add_labels,
+                            )
                             .await;
                     }
                     let status_msg =
                         format!("`Explore` (`{run_id_str}`) halted (`{}`): {message}", fault_code.as_str());
                     let pinned_comment_id = self
-                        .cfg
-                        .github
-                        .upsert_pinned_status_comment(
+                        .ticket_upsert_pinned_status(
+                            &bindings,
                             &input.owner,
                             &input.repo,
                             input.issue_number,
@@ -984,9 +1375,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                     let mut comment_id = None;
                     if *loud_escalation {
                         comment_id = self
-                            .cfg
-                            .github
-                            .create_comment(
+                            .ticket_create_comment(
+                                &bindings,
                                 &input.owner,
                                 &input.repo,
                                 input.issue_number,
@@ -1024,7 +1414,7 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                         ops_event,
                     )?;
                     if *trigger_global_ops
-                        && let Some(sink) = &self.cfg.ops_sink
+                        && let Some(sink) = &self.ops_sink
                     {
                         let _ = sink
                             .report_ops_fault(OpsFaultReport {

@@ -697,6 +697,14 @@ pub async fn run_ingress_daemon(
             && let Ok(client) = ForgejoClient::new(base_url)
         {
             let client = Arc::new(client.with_factory_token(token.trim()));
+            if let Ok(tracker_id) = tsf_policy::identity::TicketTrackerId::new(&provider_id) {
+                processor_builder = processor_builder.with_ticket_tracker(Arc::new(
+                    tsf_adapters::forgejo_ticket_tracker::ForgejoTicketTracker::new(
+                        tracker_id,
+                        Arc::clone(&client),
+                    ),
+                ));
+            }
             processor_builder = processor_builder.with_provider_dependency_resolver(
                 provider_id,
                 Arc::new(ForgejoBlockerDependencyResolver::new(client)),

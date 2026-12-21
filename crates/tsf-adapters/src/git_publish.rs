@@ -722,16 +722,19 @@ pub fn publish_staged_artifacts_branch(
         .as_deref()
         .unwrap_or("https://raw.githubusercontent.com")
         .trim_end_matches('/');
+    let is_forgejo_style_raw = raw_base.ends_with("/raw/branch");
 
     for artifact_id in &req.artifact_ids {
         let file_path = req.artifacts_dir.join(artifact_id);
         let bytes = fs::read(&file_path)?;
         let blob_sha = write_blob_to_git_dir(&req.mirror_path, &bytes)?;
         mktree_input.push_str(&format!("100644 blob {blob_sha}\t{artifact_id}\n"));
-        url_rewrites.insert(
-            artifact_id.clone(),
-            format!("{raw_base}/{}/{}/{branch_name}/{artifact_id}", req.owner, req.repo),
-        );
+        let raw_url = if is_forgejo_style_raw {
+            format!("{raw_base}/{branch_name}/{artifact_id}")
+        } else {
+            format!("{raw_base}/{}/{}/{branch_name}/{artifact_id}", req.owner, req.repo)
+        };
+        url_rewrites.insert(artifact_id.clone(), raw_url);
     }
 
     let tree_sha = write_tree_to_git_dir(&req.mirror_path, mktree_input.as_bytes())?;

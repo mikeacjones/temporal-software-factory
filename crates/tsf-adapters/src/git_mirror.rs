@@ -395,6 +395,30 @@ impl BareMirrorStore {
         Ok(self.mirrors_dir.join(format!("{owner}__{repo}.git")))
     }
 
+    /// Compute the provider-namespaced bare-mirror path (`P4H` P1-2, ADR-0020).
+    ///
+    /// Preserves the legacy `mirrors/<owner>__<repo>.git` path for `"github"` while strictly
+    /// isolating non-GitHub providers under `mirrors/_hosts/<git_host>/<owner>__<repo>.git` so
+    /// identical `<owner>/<repo>` slugs across distinct Git hosts never collide.
+    pub fn repo_mirror_path_for_host(
+        &self,
+        git_host: &tsf_policy::identity::GitHostId,
+        owner: &str,
+        repo: &str,
+    ) -> Result<PathBuf, GitMirrorError> {
+        validate_identifier(owner)?;
+        validate_identifier(repo)?;
+        if *git_host == tsf_policy::identity::GitHostId::github() {
+            return Ok(self.mirrors_dir.join(format!("{owner}__{repo}.git")));
+        }
+        validate_identifier(git_host.as_str())?;
+        Ok(self
+            .mirrors_dir
+            .join("_hosts")
+            .join(git_host.as_str())
+            .join(format!("{owner}__{repo}.git")))
+    }
+
     /// Compute the deterministic submodule bare-mirror path `mirrors/_submodules/<sha256>.git`.
     pub fn submodule_mirror_path(&self, canonical_url: &str) -> PathBuf {
         let digest = sha256_hex(canonical_url.trim().as_bytes());
@@ -406,7 +430,19 @@ impl BareMirrorStore {
     /// Clone or fetch the repository bare mirror and recursively warm all `.gitmodules`
     /// submodule bare mirrors pinned at `target_rev` (or `HEAD`).
     pub fn sync_repo(&self, req: &MirrorSyncRequest) -> Result<MirrorSyncResult, GitMirrorError> {
-        let mirror_path = self.repo_mirror_path(&req.owner, &req.repo)?;
+        self.sync_repo_for_host(&tsf_policy::identity::GitHostId::github(), req)
+    }
+
+    /// Provider-namespaced variant of [`Self::sync_repo`] (`P4H` P1-2, ADR-0020).
+    pub fn sync_repo_for_host(
+        &self,
+        git_host: &tsf_policy::identity::GitHostId,
+        req: &MirrorSyncRequest,
+    ) -> Result<MirrorSyncResult, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path_for_host(git_host, &req.owner, &req.repo)?;
+        if let Some(parent) = mirror_path.parent() {
+            ensure_dir_0700(parent)?;
+        }
         ensure_dir_0700(&self.mirrors_dir)?;
 
         let resolved_remote = resolve_local_remote_url(&req.remote_url)?;

@@ -477,6 +477,49 @@ impl ProjectEntry {
             .unwrap_or_else(TicketTrackerId::github)
     }
 
+    /// Return the effective authoritative Ticket tracker repository slug (`<owner>/<repo>`),
+    /// using explicit `ticket_tracker_repository` when set or defaulting to the `primary`
+    /// repository's canonical slug (`P4H`, ADR-0020).
+    pub fn effective_ticket_tracker_repository(&self) -> Option<String> {
+        if let Some(explicit) = self
+            .ticket_tracker_repository
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit.to_string());
+        }
+        self.primary_repo().map(|r| r.canonical_repository())
+    }
+
+    /// Enforce the ADR-0020 native protection floor fail-closed at admission time.
+    ///
+    /// Returns `Some(reason)` whenever this Project attaches a non-GitHub working repository
+    /// (`primary` or `companion_working`) and either targets `autonomous_squash` OR lacks
+    /// explicit `operator_acknowledged_protection_limitations = true`.
+    pub fn protection_floor_admission_error(&self) -> Option<String> {
+        let has_non_github_working = self
+            .working_repos()
+            .iter()
+            .any(|r| r.effective_git_host_id() != GitHostId::github());
+        if !has_non_github_working {
+            return None;
+        }
+        if self.autonomy_mode == AutonomyMode::AutonomousSquash {
+            return Some(format!(
+                "project '{}' attaches a non-GitHub working repository and cannot run under autonomy_mode = autonomous_squash (ADR-0020)",
+                self.project_id
+            ));
+        }
+        if !self.operator_acknowledged_protection_limitations {
+            return Some(format!(
+                "project '{}' attaches a non-GitHub working repository without operator_acknowledged_protection_limitations = true (ADR-0020)",
+                self.project_id
+            ));
+        }
+        None
+    }
+
     /// Return the single `primary` repository of this Project.
     pub fn primary_repo(&self) -> Option<&ProjectRepoEntry> {
         self.repos.iter().find(|r| r.role == RepoRole::Primary)
