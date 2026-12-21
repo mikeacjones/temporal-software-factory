@@ -163,8 +163,10 @@ async fn execute_child_adversarial_run(
                     input.enable_check_execution || input.coordinator_workflow_id.is_some();
                 let provider_qualified_cancel =
                     ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
+                let companion_queues = ctx.state(|s| s.mailbox_has_companion_signals())
+                    && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework_cancel(
+                    s.process_mailbox_with_rework_opts(
                         checks_enabled,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
@@ -175,6 +177,7 @@ async fn execute_child_adversarial_run(
                             head_sha,
                         },
                         provider_qualified_cancel,
+                        companion_queues,
                     )
                 });
                 if should_cancel {
@@ -587,6 +590,8 @@ pub(crate) async fn run_adversarial_stage1_task(
                 )
                 .await?;
 
+                let p4h_companion_downstream_queues =
+                    ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
                     s.halted = false;
@@ -597,10 +602,13 @@ pub(crate) async fn run_adversarial_stage1_task(
                         return;
                     }
                     s.phase_label = "running_adversarial_stage2".into();
-                    s.pending_adversarial_stage2 = Some(PendingAdversarial {
-                        base_sha: Some(base_sha),
-                        ..pending
-                    });
+                    s.enqueue_pending_adversarial_stage2(
+                        PendingAdversarial {
+                            base_sha: Some(base_sha),
+                            ..pending
+                        },
+                        p4h_companion_downstream_queues,
+                    );
                 });
                 return Ok(());
             }
@@ -641,6 +649,8 @@ pub(crate) async fn run_adversarial_stage1_task(
             .await?;
 
             let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
+            let p4h_companion_downstream_queues =
+                ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
             let now_ms = deterministic_workflow_time_ms(ctx);
             let rev_key = scoped_review_idempotency_key_with_host(
                 key_host,
@@ -669,18 +679,21 @@ pub(crate) async fn run_adversarial_stage1_task(
                     WorkItemKind::Delivery | WorkItemKind::Planning => {
                         if input.enable_implement_execution {
                             if !s.reviewed_keys.contains(&rev_key) {
-                                s.enqueue_pending_review(PendingReview {
-                                    pr_number: pending.pr_number,
-                                    head_sha: pending.head_sha,
-                                    base_sha: Some(base_sha),
-                                    issue_number: pending
-                                        .issue_number
-                                        .or_else(|| s.resolve_issue_number(None)),
-                                    force: false,
-                                    target_owner: pending.target_owner,
-                                    target_repo: pending.target_repo,
-                                    target_git_host: pending.target_git_host,
-                                });
+                                s.enqueue_pending_review(
+                                    PendingReview {
+                                        pr_number: pending.pr_number,
+                                        head_sha: pending.head_sha,
+                                        base_sha: Some(base_sha),
+                                        issue_number: pending
+                                            .issue_number
+                                            .or_else(|| s.resolve_issue_number(None)),
+                                        force: false,
+                                        target_owner: pending.target_owner,
+                                        target_repo: pending.target_repo,
+                                        target_git_host: pending.target_git_host,
+                                    },
+                                    p4h_companion_downstream_queues,
+                                );
                             } else if matches!(
                                 s.last_review_conclusion,
                                 Some(CheckRunConclusion::Success | CheckRunConclusion::Neutral)
@@ -731,16 +744,19 @@ pub(crate) async fn run_adversarial_stage1_task(
                             && should_review
                             && !s.reviewed_keys.contains(&rev_key)
                         {
-                            s.enqueue_pending_review(PendingReview {
-                                pr_number: pending.pr_number,
-                                head_sha: pending.head_sha,
-                                base_sha: Some(base_sha),
-                                issue_number: None,
-                                force: false,
-                                target_owner: pending.target_owner,
-                                target_repo: pending.target_repo,
-                                target_git_host: pending.target_git_host,
-                            });
+                            s.enqueue_pending_review(
+                                PendingReview {
+                                    pr_number: pending.pr_number,
+                                    head_sha: pending.head_sha,
+                                    base_sha: Some(base_sha),
+                                    issue_number: None,
+                                    force: false,
+                                    target_owner: pending.target_owner,
+                                    target_repo: pending.target_repo,
+                                    target_git_host: pending.target_git_host,
+                                },
+                                p4h_companion_downstream_queues,
+                            );
                         } else {
                             s.phase_label = "report_only_idle".into();
                         }
@@ -889,6 +905,8 @@ pub(crate) async fn run_skip_verify_task(
 
     let now_ms = deterministic_workflow_time_ms(ctx);
     let p4h_qualified_review_keys = ctx.patched(super::P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+    let p4h_companion_downstream_queues =
+        ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
     let key_host = p4h_qualified_review_keys
         .then_some(skip.target_git_host.as_deref())
         .flatten();
@@ -925,16 +943,19 @@ pub(crate) async fn run_skip_verify_task(
                     || (input.kind == WorkItemKind::PrReview
                         && (!s.pr_is_draft || s.has_tsf_review_label))
                 {
-                    s.enqueue_pending_review(PendingReview {
-                        pr_number: skip.pr_number,
-                        head_sha: skip.head_sha,
-                        base_sha: (!base_sha.is_empty()).then_some(base_sha),
-                        issue_number: skip.issue_number.or_else(|| s.resolve_issue_number(None)),
-                        force: false,
-                        target_owner: skip.target_owner,
-                        target_repo: skip.target_repo,
-                        target_git_host: skip.target_git_host,
-                    });
+                    s.enqueue_pending_review(
+                        PendingReview {
+                            pr_number: skip.pr_number,
+                            head_sha: skip.head_sha,
+                            base_sha: (!base_sha.is_empty()).then_some(base_sha),
+                            issue_number: skip.issue_number.or_else(|| s.resolve_issue_number(None)),
+                            force: false,
+                            target_owner: skip.target_owner,
+                            target_repo: skip.target_repo,
+                            target_git_host: skip.target_git_host,
+                        },
+                        p4h_companion_downstream_queues,
+                    );
                 }
             } else if input.kind.is_ticket_workitem()
                 && matches!(
@@ -1173,6 +1194,8 @@ pub(crate) async fn run_adversarial_stage2_task(
                     .await?;
 
                     let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
+                    let p4h_companion_downstream_queues =
+                        ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                     let now_ms = deterministic_workflow_time_ms(ctx);
                     let live_adv_key = scoped_adversarial_idempotency_key_with_host(
                         key_host,
@@ -1208,18 +1231,21 @@ pub(crate) async fn run_adversarial_stage2_task(
                             WorkItemKind::Delivery | WorkItemKind::Planning => {
                                 if input.enable_implement_execution {
                                     if !s.reviewed_keys.contains(&rev_key) {
-                                        s.enqueue_pending_review(PendingReview {
-                                            pr_number: stage2_ctx.pr_number,
-                                            head_sha: stage2_ctx.head_sha,
-                                            base_sha: Some(stage2_ctx.base_sha),
-                                            issue_number: pending
-                                                .issue_number
-                                                .or_else(|| s.resolve_issue_number(None)),
-                                            force: false,
-                                            target_owner: pending.target_owner,
-                                            target_repo: pending.target_repo,
-                                            target_git_host: pending.target_git_host,
-                                        });
+                                        s.enqueue_pending_review(
+                                            PendingReview {
+                                                pr_number: stage2_ctx.pr_number,
+                                                head_sha: stage2_ctx.head_sha,
+                                                base_sha: Some(stage2_ctx.base_sha),
+                                                issue_number: pending
+                                                    .issue_number
+                                                    .or_else(|| s.resolve_issue_number(None)),
+                                                force: false,
+                                                target_owner: pending.target_owner,
+                                                target_repo: pending.target_repo,
+                                                target_git_host: pending.target_git_host,
+                                            },
+                                            p4h_companion_downstream_queues,
+                                        );
                                     } else if matches!(
                                         s.last_review_conclusion,
                                         Some(
@@ -1274,16 +1300,19 @@ pub(crate) async fn run_adversarial_stage2_task(
                                     && should_review
                                     && !s.reviewed_keys.contains(&rev_key)
                                 {
-                                    s.enqueue_pending_review(PendingReview {
-                                        pr_number: stage2_ctx.pr_number,
-                                        head_sha: stage2_ctx.head_sha,
-                                        base_sha: Some(stage2_ctx.base_sha),
-                                        issue_number: None,
-                                        force: false,
-                                        target_owner: pending.target_owner,
-                                        target_repo: pending.target_repo,
-                                        target_git_host: pending.target_git_host,
-                                    });
+                                    s.enqueue_pending_review(
+                                        PendingReview {
+                                            pr_number: stage2_ctx.pr_number,
+                                            head_sha: stage2_ctx.head_sha,
+                                            base_sha: Some(stage2_ctx.base_sha),
+                                            issue_number: None,
+                                            force: false,
+                                            target_owner: pending.target_owner,
+                                            target_repo: pending.target_repo,
+                                            target_git_host: pending.target_git_host,
+                                        },
+                                        p4h_companion_downstream_queues,
+                                    );
                                 } else {
                                     s.phase_label = "report_only_idle".into();
                                 }
@@ -1499,10 +1528,12 @@ pub(crate) async fn run_adversarial_stage2_task(
     if policy.bucket == FailureBucket::RunnerFault
         && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
     {
+        let p4h_companion_downstream_queues =
+            ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
         ctx.state_mut(|s| {
             s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
             if !s.paused {
-                s.pending_adversarial_stage2 = Some(pending);
+                s.enqueue_pending_adversarial_stage2(pending, p4h_companion_downstream_queues);
             }
         });
         return Ok(());
@@ -1564,6 +1595,8 @@ pub(crate) async fn run_adversarial_stage2_task(
         )
         .await?;
 
+        let p4h_companion_downstream_queues =
+            ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
         ctx.state_mut(|s| {
             s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
             s.last_fault_code = Some(fault_code);
@@ -1597,10 +1630,13 @@ pub(crate) async fn run_adversarial_stage2_task(
                     } else {
                         s.rework_attempts_in_epoch = s.rework_attempts_in_epoch.saturating_add(1);
                         s.phase_label = "retrying_adversarial_stage2".into();
-                        s.pending_adversarial_stage2 = Some(PendingAdversarial {
-                            force: true,
-                            ..pending
-                        });
+                        s.enqueue_pending_adversarial_stage2(
+                            PendingAdversarial {
+                                force: true,
+                                ..pending
+                            },
+                            p4h_companion_downstream_queues,
+                        );
                     }
                 }
                 WorkItemKind::Inception | WorkItemKind::PublicRelease => {}

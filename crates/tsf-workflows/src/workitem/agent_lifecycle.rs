@@ -139,13 +139,16 @@ pub(crate) async fn execute_child_agent_run(
                     active_run,
                     ActiveChildRun::Review { .. } | ActiveChildRun::Adversarial { .. }
                 ) && ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
+                let companion_queues = ctx.state(|s| s.mailbox_has_companion_signals())
+                    && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework_cancel(
+                    s.process_mailbox_with_rework_opts(
                         checks_enabled,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
                         active_run,
                         provider_qualified_cancel,
+                        companion_queues,
                     )
                 });
                 if should_cancel {
@@ -809,8 +812,8 @@ mod round19_replay_tests {
             "companion forgejo_local /tsf skip-review MUST NOT clear primary pending_review"
         );
         assert_eq!(
-            wf.pending_skip_review
-                .as_ref()
+            wf.pending_companion_skip_reviews
+                .first()
                 .and_then(|s| s.target_git_host.as_deref()),
             Some("forgejo_local")
         );
@@ -889,6 +892,206 @@ mod round19_replay_tests {
                 true,
             ),
             "post-patch (provider_qualified_cancel=true) isolates forgejo_local push from github Review"
+        );
+    }
+
+    #[test]
+    fn round22_rework_clears_companion_queues_and_batched_skips_preserve_all_targets() {
+        use super::super::{PendingAdversarial, PendingCheck, PendingReview, WorkItemSignal};
+
+        let make_wf = || {
+            let mut w = WorkItemWorkflow {
+                workitem_id: "workitem/org/app/issue/52".into(),
+                primary_owner: "org".into(),
+                primary_repo: "app".into(),
+                kind: Some(WorkItemKind::Delivery),
+                operator_login: "mikeacjones".into(),
+                autonomy_mode: Some(tsf_policy::config::AutonomyMode::HumanMerge),
+                last_pr_number: Some(10),
+                active_head_sha: Some("primary-sha".into()),
+                ..Default::default()
+            };
+            w.companion_repos.insert(
+                "github:org/lib".into(),
+                CompanionWorkItemState {
+                    owner: "org".into(),
+                    repo: "lib".into(),
+                    git_host: Some("github".into()),
+                    pr_number: Some(11),
+                    active_head_sha: Some("gh-lib-sha".into()),
+                    base_sha: Some("base".into()),
+                    last_auto_checked_sha: None,
+                    pr_is_draft: true,
+                },
+            );
+            w.companion_repos.insert(
+                "forgejo_local:org/lib".into(),
+                CompanionWorkItemState {
+                    owner: "org".into(),
+                    repo: "lib".into(),
+                    git_host: Some("forgejo_local".into()),
+                    pr_number: Some(22),
+                    active_head_sha: Some("fj-lib-sha".into()),
+                    base_sha: Some("base".into()),
+                    last_auto_checked_sha: None,
+                    pr_is_draft: true,
+                },
+            );
+            w
+        };
+
+        // P2-3: `/tsf rework` clears ALL companion verification queues (check, review,
+        // adversarial Stage-1, adversarial Stage-2).
+        let mut wf_rework = make_wf();
+        wf_rework.pending_companion_checks.push(PendingCheck {
+            head_sha: "gh-lib-sha".into(),
+            base_sha: Some("base".into()),
+            pr_number: Some(11),
+            issue_number: Some(52),
+            target_owner: Some("org".into()),
+            target_repo: Some("lib".into()),
+            target_git_host: Some("github".into()),
+            refresh_verification_contract: false,
+        });
+        wf_rework.enqueue_pending_review(
+            PendingReview {
+                pr_number: 11,
+                head_sha: "gh-lib-sha".into(),
+                base_sha: Some("base".into()),
+                issue_number: Some(52),
+                force: false,
+                target_owner: Some("org".into()),
+                target_repo: Some("lib".into()),
+                target_git_host: Some("github".into()),
+            },
+            true,
+        );
+        wf_rework.enqueue_pending_adversarial(
+            PendingAdversarial {
+                pr_number: 11,
+                head_sha: "gh-lib-sha".into(),
+                base_sha: Some("base".into()),
+                issue_number: Some(52),
+                force: false,
+                target_owner: Some("org".into()),
+                target_repo: Some("lib".into()),
+                target_git_host: Some("github".into()),
+            },
+            true,
+        );
+        wf_rework.enqueue_pending_adversarial_stage2(
+            PendingAdversarial {
+                pr_number: 22,
+                head_sha: "fj-lib-sha".into(),
+                base_sha: Some("base".into()),
+                issue_number: Some(52),
+                force: false,
+                target_owner: Some("org".into()),
+                target_repo: Some("lib".into()),
+                target_git_host: Some("forgejo_local".into()),
+            },
+            true,
+        );
+        wf_rework.mailbox.push(WorkItemSignal {
+            delivery_id: "d-r22-rework".into(),
+            event_type: "issue_comment".into(),
+            action: Some("created".into()),
+            sender: Some("mikeacjones".into()),
+            comment_body: Some("/tsf rework fix edge case".into()),
+            pr_number: Some(10),
+            issue_number: Some(52),
+            by_human: Some(true),
+            ..Default::default()
+        });
+        let _ = wf_rework.process_mailbox_with_rework_opts(
+            true,
+            true,
+            true,
+            ActiveChildRun::None,
+            true,
+            true,
+        );
+        assert!(wf_rework.pending_rework.is_some());
+        assert!(wf_rework.pending_companion_checks.is_empty());
+        assert!(wf_rework.pending_companion_reviews.is_empty());
+        assert!(wf_rework.pending_companion_adversarials.is_empty());
+        assert!(wf_rework.pending_companion_adversarial_stage2.is_empty());
+
+        // P2-4: Two batched `/tsf skip-review` commands targeting different repos in the same
+        // mailbox drain BOTH remain queued when `companion_downstream_queues=true`, while
+        // `companion_downstream_queues=false` preserves `f776baa` single-slot behavior.
+        let skip_gh = WorkItemSignal {
+            delivery_id: "d-r22-skip-gh".into(),
+            event_type: "issue_comment".into(),
+            action: Some("created".into()),
+            sender: Some("mikeacjones".into()),
+            comment_body: Some("/tsf skip-review gh approved".into()),
+            pr_number: Some(11),
+            issue_number: Some(52),
+            by_human: Some(true),
+            source_owner: Some("org".into()),
+            source_repo: Some("lib".into()),
+            source_git_host: Some("github".into()),
+            ..Default::default()
+        };
+        let skip_fj = WorkItemSignal {
+            delivery_id: "d-r22-skip-fj".into(),
+            event_type: "issue_comment".into(),
+            action: Some("created".into()),
+            sender: Some("mikeacjones".into()),
+            comment_body: Some("/tsf skip-review fj approved".into()),
+            pr_number: Some(22),
+            issue_number: Some(52),
+            by_human: Some(true),
+            source_owner: Some("org".into()),
+            source_repo: Some("lib".into()),
+            source_git_host: Some("forgejo_local".into()),
+            ..Default::default()
+        };
+
+        let mut wf_batched = make_wf();
+        wf_batched.mailbox.push(skip_gh.clone());
+        wf_batched.mailbox.push(skip_fj.clone());
+        let _ = wf_batched.process_mailbox_with_rework_opts(
+            true,
+            true,
+            false,
+            ActiveChildRun::None,
+            true,
+            true,
+        );
+        assert_eq!(
+            wf_batched.pending_companion_skip_reviews.len(),
+            2,
+            "batched /tsf skip-review across github and forgejo_local MUST preserve both neutral verdicts"
+        );
+        let hosts: Vec<Option<&str>> = wf_batched
+            .pending_companion_skip_reviews
+            .iter()
+            .map(|s| s.target_git_host.as_deref())
+            .collect();
+        assert!(hosts.contains(&Some("github")));
+        assert!(hosts.contains(&Some("forgejo_local")));
+
+        let mut wf_legacy = make_wf();
+        wf_legacy.mailbox.push(skip_gh);
+        wf_legacy.mailbox.push(skip_fj);
+        let _ = wf_legacy.process_mailbox_with_rework_opts(
+            true,
+            true,
+            false,
+            ActiveChildRun::None,
+            true,
+            false,
+        );
+        assert!(wf_legacy.pending_companion_skip_reviews.is_empty());
+        assert_eq!(
+            wf_legacy
+                .pending_skip_review
+                .as_ref()
+                .and_then(|s| s.target_git_host.as_deref()),
+            Some("forgejo_local"),
+            "pre-patch replay preserves single-slot overwrite"
         );
     }
 }

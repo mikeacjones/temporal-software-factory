@@ -328,8 +328,10 @@ async fn execute_child_check_run(
                 };
             }
             RaceOutcome::Second(_) => {
+                let companion_queues = ctx.state(|s| s.mailbox_has_companion_signals())
+                    && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework_cancel(
+                    s.process_mailbox_with_rework_opts(
                         true,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
@@ -340,6 +342,7 @@ async fn execute_child_check_run(
                             head_sha: req.watch_head_sha,
                         },
                         true,
+                        companion_queues,
                     )
                 });
                 if should_cancel {

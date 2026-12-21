@@ -435,8 +435,8 @@ pub(crate) async fn run_automated_review_task(
         .then_some(pending.target_git_host.as_deref())
         .flatten();
 
-    let idem_key_qual = super::scoped_review_idempotency_key_with_host(
-        pending.target_git_host.as_deref(),
+    let idem_key = super::scoped_review_idempotency_key_with_host(
+        key_host,
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -444,25 +444,7 @@ pub(crate) async fn run_automated_review_task(
         pending.pr_number,
         &pending.head_sha,
     );
-    let idem_key_legacy = super::scoped_review_idempotency_key_with_host(
-        None,
-        pending.target_owner.as_deref(),
-        pending.target_repo.as_deref(),
-        &input.owner,
-        &input.repo,
-        pending.pr_number,
-        &pending.head_sha,
-    );
-    if !pending.force
-        && ctx.state(|s| {
-            if p4h_qualified_review_keys {
-                s.reviewed_keys.contains(&idem_key_qual)
-            } else {
-                s.reviewed_keys.contains(&idem_key_qual)
-                    || s.reviewed_keys.contains(&idem_key_legacy)
-            }
-        })
-    {
+    if !pending.force && ctx.state(|s| s.reviewed_keys.contains(&idem_key)) {
         return Ok(());
     }
 
@@ -488,24 +470,6 @@ pub(crate) async fn run_automated_review_task(
 
     let live_idem_key = super::scoped_review_idempotency_key_with_host(
         key_host,
-        pending.target_owner.as_deref(),
-        pending.target_repo.as_deref(),
-        &input.owner,
-        &input.repo,
-        context.pr_number,
-        &context.head_sha,
-    );
-    let live_idem_key_qual = super::scoped_review_idempotency_key_with_host(
-        pending.target_git_host.as_deref(),
-        pending.target_owner.as_deref(),
-        pending.target_repo.as_deref(),
-        &input.owner,
-        &input.repo,
-        context.pr_number,
-        &context.head_sha,
-    );
-    let live_idem_key_legacy = super::scoped_review_idempotency_key_with_host(
-        None,
         pending.target_owner.as_deref(),
         pending.target_repo.as_deref(),
         &input.owner,
@@ -550,13 +514,7 @@ pub(crate) async fn run_automated_review_task(
             if context.has_tsf_review_label {
                 s.has_tsf_review_label = true;
             }
-            let already_reviewed_live = if p4h_qualified_review_keys {
-                s.reviewed_keys.contains(&live_idem_key_qual)
-            } else {
-                s.reviewed_keys.contains(&live_idem_key_qual)
-                    || s.reviewed_keys.contains(&live_idem_key_legacy)
-            };
-            if !pending.force && already_reviewed_live {
+            if !pending.force && s.reviewed_keys.contains(&live_idem_key) {
                 skip = true;
             } else if input.kind == WorkItemKind::PrReview
                 && !pending.force
@@ -2125,10 +2083,12 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
     if policy.bucket == FailureBucket::RunnerFault
         && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
     {
+        let p4h_companion_downstream_queues =
+            ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
         ctx.state_mut(|s| {
             s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
             if !s.paused {
-                s.pending_review = Some(pending);
+                s.enqueue_pending_review(pending, p4h_companion_downstream_queues);
             }
         });
         return Ok(());
@@ -2178,6 +2138,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         )
         .await?;
 
+        let p4h_companion_downstream_queues =
+            ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
         ctx.state_mut(|s| {
             s.last_review_conclusion = Some(CheckRunConclusion::Failure);
             s.last_fault_code = Some(fault_code);
@@ -2212,10 +2174,13 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     } else {
                         s.rework_attempts_in_epoch = s.rework_attempts_in_epoch.saturating_add(1);
                         s.phase_label = "retrying_automated_review".into();
-                        s.pending_review = Some(PendingReview {
-                            force: true,
-                            ..pending
-                        });
+                        s.enqueue_pending_review(
+                            PendingReview {
+                                force: true,
+                                ..pending
+                            },
+                            p4h_companion_downstream_queues,
+                        );
                     }
                 }
                 WorkItemKind::Inception | WorkItemKind::PublicRelease => {}

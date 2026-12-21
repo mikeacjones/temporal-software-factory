@@ -113,6 +113,14 @@ pub(crate) const P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH: &str =
 pub(crate) const P4H_PROVIDER_QUALIFIED_CANCEL_PATCH: &str =
     "p4h-provider-qualified-cancel-v1";
 
+/// ADR-0008 replay patch ID gating provider-qualified multi-companion downstream queues
+/// (`pending_companion_reviews`, `pending_companion_adversarials`,
+/// `pending_companion_adversarial_stage2`, `pending_companion_skip_reviews`,
+/// `pending_companion_skip_verifies`) and quota-pause queue suspension so `f776baa`
+/// single-slot histories replay with identical command sequences (`P4H`).
+pub(crate) const P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH: &str =
+    "p4h-companion-downstream-queues-v1";
+
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -319,6 +327,12 @@ pub struct WorkItemCarryOverState {
     pub pending_companion_reviews: Vec<PendingReview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_companion_adversarials: Vec<PendingAdversarial>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_companion_adversarial_stage2: Vec<PendingAdversarial>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_companion_skip_reviews: Vec<PendingSkipReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_companion_skip_verifies: Vec<PendingSkipVerify>,
     #[serde(default)]
     pub verification_contract: Option<VerificationContract>,
     #[serde(default)]
@@ -791,6 +805,17 @@ pub struct PendingSkipVerify {
     pub target_git_host: Option<String>,
 }
 
+impl PendingSkipVerify {
+    pub(crate) fn is_companion(&self, primary_owner: &str, primary_repo: &str) -> bool {
+        if self.target_git_host.is_some() {
+            return true;
+        }
+        let owner = self.target_owner.as_deref().unwrap_or(primary_owner);
+        let repo = self.target_repo.as_deref().unwrap_or(primary_repo);
+        !owner.eq_ignore_ascii_case(primary_owner) || !repo.eq_ignore_ascii_case(primary_repo)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAutonomousMerge {
     pub pr_number: u64,
@@ -1019,6 +1044,9 @@ pub struct WorkItemWorkflow {
     pub(crate) pending_companion_checks: Vec<PendingCheck>,
     pub(crate) pending_companion_reviews: Vec<PendingReview>,
     pub(crate) pending_companion_adversarials: Vec<PendingAdversarial>,
+    pub(crate) pending_companion_adversarial_stage2: Vec<PendingAdversarial>,
+    pub(crate) pending_companion_skip_reviews: Vec<PendingSkipReview>,
+    pub(crate) pending_companion_skip_verifies: Vec<PendingSkipVerify>,
     pub(crate) inception_state: Option<InceptionSnapshot>,
     // VerificationContract & Stage-1 Adversarial verification lifecycle state (#46)
     pub(crate) verification_contract: Option<VerificationContract>,
@@ -1174,6 +1202,9 @@ impl WorkItemWorkflow {
         self.pending_companion_checks = carried.pending_companion_checks;
         self.pending_companion_reviews = carried.pending_companion_reviews;
         self.pending_companion_adversarials = carried.pending_companion_adversarials;
+        self.pending_companion_adversarial_stage2 = carried.pending_companion_adversarial_stage2;
+        self.pending_companion_skip_reviews = carried.pending_companion_skip_reviews;
+        self.pending_companion_skip_verifies = carried.pending_companion_skip_verifies;
         self.verification_contract = carried.verification_contract;
         self.contract_sha256 = carried.contract_sha256;
         self.last_proposed_change_kind = carried.last_proposed_change_kind;
@@ -1294,6 +1325,9 @@ impl WorkItemWorkflow {
             pending_companion_checks: self.pending_companion_checks.clone(),
             pending_companion_reviews: self.pending_companion_reviews.clone(),
             pending_companion_adversarials: self.pending_companion_adversarials.clone(),
+            pending_companion_adversarial_stage2: self.pending_companion_adversarial_stage2.clone(),
+            pending_companion_skip_reviews: self.pending_companion_skip_reviews.clone(),
+            pending_companion_skip_verifies: self.pending_companion_skip_verifies.clone(),
             verification_contract: self.verification_contract.clone(),
             contract_sha256: self.contract_sha256.clone(),
             last_proposed_change_kind: self.last_proposed_change_kind,
@@ -1440,8 +1474,26 @@ impl WorkItemWorkflow {
             && self.effective_target_host(a_host) == self.effective_target_host(b_host)
     }
 
-    pub(crate) fn enqueue_pending_review(&mut self, rev: PendingReview) {
-        if !rev.is_companion(&self.primary_owner, &self.primary_repo) {
+    pub(crate) fn mailbox_has_companion_signals(&self) -> bool {
+        self.mailbox.iter().any(|sig| {
+            sig.source_owner.is_some() || sig.source_repo.is_some() || sig.source_git_host.is_some()
+        })
+    }
+
+    pub(crate) fn clear_pending_verification_queues(&mut self) {
+        self.pending_check = None;
+        self.pending_companion_checks.clear();
+        self.pending_adversarial = None;
+        self.pending_companion_adversarials.clear();
+        self.pending_adversarial_stage2 = None;
+        self.pending_companion_adversarial_stage2.clear();
+        self.pending_automerge = None;
+        self.pending_review = None;
+        self.pending_companion_reviews.clear();
+    }
+
+    pub(crate) fn enqueue_pending_review(&mut self, rev: PendingReview, companion_queues: bool) {
+        if !companion_queues || !rev.is_companion(&self.primary_owner, &self.primary_repo) {
             self.pending_review = Some(rev);
             return;
         }
@@ -1461,8 +1513,12 @@ impl WorkItemWorkflow {
         }
     }
 
-    pub(crate) fn enqueue_pending_adversarial(&mut self, adv: PendingAdversarial) {
-        if !adv.is_companion(&self.primary_owner, &self.primary_repo) {
+    pub(crate) fn enqueue_pending_adversarial(
+        &mut self,
+        adv: PendingAdversarial,
+        companion_queues: bool,
+    ) {
+        if !companion_queues || !adv.is_companion(&self.primary_owner, &self.primary_repo) {
             self.pending_adversarial = Some(adv);
             return;
         }
@@ -1479,6 +1535,85 @@ impl WorkItemWorkflow {
             *existing = adv;
         } else {
             self.pending_companion_adversarials.push(adv);
+        }
+    }
+
+    pub(crate) fn enqueue_pending_adversarial_stage2(
+        &mut self,
+        adv: PendingAdversarial,
+        companion_queues: bool,
+    ) {
+        if !companion_queues || !adv.is_companion(&self.primary_owner, &self.primary_repo) {
+            self.pending_adversarial_stage2 = Some(adv);
+            return;
+        }
+        if let Some(existing) = self
+            .pending_companion_adversarial_stage2
+            .iter_mut()
+            .find(|a| {
+                companion_target_matches(
+                    a.target_git_host.as_deref(),
+                    a.target_owner.as_deref(),
+                    a.target_repo.as_deref(),
+                    adv.target_git_host.as_deref(),
+                    adv.target_owner.as_deref(),
+                    adv.target_repo.as_deref(),
+                )
+            })
+        {
+            *existing = adv;
+        } else {
+            self.pending_companion_adversarial_stage2.push(adv);
+        }
+    }
+
+    pub(crate) fn enqueue_pending_skip_review(
+        &mut self,
+        skip: PendingSkipReview,
+        companion_queues: bool,
+    ) {
+        if !companion_queues || !skip.is_companion(&self.primary_owner, &self.primary_repo) {
+            self.pending_skip_review = Some(skip);
+            return;
+        }
+        if let Some(existing) = self.pending_companion_skip_reviews.iter_mut().find(|s| {
+            companion_target_matches(
+                s.target_git_host.as_deref(),
+                s.target_owner.as_deref(),
+                s.target_repo.as_deref(),
+                skip.target_git_host.as_deref(),
+                skip.target_owner.as_deref(),
+                skip.target_repo.as_deref(),
+            )
+        }) {
+            *existing = skip;
+        } else {
+            self.pending_companion_skip_reviews.push(skip);
+        }
+    }
+
+    pub(crate) fn enqueue_pending_skip_verify(
+        &mut self,
+        skip: PendingSkipVerify,
+        companion_queues: bool,
+    ) {
+        if !companion_queues || !skip.is_companion(&self.primary_owner, &self.primary_repo) {
+            self.pending_skip_verify = Some(skip);
+            return;
+        }
+        if let Some(existing) = self.pending_companion_skip_verifies.iter_mut().find(|s| {
+            companion_target_matches(
+                s.target_git_host.as_deref(),
+                s.target_owner.as_deref(),
+                s.target_repo.as_deref(),
+                skip.target_git_host.as_deref(),
+                skip.target_owner.as_deref(),
+                skip.target_repo.as_deref(),
+            )
+        }) {
+            *existing = skip;
+        } else {
+            self.pending_companion_skip_verifies.push(skip);
         }
     }
 
@@ -1822,12 +1957,16 @@ impl WorkItemWorkflow {
                 }
             }
 
+            let mailbox_companion_queues = ctx.state(|s| s.mailbox_has_companion_signals())
+                && ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
             ctx.state_mut(|s| {
-                s.process_mailbox_with_rework(
+                s.process_mailbox_with_rework_opts(
                     checks_enabled,
                     implement_enabled,
                     rework_enabled,
                     ActiveChildRun::None,
+                    true,
+                    mailbox_companion_queues,
                 );
             });
 
@@ -2014,6 +2153,8 @@ impl WorkItemWorkflow {
                         let p2b_adversarial = ctx.patched("p2b-post-check-adversarial-verify");
                         let p4h_qualified_review_keys =
                             ctx.patched(P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+                        let p4h_companion_downstream_queues =
+                            ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                         ctx.state_mut(|s| {
                             if s.paused {
                                 return;
@@ -2021,7 +2162,8 @@ impl WorkItemWorkflow {
                             if s.last_check_conclusion == Some(CheckRunConclusion::Success)
                                 && !s.halted
                                 && !s.awaiting_clarification
-                                && s.quota_resume_at_ms.is_none()
+                                && (s.quota_resume_at_ms.is_none()
+                                    || (p4h_companion_downstream_queues && checked_is_companion))
                             {
                                 let (pr_num, head_sha, base_sha) = if checked_is_companion {
                                     (checked_pr, Some(checked_head_sha), checked_base_sha)
@@ -2042,9 +2184,12 @@ impl WorkItemWorkflow {
                                                     || input.autonomy_mode
                                                         == AutonomyMode::AutonomousSquash
                                                     || s.active_climb_name.is_some());
-                                            let adv_key_qual =
+                                            let key_host = p4h_qualified_review_keys
+                                                .then_some(checked_target_git_host.as_deref())
+                                                .flatten();
+                                            let adv_key =
                                                 scoped_adversarial_idempotency_key_with_host(
-                                                    checked_target_git_host.as_deref(),
+                                                    key_host,
                                                     checked_target_owner.as_deref(),
                                                     checked_target_repo.as_deref(),
                                                     &input.owner,
@@ -2052,25 +2197,10 @@ impl WorkItemWorkflow {
                                                     pr,
                                                     &sha,
                                                 );
-                                            let adv_key_legacy =
-                                                scoped_adversarial_idempotency_key_with_host(
-                                                    None,
-                                                    checked_target_owner.as_deref(),
-                                                    checked_target_repo.as_deref(),
-                                                    &input.owner,
-                                                    &input.repo,
-                                                    pr,
-                                                    &sha,
-                                                );
-                                            let already_adv = if p4h_qualified_review_keys {
-                                                s.adversarial_verified_keys.contains(&adv_key_qual)
-                                            } else {
-                                                s.adversarial_verified_keys.contains(&adv_key_qual)
-                                                    || s.adversarial_verified_keys
-                                                        .contains(&adv_key_legacy)
-                                            };
-                                            let rev_key_qual = scoped_review_idempotency_key_with_host(
-                                                checked_target_git_host.as_deref(),
+                                            let already_adv =
+                                                s.adversarial_verified_keys.contains(&adv_key);
+                                            let rev_key = scoped_review_idempotency_key_with_host(
+                                                key_host,
                                                 checked_target_owner.as_deref(),
                                                 checked_target_repo.as_deref(),
                                                 &input.owner,
@@ -2078,43 +2208,35 @@ impl WorkItemWorkflow {
                                                 pr,
                                                 &sha,
                                             );
-                                            let rev_key_legacy = scoped_review_idempotency_key_with_host(
-                                                None,
-                                                checked_target_owner.as_deref(),
-                                                checked_target_repo.as_deref(),
-                                                &input.owner,
-                                                &input.repo,
-                                                pr,
-                                                &sha,
-                                            );
-                                            let already_rev = if p4h_qualified_review_keys {
-                                                s.reviewed_keys.contains(&rev_key_qual)
-                                            } else {
-                                                s.reviewed_keys.contains(&rev_key_qual)
-                                                    || s.reviewed_keys.contains(&rev_key_legacy)
-                                            };
+                                            let already_rev = s.reviewed_keys.contains(&rev_key);
                                             if require_adv && !already_adv {
-                                                s.enqueue_pending_adversarial(PendingAdversarial {
-                                                    pr_number: pr,
-                                                    head_sha: sha,
-                                                    base_sha,
-                                                    issue_number: s.resolve_issue_number(None),
-                                                    force: false,
-                                                    target_owner: checked_target_owner,
-                                                    target_repo: checked_target_repo,
-                                                    target_git_host: checked_target_git_host,
-                                                });
+                                                s.enqueue_pending_adversarial(
+                                                    PendingAdversarial {
+                                                        pr_number: pr,
+                                                        head_sha: sha,
+                                                        base_sha,
+                                                        issue_number: s.resolve_issue_number(None),
+                                                        force: false,
+                                                        target_owner: checked_target_owner,
+                                                        target_repo: checked_target_repo,
+                                                        target_git_host: checked_target_git_host,
+                                                    },
+                                                    p4h_companion_downstream_queues,
+                                                );
                                             } else if !already_rev {
-                                                s.enqueue_pending_review(PendingReview {
-                                                    pr_number: pr,
-                                                    head_sha: sha,
-                                                    base_sha,
-                                                    issue_number: s.resolve_issue_number(None),
-                                                    force: false,
-                                                    target_owner: checked_target_owner,
-                                                    target_repo: checked_target_repo,
-                                                    target_git_host: checked_target_git_host,
-                                                });
+                                                s.enqueue_pending_review(
+                                                    PendingReview {
+                                                        pr_number: pr,
+                                                        head_sha: sha,
+                                                        base_sha,
+                                                        issue_number: s.resolve_issue_number(None),
+                                                        force: false,
+                                                        target_owner: checked_target_owner,
+                                                        target_repo: checked_target_repo,
+                                                        target_git_host: checked_target_git_host,
+                                                    },
+                                                    p4h_companion_downstream_queues,
+                                                );
                                             } else if matches!(
                                                 s.last_review_conclusion,
                                                 Some(
@@ -2144,9 +2266,12 @@ impl WorkItemWorkflow {
                                         {
                                             let require_adv =
                                                 p2b_adversarial && s.adversarial_enabled;
-                                            let adv_key_qual =
+                                            let key_host = p4h_qualified_review_keys
+                                                .then_some(checked_target_git_host.as_deref())
+                                                .flatten();
+                                            let adv_key =
                                                 scoped_adversarial_idempotency_key_with_host(
-                                                    checked_target_git_host.as_deref(),
+                                                    key_host,
                                                     checked_target_owner.as_deref(),
                                                     checked_target_repo.as_deref(),
                                                     &input.owner,
@@ -2154,25 +2279,10 @@ impl WorkItemWorkflow {
                                                     pr,
                                                     &sha,
                                                 );
-                                            let adv_key_legacy =
-                                                scoped_adversarial_idempotency_key_with_host(
-                                                    None,
-                                                    checked_target_owner.as_deref(),
-                                                    checked_target_repo.as_deref(),
-                                                    &input.owner,
-                                                    &input.repo,
-                                                    pr,
-                                                    &sha,
-                                                );
-                                            let already_adv = if p4h_qualified_review_keys {
-                                                s.adversarial_verified_keys.contains(&adv_key_qual)
-                                            } else {
-                                                s.adversarial_verified_keys.contains(&adv_key_qual)
-                                                    || s.adversarial_verified_keys
-                                                        .contains(&adv_key_legacy)
-                                            };
-                                            let rev_key_qual = scoped_review_idempotency_key_with_host(
-                                                checked_target_git_host.as_deref(),
+                                            let already_adv =
+                                                s.adversarial_verified_keys.contains(&adv_key);
+                                            let rev_key = scoped_review_idempotency_key_with_host(
+                                                key_host,
                                                 checked_target_owner.as_deref(),
                                                 checked_target_repo.as_deref(),
                                                 &input.owner,
@@ -2180,43 +2290,35 @@ impl WorkItemWorkflow {
                                                 pr,
                                                 &sha,
                                             );
-                                            let rev_key_legacy = scoped_review_idempotency_key_with_host(
-                                                None,
-                                                checked_target_owner.as_deref(),
-                                                checked_target_repo.as_deref(),
-                                                &input.owner,
-                                                &input.repo,
-                                                pr,
-                                                &sha,
-                                            );
-                                            let already_rev = if p4h_qualified_review_keys {
-                                                s.reviewed_keys.contains(&rev_key_qual)
-                                            } else {
-                                                s.reviewed_keys.contains(&rev_key_qual)
-                                                    || s.reviewed_keys.contains(&rev_key_legacy)
-                                            };
+                                            let already_rev = s.reviewed_keys.contains(&rev_key);
                                             if require_adv && !already_adv {
-                                                s.enqueue_pending_adversarial(PendingAdversarial {
-                                                    pr_number: pr,
-                                                    head_sha: sha,
-                                                    base_sha,
-                                                    issue_number: None,
-                                                    force: false,
-                                                    target_owner: checked_target_owner,
-                                                    target_repo: checked_target_repo,
-                                                    target_git_host: checked_target_git_host,
-                                                });
+                                                s.enqueue_pending_adversarial(
+                                                    PendingAdversarial {
+                                                        pr_number: pr,
+                                                        head_sha: sha,
+                                                        base_sha,
+                                                        issue_number: None,
+                                                        force: false,
+                                                        target_owner: checked_target_owner,
+                                                        target_repo: checked_target_repo,
+                                                        target_git_host: checked_target_git_host,
+                                                    },
+                                                    p4h_companion_downstream_queues,
+                                                );
                                             } else if !already_rev {
-                                                s.enqueue_pending_review(PendingReview {
-                                                    pr_number: pr,
-                                                    head_sha: sha,
-                                                    base_sha,
-                                                    issue_number: None,
-                                                    force: false,
-                                                    target_owner: checked_target_owner,
-                                                    target_repo: checked_target_repo,
-                                                    target_git_host: checked_target_git_host,
-                                                });
+                                                s.enqueue_pending_review(
+                                                    PendingReview {
+                                                        pr_number: pr,
+                                                        head_sha: sha,
+                                                        base_sha,
+                                                        issue_number: None,
+                                                        force: false,
+                                                        target_owner: checked_target_owner,
+                                                        target_repo: checked_target_repo,
+                                                        target_git_host: checked_target_git_host,
+                                                    },
+                                                    p4h_companion_downstream_queues,
+                                                );
                                             } else {
                                                 s.phase_label = "report_only_idle".into();
                                                 s.stall_deadline_ms = None;
@@ -2274,7 +2376,15 @@ impl WorkItemWorkflow {
 
             // 3a. Operator `/tsf skip-verify <reason>` (`human_merge` Projects only, `#46` AC 4)
             //     and Stage-1 `0`-token `Adversarial verification` Brake (`tsf/adversarial-verify`, P1 lease).
-            if let Some(skip_adv) = ctx.state_mut(|s| s.pending_skip_verify.take()) {
+            if let Some(skip_adv) = ctx.state_mut(|s| {
+                s.pending_skip_verify.take().or_else(|| {
+                    if s.pending_companion_skip_verifies.is_empty() {
+                        None
+                    } else {
+                        Some(s.pending_companion_skip_verifies.remove(0))
+                    }
+                })
+            }) {
                 run_skip_verify_task(ctx, &input, skip_adv).await?;
                 if ctx.state(|s| s.closed) {
                     break;
@@ -2296,7 +2406,17 @@ impl WorkItemWorkflow {
                 }
                 continue;
             }
-            if let Some(pending_adv_s2) = ctx.state_mut(|s| s.pending_adversarial_stage2.take()) {
+            if let Some(pending_adv_s2) = ctx.state_mut(|s| {
+                s.pending_adversarial_stage2.take().or_else(|| {
+                    if s.quota_resume_at_ms.is_some()
+                        || s.pending_companion_adversarial_stage2.is_empty()
+                    {
+                        None
+                    } else {
+                        Some(s.pending_companion_adversarial_stage2.remove(0))
+                    }
+                })
+            }) {
                 run_adversarial_stage2_task(ctx, &input, pending_adv_s2).await?;
                 if ctx.state(|s| s.closed) {
                     break;
@@ -2305,7 +2425,15 @@ impl WorkItemWorkflow {
             }
 
             // 3b. Operator `/tsf skip-review <reason>` (`human_merge` Projects only).
-            if let Some(skip) = ctx.state_mut(|s| s.pending_skip_review.take()) {
+            if let Some(skip) = ctx.state_mut(|s| {
+                s.pending_skip_review.take().or_else(|| {
+                    if s.pending_companion_skip_reviews.is_empty() {
+                        None
+                    } else {
+                        Some(s.pending_companion_skip_reviews.remove(0))
+                    }
+                })
+            }) {
                 run_skip_review_task(ctx, &input, skip).await?;
                 if ctx.state(|s| s.closed) {
                     break;
@@ -2316,7 +2444,7 @@ impl WorkItemWorkflow {
             // 3c. Stateless cross-family cold `Automated review` Brake (`tsf/automated-review`, P2 lease).
             if let Some(pending_rev) = ctx.state_mut(|s| {
                 s.pending_review.take().or_else(|| {
-                    if s.pending_companion_reviews.is_empty() {
+                    if s.quota_resume_at_ms.is_some() || s.pending_companion_reviews.is_empty() {
                         None
                     } else {
                         Some(s.pending_companion_reviews.remove(0))
@@ -2349,8 +2477,6 @@ impl WorkItemWorkflow {
                         && s.pending_adversarial_stage2.is_none()
                         && s.pending_wayfinder.is_none()
                         && s.pending_review.is_none()
-                        && s.pending_companion_reviews.is_empty()
-                        && s.pending_companion_adversarials.is_empty()
                         && s.pending_automerge.is_none()
                         && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
@@ -2431,12 +2557,17 @@ impl WorkItemWorkflow {
                         }
                     }
                     RaceOutcome::Second(_) => {
+                        let quota_companion_queues =
+                            ctx.state(|s| s.mailbox_has_companion_signals())
+                                && ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                         ctx.state_mut(|s| {
-                            s.process_mailbox_with_rework(
+                            s.process_mailbox_with_rework_opts(
                                 checks_enabled,
                                 implement_enabled,
                                 rework_enabled,
                                 ActiveChildRun::None,
+                                true,
+                                quota_companion_queues,
                             );
                         });
                         if ctx.state(|s| s.closed) {
@@ -2450,8 +2581,6 @@ impl WorkItemWorkflow {
                                 || s.pending_adversarial_stage2.is_some()
                                 || s.pending_wayfinder.is_some()
                                 || s.pending_review.is_some()
-                                || !s.pending_companion_reviews.is_empty()
-                                || !s.pending_companion_adversarials.is_empty()
                                 || s.pending_rework.is_some()
                                 || s.pending_pr_rework.is_some()
                         }) {
@@ -2465,13 +2594,51 @@ impl WorkItemWorkflow {
                                 })
                                 .unwrap_or(0);
                             ctx.state_mut(|s| {
+                                let epoch_invalidated = s.pending_implement.is_some()
+                                    || s.pending_rework.is_some()
+                                    || s.pending_pr_rework.is_some();
+                                let saved_s2 = s.quota_resume_adversarial_stage2.take();
+                                let saved_rev = s.quota_resume_review.take();
                                 s.quota_resume_at_ms = None;
-                                s.quota_resume_adversarial_stage2 = None;
-                                s.quota_resume_review = None;
                                 s.quota_resume_rework = None;
                                 s.quota_resume_explore = None;
                                 s.quota_resume_decompose = None;
                                 s.quota_resume_wayfinder = None;
+                                // If an unrelated non-epoch-invalidating task woke the quota timer
+                                // (e.g., forced primary `/tsf review` while a companion Review was
+                                // quota-paused), preserve the saved companion task in its queue.
+                                if !epoch_invalidated {
+                                    if let Some(a2) = saved_s2
+                                        && a2.is_companion(&s.primary_owner, &s.primary_repo)
+                                        && s.pending_adversarial_stage2.as_ref().is_none_or(|p| {
+                                            !s.target_identity_matches(
+                                                p.target_git_host.as_deref(),
+                                                p.target_owner.as_deref(),
+                                                p.target_repo.as_deref(),
+                                                a2.target_git_host.as_deref(),
+                                                a2.target_owner.as_deref(),
+                                                a2.target_repo.as_deref(),
+                                            )
+                                        })
+                                    {
+                                        s.enqueue_pending_adversarial_stage2(a2, true);
+                                    }
+                                    if let Some(r) = saved_rev
+                                        && r.is_companion(&s.primary_owner, &s.primary_repo)
+                                        && s.pending_review.as_ref().is_none_or(|p| {
+                                            !s.target_identity_matches(
+                                                p.target_git_host.as_deref(),
+                                                p.target_owner.as_deref(),
+                                                p.target_repo.as_deref(),
+                                                r.target_git_host.as_deref(),
+                                                r.target_owner.as_deref(),
+                                                r.target_repo.as_deref(),
+                                            )
+                                        })
+                                    {
+                                        s.enqueue_pending_review(r, true);
+                                    }
+                                }
                             });
                             if issue_num > 0 && ctx.state(|s| s.feature_planning.is_none()) {
                                 let run_id = allocate_deterministic_run_id(ctx);
@@ -2883,10 +3050,13 @@ impl WorkItemWorkflow {
             || self.pending_adversarial.is_some()
             || !self.pending_companion_adversarials.is_empty()
             || self.pending_adversarial_stage2.is_some()
+            || !self.pending_companion_adversarial_stage2.is_empty()
             || self.pending_skip_verify.is_some()
+            || !self.pending_companion_skip_verifies.is_empty()
             || self.pending_review.is_some()
             || !self.pending_companion_reviews.is_empty()
             || self.pending_skip_review.is_some()
+            || !self.pending_companion_skip_reviews.is_empty()
             || self.pending_automerge.is_some()
             || self.pending_rework.is_some()
             || self.pending_pr_rework.is_some()

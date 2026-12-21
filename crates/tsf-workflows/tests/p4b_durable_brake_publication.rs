@@ -54,6 +54,9 @@ struct BrakePubTestState {
     agent_inputs: Vec<tsf_workflows::activities::ExecuteAgentRunInput>,
     fetch_review_inputs: Vec<tsf_workflows::activities::FetchReviewContextInput>,
     publish_review_inputs: Vec<tsf_workflows::activities::PublishReviewEffectsInput>,
+    adv_stage1_inputs: Vec<tsf_workflows::activities::ExecuteAdversarialStage1Input>,
+    fetch_adv_stage2_inputs: Vec<tsf_workflows::activities::FetchAdversarialStage2ContextInput>,
+    publish_adv_inputs: Vec<tsf_workflows::activities::PublishAdversarialEffectsInput>,
     persisted_inputs: Vec<PersistBrakeOutcomeInput>,
     publish_brake_inputs: Vec<PublishBrakeInput>,
     exhausted_inputs: Vec<RecordBrakePublicationExhaustedInput>,
@@ -65,8 +68,14 @@ struct BrakePubTestState {
     /// Number of initial `record_brake_publication_exhausted` attempts that should fail transiently (`#129` P2 #3).
     fail_exhausted_attempts: usize,
     exhausted_attempts_seen: usize,
+    /// When true, default `execute_check_run` returns `adversarial_enabled = true`.
+    adversarial_enabled_on_check: bool,
+    /// When true, `execute_adversarial_stage1_run` returns `stage2_required = true`.
+    stage2_required_on_stage1: bool,
     /// Optional scripted sequence of `ExecuteCheckRunOutput` results popped per runner execution.
     scripted_check_outputs: VecDeque<ExecuteCheckRunOutput>,
+    /// Optional scripted sequence of `ExecuteAgentRunOutput` results popped per agent execution.
+    scripted_agent_outputs: VecDeque<tsf_workflows::activities::ExecuteAgentRunOutput>,
 }
 
 #[derive(Clone)]
@@ -88,6 +97,7 @@ impl ScriptedBrakePubActivities {
             scripted.run_id = input.run_id;
             return Ok(scripted);
         }
+        let adversarial_enabled = st.adversarial_enabled_on_check;
         drop(st);
         Ok(ExecuteCheckRunOutput {
             run_id: input.run_id,
@@ -105,7 +115,7 @@ impl ScriptedBrakePubActivities {
             archive_path: None,
             started_at_ms: 1_766_300_000_000,
             finished_at_ms: 1_766_300_000_042,
-            adversarial_enabled: false,
+            adversarial_enabled,
             force_human_merge: false,
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
@@ -320,19 +330,37 @@ impl ScriptedBrakePubActivities {
         _ctx: ActivityContext,
         input: tsf_workflows::activities::ExecuteAgentRunInput,
     ) -> Result<tsf_workflows::activities::ExecuteAgentRunOutput, ActivityError> {
-        self.state.lock().unwrap().agent_inputs.push(input.clone());
+        let scripted = {
+            let mut st = self.state.lock().unwrap();
+            st.agent_inputs.push(input.clone());
+            st.scripted_agent_outputs.pop_front()
+        };
+        if let Some(mut out) = scripted {
+            out.run_id = input.run_id;
+            return Ok(out);
+        }
+        let proposal = if input.role == tsf_policy::mcp::AgentTaskRole::AdversarialVerify {
+            tsf_policy::mcp::RunProposal::AdversarialProbeResult(
+                tsf_policy::mcp::AdversarialProbeProposal {
+                    outcome: tsf_policy::mcp::AdversarialProbeOutcome::Survived,
+                    test_diff: None,
+                    failing_step: None,
+                    failure_excerpt: None,
+                },
+            )
+        } else {
+            tsf_policy::mcp::RunProposal::ReviewVerdict(tsf_policy::mcp::ReviewVerdictProposal {
+                blocking: Vec::new(),
+                judgement_calls: Vec::new(),
+            })
+        };
         Ok(tsf_workflows::activities::ExecuteAgentRunOutput {
             run_id: input.run_id,
             succeeded: true,
             harness: Some(tsf_policy::harness::HarnessKind::Codex),
             model: Some("gpt-6.3-astra".into()),
             observed_model_family: Some(tsf_policy::harness::ModelFamily::OpenAi),
-            proposal: Some(tsf_policy::mcp::RunProposal::ReviewVerdict(
-                tsf_policy::mcp::ReviewVerdictProposal {
-                    blocking: Vec::new(),
-                    judgement_calls: Vec::new(),
-                },
-            )),
+            proposal: Some(proposal),
             failure_bucket: None,
             fault_code: None,
             error_detail: None,
@@ -352,6 +380,102 @@ impl ScriptedBrakePubActivities {
             usage: tsf_policy::harness::UsageStats::default(),
             num_turns: 1,
             rebind_cli_slot: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAdversarialStage1Run)]
+    async fn execute_adversarial_stage1_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ExecuteAdversarialStage1Input,
+    ) -> Result<tsf_workflows::activities::ExecuteAdversarialStage1Output, ActivityError> {
+        let stage2_required = {
+            let mut st = self.state.lock().unwrap();
+            st.adv_stage1_inputs.push(input.clone());
+            st.stage2_required_on_stage1
+        };
+        Ok(tsf_workflows::activities::ExecuteAdversarialStage1Output {
+            run_id: input.run_id,
+            passed: true,
+            evaluated_change_kind: tsf_policy::mcp::ChangeKind::Bugfix,
+            untested_exempt: false,
+            base_executed_tests: Some(10),
+            head_executed_tests: Some(12),
+            red_on_base_exit_code: Some(1),
+            red_on_base_classification: None,
+            deleted_assertions: Vec::new(),
+            newly_added_skips: Vec::new(),
+            transplanted_test_paths: Vec::new(),
+            expect_fail_on_base_results: Vec::new(),
+            summary: "stage1 green".into(),
+            failure_reasons: Vec::new(),
+            raw_excerpt: String::new(),
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            archive_path: None,
+            duration_ms: 15,
+            started_at_ms: 1_766_300_000_000,
+            finished_at_ms: 1_766_300_000_015,
+            stage2_required,
+            stage2_ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchAdversarialStage2Context)]
+    async fn fetch_adversarial_stage2_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::FetchAdversarialStage2ContextInput,
+    ) -> Result<tsf_workflows::activities::FetchAdversarialStage2ContextOutput, ActivityError> {
+        self.state
+            .lock()
+            .unwrap()
+            .fetch_adv_stage2_inputs
+            .push(input.clone());
+        Ok(
+            tsf_workflows::activities::FetchAdversarialStage2ContextOutput {
+                pr_number: input.pr_number,
+                pr_title: format!("PR #{}", input.pr_number),
+                pr_state: "open".into(),
+                pr_is_draft: true,
+                head_branch: "tsf/issue-923".into(),
+                head_sha: input
+                    .head_sha_hint
+                    .unwrap_or_else(|| "sha-adv-default".into()),
+                base_branch: "main".into(),
+                base_sha: input
+                    .base_sha_hint
+                    .unwrap_or_else(|| "sha-base-default".into()),
+                changed_paths: vec!["src/lib.rs".into()],
+                ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
+                matched_ui_paths: Vec::new(),
+                system_prompt: "Cold probe".into(),
+                prompt_packet_md: "Probe diff".into(),
+                broker_context: tsf_workflows::activities::BrokerContextSnapshot::default(),
+                contract_sha256: None,
+                verification_contract: None,
+            },
+        )
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishAdversarialEffects)]
+    async fn publish_adversarial_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishAdversarialEffectsInput,
+    ) -> Result<tsf_workflows::activities::PublishAdversarialEffectsOutput, ActivityError> {
+        let run_id = input.run_id;
+        self.state.lock().unwrap().publish_adv_inputs.push(input);
+        Ok(tsf_workflows::activities::PublishAdversarialEffectsOutput {
+            run_id,
+            check_run_id: Some(888),
+            ledger_recorded: true,
+            event_recorded: true,
+            pinned_comment_id: None,
         })
     }
 
@@ -2373,4 +2497,476 @@ async fn p4h_r21_two_passing_same_slug_companions_both_receive_downstream_review
         .replay_workflow(WorkflowHistory::from_json(&hist_json).expect("parse dual review history"))
         .await
         .expect("dual companion Review history MUST replay deterministically");
+}
+
+#[tokio::test]
+async fn p4h_r22_two_companions_requiring_stage2_both_complete_stage2_and_review() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BrakePubTestState {
+        adversarial_enabled_on_check: true,
+        stage2_required_on_stage1: true,
+        ..Default::default()
+    }));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    let hist_json = local
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        budget: CapacityBudget::default(),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = "workitem/org/app/issue/923".to_string();
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "multi-host-dual-stage2".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        kind: WorkItemKind::Delivery,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: true,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r22-s2-gh".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "github companion PR".into(),
+                        pr_number: Some(11),
+                        issue_number: Some(923),
+                        head_sha: Some("sha-s2-gh-111".into()),
+                        base_sha: Some("sha-base".into()),
+                        head_branch: Some("tsf/issue-923".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("github".into()),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r22-s2-fj".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "forgejo companion PR".into(),
+                        pr_number: Some(22),
+                        issue_number: Some(923),
+                        head_sha: Some("sha-s2-fj-222".into()),
+                        base_sha: Some("sha-base".into()),
+                        head_branch: Some("tsf/issue-923".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("forgejo_local".into()),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 2 && s.completed_review_runs >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            let hist = handle
+                .fetch_history(WorkflowFetchHistoryOptions::default())
+                .to_json()
+                .await
+                .unwrap();
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+            hist
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.adv_stage1_inputs.len(), 2, "BOTH companions MUST run Stage 1");
+        assert_eq!(
+            st.fetch_adv_stage2_inputs.len(),
+            2,
+            "P1-2: BOTH companions MUST run Stage 2 cold probe without overwriting each other"
+        );
+        let s2_hosts: Vec<Option<&str>> = st
+            .fetch_adv_stage2_inputs
+            .iter()
+            .map(|r| r.git_host.as_deref())
+            .collect();
+        assert!(s2_hosts.contains(&Some("github")), "missing github Stage 2: {s2_hosts:?}");
+        assert!(
+            s2_hosts.contains(&Some("forgejo_local")),
+            "missing forgejo_local Stage 2: {s2_hosts:?}"
+        );
+        assert_eq!(
+            st.publish_review_inputs.len(),
+            2,
+            "BOTH companions MUST complete downstream AutomatedReview after Stage 2"
+        );
+        let rev_hosts: Vec<Option<&str>> = st
+            .publish_review_inputs
+            .iter()
+            .map(|r| r.git_host.as_deref())
+            .collect();
+        assert!(rev_hosts.contains(&Some("github")));
+        assert!(rev_hosts.contains(&Some("forgejo_local")));
+    }
+
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<WorkItemWorkflow>()
+        .expect("register WorkItemWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+    replayer
+        .replay_workflow(WorkflowHistory::from_json(&hist_json).expect("parse dual stage2 history"))
+        .await
+        .expect("dual companion Stage-2 history MUST replay deterministically");
+}
+
+#[tokio::test]
+async fn p4h_r22_quota_paused_companion_review_suspends_queue_and_completes_both_after_reset() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // First Review hits QuotaExhausted with a short reset time in the past/near-future so
+    // the workflow enters the quota timer instead of immediately draining Companion B.
+    let mut scripted_agent_outputs = VecDeque::new();
+    scripted_agent_outputs.push_back(tsf_workflows::activities::ExecuteAgentRunOutput {
+        run_id: tsf_policy::id::RunId::from_parts(1_766_300_000_001, 1),
+        succeeded: false,
+        harness: Some(tsf_policy::harness::HarnessKind::Codex),
+        model: Some("gpt-6.3-astra".into()),
+        observed_model_family: Some(tsf_policy::harness::ModelFamily::OpenAi),
+        proposal: None,
+        failure_bucket: Some(tsf_policy::fault::FailureBucket::TransientInfra),
+        fault_code: Some(FaultCode::QuotaExhausted),
+        error_detail: Some("simulated quota exhausted".into()),
+        quota_exhausted_reset_ms: Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 250,
+        ),
+        runner_failure: None,
+        disk_floor_refused: None,
+        bundle_path: None,
+        proposal_path: None,
+        transcript_path: None,
+        hooks_path: None,
+        manifest_path: None,
+        staged_artifact_ids: Vec::new(),
+        discoveries_recorded: 0,
+        duration_ms: 15,
+        started_at_ms: 1_766_300_000_000,
+        finished_at_ms: 1_766_300_000_015,
+        usage: tsf_policy::harness::UsageStats::default(),
+        num_turns: 1,
+        rebind_cli_slot: None,
+    });
+
+    let state = Arc::new(Mutex::new(BrakePubTestState {
+        scripted_agent_outputs,
+        ..Default::default()
+    }));
+    let acts = ScriptedBrakePubActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    let hist_json = local
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        budget: CapacityBudget::default(),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = "workitem/org/app/issue/924".to_string();
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wf_id.clone(),
+                        project_id: "multi-host-quota-review".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        kind: WorkItemKind::Delivery,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: true,
+                        enable_rework_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r22-q-gh".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "github companion PR".into(),
+                        pr_number: Some(11),
+                        issue_number: Some(924),
+                        head_sha: Some("sha-q-gh-111".into()),
+                        base_sha: Some("sha-base".into()),
+                        head_branch: Some("tsf/issue-924".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("github".into()),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-r22-q-fj".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "forgejo companion PR".into(),
+                        pr_number: Some(22),
+                        issue_number: Some(924),
+                        head_sha: Some("sha-q-fj-222".into()),
+                        base_sha: Some("sha-base".into()),
+                        head_branch: Some("tsf/issue-924".into()),
+                        is_draft: Some(true),
+                        by_human: Some(true),
+                        source_owner: Some("org".into()),
+                        source_repo: Some("lib".into()),
+                        source_git_host: Some("forgejo_local".into()),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            loop {
+                let s = handle
+                    .query(
+                        WorkItemWorkflow::snapshot,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 2 && s.completed_review_runs >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            let hist = handle
+                .fetch_history(WorkflowFetchHistoryOptions::default())
+                .to_json()
+                .await
+                .unwrap();
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+            hist
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+
+    {
+        let st = state.lock().unwrap();
+        // Order: 1st agent run (github -> QuotaExhausted), then after quota reset:
+        // 2nd agent run (github resumed -> Clean), 3rd agent run (forgejo_local -> Clean).
+        assert_eq!(st.agent_inputs.len(), 3);
+        assert_eq!(st.agent_inputs[0].git_host.as_deref(), Some("github"));
+        assert_eq!(
+            st.agent_inputs[1].git_host.as_deref(),
+            Some("github"),
+            "P2-2: quota-paused Review MUST resume before draining queued companion Reviews"
+        );
+        assert_eq!(st.agent_inputs[2].git_host.as_deref(), Some("forgejo_local"));
+    }
+
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<WorkItemWorkflow>()
+        .expect("register WorkItemWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+    replayer
+        .replay_workflow(WorkflowHistory::from_json(&hist_json).expect("parse quota review history"))
+        .await
+        .expect("quota-paused multi-companion Review history MUST replay deterministically");
 }

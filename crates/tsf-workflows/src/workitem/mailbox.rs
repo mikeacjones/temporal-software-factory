@@ -323,25 +323,7 @@ impl WorkItemWorkflow {
         }
     }
 
-    /// Drain all buffered signals, returning `true` if the currently running child Run
-    /// must be cancelled immediately (superseded SHA or `/tsf pause` for Check/Review;
-    /// Work item closed for any Run).
-    pub(crate) fn process_mailbox_with_rework(
-        &mut self,
-        checks_enabled: bool,
-        implement_enabled: bool,
-        rework_enabled: bool,
-        active_run: ActiveChildRun<'_>,
-    ) -> bool {
-        self.process_mailbox_with_rework_cancel(
-            checks_enabled,
-            implement_enabled,
-            rework_enabled,
-            active_run,
-            true,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn process_mailbox_with_rework_cancel(
         &mut self,
         checks_enabled: bool,
@@ -349,6 +331,25 @@ impl WorkItemWorkflow {
         rework_enabled: bool,
         active_run: ActiveChildRun<'_>,
         provider_qualified_cancel: bool,
+    ) -> bool {
+        self.process_mailbox_with_rework_opts(
+            checks_enabled,
+            implement_enabled,
+            rework_enabled,
+            active_run,
+            provider_qualified_cancel,
+            true,
+        )
+    }
+
+    pub(crate) fn process_mailbox_with_rework_opts(
+        &mut self,
+        checks_enabled: bool,
+        implement_enabled: bool,
+        rework_enabled: bool,
+        active_run: ActiveChildRun<'_>,
+        provider_qualified_cancel: bool,
+        companion_downstream_queues: bool,
     ) -> bool {
         let drained = std::mem::take(&mut self.mailbox);
         let mut cancel_active = false;
@@ -460,6 +461,9 @@ impl WorkItemWorkflow {
                 && self.pending_check.is_none()
                 && self.pending_companion_checks.is_empty()
                 && self.pending_review.is_none()
+                && self.pending_companion_reviews.is_empty()
+                && self.pending_skip_review.is_none()
+                && self.pending_companion_skip_reviews.is_empty()
                 && self.pending_rework.is_none()
                 && self.pending_pr_rework.is_none()
                 && self.pending_explore.is_none()
@@ -467,7 +471,11 @@ impl WorkItemWorkflow {
                 && self.pending_wayfinder.is_none()
                 && self.pending_climb.is_none()
                 && self.pending_adversarial.is_none()
+                && self.pending_companion_adversarials.is_empty()
                 && self.pending_adversarial_stage2.is_none()
+                && self.pending_companion_adversarial_stage2.is_empty()
+                && self.pending_skip_verify.is_none()
+                && self.pending_companion_skip_verifies.is_empty()
                 && self.pending_automerge.is_none()
                 && self.quota_resume_at_ms.is_none()
                 && self.feature_planning.is_none();
@@ -555,11 +563,7 @@ impl WorkItemWorkflow {
                             if cancel_non_coding(active_run) {
                                 cancel_active = true;
                             }
-                            self.pending_check = None;
-                            self.pending_adversarial = None;
-                            self.pending_adversarial_stage2 = None;
-                            self.pending_automerge = None;
-                            self.pending_review = None;
+                            self.clear_pending_verification_queues();
                             self.pending_rework = Some(PendingRework {
                                 pr_number: pr_num,
                                 issue_number: self.resolve_issue_number(sig.issue_number),
@@ -947,9 +951,7 @@ impl WorkItemWorkflow {
                                         if cancel_non_coding(active_run) {
                                             cancel_active = true;
                                         }
-                                        self.pending_check = None;
-                                        self.pending_adversarial = None;
-                                        self.pending_review = None;
+                                        self.clear_pending_verification_queues();
                                         self.pending_rework = Some(PendingRework {
                                             pr_number: pr_num,
                                             issue_number: Some(issue_num),
@@ -1009,14 +1011,7 @@ impl WorkItemWorkflow {
                                     self.paused = true;
                                     self.phase_label = "paused_by_operator".into();
                                     self.stall_deadline_ms = None;
-                                    self.pending_check = None;
-                                    self.pending_companion_checks.clear();
-                                    self.pending_companion_reviews.clear();
-                                    self.pending_companion_adversarials.clear();
-                                    self.pending_adversarial = None;
-                                    self.pending_adversarial_stage2 = None;
-                                    self.pending_automerge = None;
-                                    self.pending_review = None;
+                                    self.clear_pending_verification_queues();
                                     self.pending_rework = None;
                                     self.pending_pr_rework = None;
                                     self.pending_explore = None;
@@ -1094,11 +1089,7 @@ impl WorkItemWorkflow {
                                         if cancel_non_coding(active_run) {
                                             cancel_active = true;
                                         }
-                                        self.pending_check = None;
-                                        self.pending_adversarial = None;
-                                        self.pending_adversarial_stage2 = None;
-                                        self.pending_automerge = None;
-                                        self.pending_review = None;
+                                        self.clear_pending_verification_queues();
                                         self.pending_rework = Some(rw);
                                     } else if let Some(issue_num) =
                                         self.resolve_issue_number(sig.issue_number)
@@ -1118,19 +1109,22 @@ impl WorkItemWorkflow {
                                             sig.pr_number.or(comp.pr_number),
                                             comp.active_head_sha.clone(),
                                         ) {
-                                            self.enqueue_pending_review(PendingReview {
-                                                pr_number: pr_num,
-                                                head_sha: sha,
-                                                base_sha: comp.base_sha.clone(),
-                                                issue_number: self
-                                                    .resolve_issue_number(sig.issue_number),
-                                                force: true,
-                                                target_owner: Some(comp_owner.clone()),
-                                                target_repo: Some(comp_repo.clone()),
-                                                target_git_host: comp_host
-                                                    .clone()
-                                                    .or_else(|| comp.git_host.clone()),
-                                            });
+                                            self.enqueue_pending_review(
+                                                PendingReview {
+                                                    pr_number: pr_num,
+                                                    head_sha: sha,
+                                                    base_sha: comp.base_sha.clone(),
+                                                    issue_number: self
+                                                        .resolve_issue_number(sig.issue_number),
+                                                    force: true,
+                                                    target_owner: Some(comp_owner.clone()),
+                                                    target_repo: Some(comp_repo.clone()),
+                                                    target_git_host: comp_host
+                                                        .clone()
+                                                        .or_else(|| comp.git_host.clone()),
+                                                },
+                                                companion_downstream_queues,
+                                            );
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
                                         self.resolve_pr_number(sig.pr_number),
@@ -1241,17 +1235,20 @@ impl WorkItemWorkflow {
                                                     cancel_active = true;
                                                 }
                                             }
-                                            self.pending_skip_review = Some(PendingSkipReview {
-                                                pr_number: pr_num,
-                                                head_sha: sha,
-                                                base_sha,
-                                                issue_number: self
-                                                    .resolve_issue_number(sig.issue_number),
-                                                reason,
-                                                target_owner: Some(comp_owner.clone()),
-                                                target_repo: Some(comp_repo.clone()),
-                                                target_git_host: resolved_host,
-                                            });
+                                            self.enqueue_pending_skip_review(
+                                                PendingSkipReview {
+                                                    pr_number: pr_num,
+                                                    head_sha: sha,
+                                                    base_sha,
+                                                    issue_number: self
+                                                        .resolve_issue_number(sig.issue_number),
+                                                    reason,
+                                                    target_owner: Some(comp_owner.clone()),
+                                                    target_repo: Some(comp_repo.clone()),
+                                                    target_git_host: resolved_host,
+                                                },
+                                                companion_downstream_queues,
+                                            );
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
                                         self.resolve_pr_number(sig.pr_number),
@@ -1325,17 +1322,20 @@ impl WorkItemWorkflow {
                                             let resolved_host = comp_host
                                                 .clone()
                                                 .or_else(|| comp.git_host.clone());
-                                            self.enqueue_pending_adversarial(PendingAdversarial {
-                                                pr_number: pr_num,
-                                                head_sha: sha,
-                                                base_sha: comp.base_sha.clone(),
-                                                issue_number: self
-                                                    .resolve_issue_number(sig.issue_number),
-                                                force: true,
-                                                target_owner: Some(comp_owner.clone()),
-                                                target_repo: Some(comp_repo.clone()),
-                                                target_git_host: resolved_host,
-                                            });
+                                            self.enqueue_pending_adversarial(
+                                                PendingAdversarial {
+                                                    pr_number: pr_num,
+                                                    head_sha: sha,
+                                                    base_sha: comp.base_sha.clone(),
+                                                    issue_number: self
+                                                        .resolve_issue_number(sig.issue_number),
+                                                    force: true,
+                                                    target_owner: Some(comp_owner.clone()),
+                                                    target_repo: Some(comp_repo.clone()),
+                                                    target_git_host: resolved_host,
+                                                },
+                                                companion_downstream_queues,
+                                            );
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
                                         self.resolve_pr_number(sig.pr_number),
@@ -1367,18 +1367,21 @@ impl WorkItemWorkflow {
                                             let resolved_host = comp_host
                                                 .clone()
                                                 .or_else(|| comp.git_host.clone());
-                                            self.pending_skip_verify = Some(PendingSkipVerify {
-                                                pr_number: pr_num,
-                                                head_sha: sha,
-                                                base_sha: comp.base_sha.clone(),
-                                                issue_number: self
-                                                    .resolve_issue_number(sig.issue_number),
-                                                reason,
-                                                actor: sender.to_string(),
-                                                target_owner: Some(comp_owner.clone()),
-                                                target_repo: Some(comp_repo.clone()),
-                                                target_git_host: resolved_host,
-                                            });
+                                            self.enqueue_pending_skip_verify(
+                                                PendingSkipVerify {
+                                                    pr_number: pr_num,
+                                                    head_sha: sha,
+                                                    base_sha: comp.base_sha.clone(),
+                                                    issue_number: self
+                                                        .resolve_issue_number(sig.issue_number),
+                                                    reason,
+                                                    actor: sender.to_string(),
+                                                    target_owner: Some(comp_owner.clone()),
+                                                    target_repo: Some(comp_repo.clone()),
+                                                    target_git_host: resolved_host,
+                                                },
+                                                companion_downstream_queues,
+                                            );
                                         }
                                     } else if let (Some(pr_num), Some(sha)) = (
                                         self.resolve_pr_number(sig.pr_number),
@@ -1620,9 +1623,7 @@ impl WorkItemWorkflow {
                                     if cancel_non_coding(active_run) {
                                         cancel_active = true;
                                     }
-                                    self.pending_check = None;
-                                    self.pending_adversarial = None;
-                                    self.pending_review = None;
+                                    self.clear_pending_verification_queues();
                                     self.pending_rework = Some(PendingRework {
                                         pr_number: pr_num,
                                         issue_number: Some(issue_num),
@@ -1664,12 +1665,7 @@ impl WorkItemWorkflow {
                             self.paused = true;
                             self.phase_label = "paused_by_operator".into();
                             self.stall_deadline_ms = None;
-                            self.pending_check = None;
-                            self.pending_companion_checks.clear();
-                            self.pending_adversarial = None;
-                            self.pending_adversarial_stage2 = None;
-                            self.pending_automerge = None;
-                            self.pending_review = None;
+                            self.clear_pending_verification_queues();
                             self.pending_rework = None;
                             self.pending_pr_rework = None;
                             if cancel_non_coding(active_run) {
@@ -1713,11 +1709,7 @@ impl WorkItemWorkflow {
                                 if cancel_non_coding(active_run) {
                                     cancel_active = true;
                                 }
-                                self.pending_check = None;
-                                self.pending_adversarial = None;
-                                self.pending_adversarial_stage2 = None;
-                                self.pending_automerge = None;
-                                self.pending_review = None;
+                                self.clear_pending_verification_queues();
                                 self.pending_rework = Some(rw);
                             } else if let Some(sha) = self.active_head_sha.clone() {
                                 self.pending_check = Some(PendingCheck {
@@ -1933,30 +1925,36 @@ impl WorkItemWorkflow {
                                 && sig.check_name.as_deref() == Some(AUTOMATED_REVIEW_CHECK_NAME)
                                 && let Some(pr) = pr_num
                             {
-                                self.enqueue_pending_review(PendingReview {
-                                    pr_number: pr,
-                                    head_sha: sha,
-                                    base_sha,
-                                    issue_number: self.resolve_issue_number(sig.issue_number),
-                                    force: true,
-                                    target_owner: Some(comp_owner),
-                                    target_repo: Some(comp_repo),
-                                    target_git_host: resolved_host,
-                                });
+                                self.enqueue_pending_review(
+                                    PendingReview {
+                                        pr_number: pr,
+                                        head_sha: sha,
+                                        base_sha,
+                                        issue_number: self.resolve_issue_number(sig.issue_number),
+                                        force: true,
+                                        target_owner: Some(comp_owner),
+                                        target_repo: Some(comp_repo),
+                                        target_git_host: resolved_host,
+                                    },
+                                    companion_downstream_queues,
+                                );
                             } else if implement_enabled
                                 && sig.check_name.as_deref() == Some(ADVERSARIAL_VERIFY_CHECK_NAME)
                                 && let Some(pr) = pr_num
                             {
-                                self.enqueue_pending_adversarial(PendingAdversarial {
-                                    pr_number: pr,
-                                    head_sha: sha,
-                                    base_sha,
-                                    issue_number: self.resolve_issue_number(sig.issue_number),
-                                    force: true,
-                                    target_owner: Some(comp_owner),
-                                    target_repo: Some(comp_repo),
-                                    target_git_host: resolved_host,
-                                });
+                                self.enqueue_pending_adversarial(
+                                    PendingAdversarial {
+                                        pr_number: pr,
+                                        head_sha: sha,
+                                        base_sha,
+                                        issue_number: self.resolve_issue_number(sig.issue_number),
+                                        force: true,
+                                        target_owner: Some(comp_owner),
+                                        target_repo: Some(comp_repo),
+                                        target_git_host: resolved_host,
+                                    },
+                                    companion_downstream_queues,
+                                );
                             } else {
                                 self.enqueue_companion_check(PendingCheck {
                                     head_sha: sha,
@@ -2004,11 +2002,7 @@ impl WorkItemWorkflow {
                             if cancel_non_coding(active_run) {
                                 cancel_active = true;
                             }
-                            self.pending_check = None;
-                            self.pending_adversarial = None;
-                            self.pending_adversarial_stage2 = None;
-                            self.pending_automerge = None;
-                            self.pending_review = None;
+                            self.clear_pending_verification_queues();
 
                             if let Some(pr_num) = self.resolve_pr_number(sig.pr_number) {
                                 let issue_num = self.resolve_issue_number(sig.issue_number);

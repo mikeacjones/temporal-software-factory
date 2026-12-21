@@ -3420,3 +3420,29 @@ async fn capture_p4a_publish_recovery_golden_history() {
     )
     .await;
 }
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+#[tokio::test]
+async fn p4h_f776baa_two_passing_companion_checks_replays_cleanly() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/histories/workitem-f776baa-two-passing-companion-checks.json");
+    assert!(
+        path.exists(),
+        "committed f776baa two-passing-companion-checks golden history is missing at {}",
+        path.display()
+    );
+    let bytes = std::fs::read(&path).expect("read f776baa golden history");
+    let history = WorkflowHistory::from_json(&bytes).expect("parse f776baa WorkflowHistory");
+
+    let replayer_opts = WorkflowReplayerOptions::new()
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<tsf_workflows::workitem::WorkItemWorkflow>()
+        .expect("register WorkItemWorkflow")
+        .build();
+    let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
+
+    replayer
+        .replay_workflow(history)
+        .await
+        .expect("f776baa two-passing-companion-checks history MUST replay without nondeterminism");
+}
