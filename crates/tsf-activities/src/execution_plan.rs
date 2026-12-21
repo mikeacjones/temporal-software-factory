@@ -29,7 +29,7 @@ use tsf_workflows::activities::{
 use tsf_workflows::run::STALE_EXECUTION_PLAN_ERROR_TYPE;
 
 use crate::runner_common::{
-    MirrorRunSyncParams, resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
+    MirrorRunSyncParams, resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
 };
 
 /// Build a typed non-retryable `StaleExecutionPlan` [`ActivityError`] so `RunWorkflow` and
@@ -128,6 +128,7 @@ impl LiveExecutionPlanResolver {
 
     async fn read_pinned_repo_config(
         &self,
+        workitem_id: Option<&str>,
         project_id: Option<&str>,
         owner: Option<&str>,
         repo: Option<&str>,
@@ -142,12 +143,16 @@ impl LiveExecutionPlanResolver {
             return Ok(None);
         };
 
-        let repo_git_host =
-            resolve_repo_git_host_for_slug(&self.state_dir, project_id, owner, repo).map_err(
-                |e| {
-                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-                },
-            )?;
+        let repo_git_host = resolve_workitem_repo_git_host_opt(
+            &self.state_dir,
+            workitem_id,
+            project_id,
+            owner,
+            repo,
+        )
+        .map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+        })?;
         let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
         let mut blob = mirrors.read_blob_at_verified_commit_for_host(
             &repo_git_host,
@@ -315,8 +320,9 @@ impl LiveExecutionPlanResolver {
         if commit_sha.is_none()
             && let (Some(o), Some(r)) = (&owner, &repo)
         {
-            let repo_git_host = resolve_repo_git_host_for_slug(
+            let repo_git_host = resolve_workitem_repo_git_host_opt(
                 &self.state_dir,
+                input.workitem_id.as_deref(),
                 effective_project_id.as_deref(),
                 o,
                 r,
@@ -350,6 +356,7 @@ impl LiveExecutionPlanResolver {
             };
         let mut repo_cfg = self
             .read_pinned_repo_config(
+                input.workitem_id.as_deref(),
                 Some(input.project_id.as_str()),
                 eff_owner.as_deref(),
                 eff_repo.as_deref(),
@@ -370,6 +377,7 @@ impl LiveExecutionPlanResolver {
         {
             repo_cfg = self
                 .read_pinned_repo_config(
+                    input.workitem_id.as_deref(),
                     Some(input.project_id.as_str()),
                     Some(primary_owner.as_str()),
                     Some(primary_repo.as_str()),
@@ -403,6 +411,7 @@ impl LiveExecutionPlanResolver {
             ExecutionPlanTaskKind::Check => {
                 let base_cfg = if input.base_sha.is_some() {
                     self.read_pinned_repo_config(
+                        input.workitem_id.as_deref(),
                         Some(input.project_id.as_str()),
                         eff_owner.as_deref(),
                         eff_repo.as_deref(),

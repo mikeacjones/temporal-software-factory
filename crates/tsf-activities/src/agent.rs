@@ -92,7 +92,7 @@ use crate::runner_common::{
     PersistedCompanionBundleMeta, ensure_egress_guard, find_delivery_branch_at_sha_for_host,
     load_companion_working_repos, make_lease_pgid_updater, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
-    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
+    resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
     write_companion_bundles_atomic, write_initial_active_run_lease,
 };
 
@@ -677,8 +677,9 @@ impl RunnerAgentRunExecutor {
                 .head_sha
                 .clone()
                 .unwrap_or_else(|| input.base_sha.clone());
-            let repo_git_host = resolve_repo_git_host_for_slug(
+            let repo_git_host = resolve_workitem_repo_git_host_opt(
                 &self.cfg.state_dir,
+                input.workitem_id.as_deref(),
                 Some(&input.project_id),
                 &input.owner,
                 &input.repo,

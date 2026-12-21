@@ -1805,9 +1805,121 @@ role = "companion_working"
                     "moved companion commit B MUST NOT receive tsf/automated-review status, got {comp_statuses:?}"
                 );
 
-                // Round-11 P1-3: Same-slug primary (github) + companion (forgejo_local) MUST fail
+                // Round-12 P1-2: Deferred `HandoffToHumanReview` MUST ALSO fail closed on moved
+                // companion head SHA BEFORE undrafting primary PR!
+                let deferred_err = race_pub
+                    .publish_review_effects(PublishReviewEffectsInput {
+                        run_id: RunId::from_parts(1_700_000_000_185, 89),
+                        workitem_id: expected_blocker_wf.clone(),
+                        project_id: "comp-race-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        pr_number: fj_pr.number,
+                        issue_number: Some(blocker_num),
+                        kind: WorkItemKind::Delivery,
+                        base_sha: fj_pr.base.sha.clone(),
+                        head_sha: fj_pr.head.sha.clone(),
+                        epoch_id: 1,
+                        pool: RunnerPool::LinuxStandard,
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("gpt-6.3-astra".into()),
+                        duration_ms: 10,
+                        started_at_ms: 1_700_000_000_185,
+                        finished_at_ms: 1_700_000_000_195,
+                        usage: UsageStats::default(),
+                        effect: ReviewEffectKind::HandoffToHumanReview {
+                            operator_login: "operator".into(),
+                            summary_note: Some("Deferred handoff".into()),
+                        },
+                    })
+                    .await
+                    .expect_err("deferred HandoffToHumanReview MUST fail closed on moved companion head SHA");
+                assert!(
+                    format!("{deferred_err:?}").contains("head SHA moved"),
+                    "expected deferred handoff companion head SHA error, got {deferred_err:?}"
+                );
+
+                // Round-12 P1-1: Adversarial publication with NO persisted adversarial companion
+                // snapshot (e.g. Stage 1-only execution) MUST fail closed and NEVER certify comp_pr!
+                use tsf_activities::adversarial::{
+                    AdversarialEffectsPublisher as _, AdversarialPublisherConfig,
+                    LiveAdversarialEffectsPublisher,
+                };
+                use tsf_workflows::activities::{
+                    AdversarialEffectKind, ExecuteAdversarialStage1Output,
+                    PublishAdversarialEffectsInput,
+                };
+                let adv_publisher_no_snap = LiveAdversarialEffectsPublisher::new(
+                    AdversarialPublisherConfig {
+                        ledger: Arc::clone(&ledger),
+                        github: None,
+                        ops_sink: None,
+                    },
+                )
+                .with_state_dir(race_dir.path().to_path_buf())
+                .with_git_hosts(git_hosts_map.clone())
+                .with_ticket_trackers(trackers_map.clone());
+                let stage1_out: ExecuteAdversarialStage1Output = serde_json::from_value(
+                    serde_json::json!({
+                        "run_id": RunId::from_parts(1_700_000_000_196, 90),
+                        "passed": true,
+                        "summary": "Stage 1 passed"
+                    }),
+                )
+                .expect("stage1 output fixture");
+                let adv_no_snap_err = adv_publisher_no_snap
+                    .publish_adversarial_effects(PublishAdversarialEffectsInput {
+                        run_id: RunId::from_parts(1_700_000_000_196, 90),
+                        workitem_id: expected_blocker_wf.clone(),
+                        project_id: "comp-race-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        pr_number: fj_pr.number,
+                        issue_number: Some(blocker_num),
+                        head_sha: fj_pr.head.sha.clone(),
+                        base_sha: fj_pr.base.sha.clone(),
+                        epoch_id: 1,
+                        pool: RunnerPool::LinuxStandard,
+                        contract_sha256: None,
+                        issue_body_sha256: None,
+                        effect: AdversarialEffectKind::Stage1Outcome {
+                            outcome: Box::new(stage1_out),
+                            conclusion: tsf_policy::fault::CheckRunConclusion::Success,
+                            fault_code: None,
+                            title: "Stage 1 verified".into(),
+                            summary: "Stage 1 only".into(),
+                            pinned_status_message: None,
+                            loud_escalation_message: None,
+                            add_labels: Vec::new(),
+                            trigger_global_ops: false,
+                        },
+                    })
+                    .await
+                    .expect_err("Stage 1-only adversarial publication without companion snapshot MUST fail closed");
+                assert!(
+                    format!("{adv_no_snap_err:?}").contains("missing persisted verified companion SHA snapshot"),
+                    "expected missing companion snapshot error in adversarial publication, got {adv_no_snap_err:?}"
+                );
+                let comp_adv_statuses = client
+                    .list_commit_statuses(
+                        "operator",
+                        "hybrid-tickets",
+                        &comp_pr.head.sha,
+                        AuthorityContext::Factory,
+                    )
+                    .await
+                    .expect("list companion statuses after Stage 1-only check");
+                assert!(
+                    !comp_adv_statuses
+                        .iter()
+                        .any(|s| s.context == "tsf/adversarial-verify"),
+                    "companion commit B MUST NOT receive tsf/adversarial-verify without persisted snapshot, got {comp_adv_statuses:?}"
+                );
+
+                // Round-11/12 P1-3: Same-slug primary (github) + companion (forgejo_local) MUST fail
                 // closed on ambiguous legacy workitem IDs, while provider-qualified v2 PR IDs
-                // (`workitem/v2/pr/forgejo_local/...`) resolve deterministically!
+                // (`workitem/v2/pr/forgejo_local/...`) resolve deterministically through BOTH the
+                // helper AND actual `LiveExecutionPlanResolver::resolve_direct`!
                 let ambig_dir = TempDir::new().expect("ambig tempdir");
                 std::fs::write(
                     ambig_dir.path().join("projects.toml"),
@@ -1860,6 +1972,107 @@ role = "companion_working"
                 )
                 .expect("provider-qualified v2 PR ID must disambiguate cleanly");
                 assert_eq!(resolved_v2.as_str(), "forgejo_local");
+
+                // Seed a real `forgejo_local` bare mirror for `acme/widget` with `.tsf.toml` and
+                // invoke `LiveExecutionPlanResolver::resolve_direct` on BOTH legacy & v2 IDs!
+                let seed_work = ambig_dir.path().join("seed-work");
+                std::fs::create_dir_all(&seed_work).unwrap();
+                let run_git = |cwd: &std::path::Path, args: &[&str]| {
+                    let out = std::process::Command::new("git")
+                        .current_dir(cwd)
+                        .args(args)
+                        .output()
+                        .expect("git command");
+                    assert!(
+                        out.status.success(),
+                        "git {:?} failed: {}",
+                        args,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                };
+                run_git(&seed_work, &["init", "-b", "main"]);
+                run_git(&seed_work, &["config", "user.email", "tsf@example.com"]);
+                run_git(&seed_work, &["config", "user.name", "TSF Test"]);
+                std::fs::write(
+                    seed_work.join(".tsf.toml"),
+                    "version = 1\n[runner]\npool = \"linux-standard\"\ntimeout_minutes = 20\n[git]\nbase_branch = \"main\"\nbranch_prefix = \"tsf/\"\n[[checks]]\nname = \"unit\"\ntier = \"hermetic\"\ncmd = \"true\"\n",
+                )
+                .unwrap();
+                run_git(&seed_work, &["add", ".tsf.toml"]);
+                run_git(&seed_work, &["commit", "-m", "add tsf.toml"]);
+                let seed_sha = run_git(&seed_work, &["rev-parse", "HEAD"]);
+                let fj_mirror_path = BareMirrorStore::in_state_dir(ambig_dir.path())
+                    .repo_mirror_path_for_host(&forgejo_host_id, "acme", "widget")
+                    .expect("forgejo mirror path");
+                std::fs::create_dir_all(fj_mirror_path.parent().unwrap()).unwrap();
+                run_git(
+                    ambig_dir.path(),
+                    &[
+                        "clone",
+                        "--bare",
+                        seed_work.to_str().unwrap(),
+                        fj_mirror_path.to_str().unwrap(),
+                    ],
+                );
+                let host_cfg = tsf_policy::config::HostConfig::from_toml_str(
+                    &std::fs::read_to_string(state_dir.join("host.toml")).unwrap(),
+                )
+                .unwrap();
+                let backend_registry = Arc::new(
+                    tsf_adapters::runner_backend::RunnerBackendRegistry::from_host_config(
+                        &host_cfg,
+                        None,
+                        None,
+                        None,
+                    ),
+                );
+                let plan_resolver = tsf_activities::execution_plan::LiveExecutionPlanResolver::new(
+                    ambig_dir.path().to_path_buf(),
+                    backend_registry,
+                    &host_cfg,
+                );
+                let legacy_plan_err = plan_resolver
+                    .resolve_direct(tsf_workflows::activities::ResolveExecutionPlanInput {
+                        run_id: RunId::from_parts(1_700_000_000_200, 91),
+                        workitem_id: Some("workitem/acme/widget/pr/9".into()),
+                        project_id: "same-slug-proj".into(),
+                        owner: Some("acme".into()),
+                        repo: Some("widget".into()),
+                        commit_sha: Some(seed_sha.clone()),
+                        base_sha: None,
+                        task_kind: tsf_workflows::activities::ExecutionPlanTaskKind::Check,
+                        task_name: None,
+                        check_group_name: None,
+                        fallback_pool: RunnerPool::LinuxStandard,
+                        requested_timeout_minutes: None,
+                        explicit_requirements: None,
+                    })
+                    .await
+                    .expect_err("legacy ambiguous PR workitem ID MUST fail closed in execution planning");
+                assert!(
+                    format!("{legacy_plan_err:?}").contains("ambiguous"),
+                    "expected ambiguity error from execution planning, got {legacy_plan_err:?}"
+                );
+                let v2_plan = plan_resolver
+                    .resolve_direct(tsf_workflows::activities::ResolveExecutionPlanInput {
+                        run_id: RunId::from_parts(1_700_000_000_201, 92),
+                        workitem_id: Some("workitem/v2/pr/forgejo_local/acme%2Fwidget/9".into()),
+                        project_id: "same-slug-proj".into(),
+                        owner: Some("acme".into()),
+                        repo: Some("widget".into()),
+                        commit_sha: Some(seed_sha),
+                        base_sha: None,
+                        task_kind: tsf_workflows::activities::ExecutionPlanTaskKind::Check,
+                        task_name: None,
+                        check_group_name: None,
+                        fallback_pool: RunnerPool::LinuxStandard,
+                        requested_timeout_minutes: None,
+                        explicit_requirements: None,
+                    })
+                    .await
+                    .expect("provider-qualified v2 PR ID MUST resolve execution plan cleanly from forgejo_local mirror");
+                assert!(!v2_plan.plan.platform_id.as_str().is_empty());
             }
             let pr_statuses = client
                 .list_commit_statuses(

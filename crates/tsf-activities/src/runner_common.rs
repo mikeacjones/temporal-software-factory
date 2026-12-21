@@ -237,12 +237,62 @@ pub fn resolve_repo_git_host_for_slug(
         .unwrap_or_else(GitHostId::github))
 }
 
+/// Extract an explicit provider [`GitHostId`] and decoded `<owner>/<repo>` slug embedded in a
+/// provider-qualified standalone PR workflow ID (`workitem/v2/pr/<git_host>/<encoded_repo>/<pr_num>`)
+/// (`P4H` Round-11/12 P1-3).
+pub fn extract_git_host_and_repo_from_workitem_id(workitem_id: &str) -> Option<(GitHostId, String)> {
+    let rest = workitem_id.strip_prefix("workitem/v2/pr/")?;
+    let (host_str, tail) = rest.split_once('/')?;
+    let (encoded_repo, _pr_num) = tail.rsplit_once('/')?;
+    let host = GitHostId::new(host_str).ok()?;
+    let decoded_repo = percent_decode_repo_segment(encoded_repo);
+    Some((host, decoded_repo))
+}
+
+fn percent_decode_repo_segment(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Extract an explicit provider [`GitHostId`] embedded in a provider-qualified standalone PR
 /// workflow ID (`workitem/v2/pr/<git_host>/<encoded_repo>/<pr_num>`) (`P4H` Round-11 P1-3).
 pub fn extract_git_host_from_workitem_id(workitem_id: &str) -> Option<GitHostId> {
-    let rest = workitem_id.strip_prefix("workitem/v2/pr/")?;
-    let (host_str, _) = rest.split_once('/')?;
-    GitHostId::new(host_str).ok()
+    extract_git_host_and_repo_from_workitem_id(workitem_id).map(|(host, _)| host)
+}
+
+/// Resolve the owning [`GitHostId`] for `(workitem_id, project_id, owner, repo)`, preferring
+/// provider-qualified `workitem/v2/pr/<git_host>/<encoded_repo>/...` identity when the encoded
+/// repository matches `(owner, repo)`, and failing closed on same-slug ambiguity (`P4H` P1-3).
+pub fn resolve_workitem_repo_git_host_opt(
+    state_dir: &Path,
+    workitem_id: Option<&str>,
+    project_id: Option<&str>,
+    owner: &str,
+    repo: &str,
+) -> Result<GitHostId, String> {
+    let target_slug = format!("{owner}/{repo}");
+    if let Some(wid) = workitem_id
+        && let Some((explicit_host, wid_repo)) = extract_git_host_and_repo_from_workitem_id(wid)
+        && wid_repo.eq_ignore_ascii_case(&target_slug)
+    {
+        return Ok(explicit_host);
+    }
+    resolve_repo_git_host_for_slug(state_dir, project_id, owner, repo)
 }
 
 /// Resolve the owning [`GitHostId`] for `(workitem_id, project_id, owner, repo)`, preferring
@@ -255,10 +305,7 @@ pub fn resolve_workitem_repo_git_host(
     owner: &str,
     repo: &str,
 ) -> Result<GitHostId, String> {
-    if let Some(explicit) = extract_git_host_from_workitem_id(workitem_id) {
-        return Ok(explicit);
-    }
-    resolve_repo_git_host_for_slug(state_dir, Some(project_id), owner, repo)
+    resolve_workitem_repo_git_host_opt(state_dir, Some(workitem_id), Some(project_id), owner, repo)
 }
 
 fn companion_snapshot_path(

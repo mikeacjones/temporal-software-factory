@@ -83,7 +83,7 @@ use crate::runner_common::{
     MirrorRunSyncParams, ensure_egress_guard, exec_cancellable_params,
     find_delivery_branch_at_sha_for_host, load_companion_working_repos, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
-    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
+    resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
     write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, git_host_error_to_activity_error, github_error_to_activity_error};
@@ -404,8 +404,9 @@ impl RunnerCheckRunExecutor {
         //    (falling back to paired `primary` `.tsf.toml` for zero-bot `public_release` clean-room Checks)
         //    plus `<base_sha>:.tsf.toml` policy floors (`#45`, `#46` AC 2).
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-        let repo_git_host = resolve_repo_git_host_for_slug(
+        let repo_git_host = resolve_workitem_repo_git_host_opt(
             &self.cfg.state_dir,
+            input.workitem_id.as_deref(),
             Some(&input.project_id),
             &input.owner,
             &input.repo,
@@ -4061,8 +4062,9 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         && let Some(state_dir) = &self.state_dir
                     {
                         let mirrors = BareMirrorStore::in_state_dir(state_dir);
-                        let primary_git_host = resolve_repo_git_host_for_slug(
+                        let primary_git_host = resolve_workitem_repo_git_host_opt(
                             state_dir,
+                            Some(&input.workitem_id),
                             Some(&input.project_id),
                             &input.owner,
                             &input.repo,

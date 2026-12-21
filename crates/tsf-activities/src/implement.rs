@@ -1851,13 +1851,15 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .iter()
                             .any(|p| p == ".tsf.toml")
                         {
-                            let target_git_host = crate::runner_common::resolve_repo_git_host_for_slug(
-                                &self.state_dir,
-                                Some(&input.project_id),
-                                &target.owner,
-                                &target.repo,
-                            )
-                            .unwrap_or_else(|_| bindings.primary_git_host.clone());
+                            let target_git_host =
+                                crate::runner_common::resolve_workitem_repo_git_host(
+                                    &self.state_dir,
+                                    &input.workitem_id,
+                                    &input.project_id,
+                                    &target.owner,
+                                    &target.repo,
+                                )
+                                .unwrap_or_else(|_| bindings.primary_git_host.clone());
                             let base_cfg = mirrors
                                 .read_blob_for_host(
                                     &target_git_host,

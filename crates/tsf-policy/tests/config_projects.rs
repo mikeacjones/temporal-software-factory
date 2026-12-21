@@ -313,6 +313,7 @@ schedules_enabled = false
 max_scheduled_runs_per_day = 2
 scheduled_ticket_policy = "intake"
 ticket_tracker = "forgejo_local"
+ticket_tracker_repository = "mikeacjones/shelfarr-mirror-tickets"
 
 [[projects.repos]]
 git_host = "forgejo_local"

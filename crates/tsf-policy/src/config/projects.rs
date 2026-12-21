@@ -364,6 +364,7 @@ impl ProjectsConfig {
 
         let mut seen_projects = BTreeSet::new();
         let mut seen_repos = BTreeSet::new();
+        let mut seen_tracker_repos = BTreeSet::new();
 
         for project in &self.projects {
             if project.project_id.trim().is_empty() {
@@ -378,6 +379,22 @@ impl ProjectsConfig {
                 )));
             }
             project.validate(&mut seen_repos)?;
+            if project.enabled
+                && let Some(tracker_repo) = project.effective_ticket_tracker_repository()
+            {
+                let tracker_key = (
+                    project.effective_ticket_tracker_id().as_str().to_string(),
+                    tracker_repo.to_ascii_lowercase(),
+                );
+                if !seen_tracker_repos.insert(tracker_key) {
+                    return Err(ConfigError::validation(format!(
+                        "project '{}' shares authoritative ticket tracker repository '{}:{}' with another enabled project",
+                        project.project_id,
+                        project.effective_ticket_tracker_id(),
+                        tracker_repo
+                    )));
+                }
+            }
         }
 
         Ok(())

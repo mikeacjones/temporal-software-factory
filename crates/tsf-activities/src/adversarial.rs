@@ -75,7 +75,7 @@ use crate::runner_common::{
     ensure_egress_guard, exec_cancellable_params, load_companion_working_repos,
     read_reviewed_companion_shas, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_pr_head_refspecs,
-    resolve_repo_git_host_for_slug, resolve_workitem_repo_git_host,
+    resolve_workitem_repo_git_host,
     sync_bare_mirror_for_run_with_host, write_initial_active_run_lease,
     write_reviewed_companion_shas_atomic,
 };
@@ -286,9 +286,10 @@ impl RunnerAdversarialStage1Executor {
         }
 
         // 3. Sync provider-qualified bare mirror so both `base_sha` and `head_sha` are present locally.
-        let repo_git_host = resolve_repo_git_host_for_slug(
+        let repo_git_host = resolve_workitem_repo_git_host(
             &self.cfg.state_dir,
-            Some(&input.project_id),
+            &input.workitem_id,
+            &input.project_id,
             &input.owner,
             &input.repo,
         )
@@ -1647,15 +1648,21 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                     }
                 }
             }
-            if !reviewed_companion_shas.is_empty() {
-                let _ = write_reviewed_companion_shas_atomic(
-                    &self.state_dir,
-                    "adversarial",
-                    &input.workitem_id,
-                    &head_sha,
-                    &reviewed_companion_shas,
-                );
-            }
+            // Always overwrite the persisted adversarial companion snapshot (even when empty)
+            // and propagate write errors so prior runs against an unchanged primary head SHA can
+            // never leak stale companion verification evidence (`P4H` Round-12 P1-1 / P2-1).
+            write_reviewed_companion_shas_atomic(
+                &self.state_dir,
+                "adversarial",
+                &input.workitem_id,
+                &head_sha,
+                &reviewed_companion_shas,
+            )
+            .map_err(|err| {
+                ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+                    "failed to persist adversarial companion SHA snapshot: {err}"
+                ))))
+            })?;
 
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
                 (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
@@ -1967,25 +1974,59 @@ impl LiveAdversarialEffectsPublisher {
         // Companion propagation strictly using each companion's own GitHostId (`P4H` P1-1 & P2-1),
         // verifying against persisted companion SHA snapshots and propagating publication errors.
         if let Some(state_dir) = &self.state_dir {
-            let mirrors = BareMirrorStore::in_state_dir(state_dir);
-            if let Ok(mirror_dir) = mirrors.repo_mirror_path_for_host(
-                &bindings.primary_git_host,
+            let companion_entries = load_companion_working_repos(
+                state_dir,
+                &input.project_id,
                 &input.owner,
                 &input.repo,
-            ) && let Some(branch) = find_branch_at_sha(&mirror_dir, &input.head_sha)
-            {
-                let adv_snapshot = read_reviewed_companion_shas(
-                    state_dir,
-                    "adversarial",
-                    &input.workitem_id,
-                    &input.head_sha,
-                );
-                for comp in load_companion_working_repos(
-                    state_dir,
-                    &input.project_id,
-                    &input.owner,
-                    &input.repo,
-                ) {
+            );
+            if !companion_entries.is_empty() {
+                let mirrors = BareMirrorStore::in_state_dir(state_dir);
+                let mut branch = mirrors
+                    .repo_mirror_path_for_host(
+                        &bindings.primary_git_host,
+                        &input.owner,
+                        &input.repo,
+                    )
+                    .ok()
+                    .and_then(|mirror_dir| find_branch_at_sha(&mirror_dir, &input.head_sha));
+                if branch.is_none() && bindings.primary_git_host != GitHostId::github() {
+                    let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "git host '{}' not configured for primary PR branch lookup on {}/{}#{}",
+                                bindings.primary_git_host, input.owner, input.repo, input.pr_number
+                            ),
+                        )))
+                    })?;
+                    let primary_slug = format!("{}/{}", input.owner, input.repo);
+                    let pr_ref = PullRequestRef {
+                        repository: RepositoryRef {
+                            git_host: bindings.primary_git_host.clone(),
+                            repository: primary_slug.clone(),
+                            web_url: Some(host.repository_web_url(&primary_slug)),
+                        },
+                        pull_request_id: input.pr_number.to_string(),
+                        display_key: format!("#{}", input.pr_number),
+                        web_url: Some(
+                            host.pull_request_web_url(&primary_slug, &input.pr_number.to_string()),
+                        ),
+                    };
+                    let state = host.get_pull_request(&pr_ref).await.map_err(|err| {
+                        git_host_error_to_activity_error("get_pull_request(adv_companion)", err)
+                    })?;
+                    if !state.head_branch.is_empty() {
+                        branch = Some(state.head_branch);
+                    }
+                }
+                if let Some(branch) = branch {
+                    let adv_snapshot = read_reviewed_companion_shas(
+                        state_dir,
+                        "adversarial",
+                        &input.workitem_id,
+                        &input.head_sha,
+                    );
+                    for comp in companion_entries {
                     let comp_host = comp.effective_git_host_id();
                     let comp_key = format!("{}/{}/{}", comp_host.as_str(), comp.owner, comp.name);
                     if comp_host != GitHostId::github() {
@@ -2014,10 +2055,18 @@ impl LiveAdversarialEffectsPublisher {
                             })?
                             && !comp_pr.head_sha.is_empty()
                         {
-                            if let Some(expected_sha) =
-                                adv_snapshot.as_ref().and_then(|m| m.get(&comp_key))
-                                && *expected_sha != comp_pr.head_sha
-                            {
+                            let expected_sha = adv_snapshot
+                                .as_ref()
+                                .and_then(|m| m.get(&comp_key))
+                                .ok_or_else(|| {
+                                    ActivityError::Application(Box::new(
+                                        ApplicationFailure::non_retryable(format!(
+                                            "missing persisted verified companion SHA snapshot for {comp_key} (refusing to certify unverified companion PR #{})",
+                                            comp_pr.pull_request.pull_request_id
+                                        )),
+                                    ))
+                                })?;
+                            if *expected_sha != comp_pr.head_sha {
                                 return Err(ActivityError::Application(Box::new(
                                     ApplicationFailure::non_retryable(format!(
                                         "companion PR {comp_slug}#{} head SHA moved from verified '{}' to '{}' before adversarial publication",
@@ -2061,10 +2110,18 @@ impl LiveAdversarialEffectsPublisher {
                             })?
                         && !comp_pr.head_sha.is_empty()
                     {
-                        if let Some(expected_sha) =
-                            adv_snapshot.as_ref().and_then(|m| m.get(&comp_key))
-                            && *expected_sha != comp_pr.head_sha
-                        {
+                        let expected_sha = adv_snapshot
+                            .as_ref()
+                            .and_then(|m| m.get(&comp_key))
+                            .ok_or_else(|| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "missing persisted verified companion SHA snapshot for {comp_key} (refusing to certify unverified companion PR #{})",
+                                        comp_pr.number
+                                    )),
+                                ))
+                            })?;
+                        if *expected_sha != comp_pr.head_sha {
                             return Err(ActivityError::Application(Box::new(
                                 ApplicationFailure::non_retryable(format!(
                                     "companion PR {}/{}#{} head SHA moved from verified '{}' to '{}' before adversarial publication",
@@ -2098,6 +2155,7 @@ impl LiveAdversarialEffectsPublisher {
                             )
                         })?;
                     }
+                }
                 }
             }
         }

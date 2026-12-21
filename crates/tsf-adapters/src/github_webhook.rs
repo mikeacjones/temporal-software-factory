@@ -558,17 +558,26 @@ pub fn decode_and_route_github_webhook(
             .is_none();
     let is_ticket_only_event = event_type == "issues" || is_non_pr_issue_comment;
 
-    // P1-4 (Round 11): For GitHub ticket events (`issues` and non-PR `issue_comment`), resolve
+    // P1-4 (Round 11/12): For GitHub ticket events (`issues` and non-PR `issue_comment`), resolve
     // against `effective_ticket_tracker_repository()` BEFORE working-repo routing so a separate
     // GitHub ticket repository (`org/tickets`) is routed authoritatively even without Git host
     // enrollment, while `org/code#N` is dropped when a Project delegates tickets elsewhere.
+    // Fail closed if multiple enabled Projects claim the same GitHub tracker repository so
+    // TOML order can never silently select the wrong Project (matching Forgejo webhook routing).
     let separate_tracker_project = if is_ticket_only_event {
-        projects.projects.iter().find(|p| {
+        let mut matches = projects.projects.iter().filter(|p| {
             p.enabled
                 && p.effective_ticket_tracker_id() == TicketTrackerId::github()
                 && p.effective_ticket_tracker_repository()
                     .is_some_and(|tr| tr.eq_ignore_ascii_case(&gh_repo_slug))
-        })
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Ok(WebhookRouteDecision::Drop {
+                reason: WebhookDropReason::UnenrolledOrPausedRepo,
+            });
+        }
+        first
     } else {
         None
     };
@@ -715,6 +724,17 @@ pub fn decode_and_route_github_webhook(
     }
 
     let mut decision = route_normalized_trigger(&trigger, projects);
+
+    // P2-3 (Round 12): Restore the original GitHub ticket-tracker repository as `source_*` when
+    // routed via a separate tracker repository so downstream guards (e.g. primary-only slash
+    // commands) see the true source repo rather than the rewritten primary code repo.
+    if routed_via_separate_tracker
+        && let WebhookRouteDecision::Dispatch(ref mut dispatch) = decision
+    {
+        dispatch.source_owner = source_owner.clone();
+        dispatch.source_repo_name = source_repo_name.clone();
+        dispatch.source_repo = source_repo.clone();
+    }
 
     // Enrich normalized route decision with GitHub-specific webhook metadata for 100% parity.
     match (event_type, &mut decision) {
@@ -1596,10 +1616,17 @@ role = "primary"
             None,
         )
         .expect("decode separate github tickets repo");
-        assert!(
-            matches!(routed, WebhookRouteDecision::Dispatch(ref d) if d.project_id == "sep-gh-tickets"),
-            "expected authoritative org/tickets#7 to dispatch to sep-gh-tickets, got {routed:?}"
-        );
+        match &routed {
+            WebhookRouteDecision::Dispatch(d) => {
+                assert_eq!(d.project_id, "sep-gh-tickets");
+                assert_eq!(d.owner, "org");
+                assert_eq!(d.repo, "code");
+                assert_eq!(d.source_owner, "org");
+                assert_eq!(d.source_repo_name, "tickets");
+                assert_eq!(d.source_repo, "org/tickets");
+            }
+            other => panic!("expected authoritative org/tickets#7 to dispatch, got {other:?}"),
+        }
 
         let code_issue_payload = json!({
             "action": "labeled",
@@ -1628,5 +1655,94 @@ role = "primary"
             matches!(dropped, WebhookRouteDecision::Drop { .. }),
             "expected non-authoritative org/code#7 to be dropped, got {dropped:?}"
         );
+    }
+
+    #[test]
+    fn ambiguous_github_ticket_tracker_repository_fails_closed_in_validation_and_routing_regardless_of_order() {
+        let dup_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "proj-a"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+ticket_tracker_repository = "org/shared-tickets"
+
+[[projects.repos]]
+owner = "org"
+name = "code-a"
+role = "primary"
+
+[[projects]]
+project_id = "proj-b"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+ticket_tracker_repository = "org/shared-tickets"
+
+[[projects.repos]]
+owner = "org"
+name = "code-b"
+role = "primary"
+"#;
+        let err = ProjectsConfig::from_toml_str(dup_toml)
+            .expect_err("ProjectsConfig::validate must reject duplicate enabled tracker repos");
+        assert!(
+            err.to_string().contains("shared-tickets"),
+            "expected duplicate tracker repo validation error, got {err}"
+        );
+
+        // Even if constructed programmatically bypassing `validate()`, webhook routing MUST fail
+        // closed identically regardless of Project declaration order (`[A, B]` vs `[B, A]`).
+        let mut cfg_ab: ProjectsConfig = toml::from_str(dup_toml).unwrap();
+        let mut cfg_ba = cfg_ab.clone();
+        cfg_ba.projects.reverse();
+        let payload = json!({
+            "action": "labeled",
+            "repository": { "name": "shared-tickets", "owner": { "login": "org" } },
+            "sender": { "login": "mikeacjones" },
+            "label": { "name": "tsf:ready" },
+            "issue": {
+                "number": 12,
+                "state": "open",
+                "title": "Ambiguous tracker issue",
+                "body": "Must not pick by TOML order",
+                "labels": [{ "name": "tsf:ready" }]
+            }
+        });
+        for cfg in [&mut cfg_ab, &mut cfg_ba] {
+            let decision = decode_and_route_github_webhook(
+                "issues",
+                "deliv-ambig-12",
+                1_700_000_000_002,
+                &payload,
+                cfg,
+                "mikeacjones",
+                None,
+            )
+            .expect("route ambiguous shared tracker");
+            assert!(
+                matches!(
+                    decision,
+                    WebhookRouteDecision::Drop {
+                        reason: WebhookDropReason::UnenrolledOrPausedRepo
+                    }
+                ),
+                "ambiguous GitHub tracker MUST fail closed regardless of Project order, got {decision:?}"
+            );
+        }
     }
 }
