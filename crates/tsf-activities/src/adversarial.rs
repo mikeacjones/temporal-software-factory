@@ -73,9 +73,11 @@ use crate::implement::{
 use crate::runner_common::{
     CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     ensure_egress_guard, exec_cancellable_params, load_companion_working_repos,
-    resolve_checkout_refspecs, resolve_companion_mirror_state_for_host, resolve_pr_head_refspecs,
-    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
-    write_initial_active_run_lease,
+    read_reviewed_companion_shas, resolve_checkout_refspecs,
+    resolve_companion_mirror_state_for_host, resolve_pr_head_refspecs,
+    resolve_repo_git_host_for_slug, resolve_workitem_repo_git_host,
+    sync_bare_mirror_for_run_with_host, write_initial_active_run_lease,
+    write_reviewed_companion_shas_atomic,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -574,7 +576,8 @@ impl RunnerAdversarialStage1Executor {
                         phase_c_file_overlays.get(&ov.root_path)
                     {
                         existing.clone()
-                    } else if let Ok(Some(bytes)) = mirrors.read_blob(
+                    } else if let Ok(Some(bytes)) = mirrors.read_blob_for_host(
+                        &repo_git_host,
                         &input.owner,
                         &input.repo,
                         &input.base_sha,
@@ -598,7 +601,8 @@ impl RunnerAdversarialStage1Executor {
                         phase_c_file_overlays.get(&addition.path)
                     {
                         existing.clone()
-                    } else if let Ok(Some(bytes)) = mirrors.read_blob(
+                    } else if let Ok(Some(bytes)) = mirrors.read_blob_for_host(
+                        &repo_git_host,
                         &input.owner,
                         &input.repo,
                         &input.base_sha,
@@ -1427,13 +1431,16 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 has_non_github,
                 self.github.is_some(),
             )?;
-            let repo_git_host = resolve_repo_git_host_for_slug(
+            let repo_git_host = resolve_workitem_repo_git_host(
                 &self.state_dir,
-                Some(&input.project_id),
+                &input.workitem_id,
+                &input.project_id,
                 &input.owner,
                 &input.repo,
             )
-            .unwrap_or_else(|_| bindings.primary_git_host.clone());
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?;
 
             let (
                 pr_number,
@@ -1588,6 +1595,7 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 }
             }
 
+            let mut reviewed_companion_shas: BTreeMap<String, String> = BTreeMap::new();
             for comp in load_companion_working_repos(
                 &self.state_dir,
                 &input.project_id,
@@ -1624,14 +1632,29 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                     &comp.owner,
                     &comp.name,
                     Some(&pr_head_ref),
-                ) && comp_head != comp_base
-                    && let Ok(comp_mirror) =
-                        mirrors.repo_mirror_path_for_host(&comp_host, &comp.owner, &comp.name)
-                {
-                    for p in read_git_changed_paths(&comp_mirror, &comp_base, &comp_head) {
-                        changed_paths.push(format!("{}/{p}", comp.name));
+                ) {
+                    reviewed_companion_shas.insert(
+                        format!("{}/{}/{}", comp_host.as_str(), comp.owner, comp.name),
+                        comp_head.clone(),
+                    );
+                    if comp_head != comp_base
+                        && let Ok(comp_mirror) =
+                            mirrors.repo_mirror_path_for_host(&comp_host, &comp.owner, &comp.name)
+                    {
+                        for p in read_git_changed_paths(&comp_mirror, &comp_base, &comp_head) {
+                            changed_paths.push(format!("{}/{p}", comp.name));
+                        }
                     }
                 }
+            }
+            if !reviewed_companion_shas.is_empty() {
+                let _ = write_reviewed_companion_shas_atomic(
+                    &self.state_dir,
+                    "adversarial",
+                    &input.workitem_id,
+                    &head_sha,
+                    &reviewed_companion_shas,
+                );
             }
 
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
@@ -1850,13 +1873,16 @@ impl LiveAdversarialEffectsPublisher {
                 has_non_github,
                 self.cfg.github.is_some(),
             )?;
-            b.primary_git_host = resolve_repo_git_host_for_slug(
+            b.primary_git_host = resolve_workitem_repo_git_host(
                 sd,
-                Some(&input.project_id),
+                &input.workitem_id,
+                &input.project_id,
                 &input.owner,
                 &input.repo,
             )
-            .unwrap_or_else(|_| b.primary_git_host.clone());
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?;
             b
         } else {
             ResolvedProjectProviderBindings {
@@ -1938,7 +1964,8 @@ impl LiveAdversarialEffectsPublisher {
             None
         };
 
-        // Companion propagation strictly using each companion's own GitHostId (`P4H` P1-5).
+        // Companion propagation strictly using each companion's own GitHostId (`P4H` P1-1 & P2-1),
+        // verifying against persisted companion SHA snapshots and propagating publication errors.
         if let Some(state_dir) = &self.state_dir {
             let mirrors = BareMirrorStore::in_state_dir(state_dir);
             if let Ok(mirror_dir) = mirrors.repo_mirror_path_for_host(
@@ -1947,6 +1974,12 @@ impl LiveAdversarialEffectsPublisher {
                 &input.repo,
             ) && let Some(branch) = find_branch_at_sha(&mirror_dir, &input.head_sha)
             {
+                let adv_snapshot = read_reviewed_companion_shas(
+                    state_dir,
+                    "adversarial",
+                    &input.workitem_id,
+                    &input.head_sha,
+                );
                 for comp in load_companion_working_repos(
                     state_dir,
                     &input.project_id,
@@ -1954,59 +1987,116 @@ impl LiveAdversarialEffectsPublisher {
                     &input.repo,
                 ) {
                     let comp_host = comp.effective_git_host_id();
+                    let comp_key = format!("{}/{}/{}", comp_host.as_str(), comp.owner, comp.name);
                     if comp_host != GitHostId::github() {
-                        if let Some(host) = self.git_hosts.get(&comp_host) {
-                            let comp_slug = format!("{}/{}", comp.owner, comp.name);
-                            let comp_repo_ref = RepositoryRef {
-                                git_host: comp_host.clone(),
-                                repository: comp_slug.clone(),
-                                web_url: Some(host.repository_web_url(&comp_slug)),
-                            };
-                            if let Ok(Some(comp_pr)) = host
-                                .find_open_pr_for_branch(&comp_repo_ref, &branch)
-                                .await
-                                && !comp_pr.head_sha.is_empty()
+                        let host = self.git_hosts.get(&comp_host).ok_or_else(|| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!(
+                                    "git host '{}' not configured for companion adversarial publication on {}/{}",
+                                    comp_host, comp.owner, comp.name
+                                ),
+                            )))
+                        })?;
+                        let comp_slug = format!("{}/{}", comp.owner, comp.name);
+                        let comp_repo_ref = RepositoryRef {
+                            git_host: comp_host.clone(),
+                            repository: comp_slug.clone(),
+                            web_url: Some(host.repository_web_url(&comp_slug)),
+                        };
+                        if let Some(comp_pr) = host
+                            .find_open_pr_for_branch(&comp_repo_ref, &branch)
+                            .await
+                            .map_err(|err| {
+                                git_host_error_to_activity_error(
+                                    "find_open_pr_for_branch(companion_adv)",
+                                    err,
+                                )
+                            })?
+                            && !comp_pr.head_sha.is_empty()
+                        {
+                            if let Some(expected_sha) =
+                                adv_snapshot.as_ref().and_then(|m| m.get(&comp_key))
+                                && *expected_sha != comp_pr.head_sha
                             {
-                                let _ = host
-                                    .publish_brake(&BrakePublicationRequest {
-                                        external_id: format!(
-                                            "tsf-adv-{run_id_str}-{}",
-                                            comp_pr.head_sha
-                                        ),
-                                        repository: comp_repo_ref,
-                                        head_sha: comp_pr.head_sha,
-                                        context_name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
-                                        conclusion,
-                                        summary_title: title.to_string(),
-                                        summary_markdown: summary.to_string(),
-                                        details_text: output_text.clone(),
-                                        policy: BrakePublicationPolicy::PullRequest,
-                                    })
-                                    .await;
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "companion PR {comp_slug}#{} head SHA moved from verified '{}' to '{}' before adversarial publication",
+                                        comp_pr.pull_request.pull_request_id,
+                                        expected_sha,
+                                        comp_pr.head_sha
+                                    )),
+                                )));
                             }
+                            host.publish_brake(&BrakePublicationRequest {
+                                external_id: format!(
+                                    "tsf-adv-{run_id_str}-{}",
+                                    comp_pr.head_sha
+                                ),
+                                repository: comp_repo_ref,
+                                head_sha: comp_pr.head_sha,
+                                context_name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                                conclusion,
+                                summary_title: title.to_string(),
+                                summary_markdown: summary.to_string(),
+                                details_text: output_text.clone(),
+                                policy: BrakePublicationPolicy::PullRequest,
+                            })
+                            .await
+                            .map_err(|err| {
+                                git_host_error_to_activity_error(
+                                    "publish_brake(companion_adversarial)",
+                                    err,
+                                )
+                            })?;
                         }
                     } else if let Some(gh) = &self.cfg.github
-                        && let Ok(Some(comp_pr)) = gh
+                        && let Some(comp_pr) = gh
                             .find_open_pr_for_branch(&comp.owner, &comp.name, &branch)
                             .await
+                            .map_err(|err| {
+                                github_error_to_activity_error(
+                                    "find_open_pr_for_branch(companion_adv)",
+                                    err,
+                                )
+                            })?
                         && !comp_pr.head_sha.is_empty()
                     {
-                        let _ = gh
-                            .create_check_run(
-                                &comp.owner,
-                                &comp.name,
-                                &CreateCheckRunRequest {
-                                    name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
-                                    head_sha: comp_pr.head_sha,
-                                    status: "completed".into(),
-                                    conclusion: Some(conclusion),
-                                    external_id: Some(run_id_str.to_string()),
-                                    output_title: title.to_string(),
-                                    output_summary: summary.to_string(),
-                                    output_text: output_text.clone(),
-                                },
+                        if let Some(expected_sha) =
+                            adv_snapshot.as_ref().and_then(|m| m.get(&comp_key))
+                            && *expected_sha != comp_pr.head_sha
+                        {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "companion PR {}/{}#{} head SHA moved from verified '{}' to '{}' before adversarial publication",
+                                    comp.owner,
+                                    comp.name,
+                                    comp_pr.number,
+                                    expected_sha,
+                                    comp_pr.head_sha
+                                )),
+                            )));
+                        }
+                        gh.create_check_run(
+                            &comp.owner,
+                            &comp.name,
+                            &CreateCheckRunRequest {
+                                name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                                head_sha: comp_pr.head_sha,
+                                status: "completed".into(),
+                                conclusion: Some(conclusion),
+                                external_id: Some(run_id_str.to_string()),
+                                output_title: title.to_string(),
+                                output_summary: summary.to_string(),
+                                output_text: output_text.clone(),
+                            },
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error(
+                                "create_check_run(companion_adversarial)",
+                                err,
                             )
-                            .await;
+                        })?;
                     }
                 }
             }
@@ -2872,53 +2962,54 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                     operator_login,
                     reason,
                 } => {
-                    let mut pinned_comment_id = None;
-                    if let Some(gh) = &self.cfg.github {
-                        let mut labels = vec!["tsf:paused-quota".to_string()];
-                        if *escalate_needs_human {
-                            labels.push("needs-human".to_string());
-                        }
-                        gh.add_labels(&input.owner, &input.repo, comment_target, &labels)
-                            .await
-                            .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    let mut labels = vec!["tsf:paused-quota".to_string()];
+                    if *escalate_needs_human {
+                        labels.push("needs-human".to_string());
+                    }
+                    self.publish_adversarial_discussion(
+                        &bindings,
+                        &input.owner,
+                        &input.repo,
+                        comment_target,
+                        TicketUpdateKind::AddLabels { labels },
+                    )
+                    .await?;
 
-                        let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
-                        let reset_note = if resets_at_ms.is_some() {
-                            format!("`{reset_utc}`")
-                        } else {
-                            "unknown reset time".into()
-                        };
-                        let pinned_msg = format!(
-                            "Stage-2 `{ADVERSARIAL_VERIFY_CHECK_NAME}` paused on `QuotaExhausted` (`tsf:paused-quota`, 0 strikes) until {reset_note}: {reason}"
-                        );
-                        let cid = gh
-                            .upsert_pinned_status_comment(
-                                &input.owner,
-                                &input.repo,
-                                comment_target,
-                                &input.workitem_id,
-                                &pinned_msg,
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("upsert_pinned_status_comment", err)
-                            })?;
-                        pinned_comment_id = Some(cid);
+                    let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
+                    let reset_note = if resets_at_ms.is_some() {
+                        format!("`{reset_utc}`")
+                    } else {
+                        "unknown reset time".into()
+                    };
+                    let pinned_msg = format!(
+                        "Stage-2 `{ADVERSARIAL_VERIFY_CHECK_NAME}` paused on `QuotaExhausted` (`tsf:paused-quota`, 0 strikes) until {reset_note}: {reason}"
+                    );
+                    let pinned_comment_id = self
+                        .publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::PinnedStatusComment {
+                                workitem_id: input.workitem_id.clone(),
+                                body: pinned_msg,
+                            },
+                        )
+                        .await?;
 
-                        if *escalate_needs_human {
-                            gh.create_escalation_comment(
-                                &input.owner,
-                                &input.repo,
-                                comment_target,
-                                &format!(
+                    if *escalate_needs_human {
+                        self.publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::Comment {
+                                body: format!(
                                     "@{operator_login} Stage-2 `{ADVERSARIAL_VERIFY_CHECK_NAME}` hit `QuotaExhausted` exceeding 24h ({reset_note}): {reason}"
                                 ),
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("create_escalation_comment", err)
-                            })?;
-                        }
+                            },
+                        )
+                        .await?;
                     }
 
                     Ok(PublishAdversarialEffectsOutput {

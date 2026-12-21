@@ -46,8 +46,9 @@ use crate::implement::{
 };
 use crate::runner_common::{
     CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
-    resolve_companion_mirror_state_for_host, resolve_pr_head_refspecs,
-    resolve_repo_git_host_for_slug, sync_bare_mirror_for_run_with_host,
+    read_reviewed_companion_shas, resolve_companion_mirror_state_for_host,
+    resolve_pr_head_refspecs, resolve_repo_git_host_for_slug, resolve_workitem_repo_git_host,
+    sync_bare_mirror_for_run_with_host, write_reviewed_companion_shas_atomic,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -175,15 +176,19 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 has_non_github,
                 self.github.is_some(),
             )?;
-            // P1-2 (Round 9): Resolve the reviewed repository's OWN GitHostId so direct
-            // companion PR reviews never cross providers!
-            let reviewed_git_host = resolve_repo_git_host_for_slug(
+            // P1-2 (Round 9) & P1-3 (Round 11): Resolve the reviewed repository's OWN GitHostId
+            // preferring provider-qualified `workitem/v2/pr/<git_host>/...` and failing closed on
+            // same-slug ambiguity!
+            let reviewed_git_host = resolve_workitem_repo_git_host(
                 &self.state_dir,
-                Some(&input.project_id),
+                &input.workitem_id,
+                &input.project_id,
                 &input.owner,
                 &input.repo,
             )
-            .unwrap_or_else(|_| bindings.primary_git_host.clone());
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?;
 
             let (
                 pr_number,
@@ -318,7 +323,9 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             let (mut changed_paths, tsf_toml_diff) =
                 inspect_mirror_diff(&mirror_dir, &base_sha, &head_sha);
 
-            // Include changed file paths across any modified `companion_working` sibling repositories (`#34` AC 3).
+            // Include changed file paths across any modified `companion_working` sibling repositories (`#34` AC 3)
+            // and persist the exact reviewed companion head SHAs (`P4H` Round-11 P1-1).
+            let mut reviewed_companion_shas: BTreeMap<String, String> = BTreeMap::new();
             for comp in load_companion_working_repos(
                 &self.state_dir,
                 &input.project_id,
@@ -355,15 +362,31 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                     &comp.owner,
                     &comp.name,
                     Some(&pr_head_ref),
-                ) && comp_head != comp_base
-                    && let Ok(comp_mirror) =
-                        mirrors.repo_mirror_path_for_host(&comp_host, &comp.owner, &comp.name)
-                {
-                    let (comp_paths, _) = inspect_mirror_diff(&comp_mirror, &comp_base, &comp_head);
-                    for p in comp_paths {
-                        changed_paths.push(format!("{}/{p}", comp.name));
+                ) {
+                    reviewed_companion_shas.insert(
+                        format!("{}/{}/{}", comp_host.as_str(), comp.owner, comp.name),
+                        comp_head.clone(),
+                    );
+                    if comp_head != comp_base
+                        && let Ok(comp_mirror) =
+                            mirrors.repo_mirror_path_for_host(&comp_host, &comp.owner, &comp.name)
+                    {
+                        let (comp_paths, _) =
+                            inspect_mirror_diff(&comp_mirror, &comp_base, &comp_head);
+                        for p in comp_paths {
+                            changed_paths.push(format!("{}/{p}", comp.name));
+                        }
                     }
                 }
+            }
+            if !reviewed_companion_shas.is_empty() {
+                let _ = write_reviewed_companion_shas_atomic(
+                    &self.state_dir,
+                    "review",
+                    &input.workitem_id,
+                    &head_sha,
+                    &reviewed_companion_shas,
+                );
             }
 
             // Cold barrier: NEVER query RunsLedger discoveries, ci_health, or prior_attempts,
@@ -649,13 +672,16 @@ impl LiveReviewEffectsPublisher {
         // P1-2 & P1-7 (Round 9): Resolve the reviewed repository's own GitHostId so companion
         // PR reviews target the companion's host, and route standalone PR discussion directly
         // through `GitHost::publish_pr_discussion_update` without fabricating a TicketTrackerId.
-        let reviewed_git_host = resolve_repo_git_host_for_slug(
+        let reviewed_git_host = resolve_workitem_repo_git_host(
             &self.state_dir,
-            Some(&input.project_id),
+            &input.workitem_id,
+            &input.project_id,
             &input.owner,
             &input.repo,
         )
-        .unwrap_or_else(|_| bindings.primary_git_host.clone());
+        .map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+        })?;
         bindings.primary_git_host = reviewed_git_host;
         if input.issue_number.is_none() || input.workitem_id.contains("/pr/") {
             bindings.standalone_pr_mode = true;
@@ -1434,30 +1460,18 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         }
                     }
 
-                    // 4. When all required automated Brakes pass on a Draft Delivery PR in `human_merge` mode,
-                    //    execute GraphQL `markPullRequestReadyForReview` strictly BEFORE REST `requested_reviewers`.
-                    let (undrafted, review_requested) =
-                        if *handoff_to_human_review && blocking_count == 0 {
-                            self.handoff_draft_pr_to_human_reviewer(
-                                &bindings,
-                                &input.owner,
-                                &input.repo,
-                                input.pr_number,
-                                operator_login,
-                            )
-                            .await?
-                        } else {
-                            (false, false)
-                        };
-
-                    // 4b. Propagate `tsf/automated-review`, companion-scoped inline comments, and
-                    //     undraft-before-request-review across coordinated `companion_working` PRs (`#34` AC 3).
+                    // 4. Strictly BEFORE any primary or companion human handoff (P1-1 & P1-2 Round 11):
+                    //    validate ALL coordinated `companion_working` PR head SHAs against the
+                    //    exact persisted review snapshot (immune to intervening mirror refreshes!)
+                    //    and complete ALL companion `tsf/automated-review` Brake publications.
                     let companion_entries = load_companion_working_repos(
                         &self.state_dir,
                         &input.project_id,
                         &input.owner,
                         &input.repo,
                     );
+                    let mut companions_to_handoff: Vec<(GitHostId, String, String, u64)> =
+                        Vec::new();
                     if !companion_entries.is_empty()
                         && let Some(primary_head_ref) = self
                             .resolve_pr_head_branch_for_host(
@@ -1468,35 +1482,57 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             )
                             .await
                     {
+                        let reviewed_snapshot = read_reviewed_companion_shas(
+                            &self.state_dir,
+                            "review",
+                            &input.workitem_id,
+                            &input.head_sha,
+                        );
                         for comp in companion_entries {
                             let comp_host = comp.effective_git_host_id();
+                            let comp_key =
+                                format!("{}/{}/{}", comp_host.as_str(), comp.owner, comp.name);
                             if comp_host != GitHostId::github() {
-                                let Some(host) = self.git_hosts.get(&comp_host) else {
-                                    continue;
-                                };
+                                let host = self.git_hosts.get(&comp_host).ok_or_else(|| {
+                                    ActivityError::Application(Box::new(
+                                        ApplicationFailure::non_retryable(format!(
+                                            "git host '{}' not configured for companion review publication on {}/{}",
+                                            comp_host, comp.owner, comp.name
+                                        )),
+                                    ))
+                                })?;
                                 let comp_slug = format!("{}/{}", comp.owner, comp.name);
                                 let comp_repo_ref = RepositoryRef {
                                     git_host: comp_host.clone(),
                                     repository: comp_slug.clone(),
                                     web_url: Some(host.repository_web_url(&comp_slug)),
                                 };
-                                let Ok(Some(comp_pr)) = host
+                                let Some(comp_pr) = host
                                     .find_open_pr_for_branch(&comp_repo_ref, &primary_head_ref)
                                     .await
+                                    .map_err(|err| {
+                                        git_host_error_to_activity_error(
+                                            "find_open_pr_for_branch(companion_review)",
+                                            err,
+                                        )
+                                    })?
                                 else {
                                     continue;
                                 };
-                                // P1-6 (Round 10): Never certify a companion PR whose head SHA
-                                // advanced past the reviewed mirror snapshot, and propagate Brake
-                                // publication failures before attempting human handoff.
-                                let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-                                if let Ok(reviewed_comp_sha) = mirrors.resolve_commit_sha_for_host(
-                                    &comp_host,
-                                    &comp.owner,
-                                    &comp.name,
-                                    &format!("refs/heads/{primary_head_ref}"),
-                                ) && reviewed_comp_sha != comp_pr.head_sha
-                                {
+                                // P1-1 (Round 11): Require an exact persisted reviewed-SHA match
+                                // (fail closed on missing snapshot OR moved companion head SHA!).
+                                let reviewed_comp_sha = reviewed_snapshot
+                                    .as_ref()
+                                    .and_then(|m| m.get(&comp_key))
+                                    .ok_or_else(|| {
+                                        ActivityError::Application(Box::new(
+                                            ApplicationFailure::non_retryable(format!(
+                                                "missing persisted reviewed companion SHA snapshot for {comp_key} (refusing to certify unverified companion PR #{})",
+                                                comp_pr.pull_request.pull_request_id
+                                            )),
+                                        ))
+                                    })?;
+                                if *reviewed_comp_sha != comp_pr.head_sha {
                                     return Err(ActivityError::Application(Box::new(
                                         ApplicationFailure::non_retryable(format!(
                                             "companion PR {comp_slug}#{} head SHA moved from reviewed '{}' to '{}' before Automated review publication",
@@ -1530,44 +1566,54 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                         )
                                     })?;
                                 }
-                                if *handoff_to_human_review
-                                    && blocking_count == 0
-                                    && let Ok(comp_pr_num) =
-                                        comp_pr.pull_request.pull_request_id.parse::<u64>()
+                                if let Ok(comp_pr_num) =
+                                    comp_pr.pull_request.pull_request_id.parse::<u64>()
                                 {
-                                    let _ = self
-                                        .handoff_pr_for_host(
-                                            &comp_host,
-                                            &comp.owner,
-                                            &comp.name,
-                                            comp_pr_num,
-                                            operator_login,
-                                        )
-                                        .await;
+                                    companions_to_handoff.push((
+                                        comp_host,
+                                        comp.owner,
+                                        comp.name,
+                                        comp_pr_num,
+                                    ));
                                 }
                                 continue;
                             }
-                            let Some(gh) = &self.github else {
-                                continue;
-                            };
-                            let Ok(Some(comp_pr)) = gh
+                            let gh = self.github.as_ref().ok_or_else(|| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "GitHub client not configured for companion review publication on {}/{}",
+                                        comp.owner, comp.name
+                                    )),
+                                ))
+                            })?;
+                            let Some(comp_pr) = gh
                                 .find_open_pr_for_branch(
                                     &comp.owner,
                                     &comp.name,
                                     &primary_head_ref,
                                 )
                                 .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error(
+                                        "find_open_pr_for_branch(companion_review)",
+                                        err,
+                                    )
+                                })?
                             else {
                                 continue;
                             };
-                            let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-                            if let Ok(reviewed_comp_sha) = mirrors.resolve_commit_sha_for_host(
-                                &comp_host,
-                                &comp.owner,
-                                &comp.name,
-                                &format!("refs/heads/{primary_head_ref}"),
-                            ) && reviewed_comp_sha != comp_pr.head_sha
-                            {
+                            let reviewed_comp_sha = reviewed_snapshot
+                                .as_ref()
+                                .and_then(|m| m.get(&comp_key))
+                                .ok_or_else(|| {
+                                    ActivityError::Application(Box::new(
+                                        ApplicationFailure::non_retryable(format!(
+                                            "missing persisted reviewed companion SHA snapshot for {comp_key} (refusing to certify unverified companion PR #{})",
+                                            comp_pr.number
+                                        )),
+                                    ))
+                                })?;
+                            if *reviewed_comp_sha != comp_pr.head_sha {
                                 return Err(ActivityError::Application(Box::new(
                                     ApplicationFailure::non_retryable(format!(
                                         "companion PR {}/{}#{} head SHA moved from reviewed '{}' to '{}' before Automated review publication",
@@ -1658,19 +1704,44 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                         .await;
                                 }
                             }
-                            if *handoff_to_human_review && blocking_count == 0 {
-                                let _ = self
-                                    .handoff_pr_for_host(
-                                        &comp_host,
-                                        &comp.owner,
-                                        &comp.name,
-                                        comp_pr.number,
-                                        operator_login,
-                                    )
-                                    .await;
-                            }
+                            companions_to_handoff.push((
+                                comp_host,
+                                comp.owner,
+                                comp.name,
+                                comp_pr.number,
+                            ));
                         }
                     }
+
+                    // 4b. ONLY AFTER primary + ALL companion Brakes are verified & published,
+                    //     execute Draft -> Ready human review handoff on primary + companions!
+                    let (undrafted, review_requested) =
+                        if *handoff_to_human_review && blocking_count == 0 {
+                            let primary_handoff = self
+                                .handoff_draft_pr_to_human_reviewer(
+                                    &bindings,
+                                    &input.owner,
+                                    &input.repo,
+                                    input.pr_number,
+                                    operator_login,
+                                )
+                                .await?;
+                            for (comp_host, comp_owner, comp_name, comp_pr_num) in
+                                companions_to_handoff
+                            {
+                                self.handoff_pr_for_host(
+                                    &comp_host,
+                                    &comp_owner,
+                                    &comp_name,
+                                    comp_pr_num,
+                                    operator_login,
+                                )
+                                .await?;
+                            }
+                            primary_handoff
+                        } else {
+                            (false, false)
+                        };
 
                     // 5. Quietly update the single pinned status comment on the owning issue/PR.
                     let pinned_body = if blocking_count == 0 && *handoff_to_human_review {

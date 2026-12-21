@@ -40,7 +40,7 @@ use crate::implement::{
     ticket_tracker_error_to_activity_error,
 };
 use crate::runner_common::{
-    MirrorRunSyncParams, resolve_pr_head_refspecs, resolve_repo_git_host_for_slug,
+    MirrorRunSyncParams, resolve_pr_head_refspecs, resolve_workitem_repo_git_host,
     sync_bare_mirror_for_run_with_host,
 };
 
@@ -133,15 +133,19 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 has_non_github,
                 self.github.is_some(),
             )?;
-            // P1-4 (Round 10): Resolve the reworked repository's OWN GitHostId so standalone
-            // companion PR Rework never routes to the Project's primary Git host!
-            let target_git_host = resolve_repo_git_host_for_slug(
+            // P1-4 (Round 10) & P1-3 (Round 11): Resolve the reworked repository's OWN GitHostId
+            // preferring provider-qualified `workitem/v2/pr/<git_host>/...` and failing closed on
+            // same-slug ambiguity!
+            let target_git_host = resolve_workitem_repo_git_host(
                 &self.state_dir,
-                Some(&input.project_id),
+                &input.workitem_id,
+                &input.project_id,
                 &input.owner,
                 &input.repo,
             )
-            .unwrap_or_else(|_| bindings.primary_git_host.clone());
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?;
 
             let (pr_number, pr_title, pr_draft, pr_head_ref, pr_head_sha, pr_base_ref, pr_base_sha) =
                 if target_git_host != GitHostId::github() {

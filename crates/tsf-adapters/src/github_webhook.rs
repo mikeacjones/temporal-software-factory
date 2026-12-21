@@ -545,33 +545,70 @@ pub fn decode_and_route_github_webhook(
         });
     };
 
+    let gh_repo_slug = format!("{repo_owner}/{repo_name}");
     let gh_repo_ref = RepositoryRef {
         git_host: GitHostId::github(),
-        repository: format!("{repo_owner}/{repo_name}"),
-        web_url: Some(format!(
-            "{DEFAULT_GITHUB_WEB_BASE_URL}/{repo_owner}/{repo_name}"
-        )),
+        repository: gh_repo_slug.clone(),
+        web_url: Some(format!("{DEFAULT_GITHUB_WEB_BASE_URL}/{gh_repo_slug}")),
     };
-    let Some((project, enrolled_repo)) = projects.find_enrolled_repo_ref(&gh_repo_ref) else {
-        return Ok(WebhookRouteDecision::Drop {
-            reason: WebhookDropReason::UnenrolledOrPausedRepo,
-        });
+    let is_non_pr_issue_comment = event_type == "issue_comment"
+        && payload
+            .get("issue")
+            .and_then(|i| i.get("pull_request"))
+            .is_none();
+    let is_ticket_only_event = event_type == "issues" || is_non_pr_issue_comment;
+
+    // P1-4 (Round 11): For GitHub ticket events (`issues` and non-PR `issue_comment`), resolve
+    // against `effective_ticket_tracker_repository()` BEFORE working-repo routing so a separate
+    // GitHub ticket repository (`org/tickets`) is routed authoritatively even without Git host
+    // enrollment, while `org/code#N` is dropped when a Project delegates tickets elsewhere.
+    let separate_tracker_project = if is_ticket_only_event {
+        projects.projects.iter().find(|p| {
+            p.enabled
+                && p.effective_ticket_tracker_id() == TicketTrackerId::github()
+                && p.effective_ticket_tracker_repository()
+                    .is_some_and(|tr| tr.eq_ignore_ascii_case(&gh_repo_slug))
+        })
+    } else {
+        None
     };
+
+    let (project, enrolled_repo, routed_via_separate_tracker) =
+        if let Some(proj) = separate_tracker_project {
+            if let Some(primary) = proj.primary_repo() {
+                (proj, primary, true)
+            } else {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnenrolledOrPausedRepo,
+                });
+            }
+        } else {
+            let Some((proj, repo_entry)) = projects.find_enrolled_repo_ref(&gh_repo_ref) else {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnenrolledOrPausedRepo,
+                });
+            };
+            (proj, repo_entry, false)
+        };
 
     let primary_entry = project.primary_repo().unwrap_or(enrolled_repo);
     let primary_repo = primary_entry
         .effective_owner_and_name()
         .map(|(o, n)| (o.to_string(), n.to_string()))
         .unwrap_or_else(|| (primary_entry.owner.clone(), primary_entry.name.clone()));
-    let (source_owner, source_repo_name) = enrolled_repo
-        .effective_owner_and_name()
-        .map(|(o, n)| (o.to_string(), n.to_string()))
-        .unwrap_or_else(|| (enrolled_repo.owner.clone(), enrolled_repo.name.clone()));
+    let (source_owner, source_repo_name) = if routed_via_separate_tracker {
+        (repo_owner.to_string(), repo_name.to_string())
+    } else {
+        enrolled_repo
+            .effective_owner_and_name()
+            .map(|(o, n)| (o.to_string(), n.to_string()))
+            .unwrap_or_else(|| (enrolled_repo.owner.clone(), enrolled_repo.name.clone()))
+    };
     let source_repo = format!("{source_owner}/{source_repo_name}");
     let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
     let action = str_at(payload, &["action"]).map(str::to_string);
 
-    if enrolled_repo.role == RepoRole::PublicRelease {
+    if !routed_via_separate_tracker && enrolled_repo.role == RepoRole::PublicRelease {
         return route_public_release_github_webhook(
             event_type,
             payload,
@@ -585,18 +622,18 @@ pub fn decode_and_route_github_webhook(
     let tracker_id = project.effective_ticket_tracker_id();
     let git_host_id = enrolled_repo.effective_git_host_id();
 
-    // Enforce authoritative Ticket tracker boundary on hybrid projects (ADR-0020):
-    // When a Project's authoritative Ticket tracker is NOT GitHub (e.g. `forgejo_local`),
-    // drop GitHub `issues` and non-PR `issue_comment` events so GitHub issue `#N` can NEVER
-    // collide with or terminate the external Ticket tracker's Work item `#N`, while preserving
-    // linked GitHub PR / PR review / PR comment routing.
-    if tracker_id != TicketTrackerId::github() {
-        let is_non_pr_issue_comment = event_type == "issue_comment"
-            && payload
-                .get("issue")
-                .and_then(|i| i.get("pull_request"))
-                .is_none();
-        if event_type == "issues" || is_non_pr_issue_comment {
+    // Enforce authoritative Ticket tracker boundary on hybrid AND separate-ticket-repo projects
+    // (ADR-0020, Round-11 P1-4):
+    // Drop GitHub `issues` and non-PR `issue_comment` events whenever either:
+    //  - the Project's authoritative Ticket tracker is NOT GitHub (e.g. `forgejo_local`), OR
+    //  - the Project's `effective_ticket_tracker_repository()` points to a DIFFERENT GitHub repo!
+    if is_ticket_only_event {
+        let wrong_tracker_provider = tracker_id != TicketTrackerId::github();
+        let wrong_tracker_repo = !routed_via_separate_tracker
+            && project
+                .effective_ticket_tracker_repository()
+                .is_some_and(|tr| !tr.eq_ignore_ascii_case(&gh_repo_slug));
+        if wrong_tracker_provider || wrong_tracker_repo {
             return Ok(WebhookRouteDecision::Drop {
                 reason: WebhookDropReason::IgnoredAction {
                     event_type: event_type.to_string(),
@@ -637,7 +674,7 @@ pub fn decode_and_route_github_webhook(
         Some(DEFAULT_GITHUB_WEB_BASE_URL),
     )?;
 
-    let trigger = match decoded {
+    let mut trigger = match decoded {
         GitHubWebhookDecoded::Ping { zen, hook_id } => {
             return Ok(WebhookRouteDecision::AcknowledgePing { zen, hook_id });
         }
@@ -646,6 +683,20 @@ pub fn decode_and_route_github_webhook(
         }
         GitHubWebhookDecoded::Trigger(trigger) => *trigger,
     };
+
+    if routed_via_separate_tracker {
+        let primary_slug = format!("{}/{}", primary_repo.0, primary_repo.1);
+        let primary_git_host = primary_entry.effective_git_host_id();
+        let primary_ref = RepositoryRef {
+            git_host: primary_git_host.clone(),
+            repository: primary_slug.clone(),
+            web_url: (primary_git_host == GitHostId::github())
+                .then(|| format!("{DEFAULT_GITHUB_WEB_BASE_URL}/{primary_slug}")),
+        };
+        if let NormalizedTrigger::TicketChanged { repository, .. } = &mut trigger {
+            *repository = primary_ref;
+        }
+    }
 
     // Enforce base-branch filter on `BaseBranchAdvanced` before routing.
     if let NormalizedTrigger::BaseBranchAdvanced { ref branch, .. } = trigger {
@@ -1489,3 +1540,93 @@ fn extract_push_modified_paths(payload: &Value) -> Vec<String> {
 
 #[allow(dead_code)]
 fn _assert_push_type(_: &RoutedBaseBranchPush) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn separate_github_ticket_tracker_repository_routes_tickets_repo_and_drops_code_repo_issues() {
+        let projects = ProjectsConfig::from_toml_str(
+            r#"
+version = 1
+
+[[projects]]
+project_id = "sep-gh-tickets"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+ticket_tracker_repository = "org/tickets"
+
+[[projects.repos]]
+owner = "org"
+name = "code"
+role = "primary"
+"#,
+        )
+        .unwrap();
+
+        let tickets_payload = json!({
+            "action": "labeled",
+            "repository": { "name": "tickets", "owner": { "login": "org" } },
+            "sender": { "login": "mikeacjones" },
+            "label": { "name": "tsf:ready" },
+            "issue": {
+                "number": 7,
+                "state": "open",
+                "title": "Separate tracker issue",
+                "body": "Authoritative issue",
+                "labels": [{ "name": "tsf:ready" }]
+            }
+        });
+        let routed = decode_and_route_github_webhook(
+            "issues",
+            "deliv-tickets-7",
+            1_700_000_000_000,
+            &tickets_payload,
+            &projects,
+            "mikeacjones",
+            None,
+        )
+        .expect("decode separate github tickets repo");
+        assert!(
+            matches!(routed, WebhookRouteDecision::Dispatch(ref d) if d.project_id == "sep-gh-tickets"),
+            "expected authoritative org/tickets#7 to dispatch to sep-gh-tickets, got {routed:?}"
+        );
+
+        let code_issue_payload = json!({
+            "action": "labeled",
+            "repository": { "name": "code", "owner": { "login": "org" } },
+            "sender": { "login": "mikeacjones" },
+            "label": { "name": "tsf:ready" },
+            "issue": {
+                "number": 7,
+                "state": "open",
+                "title": "Non-authoritative code repo issue",
+                "body": "Must be dropped",
+                "labels": [{ "name": "tsf:ready" }]
+            }
+        });
+        let dropped = decode_and_route_github_webhook(
+            "issues",
+            "deliv-code-7",
+            1_700_000_000_001,
+            &code_issue_payload,
+            &projects,
+            "mikeacjones",
+            None,
+        )
+        .expect("decode non-authoritative code repo issue");
+        assert!(
+            matches!(dropped, WebhookRouteDecision::Drop { .. }),
+            "expected non-authoritative org/code#7 to be dropped, got {dropped:?}"
+        );
+    }
+}

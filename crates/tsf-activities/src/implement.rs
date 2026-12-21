@@ -1320,13 +1320,16 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
             // through `GitHost::publish_pr_discussion_update`!
             let is_standalone_pr_workitem = input.workitem_id.contains("/pr/");
             if is_standalone_pr_workitem {
-                bindings.primary_git_host = crate::runner_common::resolve_repo_git_host_for_slug(
+                bindings.primary_git_host = crate::runner_common::resolve_workitem_repo_git_host(
                     &self.state_dir,
-                    Some(&input.project_id),
+                    &input.workitem_id,
+                    &input.project_id,
                     &input.owner,
                     &input.repo,
                 )
-                .unwrap_or_else(|_| bindings.primary_git_host.clone());
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                })?;
                 bindings.standalone_pr_mode = true;
             }
             let effective_role = match &input.effect {

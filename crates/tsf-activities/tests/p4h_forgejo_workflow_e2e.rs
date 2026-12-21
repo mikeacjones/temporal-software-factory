@@ -1664,6 +1664,203 @@ role = "primary"
                 rework_ctx.prompt_packet_md.contains("Blocker issue"),
                 "Forgejo Rework prompt packet MUST contain originating Forgejo ticket title"
             );
+
+            // Round-11 P1-1 & P1-2: Companion A -> B race with intervening mirror refresh MUST
+            // reject certification AND MUST NOT hand off the primary PR before companion checks!
+            {
+                let race_dir = TempDir::new().expect("companion race tempdir");
+                std::fs::write(
+                    race_dir.path().join("projects.toml"),
+                    r#"
+version = 1
+
+[[projects]]
+project_id = "comp-race-proj"
+enabled = true
+autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "operator"
+name = "forgejo-app"
+role = "primary"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "operator"
+name = "hybrid-tickets"
+role = "companion_working"
+"#,
+                )
+                .expect("write comp-race projects.toml");
+                // Create matching feature branch + open PR on companion repo `operator/hybrid-tickets` at commit B!
+                let comp_file_resp = forgejo
+                    .http
+                    .post(format!(
+                        "{}/api/v1/repos/operator/hybrid-tickets/contents/comp-b.txt",
+                        forgejo.base_url
+                    ))
+                    .header("Authorization", format!("token {}", forgejo.factory_token))
+                    .json(&json!({
+                        "branch": "main",
+                        "new_branch": "tsf/p4h-review-branch",
+                        "content": "Y29tcC1iCg==",
+                        "message": "companion commit B"
+                    }))
+                    .send()
+                    .await
+                    .expect("create companion branch commit B");
+                assert!(comp_file_resp.status().is_success());
+                let comp_pr = client
+                    .create_pull_request(
+                        "operator",
+                        "hybrid-tickets",
+                        &ForgejoCreatePullRequest {
+                            title: "WIP: Companion PR at B".into(),
+                            body: "Companion PR".into(),
+                            head: "tsf/p4h-review-branch".into(),
+                            base: "main".into(),
+                        },
+                        AuthorityContext::Factory,
+                    )
+                    .await
+                    .expect("create companion PR on live Forgejo 11");
+                // Persist a review snapshot recording stale commit A (`1111...`) while live PR is at B!
+                let mut stale_comp_map = BTreeMap::new();
+                stale_comp_map.insert(
+                    "forgejo_local/operator/hybrid-tickets".to_string(),
+                    "1111111111111111111111111111111111111111".to_string(),
+                );
+                tsf_activities::runner_common::write_reviewed_companion_shas_atomic(
+                    race_dir.path(),
+                    "review",
+                    &expected_blocker_wf,
+                    &fj_pr.head.sha,
+                    &stale_comp_map,
+                )
+                .expect("persist stale companion snapshot A");
+                let race_pub = LiveReviewEffectsPublisher::new_multi_provider(
+                    race_dir.path().to_path_buf(),
+                    Arc::clone(&ledger),
+                    None,
+                    None,
+                    git_hosts_map.clone(),
+                    trackers_map.clone(),
+                );
+                let race_err = race_pub
+                    .publish_review_effects(PublishReviewEffectsInput {
+                        run_id: RunId::from_parts(1_700_000_000_174, 88),
+                        workitem_id: expected_blocker_wf.clone(),
+                        project_id: "comp-race-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        pr_number: fj_pr.number,
+                        issue_number: Some(blocker_num),
+                        kind: WorkItemKind::Delivery,
+                        base_sha: fj_pr.base.sha.clone(),
+                        head_sha: fj_pr.head.sha.clone(),
+                        epoch_id: 1,
+                        pool: RunnerPool::LinuxStandard,
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("gpt-6.3-astra".into()),
+                        duration_ms: 10,
+                        started_at_ms: 1_700_000_000_174,
+                        finished_at_ms: 1_700_000_000_184,
+                        usage: UsageStats::default(),
+                        effect: ReviewEffectKind::Verdict {
+                            verdict: ReviewVerdictProposal {
+                                blocking: Vec::new(),
+                                judgement_calls: Vec::new(),
+                            },
+                            handoff_to_human_review: true,
+                            operator_login: "operator".into(),
+                        },
+                    })
+                    .await
+                    .expect_err("companion head SHA A -> B race MUST fail closed before certifying B");
+                assert!(
+                    format!("{race_err:?}").contains("head SHA moved"),
+                    "expected companion head SHA mismatch error, got {race_err:?}"
+                );
+                // Verify companion PR commit B did NOT receive `tsf/automated-review`!
+                let comp_statuses = client
+                    .list_commit_statuses(
+                        "operator",
+                        "hybrid-tickets",
+                        &comp_pr.head.sha,
+                        AuthorityContext::Factory,
+                    )
+                    .await
+                    .expect("list companion statuses");
+                assert!(
+                    !comp_statuses.iter().any(|s| s.context == "tsf/automated-review"),
+                    "moved companion commit B MUST NOT receive tsf/automated-review status, got {comp_statuses:?}"
+                );
+
+                // Round-11 P1-3: Same-slug primary (github) + companion (forgejo_local) MUST fail
+                // closed on ambiguous legacy workitem IDs, while provider-qualified v2 PR IDs
+                // (`workitem/v2/pr/forgejo_local/...`) resolve deterministically!
+                let ambig_dir = TempDir::new().expect("ambig tempdir");
+                std::fs::write(
+                    ambig_dir.path().join("projects.toml"),
+                    r#"
+version = 1
+
+[[projects]]
+project_id = "same-slug-proj"
+enabled = true
+autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+git_host = "github"
+owner = "acme"
+name = "widget"
+role = "primary"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "acme"
+name = "widget"
+role = "companion_working"
+"#,
+                )
+                .unwrap();
+                assert!(
+                    tsf_activities::runner_common::resolve_workitem_repo_git_host(
+                        ambig_dir.path(),
+                        "workitem/acme/widget/pr/9",
+                        "same-slug-proj",
+                        "acme",
+                        "widget",
+                    )
+                    .is_err(),
+                    "legacy ambiguous same-slug workitem ID MUST fail closed"
+                );
+                let resolved_v2 = tsf_activities::runner_common::resolve_workitem_repo_git_host(
+                    ambig_dir.path(),
+                    "workitem/v2/pr/forgejo_local/acme%2Fwidget/9",
+                    "same-slug-proj",
+                    "acme",
+                    "widget",
+                )
+                .expect("provider-qualified v2 PR ID must disambiguate cleanly");
+                assert_eq!(resolved_v2.as_str(), "forgejo_local");
+            }
             let pr_statuses = client
                 .list_commit_statuses(
                     "operator",

@@ -186,8 +186,24 @@ pub fn resolve_repo_git_host_for_slug(
         && !pid.trim().is_empty()
         && let Some(proj) = cfg.projects.iter().find(|p| p.project_id == pid)
     {
-        if let Some(entry) = proj.repos.iter().find(|r| matches_slug(r)) {
-            return Ok(entry.effective_git_host_id());
+        let mut proj_hosts: Vec<GitHostId> = Vec::new();
+        for entry in &proj.repos {
+            if matches_slug(entry) {
+                let h = entry.effective_git_host_id();
+                if !proj_hosts.contains(&h) {
+                    proj_hosts.push(h);
+                }
+            }
+        }
+        if proj_hosts.len() > 1 {
+            let hosts: Vec<&str> = proj_hosts.iter().map(|h| h.as_str()).collect();
+            return Err(format!(
+                "ambiguous git_host bindings for {owner}/{repo} in project '{pid}': {}",
+                hosts.join(", ")
+            ));
+        }
+        if let Some(h) = proj_hosts.into_iter().next() {
+            return Ok(h);
         }
         if let Some(primary) = proj.primary_repo() {
             return Ok(primary.effective_git_host_id());
@@ -219,6 +235,76 @@ pub fn resolve_repo_git_host_for_slug(
         .into_iter()
         .next()
         .unwrap_or_else(GitHostId::github))
+}
+
+/// Extract an explicit provider [`GitHostId`] embedded in a provider-qualified standalone PR
+/// workflow ID (`workitem/v2/pr/<git_host>/<encoded_repo>/<pr_num>`) (`P4H` Round-11 P1-3).
+pub fn extract_git_host_from_workitem_id(workitem_id: &str) -> Option<GitHostId> {
+    let rest = workitem_id.strip_prefix("workitem/v2/pr/")?;
+    let (host_str, _) = rest.split_once('/')?;
+    GitHostId::new(host_str).ok()
+}
+
+/// Resolve the owning [`GitHostId`] for `(workitem_id, project_id, owner, repo)`, preferring
+/// provider-qualified `workitem/v2/pr/<git_host>/...` identity and failing closed on same-slug
+/// ambiguity for legacy workitem IDs (`P4H` Round-11 P1-3).
+pub fn resolve_workitem_repo_git_host(
+    state_dir: &Path,
+    workitem_id: &str,
+    project_id: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<GitHostId, String> {
+    if let Some(explicit) = extract_git_host_from_workitem_id(workitem_id) {
+        return Ok(explicit);
+    }
+    resolve_repo_git_host_for_slug(state_dir, Some(project_id), owner, repo)
+}
+
+fn companion_snapshot_path(
+    state_dir: &Path,
+    scope: &str,
+    workitem_id: &str,
+    primary_head_sha: &str,
+) -> PathBuf {
+    let digest = tsf_adapters::crypto::sha256_hex(
+        format!("{scope}\0{workitem_id}\0{primary_head_sha}").as_bytes(),
+    );
+    state_dir
+        .join("runs")
+        .join("companion-snapshots")
+        .join(format!("{scope}-{digest}.json"))
+}
+
+/// Atomically persist the exact companion repository head SHAs inspected during a Review or
+/// Adversarial context fetch (`P4H` Round-11 P1-1), immune to later bare-mirror refreshes.
+pub fn write_reviewed_companion_shas_atomic(
+    state_dir: &Path,
+    scope: &str,
+    workitem_id: &str,
+    primary_head_sha: &str,
+    companion_shas: &std::collections::BTreeMap<String, String>,
+) -> Result<(), std::io::Error> {
+    let dest = companion_snapshot_path(state_dir, scope, workitem_id, primary_head_sha);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let bytes = serde_json::to_vec_pretty(companion_shas)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    atomic_write_0600(&dest, &bytes)
+}
+
+/// Read the exact companion repository head SHAs persisted for `(scope, workitem_id, primary_head_sha)`.
+pub fn read_reviewed_companion_shas(
+    state_dir: &Path,
+    scope: &str,
+    workitem_id: &str,
+    primary_head_sha: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let path = companion_snapshot_path(state_dir, scope, workitem_id, primary_head_sha);
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
 }
 
 /// Discover a non-default delivery branch name in `(owner, repo)`'s bare mirror pointing at `head_sha`.
