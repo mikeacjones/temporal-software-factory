@@ -1547,8 +1547,27 @@ impl WebhookProcessor {
                 let is_issue_closed = matches!(routed.detail, RoutedWebhookDetail::Issue { .. })
                     && routed.action.as_deref() == Some("closed");
                 let is_issue_detail = matches!(routed.detail, RoutedWebhookDetail::Issue { .. });
+                let is_non_pr_issue_comment = matches!(
+                    routed.detail,
+                    RoutedWebhookDetail::IssueComment {
+                        is_pr_comment: false,
+                        ..
+                    }
+                );
                 let is_pr_detail = matches!(routed.detail, RoutedWebhookDetail::PullRequest { .. });
-                let is_primary_source = !routed.is_companion_source();
+                // P1-3 (Round 13): Authoritative ticket events (`issues` and non-PR
+                // `issue_comment`) arriving from a separate configured `ticket_tracker_repository`
+                // (e.g. `org/tickets` for primary `org/code`) are authoritative primary ticket
+                // lifecycle signals (`tsf:ready`, ticket closure, `/tsf approve-plan`), NOT
+                // companion-repo signals! Original `routed.source_*` stays intact for audit &
+                // `/tsf stage-release` refusal (handled earlier before signal construction).
+                let is_authoritative_ticket_tracker_source = (is_issue_detail
+                    || is_non_pr_issue_comment)
+                    && project_entry
+                        .and_then(|p| p.effective_ticket_tracker_repository())
+                        .is_some_and(|tr| tr.eq_ignore_ascii_case(&routed.source_repo));
+                let is_primary_source =
+                    !routed.is_companion_source() || is_authoritative_ticket_tracker_source;
                 let owner_clone = routed.owner.clone();
                 let repo_clone = routed.repo.clone();
                 let source_owner_clone = routed.source_owner.clone();
@@ -1625,8 +1644,16 @@ impl WebhookProcessor {
                     review_id: review_id_opt,
                     review_state: review_state_opt,
                     review_body: review_body_opt,
-                    source_owner: Some(routed.source_owner),
-                    source_repo: Some(routed.source_repo_name),
+                    source_owner: Some(if is_authoritative_ticket_tracker_source {
+                        owner_clone.clone()
+                    } else {
+                        routed.source_owner
+                    }),
+                    source_repo: Some(if is_authoritative_ticket_tracker_source {
+                        repo_clone.clone()
+                    } else {
+                        routed.source_repo_name
+                    }),
                     received_at_ms: Some(delivery.received_at_ms),
                     has_tsf_explore_label: has_tsf_explore_label_opt,
                     has_tsf_intake_label: has_tsf_intake_label_opt,

@@ -502,6 +502,15 @@ pub trait CheckPublishSurface: Send + Sync {
     {
         Box::pin(async { Ok(None) })
     }
+
+    fn get_pull_request_head_ref<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 struct CachedInstallationToken {
@@ -2524,6 +2533,18 @@ impl CheckPublishSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>>
     {
         HumanSurface::find_open_pr_for_branch(self, owner, repo, branch_name)
+    }
+
+    fn get_pull_request_head_ref<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let pr = HumanSurface::get_pull_request(self, owner, repo, pr_number).await?;
+            Ok((!pr.head_ref.is_empty()).then_some(pr.head_ref))
+        })
     }
 }
 

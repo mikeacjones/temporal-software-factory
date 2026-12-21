@@ -1559,3 +1559,178 @@ build_number_floor = 10
     ));
     assert_eq!(trigger.release_staging_starts.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn separate_github_ticket_tracker_normalizes_authoritative_signals_to_primary_while_refusing_stage_release() {
+    #[derive(Default)]
+    struct CapturingTrackerTrigger {
+        starts: Mutex<Vec<(WorkItemWorkflowInput, WorkItemSignal)>>,
+        signals: Mutex<Vec<(String, WorkItemSignal)>>,
+        release_staging: Mutex<Vec<String>>,
+    }
+    impl WebhookTriggerClient for CapturingTrackerTrigger {
+        fn signal_with_start_workitem<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+            signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.starts.lock().unwrap().push((input, signal));
+            Box::pin(async { Ok(()) })
+        }
+        fn signal_existing_workitem<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            self.signals.lock().unwrap().push((workflow_id, signal));
+            Box::pin(async { Ok(true) })
+        }
+        fn start_release_staging<'a>(
+            &'a self,
+            workflow_id: String,
+            _input: ReleaseStagingWorkflowInput,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.release_staging.lock().unwrap().push(workflow_id);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let projects = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "sep-gh-tracker-wf"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+ticket_tracker_repository = "org/tickets"
+
+[[projects.repos]]
+owner = "org"
+name = "code"
+role = "primary"
+"#,
+    )
+    .unwrap();
+    let trigger = Arc::new(CapturingTrackerTrigger::default());
+    let processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::new(StaticProjectsProvider::new(projects)),
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_operator_login("mikeacjones");
+
+    // 1. `issues` `labeled` (`tsf:ready`) on `org/tickets#7` MUST dispatch to `org/code` with
+    //    normalized primary source (`org/code`) so `WorkItemWorkflow` mailbox processes readiness!
+    let ready_out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-sep-ready-7".into(),
+            owner_app: "org".into(),
+            event_type: "issues".into(),
+            payload: json!({
+                "action": "labeled",
+                "repository": { "name": "tickets", "owner": { "login": "org" } },
+                "sender": { "login": "mikeacjones" },
+                "label": { "name": "tsf:ready" },
+                "issue": {
+                    "number": 7,
+                    "state": "open",
+                    "title": "Separate tracker issue",
+                    "body": "Authoritative issue",
+                    "labels": [{ "name": "tsf:ready" }]
+                }
+            }),
+            received_at_ms: 1_796_910_010_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(ready_out, WebhookProcessOutcome::Dispatched { .. }));
+
+    // 2. `issues` `closed` on `org/tickets#7` MUST ALSO normalize to primary `org/code`!
+    let closed_out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-sep-closed-7".into(),
+            owner_app: "org".into(),
+            event_type: "issues".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "tickets", "owner": { "login": "org" } },
+                "sender": { "login": "mikeacjones" },
+                "issue": {
+                    "number": 7,
+                    "state": "closed",
+                    "state_reason": "completed",
+                    "title": "Separate tracker issue",
+                    "body": "Authoritative issue",
+                    "labels": [{ "name": "tsf:ready" }]
+                }
+            }),
+            received_at_ms: 1_796_910_011_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(closed_out, WebhookProcessOutcome::Dispatched { .. }));
+
+    {
+        let starts = trigger.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1, "expected tsf:ready to start workitem");
+        assert_eq!(starts[0].0.owner, "org");
+        assert_eq!(starts[0].0.repo, "code");
+        assert_eq!(starts[0].1.source_owner.as_deref(), Some("org"));
+        assert_eq!(
+            starts[0].1.source_repo.as_deref(),
+            Some("code"),
+            "tsf:ready signal must normalize source_repo to primary so WorkItemWorkflow mailbox processes readiness"
+        );
+        assert_eq!(starts[0].1.label.as_deref(), Some("tsf:ready"));
+
+        let signals = trigger.signals.lock().unwrap();
+        assert_eq!(signals.len(), 1, "expected closed event to signal existing workitem");
+        assert_eq!(signals[0].1.source_owner.as_deref(), Some("org"));
+        assert_eq!(
+            signals[0].1.source_repo.as_deref(),
+            Some("code"),
+            "closed signal must normalize source_repo to primary so WorkItemWorkflow mailbox processes authoritative ticket closure"
+        );
+        assert_eq!(signals[0].1.action.as_deref(), Some("closed"));
+    }
+
+    // 3. `/tsf stage-release patch` on `org/tickets#7` MUST STILL be refused as non-primary!
+    let stage_refused = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-sep-stage-release-7".into(),
+            owner_app: "org".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "tickets", "owner": { "login": "org" } },
+                "issue": { "number": 7, "state": "open", "body": "Release", "labels": [] },
+                "comment": { "id": 3001, "body": "/tsf stage-release patch", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_910_012_000,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            stage_refused,
+            WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::InvalidSlashCommand { ref message }
+            } if message.contains("primary repository")
+        ),
+        "expected /tsf stage-release on separate tracker repo org/tickets to be refused, got {stage_refused:?}"
+    );
+    assert!(
+        trigger.release_staging.lock().unwrap().is_empty(),
+        "/tsf stage-release on org/tickets MUST NOT start ReleaseStagingWorkflow"
+    );
+}

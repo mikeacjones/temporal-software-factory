@@ -4185,13 +4185,19 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 current_unix_ms()
             };
 
+            let explicit_workitem_git_host =
+                crate::runner_common::extract_git_host_and_repo_from_workitem_id(
+                    &effects.workitem_id,
+                )
+                .filter(|(_, slug)| slug.eq_ignore_ascii_case(&repo_slug))
+                .map(|(h, _)| h);
             let binding = self.resolve_repo_binding(
                 &effects.project_id,
                 &effects.owner,
                 &effects.repo,
                 input.repo_role,
                 input.publish_base_checks_override,
-                None,
+                explicit_workitem_git_host.as_ref().map(|h| h.as_str()),
             )?;
             let policy = if !effects.is_base_check && !effects.publish_github_check {
                 BrakePublicationPolicy::LedgerOnly
@@ -4413,13 +4419,31 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             }
 
             let repo_slug = format!("{}/{}", input.owner, input.repo);
+            let effective_git_host: Option<String> = input
+                .git_host
+                .clone()
+                .or_else(|| {
+                    crate::runner_common::extract_git_host_and_repo_from_workitem_id(
+                        &input.workitem_id,
+                    )
+                    .filter(|(_, slug)| slug.eq_ignore_ascii_case(&repo_slug))
+                    .map(|(h, _)| h.as_str().to_string())
+                })
+                .or_else(|| {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    guard
+                        .get_brake_publication(&input.external_id)
+                        .ok()
+                        .flatten()
+                        .map(|row| row.repository.git_host.as_str().to_string())
+                });
             let primary_binding = self.resolve_repo_binding(
                 &input.project_id,
                 &input.owner,
                 &input.repo,
                 None,
                 None,
-                input.git_host.as_deref(),
+                effective_git_host.as_deref(),
             )?;
             if primary_binding.role == RepoRole::PublicRelease {
                 return Err(ActivityError::Application(Box::new(
