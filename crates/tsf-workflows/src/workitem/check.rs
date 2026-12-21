@@ -8,6 +8,7 @@ use temporalio_workflow::{
     WorkflowCancellationToken, WorkflowContext, WorkflowResult,
 };
 use tsf_policy::capacity::LeasePriority;
+use tsf_policy::execution_plan::ResolvedExecutionPlan;
 use tsf_policy::fault::{
     CheckRunConclusion, FaultCode, FaultContext, SurfacingMode, classify_fault,
 };
@@ -20,10 +21,12 @@ use tsf_policy::trigger::BrakePublicationPolicy;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
 use crate::activities::{
-    CiHealthKind, ClimbBaseScoreSnapshot, ExecuteCheckRunOutput, FetchWorkItemContextInput,
-    FinalizeClimbCheckOutcomeInput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
-    OrchestratorActivities, PerfEvidenceSnapshot, PersistBrakeOutcomeInput, PublishBrakeInput,
-    PublishCheckEffectsInput, RecordBrakePublicationExhaustedInput, RecordClimbBaseScoreInput,
+    CheckStepResult, CiHealthKind, ClimbBaseScoreSnapshot, ExecuteCheckRunOutput,
+    ExecutionPlanTaskKind, FetchWorkItemContextInput, FinalizeClimbCheckOutcomeInput,
+    LookupBaseCheckCacheInput, LookupClimbBaseScoreInput, OrchestratorActivities,
+    PerfEvidenceSnapshot, PersistBrakeOutcomeInput, PublishBrakeInput, PublishCheckEffectsInput,
+    RecordBrakePublicationExhaustedInput, RecordClimbBaseScoreInput, ResolveExecutionPlanInput,
+    ResolvedCheckGroupPlan,
 };
 use crate::run::{
     RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput, pr_head_checkout_target,
@@ -41,6 +44,10 @@ use super::{
 /// Temporal patch marker enabling Phase 4B durable, independently retryable Brake
 /// publication (`persist_brake_outcome` -> `publish_brake` -> optional exhaustion alert, Spec §2.6).
 pub const P4B_DURABLE_BRAKE_PUBLICATION_PATCH: &str = "p4b_durable_brake_publication_v1";
+
+/// Temporal patch marker enabling Phase 4C ordered `.tsf.toml` v2 Check group execution with
+/// deterministic single-`tsf/check` Brake aggregation (Spec §3.2, §2.6, ADR-0021).
+pub const P4C_CHECK_GROUPS_PATCH: &str = "p4c_check_groups_v1";
 
 pub(crate) fn publish_brake_retry_policy(timing: WorkflowTimingConfig) -> RetryPolicy {
     if timing.stall_deadline_secs < 60 {
@@ -195,6 +202,8 @@ pub(crate) struct ChildCheckRequest<'a> {
     pub is_base_check: bool,
     pub watch_head_sha: &'a str,
     pub climb_name: Option<String>,
+    pub resolved_plan: Option<ResolvedExecutionPlan>,
+    pub check_group_name: Option<String>,
 }
 
 async fn execute_child_check_run(
@@ -245,6 +254,8 @@ async fn execute_child_check_run(
             verification_contract,
             autonomy_mode: input.autonomy_mode,
             climb_name: req.climb_name,
+            resolved_plan: req.resolved_plan,
+            check_group_name: req.check_group_name,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,
@@ -436,6 +447,272 @@ async fn lookup_base_cache(
     Ok(res)
 }
 
+fn append_group_summary(base_summary: String, group_summary_md: Option<&str>) -> String {
+    match group_summary_md {
+        Some(md) if !md.trim().is_empty() => format!("{base_summary}\n\n{md}"),
+        _ => base_summary,
+    }
+}
+
+/// Deterministically aggregate ordered `.tsf.toml` v2 Check group Run outcomes into ONE single
+/// `ExecuteCheckRunOutput` plus a per-group summary markdown breakdown (including captured
+/// `artifacts_on_failure` paths) for durable `tsf/check` Brake publication (Spec §3.2, §2.6).
+pub(crate) fn aggregate_check_group_outcomes(
+    outcomes: &[(ResolvedCheckGroupPlan, ExecuteCheckRunOutput)],
+) -> (ExecuteCheckRunOutput, String) {
+    debug_assert!(!outcomes.is_empty());
+    let first = &outcomes[0].1;
+    let passed = outcomes.iter().all(|(_, o)| o.passed);
+    let passed_count = outcomes.iter().filter(|(_, o)| o.passed).count();
+    let total_count = outcomes.len();
+
+    let check_config_sha = outcomes
+        .iter()
+        .find_map(|(_, o)| (!o.check_config_sha.is_empty()).then(|| o.check_config_sha.clone()))
+        .unwrap_or_default();
+    let flaky_reruns_allowed = outcomes
+        .iter()
+        .map(|(_, o)| o.flaky_reruns_allowed)
+        .min()
+        .unwrap_or(0);
+
+    let first_failed = outcomes.iter().find(|(_, o)| !o.passed);
+    let failing_step = first_failed.map(|(g, o)| {
+        let step = o.failing_step.as_deref().unwrap_or("check");
+        format!("{}:{step}", g.name)
+    });
+    let exit_code = if passed {
+        Some(0)
+    } else {
+        first_failed.and_then(|(_, o)| o.exit_code)
+    };
+
+    let mut step_results = Vec::new();
+    let mut duration_ms = 0u64;
+    let mut started_at_ms = 0i64;
+    let mut finished_at_ms = 0i64;
+    let mut preflight_failure = None;
+    let mut runner_failure = None;
+    let mut disk_floor_refused = None;
+    let mut forbidden_path_failure = None;
+    let mut adversarial_enabled = false;
+    let mut force_human_merge = false;
+    let mut policy_floor_relaxations = Vec::new();
+    let mut verified_companions = Vec::new();
+    let mut failure_artifact_paths = Vec::new();
+    let mut excerpt_sections = Vec::new();
+
+    let mut summary_lines = vec![format!(
+        "### Check groups ({passed_count}/{total_count} passed)"
+    )];
+
+    for (group, out) in outcomes {
+        duration_ms = duration_ms.saturating_add(out.duration_ms);
+        if out.started_at_ms > 0 && (started_at_ms == 0 || out.started_at_ms < started_at_ms) {
+            started_at_ms = out.started_at_ms;
+        }
+        if out.finished_at_ms > finished_at_ms {
+            finished_at_ms = out.finished_at_ms;
+        }
+        if preflight_failure.is_none() {
+            preflight_failure = out.preflight_failure.clone();
+        }
+        if runner_failure.is_none() {
+            runner_failure = out.runner_failure;
+        }
+        if disk_floor_refused.is_none() {
+            disk_floor_refused = out.disk_floor_refused.clone();
+        }
+        if forbidden_path_failure.is_none() {
+            forbidden_path_failure = out.forbidden_path_failure.clone();
+        }
+        adversarial_enabled |= out.adversarial_enabled;
+        force_human_merge |= out.force_human_merge;
+        policy_floor_relaxations.extend(out.policy_floor_relaxations.iter().cloned());
+        for comp in &out.verified_companions {
+            if !verified_companions.contains(comp) {
+                verified_companions.push(comp.clone());
+            }
+        }
+        for step in &out.step_results {
+            step_results.push(CheckStepResult {
+                name: format!("{}/{}", group.name, step.name),
+                passed: step.passed,
+                exit_code: step.exit_code,
+                duration_ms: step.duration_ms,
+            });
+        }
+        for path in &out.failure_artifact_paths {
+            failure_artifact_paths.push(path.clone());
+        }
+
+        let verdict_label = if out.passed { "PASS" } else { "FAIL" };
+        let mut line = format!(
+            "- `{}`: **{}** (platform `{}`, {} step(s), {}ms",
+            group.name,
+            verdict_label,
+            group.plan.platform_id,
+            out.step_results.len(),
+            out.duration_ms
+        );
+        if let Some(ref fstep) = out.failing_step {
+            line.push_str(&format!(", failing step `{fstep}`"));
+        }
+        line.push(')');
+        summary_lines.push(line);
+
+        if !out.passed {
+            if !out.failure_artifact_paths.is_empty() {
+                let formatted_paths: Vec<String> = out
+                    .failure_artifact_paths
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect();
+                summary_lines.push(format!(
+                    "  - Captured failure artifacts: {}",
+                    formatted_paths.join(", ")
+                ));
+            } else if !group.artifacts_on_failure.is_empty() {
+                let formatted_globs: Vec<String> = group
+                    .artifacts_on_failure
+                    .iter()
+                    .map(|g| format!("`{g}`"))
+                    .collect();
+                summary_lines.push(format!(
+                    "  - Configured `artifacts_on_failure` patterns: {}",
+                    formatted_globs.join(", ")
+                ));
+            }
+        }
+
+        if (!out.passed || passed) && !out.raw_excerpt.trim().is_empty() {
+            excerpt_sections.push(format!("=== group: {} ===\n{}", group.name, out.raw_excerpt));
+        }
+    }
+
+    let mut raw_excerpt = excerpt_sections.join("\n\n");
+    const MAX_AGG_EXCERPT_BYTES: usize = 16 * 1024;
+    if raw_excerpt.len() > MAX_AGG_EXCERPT_BYTES {
+        let mut boundary = MAX_AGG_EXCERPT_BYTES;
+        while boundary > 0 && !raw_excerpt.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        raw_excerpt.truncate(boundary);
+    }
+
+    let aggregate = ExecuteCheckRunOutput {
+        run_id: first.run_id,
+        passed,
+        check_config_sha,
+        flaky_reruns_allowed,
+        failing_step,
+        exit_code,
+        raw_excerpt,
+        preflight_failure,
+        runner_failure,
+        disk_floor_refused,
+        duration_ms,
+        step_results,
+        archive_path: first.archive_path.clone(),
+        started_at_ms,
+        finished_at_ms,
+        adversarial_enabled,
+        force_human_merge,
+        policy_floor_relaxations,
+        forbidden_path_failure,
+        climb_measurement: None,
+        executed_tests: outcomes
+            .iter()
+            .filter_map(|(_, o)| o.executed_tests)
+            .reduce(u64::saturating_add),
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
+        verified_companions,
+        check_group_name: None,
+        failure_artifact_paths,
+    };
+
+    (aggregate, summary_lines.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_planned_check_groups(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    eff_owner: &str,
+    eff_repo: &str,
+    pending: &PendingCheck,
+    effective_base_sha: Option<String>,
+    active_climb_name: Option<String>,
+    resolved_groups: &[ResolvedCheckGroupPlan],
+    single_fallback_plan: Option<&ResolvedExecutionPlan>,
+) -> WorkflowResult<Option<(ExecuteCheckRunOutput, Option<String>)>> {
+    if resolved_groups.len() > 1 {
+        let mut group_outcomes: Vec<(ResolvedCheckGroupPlan, ExecuteCheckRunOutput)> =
+            Vec::with_capacity(resolved_groups.len());
+        for group in resolved_groups {
+            match execute_child_check_run(
+                ctx,
+                input,
+                ChildCheckRequest {
+                    owner: eff_owner,
+                    repo: eff_repo,
+                    target_sha: &pending.head_sha,
+                    base_sha: effective_base_sha.clone(),
+                    pr_number: pending.pr_number,
+                    is_base_check: false,
+                    watch_head_sha: &pending.head_sha,
+                    climb_name: None,
+                    resolved_plan: Some(group.plan.clone()),
+                    check_group_name: Some(group.name.clone()),
+                },
+            )
+            .await?
+            {
+                ChildCheckResult::Cancelled => return Ok(None),
+                ChildCheckResult::Completed(out) => {
+                    let hard_stop =
+                        out.forbidden_path_failure.is_some() || out.disk_floor_refused.is_some();
+                    group_outcomes.push((group.clone(), *out));
+                    if hard_stop {
+                        break;
+                    }
+                }
+            }
+        }
+        let (agg, summary_md) = aggregate_check_group_outcomes(&group_outcomes);
+        return Ok(Some((agg, Some(summary_md))));
+    }
+
+    let (resolved_plan, check_group_name) = if let Some(only) = resolved_groups.first() {
+        (Some(only.plan.clone()), Some(only.name.clone()))
+    } else {
+        (single_fallback_plan.cloned(), None)
+    };
+
+    match execute_child_check_run(
+        ctx,
+        input,
+        ChildCheckRequest {
+            owner: eff_owner,
+            repo: eff_repo,
+            target_sha: &pending.head_sha,
+            base_sha: effective_base_sha,
+            pr_number: pending.pr_number,
+            is_base_check: false,
+            watch_head_sha: &pending.head_sha,
+            climb_name: active_climb_name,
+            resolved_plan,
+            check_group_name,
+        },
+    )
+    .await?
+    {
+        ChildCheckResult::Cancelled => Ok(None),
+        ChildCheckResult::Completed(out) => Ok(Some((*out, None))),
+    }
+}
+
 pub(crate) async fn run_check_with_six_gate_triage(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
@@ -550,28 +827,102 @@ pub(crate) async fn run_check_with_six_gate_triage(
     let mut base_check_cache: Option<BaseCheckResult> = None;
     let mut current_output: Option<ExecuteCheckRunOutput> = None;
     let mut last_flaky_passed_output: Option<ExecuteCheckRunOutput> = None;
+    let mut resolved_check_groups: Vec<ResolvedCheckGroupPlan> = Vec::new();
+    let mut single_fallback_plan: Option<ResolvedExecutionPlan> = None;
+    let mut group_summary_md: Option<String> = None;
+
+    if !is_companion && active_climb_name.is_none() && ctx.patched(P4C_CHECK_GROUPS_PATCH) {
+        let plan_run_id = allocate_deterministic_run_id(ctx);
+        let plan_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+            .task_queue(ORCHESTRATOR_TASK_QUEUE)
+            .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+            .build();
+        let plan_req = ResolveExecutionPlanInput {
+            run_id: plan_run_id,
+            workitem_id: Some(input.workitem_id.clone()),
+            project_id: input.project_id.clone(),
+            owner: Some(eff_owner.clone()),
+            repo: Some(eff_repo.clone()),
+            commit_sha: Some(pending.head_sha.clone()),
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: None,
+            check_group_name: None,
+            fallback_pool: input.default_pool,
+            requested_timeout_minutes: None,
+            explicit_requirements: None,
+        };
+        match ctx
+            .execute_activity(
+                OrchestratorActivities::resolve_execution_plan,
+                plan_req,
+                plan_opts,
+            )
+            .await
+        {
+            Ok(out) => {
+                if out.check_groups.is_empty() {
+                    single_fallback_plan = Some(out.plan);
+                } else {
+                    resolved_check_groups = out.check_groups;
+                }
+            }
+            Err(err) => {
+                let err_msg = format!("ResolveExecutionPlan failed: {err}");
+                current_output = Some(ExecuteCheckRunOutput {
+                    run_id: plan_run_id,
+                    passed: false,
+                    check_config_sha: String::new(),
+                    flaky_reruns_allowed: 0,
+                    failing_step: Some("resolve-execution-plan".into()),
+                    exit_code: None,
+                    raw_excerpt: err_msg.clone(),
+                    preflight_failure: Some(
+                        tsf_policy::triage::PreflightFailure::InvalidTsfToml(err_msg),
+                    ),
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    duration_ms: 0,
+                    step_results: Vec::new(),
+                    archive_path: None,
+                    started_at_ms: 0,
+                    finished_at_ms: 0,
+                    adversarial_enabled: false,
+                    force_human_merge: false,
+                    policy_floor_relaxations: Vec::new(),
+                    forbidden_path_failure: None,
+                    climb_measurement: None,
+                    executed_tests: None,
+                    perf_guard_results: Vec::new(),
+                    perf_evidence: None,
+                    verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
+                });
+            }
+        }
+    }
 
     loop {
         let check_out = match current_output.take() {
             Some(out) => out,
-            None => match execute_child_check_run(
+            None => match execute_planned_check_groups(
                 ctx,
                 input,
-                ChildCheckRequest {
-                    owner: &eff_owner,
-                    repo: &eff_repo,
-                    target_sha: &pending.head_sha,
-                    base_sha: effective_base_sha.clone(),
-                    pr_number: pending.pr_number,
-                    is_base_check: false,
-                    watch_head_sha: &pending.head_sha,
-                    climb_name: active_climb_name.clone(),
-                },
+                &eff_owner,
+                &eff_repo,
+                &pending,
+                effective_base_sha.clone(),
+                active_climb_name.clone(),
+                &resolved_check_groups,
+                single_fallback_plan.as_ref(),
             )
             .await?
             {
-                ChildCheckResult::Completed(out) => *out,
-                ChildCheckResult::Cancelled => return Ok(()),
+                Some((out, md)) => {
+                    group_summary_md = md;
+                    out
+                }
+                None => return Ok(()),
             },
         };
 
@@ -610,7 +961,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     failing_step: check_out.failing_step.clone(),
                     failure_sig_hash: None,
                     title: "tsf/check halted (ForbiddenPath)".into(),
-                    summary: reason.clone(),
+                    summary: append_group_summary(reason.clone(), group_summary_md.as_deref()),
                     excerpt: check_out.raw_excerpt.clone(),
                     duration_ms: check_out.duration_ms,
                     started_at_ms: check_out.started_at_ms,
@@ -686,10 +1037,13 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     failing_step: None,
                     failure_sig_hash: None,
                     title: "tsf/check passed".into(),
-                    summary: format!(
-                        "All {} check step(s) passed on `{}`.",
-                        check_out.step_results.len(),
-                        short_sha(&pending.head_sha)
+                    summary: append_group_summary(
+                        format!(
+                            "All {} check step(s) passed on `{}`.",
+                            check_out.step_results.len(),
+                            short_sha(&pending.head_sha)
+                        ),
+                        group_summary_md.as_deref(),
                     ),
                     excerpt: check_out.raw_excerpt.clone(),
                     duration_ms: check_out.duration_ms,
@@ -837,31 +1191,31 @@ pub(crate) async fn run_check_with_six_gate_triage(
 
             TriageDecision::RequestFlakyRerun { .. } => {
                 // Gate 4: 1x fresh-Runner flaky rerun at head_sha (0 strikes).
-                match execute_child_check_run(
+                match execute_planned_check_groups(
                     ctx,
                     input,
-                    ChildCheckRequest {
-                        owner: &eff_owner,
-                        repo: &eff_repo,
-                        target_sha: &pending.head_sha,
-                        base_sha: effective_base_sha.clone(),
-                        pr_number: pending.pr_number,
-                        is_base_check: false,
-                        watch_head_sha: &pending.head_sha,
-                        climb_name: active_climb_name.clone(),
-                    },
+                    &eff_owner,
+                    &eff_repo,
+                    &pending,
+                    effective_base_sha.clone(),
+                    active_climb_name.clone(),
+                    &resolved_check_groups,
+                    single_fallback_plan.as_ref(),
                 )
                 .await?
                 {
-                    ChildCheckResult::Cancelled => return Ok(()),
-                    ChildCheckResult::Completed(rerun_out) => {
+                    None => return Ok(()),
+                    Some((rerun_out, rerun_md)) => {
+                        if rerun_md.is_some() {
+                            group_summary_md = rerun_md;
+                        }
                         if rerun_out.passed {
                             flaky_rerun_outcome = Some(FlakyRerunOutcome::Passed);
-                            last_flaky_passed_output = Some(*rerun_out);
+                            last_flaky_passed_output = Some(rerun_out);
                             current_output = Some(check_out);
                         } else {
                             flaky_rerun_outcome = Some(FlakyRerunOutcome::Failed);
-                            current_output = Some(*rerun_out);
+                            current_output = Some(rerun_out);
                         }
                     }
                 }
@@ -913,10 +1267,13 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         failing_step: check_out.failing_step.clone(),
                         failure_sig_hash: Some(failure_sig_hash.clone()),
                         title: "tsf/check passed (flaky rerun green)".into(),
-                        summary: format!(
-                            "Initial failure on step `{}` passed on Gate-4 fresh-Runner rerun (sig `{}`).",
-                            check_out.failing_step.as_deref().unwrap_or("check"),
-                            &failure_sig_hash[..failure_sig_hash.len().min(12)]
+                        summary: append_group_summary(
+                            format!(
+                                "Initial failure on step `{}` passed on Gate-4 fresh-Runner rerun (sig `{}`).",
+                                check_out.failing_step.as_deref().unwrap_or("check"),
+                                &failure_sig_hash[..failure_sig_hash.len().min(12)]
+                            ),
+                            group_summary_md.as_deref(),
                         ),
                         excerpt: check_out.raw_excerpt.clone(),
                         duration_ms: check_out.duration_ms,
@@ -993,6 +1350,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         is_base_check: true,
                         watch_head_sha: &pending.head_sha,
                         climb_name: None,
+                        resolved_plan: None,
+                        check_group_name: None,
                     },
                 )
                 .await?
@@ -1148,7 +1507,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         failing_step: check_out.failing_step.clone(),
                         failure_sig_hash,
                         title: format!("tsf/check halted ({})", fault.as_str()),
-                        summary: reason.clone(),
+                        summary: append_group_summary(reason.clone(), group_summary_md.as_deref()),
                         excerpt: check_out.raw_excerpt.clone(),
                         duration_ms: check_out.duration_ms,
                         started_at_ms: check_out.started_at_ms,
@@ -1229,10 +1588,13 @@ pub(crate) async fn run_check_with_six_gate_triage(
                             "tsf/check failed: {}",
                             check_out.failing_step.as_deref().unwrap_or("check")
                         ),
-                        summary: format!(
-                            "Reproducible failure on `{}` survived all 6 triage gates (sig `{}`).",
-                            short_sha(&pending.head_sha),
-                            &failure_sig_hash[..failure_sig_hash.len().min(12)]
+                        summary: append_group_summary(
+                            format!(
+                                "Reproducible failure on `{}` survived all 6 triage gates (sig `{}`).",
+                                short_sha(&pending.head_sha),
+                                &failure_sig_hash[..failure_sig_hash.len().min(12)]
+                            ),
+                            group_summary_md.as_deref(),
                         ),
                         excerpt: check_out.raw_excerpt.clone(),
                         duration_ms: check_out.duration_ms,
@@ -1329,6 +1691,8 @@ async fn finalize_climb_check_flow(
                 is_base_check: true,
                 watch_head_sha: &pending.head_sha,
                 climb_name: Some(climb_name.to_string()),
+                resolved_plan: None,
+                check_group_name: None,
             },
         )
         .await?

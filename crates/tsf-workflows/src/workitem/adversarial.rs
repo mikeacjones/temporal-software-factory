@@ -1045,6 +1045,7 @@ pub(crate) async fn run_adversarial_stage2_task(
         verification_contract: stage2_ctx.verification_contract.clone(),
         contract_sha256: stage2_ctx.contract_sha256.clone(),
         autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
     };
 
     let mut agent_out = match execute_child_agent_run(

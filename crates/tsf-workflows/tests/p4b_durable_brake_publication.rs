@@ -108,6 +108,8 @@ impl ScriptedBrakePubActivities {
             perf_guard_results: Vec::new(),
             perf_evidence: None,
             verified_companions: Vec::new(),
+            check_group_name: None,
+            failure_artifact_paths: Vec::new(),
         })
     }
 
@@ -256,6 +258,18 @@ impl ScriptedBrakePubActivities {
             status: BrakePublicationStatus::Exhausted,
             inbox_event_recorded: true,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 
@@ -1095,6 +1109,8 @@ async fn r2_p1_2_flaky_rerun_preserves_empty_verified_companions_without_publish
             head_sha: "failed_attempt_companion_sha_A".into(),
             git_host: None,
         }],
+        check_group_name: None,
+        failure_artifact_paths: Vec::new(),
     });
     scripted.push_back(ExecuteCheckRunOutput {
         run_id: tsf_policy::id::RunId::from_parts(1_766_900_001_000, 2),
@@ -1121,6 +1137,8 @@ async fn r2_p1_2_flaky_rerun_preserves_empty_verified_companions_without_publish
         perf_guard_results: Vec::new(),
         perf_evidence: None,
         verified_companions: Vec::new(),
+        check_group_name: None,
+        failure_artifact_paths: Vec::new(),
     });
 
     let state = Arc::new(Mutex::new(BrakePubTestState {

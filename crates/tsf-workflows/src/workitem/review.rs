@@ -590,6 +590,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         verification_contract: context.verification_contract.clone(),
         contract_sha256: context.contract_sha256.clone(),
         autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
     };
 
     let mut agent_out = match execute_child_agent_run(
@@ -866,6 +867,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     verification_contract: context.verification_contract.clone(),
                                     contract_sha256: context.contract_sha256.clone(),
                                     autonomy_mode: input.autonomy_mode,
+                                    resolved_plan: None,
                                 };
 
                                 match execute_child_agent_run(
@@ -1155,6 +1157,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 verification_contract: None,
                                 contract_sha256: None,
                                 autonomy_mode: input.autonomy_mode,
+                                resolved_plan: None,
                             };
 
                             match execute_child_agent_run(
@@ -1499,6 +1502,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 verification_contract: None,
                                 contract_sha256: None,
                                 autonomy_mode: input.autonomy_mode,
+                                resolved_plan: None,
                             };
 
                             match execute_child_agent_run(

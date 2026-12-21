@@ -100,6 +100,8 @@ impl ScriptedAdvActivities {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             });
         }
         Ok(ExecuteCheckRunOutput {
@@ -127,6 +129,8 @@ impl ScriptedAdvActivities {
             perf_guard_results: Vec::new(),
             perf_evidence: None,
             verified_companions: Vec::new(),
+            check_group_name: None,
+            failure_artifact_paths: Vec::new(),
         })
     }
 
@@ -608,6 +612,18 @@ impl ScriptedAdvActivities {
             published: true,
             summary: input.runner_outcome,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 
@@ -1204,6 +1220,18 @@ impl TimeoutStage1Activities {
             container_removed: true,
             detail: input.error_detail,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 

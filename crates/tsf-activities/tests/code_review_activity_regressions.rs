@@ -1485,6 +1485,7 @@ async fn execute_agent_run_skips_stale_untouched_repo_bundle_on_rework_and_valid
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1566,6 +1567,7 @@ async fn execute_agent_run_skips_stale_untouched_repo_bundle_on_rework_and_valid
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )

@@ -199,6 +199,7 @@ async fn execute_explore_core(
             verification_contract: None,
             contract_sha256: None,
             autonomy_mode: input.autonomy_mode,
+            resolved_plan: None,
         };
 
         let mut out = match execute_child_agent_run(
@@ -726,6 +727,7 @@ pub async fn execute_scheduled_explore(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: target.autonomy_mode,
+        resolved_plan: None,
     };
 
     let started = ctx

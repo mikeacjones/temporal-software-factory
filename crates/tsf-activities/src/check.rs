@@ -28,6 +28,11 @@ use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
     RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError, write_check_archive_zst,
 };
+use tsf_adapters::runner_backend::{
+    AdmittedExecutionPlan, CancellationToken as BackendCancellationToken, CheckGroupWorkload,
+    DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, RunnerBackend, RunnerBackendRegistry,
+    RunnerWorkload,
+};
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::adversarial::{
@@ -69,6 +74,9 @@ use tsf_workflows::activities::{
     VerifiedCompanionRepo,
 };
 
+use crate::execution_plan::{
+    persist_captured_failure_artifacts, stale_execution_plan_activity_error,
+};
 use crate::runner_common::{
     ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError,
     MirrorRunSyncParams, ensure_egress_guard, exec_cancellable_params, find_delivery_branch_at_sha,
@@ -222,6 +230,10 @@ pub struct RunnerCheckRunConfig {
     /// Optional shared `RunsLedger` handle for caching executed test counts (`#84`).
     /// When `None`, falls back to opening `<state_dir>/runs-ledger.db`.
     pub ledger: Option<Arc<Mutex<RunsLedger>>>,
+    /// Optional Phase 4C host-owned [`RunnerBackendRegistry`] used to verify live platform/image
+    /// revisions against `input.resolved_plan` and execute Check groups through [`RunnerBackend`]
+    /// (Spec §3.2, §3.3, ADR-0021).
+    pub runner_backend_registry: Option<Arc<RunnerBackendRegistry>>,
 }
 
 impl RunnerCheckRunConfig {
@@ -238,7 +250,17 @@ impl RunnerCheckRunConfig {
             sync_mirror_before_checkout: true,
             simctl_boot_timeout: Duration::from_secs(SIMCTL_BOOTSTATUS_TIMEOUT_SECS),
             ledger: None,
+            runner_backend_registry: None,
         }
+    }
+
+    /// Attach a host-owned [`RunnerBackendRegistry`] for Phase 4C admitted execution (Spec §3.3).
+    pub fn with_runner_backend_registry(
+        mut self,
+        registry: Arc<RunnerBackendRegistry>,
+    ) -> Self {
+        self.runner_backend_registry = Some(registry);
+        self
     }
 }
 
@@ -315,13 +337,42 @@ impl RunnerCheckRunExecutor {
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
                     verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
                 });
             }
         }
 
+        // 1b. Phase 4C fail-closed live revision verification BEFORE starting any Runner (Spec §3.3).
+        let admitted_backend: Option<Arc<dyn RunnerBackend>> = if let (Some(plan), Some(registry)) = (
+            input.resolved_plan.as_ref(),
+            self.cfg.runner_backend_registry.as_ref(),
+        ) {
+            let Some(backend) = registry.get(&plan.platform_id) else {
+                return Err(stale_execution_plan_activity_error(format!(
+                    "admitted platform '{}' not found in RunnerBackendRegistry",
+                    plan.platform_id
+                )));
+            };
+            let live_caps = backend.inspect().await.map_err(|err| {
+                stale_execution_plan_activity_error(format!(
+                    "failed to inspect admitted platform '{}': {err}",
+                    plan.platform_id
+                ))
+            })?;
+            if let Err(drift_err) = plan.verify_matches_live(&live_caps) {
+                return Err(stale_execution_plan_activity_error(drift_err.to_string()));
+            }
+            Some(Arc::clone(backend))
+        } else {
+            None
+        };
+
         // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet`
         //    SUID, reconciling volatile rules once if missing (`#77`).
-        if self.cfg.verify_egress_guard {
+        //    When an admitted Phase 4C `RunnerBackend` was verified above, `backend.inspect()`
+        //    already verified egress guard isolation for that platform.
+        if self.cfg.verify_egress_guard && admitted_backend.is_none() {
             match ensure_egress_guard(self.cfg.runner.as_ref()).await {
                 Ok(()) => {}
                 Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail)) => {
@@ -480,6 +531,8 @@ impl RunnerCheckRunExecutor {
                         perf_guard_results: Vec::new(),
                         perf_evidence: None,
                         verified_companions: Vec::new(),
+                        check_group_name: None,
+                        failure_artifact_paths: Vec::new(),
                     });
                 }
                 let mut out = preflight_failed_output(
@@ -598,6 +651,8 @@ impl RunnerCheckRunExecutor {
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
                     verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
                 });
             }
             let adv_on = floor
@@ -650,6 +705,42 @@ impl RunnerCheckRunExecutor {
                 Vec::new(),
                 None,
             )
+        };
+
+        // 3e. Resolve `.tsf.toml` v2 Check group selection (`prep_commands`, group `checks`,
+        //     and `artifacts_on_failure`, Spec §3.2, §3.3).
+        let (effective_checks, group_prep_commands, group_artifacts_on_failure, active_group_name) = {
+            let groups = repo_cfg.effective_check_groups();
+            if let Some(ref requested_group) = input.check_group_name {
+                let Some(group) = groups.into_iter().find(|g| g.name == *requested_group) else {
+                    let finished_at_ms = current_unix_ms();
+                    return Ok(preflight_failed_output(
+                        input.run_id,
+                        PreflightFailure::InvalidTsfToml(format!(
+                            "check group '{requested_group}' not found in .tsf.toml"
+                        )),
+                        format!("check group '{requested_group}' not found in .tsf.toml"),
+                        started_at_ms,
+                        finished_at_ms,
+                    ));
+                };
+                (
+                    group.checks,
+                    group.prep_commands,
+                    group.artifacts_on_failure,
+                    Some(group.name),
+                )
+            } else if effective_checks.is_empty() && !groups.is_empty() {
+                let first_group = groups.into_iter().next().expect("non-empty groups");
+                (
+                    first_group.checks,
+                    first_group.prep_commands,
+                    first_group.artifacts_on_failure,
+                    Some(first_group.name),
+                )
+            } else {
+                (effective_checks, Vec::new(), Vec::new(), None)
+            }
         };
 
         let base_perf_guard_names: BTreeSet<String> = base_repo_cfg
@@ -747,6 +838,8 @@ impl RunnerCheckRunExecutor {
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
                     verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
                 });
             }
             found
@@ -833,6 +926,8 @@ impl RunnerCheckRunExecutor {
                         perf_guard_results: Vec::new(),
                         perf_evidence: None,
                         verified_companions: Vec::new(),
+                        check_group_name: None,
+                        failure_artifact_paths: Vec::new(),
                     });
                 }
             }
@@ -904,6 +999,8 @@ impl RunnerCheckRunExecutor {
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
                     verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
                 });
             }
 
@@ -1009,6 +1106,8 @@ impl RunnerCheckRunExecutor {
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
                     verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
                 });
             }
         }
@@ -1216,18 +1315,6 @@ impl RunnerCheckRunExecutor {
             }
         }
 
-        // 5. Write ephemeral `active-runs/<ulid>/lease.json` (`pgid: 0` until an isolated
-        //    `process_group(0)` child spawns — NEVER record the worker daemon's own PID!)
-        //    and start disposable Runner (`DockerRunner` or `TartRunner`).
-        let container_name = input.run_id.runner_name();
-        let active_lease = write_initial_active_run_lease(
-            &self.cfg.cache_dir,
-            input.run_id,
-            self.cfg.runner.runner_kind(),
-            &container_name,
-            started_at_ms,
-        );
-
         let primary_base_ref_sha = input
             .base_sha
             .as_deref()
@@ -1248,11 +1335,277 @@ impl RunnerCheckRunExecutor {
             }
         }
 
+        // 5a. Phase 4C unified `RunnerBackend::execute` path when an admitted `ResolvedExecutionPlan`
+        //     and `RunnerBackendRegistry` are configured for standard/grouped Checks (Spec §3.2, §3.3).
+        let can_use_runner_backend_direct = admitted_backend.is_some()
+            && input.resolved_plan.is_some()
+            && companion_checkouts.is_empty()
+            && applicable_perf_guards.is_empty()
+            && selected_climb.is_none()
+            && repo_cfg
+                .simulator
+                .as_ref()
+                .is_none_or(|s| s.devices.is_empty());
+
+        if can_use_runner_backend_direct
+            && let (Some(plan), Some(backend)) =
+                (input.resolved_plan.as_ref(), admitted_backend.as_ref())
+        {
+            let repo_dir_quoted = shell_single_quote(&input.repo);
+            let wrap_in_repo = |cmd: &str| format!("cd {repo_dir_quoted} && {{ {cmd}\n}}");
+
+            let mut prep_commands = Vec::new();
+            if let Some(base_sha) = primary_base_ref_sha
+                && let Some(stage_refs_cmd) =
+                    build_stage_base_refs_script(&repo_cfg.git.base_branch, base_sha)
+            {
+                prep_commands.push(wrap_in_repo(&stage_refs_cmd));
+            }
+            if let Some(pf) = &repo_cfg.preflight {
+                for bin in &pf.require_bins {
+                    prep_commands.push(wrap_in_repo(&format!(
+                        "command -v {}",
+                        shell_single_quote(bin)
+                    )));
+                }
+                for pf_cmd in &pf.commands {
+                    prep_commands.push(wrap_in_repo(pf_cmd));
+                }
+            }
+            for prep_cmd in &group_prep_commands {
+                prep_commands.push(wrap_in_repo(prep_cmd));
+            }
+
+            let mut backend_checks: Vec<CheckStepConfig> = effective_checks
+                .iter()
+                .map(|step| CheckStepConfig {
+                    name: step.name.clone(),
+                    tier: step.tier,
+                    cmd: wrap_in_repo(&step.cmd),
+                })
+                .collect();
+            if !input.is_base_check
+                && let Some(ref contract) = input.verification_contract
+            {
+                for (idx, v) in contract.verifications.iter().enumerate() {
+                    backend_checks.push(CheckStepConfig {
+                        name: format!("contract:{}", v.effective_name(idx)),
+                        tier: v.tier,
+                        cmd: wrap_in_repo(&v.cmd),
+                    });
+                }
+            }
+
+            let repo_prefix = format!("{}/", input.repo.trim_end_matches('/'));
+            let artifacts_on_failure: Vec<String> = group_artifacts_on_failure
+                .iter()
+                .map(|glob| {
+                    if glob.starts_with(&repo_prefix) {
+                        glob.clone()
+                    } else {
+                        format!("{repo_prefix}{}", glob.trim_start_matches("./"))
+                    }
+                })
+                .collect();
+
+            let admitted_plan = AdmittedExecutionPlan {
+                run_id: input.run_id,
+                workitem_id: input.workitem_id.clone(),
+                owner_workflow_id: input.workitem_id.clone(),
+                plan: plan.clone(),
+            };
+            let workload = RunnerWorkload::CheckGroup(CheckGroupWorkload {
+                group_name: active_group_name
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+                workspace_tar: Some(tar_bytes),
+                caches: repo_cfg.runner.caches.clone(),
+                env: container_env,
+                prep_commands,
+                checks: backend_checks,
+                artifacts_on_failure,
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            });
+
+            let backend_cancel = BackendCancellationToken::new();
+            let cancel_watcher = ctx_and_drain.as_ref().map(|(ctx, _)| {
+                let c_ctx = ctx.clone();
+                let c_tok = backend_cancel.clone();
+                tokio::spawn(async move {
+                    c_ctx.cancelled().await;
+                    c_tok.cancel();
+                })
+            });
+
+            let exec_res = backend
+                .execute(&admitted_plan, workload, backend_cancel)
+                .await;
+            if let Some(handle) = cancel_watcher {
+                handle.abort();
+            }
+            hb_guard.stop();
+
+            match exec_res {
+                Err(RunnerError::StaleExecutionPlan {
+                    expected_platform_rev,
+                    live_platform_rev,
+                    expected_image_rev,
+                    live_image_rev,
+                }) => {
+                    return Err(stale_execution_plan_activity_error(format!(
+                        "platform/image revision drift (platform {expected_platform_rev} != {live_platform_rev}, image {expected_image_rev} != {live_image_rev})"
+                    )));
+                }
+                Err(RunnerError::Cancelled { .. }) => {
+                    if ctx_and_drain
+                        .as_ref()
+                        .is_some_and(|(_, drain)| drain.load(std::sync::atomic::Ordering::SeqCst))
+                    {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(
+                                "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
+                            )
+                            .type_name(FaultCode::RunnerReaped.as_str().to_string())
+                            .non_retryable(true)
+                            .build(),
+                        )));
+                    }
+                    return Err(ActivityError::Cancelled { details: None });
+                }
+                Err(err) => {
+                    let finished_at_ms = current_unix_ms();
+                    let kind = match err {
+                        RunnerError::ExecReadinessTimeout { .. } => {
+                            RunnerFailureKind::ExecReadinessTimeout
+                        }
+                        _ => RunnerFailureKind::StartFailed,
+                    };
+                    return Ok(runner_failed_output(
+                        input.run_id,
+                        kind,
+                        format!("RunnerBackend::execute failed: {err}"),
+                        started_at_ms,
+                        finished_at_ms,
+                    ));
+                }
+                Ok(outcome) => {
+                    let finished_at_ms = current_unix_ms();
+                    let duration_ms = if outcome.duration_ms > 0 {
+                        outcome.duration_ms
+                    } else {
+                        finished_at_ms.saturating_sub(started_at_ms) as u64
+                    };
+                    let runner_failure = outcome.oom_killed.then_some(RunnerFailureKind::RunnerOom);
+                    let failing_step_rec = outcome.steps.iter().find(|s| !s.passed);
+                    let failing_step = failing_step_rec.map(|s| s.name.clone());
+                    let failing_exit = failing_step_rec
+                        .and_then(|s| s.exit_code)
+                        .or(outcome.exit_code);
+                    let step_results: Vec<CheckStepResult> = outcome
+                        .steps
+                        .iter()
+                        .filter(|s| s.phase == "check")
+                        .map(|s| CheckStepResult {
+                            name: s.name.clone(),
+                            passed: s.passed,
+                            exit_code: s.exit_code,
+                            duration_ms: 0,
+                        })
+                        .collect();
+                    let executed_tests = outcome
+                        .steps
+                        .iter()
+                        .filter(|s| s.phase == "check")
+                        .filter_map(|s| parse_executed_test_count(&s.output))
+                        .reduce(u64::saturating_add);
+                    let failure_artifact_paths = persist_captured_failure_artifacts(
+                        &self.cfg.state_dir,
+                        input.run_id,
+                        &outcome.failure_artifacts,
+                    );
+                    let manifest = RunArchiveManifest {
+                        run_id: input.run_id.to_string(),
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        task: if input.is_base_check {
+                            "check-base".into()
+                        } else {
+                            "check".into()
+                        },
+                        head_sha: Some(input.head_sha.clone()),
+                        base_sha: input.base_sha.clone(),
+                        passed: outcome.passed && runner_failure.is_none(),
+                        fault_code: runner_failure.map(|r| r.fault_code().as_str().to_string()),
+                        duration_ms,
+                        started_at_ms,
+                        finished_at_ms,
+                    };
+                    let archive_path = write_check_archive_zst(
+                        &self.cfg.state_dir,
+                        input.run_id,
+                        outcome.combined_output.as_bytes(),
+                        &manifest,
+                    )
+                    .ok()
+                    .map(|p| p.check_log_zst.display().to_string());
+                    let raw_excerpt = truncate_tail(&outcome.combined_output, MAX_EXCERPT_BYTES);
+
+                    return Ok(ExecuteCheckRunOutput {
+                        run_id: input.run_id,
+                        passed: outcome.passed && runner_failure.is_none(),
+                        check_config_sha,
+                        flaky_reruns_allowed: effective_flaky_reruns,
+                        failing_step,
+                        exit_code: failing_exit,
+                        raw_excerpt,
+                        preflight_failure: None,
+                        runner_failure,
+                        disk_floor_refused: None,
+                        duration_ms,
+                        step_results,
+                        archive_path,
+                        started_at_ms,
+                        finished_at_ms,
+                        adversarial_enabled,
+                        force_human_merge,
+                        policy_floor_relaxations,
+                        forbidden_path_failure: None,
+                        climb_measurement: None,
+                        executed_tests,
+                        perf_guard_results: Vec::new(),
+                        perf_evidence: None,
+                        verified_companions: Vec::new(),
+                        check_group_name: active_group_name,
+                        failure_artifact_paths,
+                    });
+                }
+            }
+        }
+
+        // 5b. Legacy/specialized container path (companions / perf_guards / climbs / simulators).
+        let container_name = input.run_id.runner_name();
+        let active_lease = write_initial_active_run_lease(
+            &self.cfg.cache_dir,
+            input.run_id,
+            self.cfg.runner.runner_kind(),
+            &container_name,
+            started_at_ms,
+        );
+
+        let admitted_image = admitted_backend
+            .as_ref()
+            .and_then(|b| {
+                let cfg = b.platform_config();
+                cfg.image.clone().or_else(|| cfg.base_image.clone())
+            })
+            .unwrap_or_else(|| self.cfg.runner.image().to_string());
+
         let container_spec = RunnerContainerSpec {
             run_id: input.run_id,
             workitem_id: input.workitem_id.clone(),
             pool: repo_cfg.runner.pool,
-            image: self.cfg.runner.image().to_string(),
+            image: admitted_image,
             caches: repo_cfg.runner.caches.clone(),
             env: container_env,
         };
@@ -2442,6 +2795,8 @@ impl RunnerCheckRunExecutor {
             perf_guard_results,
             perf_evidence,
             verified_companions,
+            check_group_name: active_group_name,
+            failure_artifact_paths: Vec::new(),
         })
     }
 
@@ -4269,6 +4624,8 @@ fn preflight_failed_output(
         perf_guard_results: Vec::new(),
         perf_evidence: None,
         verified_companions: Vec::new(),
+        check_group_name: None,
+        failure_artifact_paths: Vec::new(),
     }
 }
 
@@ -4304,6 +4661,8 @@ fn runner_failed_output(
         perf_guard_results: Vec::new(),
         perf_evidence: None,
         verified_companions: Vec::new(),
+        check_group_name: None,
+        failure_artifact_paths: Vec::new(),
     }
 }
 

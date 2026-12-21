@@ -1,0 +1,445 @@
+//! Phase 4C `ResolveExecutionPlan` activity implementation & fail-closed drift helpers
+//! (Spec §3.2–§3.3, ADR-0021).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use temporalio_sdk::activities::ActivityError;
+use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_mirror::BareMirrorStore;
+use tsf_adapters::github::GitHubAppClient;
+use tsf_adapters::runner_backend::RunnerBackendRegistry;
+use tsf_policy::capacity::{CapacityBudget, CapacityGroupBudget};
+use tsf_policy::config::{
+    HOST_MAX_TIMEOUT_MINUTES, HostConfig, ProjectsConfig, RepoConfig, RunnerPool,
+};
+use tsf_policy::execution_plan::{
+    CapacityGroupId, PlatformId, ResolvedExecutionPlan, ResourceAllocation, RunnerCapability,
+    RunnerIsolationProfile, portable_requirements_from_v1_pool, resolve_execution_plan,
+};
+use tsf_workflows::activities::{
+    ExecutionPlanTaskKind, ResolveExecutionPlanInput, ResolveExecutionPlanOutput,
+    ResolvedCheckGroupPlan,
+};
+use tsf_workflows::run::STALE_EXECUTION_PLAN_ERROR_TYPE;
+
+use crate::runner_common::{MirrorRunSyncParams, sync_bare_mirror_for_run};
+
+/// Build a typed non-retryable `StaleExecutionPlan` [`ActivityError`] so `RunWorkflow` and
+/// `InteractiveTurnWorkflow` release their capacity lease and cleanly re-resolve + re-admit
+/// (Spec §3.3).
+pub fn stale_execution_plan_activity_error(reason: impl Into<String>) -> ActivityError {
+    ActivityError::Application(Box::new(
+        ApplicationFailure::builder(reason.into())
+            .type_name(STALE_EXECUTION_PLAN_ERROR_TYPE.to_string())
+            .non_retryable(true)
+            .build(),
+    ))
+}
+
+/// Injectable execution seam for `OrchestratorActivities::resolve_execution_plan`.
+pub trait ExecutionPlanResolver: Send + Sync {
+    fn resolve_execution_plan<'a>(
+        &'a self,
+        input: ResolveExecutionPlanInput,
+    ) -> Pin<Box<dyn Future<Output = Result<ResolveExecutionPlanOutput, ActivityError>> + Send + 'a>>;
+}
+
+/// Production [`ExecutionPlanResolver`] matching pinned repository `.tsf.toml` v1/v2 requirements
+/// against live inspected host-owned [`RunnerBackendRegistry`] platforms and configured
+/// [`CapacityGroupBudget`] ceilings (Spec §3.1–§3.3, ADR-0021).
+pub struct LiveExecutionPlanResolver {
+    state_dir: PathBuf,
+    registry: Arc<RunnerBackendRegistry>,
+    capacity_groups: BTreeMap<String, CapacityGroupBudget>,
+    projects_path: PathBuf,
+    git_remote_base_url: Option<String>,
+    github_client: Option<Arc<GitHubAppClient>>,
+    sync_mirror_if_missing: bool,
+}
+
+impl LiveExecutionPlanResolver {
+    pub fn new(
+        state_dir: PathBuf,
+        registry: Arc<RunnerBackendRegistry>,
+        host_config: &HostConfig,
+    ) -> Self {
+        let budget = CapacityBudget::from(host_config);
+        Self::with_capacity_groups(state_dir, registry, budget.capacity_groups)
+    }
+
+    pub fn with_capacity_groups(
+        state_dir: PathBuf,
+        registry: Arc<RunnerBackendRegistry>,
+        capacity_groups: BTreeMap<String, CapacityGroupBudget>,
+    ) -> Self {
+        let projects_path = state_dir.join("projects.toml");
+        Self {
+            state_dir,
+            registry,
+            capacity_groups,
+            projects_path,
+            git_remote_base_url: None,
+            github_client: None,
+            sync_mirror_if_missing: false,
+        }
+    }
+
+    pub fn with_projects_path(mut self, path: PathBuf) -> Self {
+        self.projects_path = path;
+        self
+    }
+
+    pub fn with_git_remote_base_url(mut self, base: Option<String>) -> Self {
+        self.git_remote_base_url = base;
+        self
+    }
+
+    pub fn with_github_client(mut self, gh: Option<Arc<GitHubAppClient>>) -> Self {
+        self.github_client = gh;
+        self
+    }
+
+    pub fn with_sync_mirror_if_missing(mut self, enabled: bool) -> Self {
+        self.sync_mirror_if_missing = enabled;
+        self
+    }
+
+    fn resolve_project_max_timeout_minutes(&self, project_id: &str) -> u32 {
+        let Ok(raw) = std::fs::read_to_string(&self.projects_path) else {
+            return HOST_MAX_TIMEOUT_MINUTES;
+        };
+        let Ok(cfg) = ProjectsConfig::from_toml_str(&raw) else {
+            return HOST_MAX_TIMEOUT_MINUTES;
+        };
+        cfg.projects
+            .iter()
+            .find(|p| p.project_id == project_id)
+            .map(|p| p.max_timeout_minutes.clamp(1, HOST_MAX_TIMEOUT_MINUTES))
+            .unwrap_or(HOST_MAX_TIMEOUT_MINUTES)
+    }
+
+    async fn read_pinned_repo_config(
+        &self,
+        owner: Option<&str>,
+        repo: Option<&str>,
+        commit_sha: Option<&str>,
+    ) -> Result<Option<RepoConfig>, ActivityError> {
+        let (Some(owner), Some(repo), Some(commit_sha)) = (
+            owner.map(str::trim).filter(|s| !s.is_empty()),
+            repo.map(str::trim).filter(|s| !s.is_empty()),
+            commit_sha.map(str::trim).filter(|s| !s.is_empty()),
+        ) else {
+            return Ok(None);
+        };
+
+        let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+        let mut blob = mirrors.read_blob(owner, repo, commit_sha, ".tsf.toml");
+        if matches!(blob, Err(_) | Ok(None)) && self.sync_mirror_if_missing {
+            let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                state_dir: &self.state_dir,
+                github_client: self.github_client.as_ref(),
+                git_remote_base_url: self.git_remote_base_url.as_deref(),
+                owner,
+                repo,
+                target_sha: commit_sha,
+                extra_refspecs: &[],
+            })
+            .await?;
+            blob = mirrors.read_blob(owner, repo, commit_sha, ".tsf.toml");
+        }
+
+        match blob {
+            Ok(Some(bytes)) => {
+                let text = String::from_utf8(bytes).map_err(|err| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(".tsf.toml at {owner}/{repo}@{commit_sha} is not valid UTF-8: {err}"),
+                    )))
+                })?;
+                let parsed = RepoConfig::from_toml_str(&text).map_err(|err| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("invalid .tsf.toml at {owner}/{repo}@{commit_sha}: {err}"),
+                    )))
+                })?;
+                Ok(Some(parsed))
+            }
+            Ok(None) | Err(_) => Ok(None),
+        }
+    }
+
+    /// Resolve a [`ResolveExecutionPlanInput`] directly (used by Temporal and unit/integration tests).
+    pub async fn resolve_direct(
+        &self,
+        input: ResolveExecutionPlanInput,
+    ) -> Result<ResolveExecutionPlanOutput, ActivityError> {
+        let project_max_timeout = self.resolve_project_max_timeout_minutes(&input.project_id);
+        let repo_cfg = self
+            .read_pinned_repo_config(
+                input.owner.as_deref(),
+                input.repo.as_deref(),
+                input.commit_sha.as_deref(),
+            )
+            .await?;
+        let descriptors = self.registry.inspect_descriptors().await;
+
+        if let Some(ref explicit_req) = input.explicit_requirements {
+            let plan = resolve_execution_plan(
+                explicit_req,
+                &descriptors,
+                &self.capacity_groups,
+                project_max_timeout,
+                input.requested_timeout_minutes,
+            )
+            .map_err(|err| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                    err.to_string(),
+                )))
+            })?;
+            return Ok(ResolveExecutionPlanOutput {
+                plan,
+                check_groups: Vec::new(),
+            });
+        }
+
+        match input.task_kind {
+            ExecutionPlanTaskKind::Check => {
+                if let Some(cfg) = repo_cfg {
+                    let groups = cfg.effective_check_groups();
+                    if let Some(ref target_name) = input.check_group_name {
+                        let Some(group) = groups.into_iter().find(|g| g.name == *target_name)
+                        else {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "check group '{target_name}' not found in .tsf.toml"
+                                )),
+                            )));
+                        };
+                        let req = group.effective_requirements(&cfg.runner);
+                        let plan = resolve_execution_plan(
+                            &req,
+                            &descriptors,
+                            &self.capacity_groups,
+                            project_max_timeout,
+                            input.requested_timeout_minutes,
+                        )
+                        .map_err(|err| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("check group '{}': {err}", group.name),
+                            )))
+                        })?;
+                        return Ok(ResolveExecutionPlanOutput {
+                            plan: plan.clone(),
+                            check_groups: vec![ResolvedCheckGroupPlan {
+                                name: group.name,
+                                plan,
+                                artifacts_on_failure: group.artifacts_on_failure,
+                            }],
+                        });
+                    }
+
+                    let mut resolved_groups = Vec::with_capacity(groups.len());
+                    for group in groups {
+                        let req = group.effective_requirements(&cfg.runner);
+                        let plan = resolve_execution_plan(
+                            &req,
+                            &descriptors,
+                            &self.capacity_groups,
+                            project_max_timeout,
+                            input.requested_timeout_minutes,
+                        )
+                        .map_err(|err| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("check group '{}': {err}", group.name),
+                            )))
+                        })?;
+                        resolved_groups.push(ResolvedCheckGroupPlan {
+                            name: group.name,
+                            plan,
+                            artifacts_on_failure: group.artifacts_on_failure,
+                        });
+                    }
+
+                    let primary_plan = resolved_groups
+                        .first()
+                        .map(|g| g.plan.clone())
+                        .ok_or_else(|| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                "repository .tsf.toml defines zero effective check groups",
+                            )))
+                        })?;
+
+                    // Preserve v1 single-Run behavior when a v1 repo has only the synthetic default group.
+                    let out_groups = if cfg.version == 1 && cfg.check_groups.is_empty() {
+                        Vec::new()
+                    } else {
+                        resolved_groups
+                    };
+
+                    Ok(ResolveExecutionPlanOutput {
+                        plan: primary_plan,
+                        check_groups: out_groups,
+                    })
+                } else {
+                    let req = portable_requirements_from_v1_pool(input.fallback_pool);
+                    let plan = resolve_execution_plan(
+                        &req,
+                        &descriptors,
+                        &self.capacity_groups,
+                        project_max_timeout,
+                        input.requested_timeout_minutes,
+                    )
+                    .map_err(|err| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            err.to_string(),
+                        )))
+                    })?;
+                    Ok(ResolveExecutionPlanOutput {
+                        plan,
+                        check_groups: Vec::new(),
+                    })
+                }
+            }
+            ExecutionPlanTaskKind::Agent | ExecutionPlanTaskKind::InteractiveTurn => {
+                let req = match repo_cfg {
+                    Some(cfg) => cfg.effective_runner_requirements(input.task_name.as_deref()),
+                    None => portable_requirements_from_v1_pool(input.fallback_pool),
+                };
+                let plan = resolve_execution_plan(
+                    &req,
+                    &descriptors,
+                    &self.capacity_groups,
+                    project_max_timeout,
+                    input.requested_timeout_minutes,
+                )
+                .map_err(|err| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        err.to_string(),
+                    )))
+                })?;
+                Ok(ResolveExecutionPlanOutput {
+                    plan,
+                    check_groups: Vec::new(),
+                })
+            }
+        }
+    }
+}
+
+impl ExecutionPlanResolver for LiveExecutionPlanResolver {
+    fn resolve_execution_plan<'a>(
+        &'a self,
+        input: ResolveExecutionPlanInput,
+    ) -> Pin<Box<dyn Future<Output = Result<ResolveExecutionPlanOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move { self.resolve_direct(input).await })
+    }
+}
+
+/// Deterministic fallback plan synthesized when `OrchestratorActivitiesImpl` runs in legacy
+/// test harnesses that did not attach a [`LiveExecutionPlanResolver`].
+pub fn default_fallback_execution_plan(
+    input: &ResolveExecutionPlanInput,
+) -> ResolveExecutionPlanOutput {
+    let timeout = input
+        .requested_timeout_minutes
+        .map(|t| t.clamp(1, HOST_MAX_TIMEOUT_MINUTES));
+    let plan = match input.fallback_pool {
+        RunnerPool::LinuxStandard => ResolvedExecutionPlan {
+            platform_id: PlatformId("studio-linux-base".to_string()),
+            platform_revision: "fallback-v1".to_string(),
+            image_revision: "fallback-linux".to_string(),
+            capabilities: BTreeSet::from([RunnerCapability("linux".to_string())]),
+            allocation: ResourceAllocation {
+                memory_mib: 8 * 1024,
+                vcpus: 4,
+                ephemeral_disk_gib: None,
+            },
+            capacity_group: CapacityGroupId("studio-linux".to_string()),
+            task_queue: "runner-linux".to_string(),
+            isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+            timeout_minutes: timeout,
+        },
+        RunnerPool::LinuxHeavy => ResolvedExecutionPlan {
+            platform_id: PlatformId("studio-linux-base".to_string()),
+            platform_revision: "fallback-v1".to_string(),
+            image_revision: "fallback-linux".to_string(),
+            capabilities: BTreeSet::from([RunnerCapability("linux".to_string())]),
+            allocation: ResourceAllocation {
+                memory_mib: 16 * 1024,
+                vcpus: 8,
+                ephemeral_disk_gib: None,
+            },
+            capacity_group: CapacityGroupId("studio-linux".to_string()),
+            task_queue: "runner-linux".to_string(),
+            isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+            timeout_minutes: timeout,
+        },
+        RunnerPool::MacosXcode => ResolvedExecutionPlan {
+            platform_id: PlatformId("studio-macos-xcode".to_string()),
+            platform_revision: "fallback-v1".to_string(),
+            image_revision: "fallback-macos".to_string(),
+            capabilities: BTreeSet::from([
+                RunnerCapability("macos".to_string()),
+                RunnerCapability("xcode".to_string()),
+            ]),
+            allocation: ResourceAllocation {
+                memory_mib: 24 * 1024,
+                vcpus: 6,
+                ephemeral_disk_gib: None,
+            },
+            capacity_group: CapacityGroupId("studio-macos".to_string()),
+            task_queue: "runner-macos".to_string(),
+            isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+            timeout_minutes: timeout,
+        },
+    };
+    ResolveExecutionPlanOutput {
+        plan,
+        check_groups: Vec::new(),
+    }
+}
+
+/// Safely persist bounded failure artifacts captured by a [`RunnerBackend`] into
+/// `<state_dir>/runs/<run_id>/failure-artifacts/` without allowing path traversal.
+pub fn persist_captured_failure_artifacts(
+    state_dir: &Path,
+    run_id: tsf_policy::id::RunId,
+    artifacts: &[tsf_adapters::runner_backend::CapturedArtifact],
+) -> Vec<String> {
+    if artifacts.is_empty() {
+        return Vec::new();
+    }
+    let root = state_dir
+        .join("runs")
+        .join(run_id.to_string())
+        .join("failure-artifacts");
+    if std::fs::create_dir_all(&root).is_err() {
+        return Vec::new();
+    }
+    let mut persisted = Vec::new();
+    for art in artifacts {
+        let rel = Path::new(&art.path);
+        let mut clean = PathBuf::new();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(part) = comp {
+                clean.push(part);
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        let dest = root.join(&clean);
+        if let Some(parent) = dest.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            continue;
+        }
+        if std::fs::write(&dest, &art.bytes).is_ok() {
+            persisted.push(clean.to_string_lossy().into_owned());
+        }
+    }
+    persisted
+}

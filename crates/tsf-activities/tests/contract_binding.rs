@@ -138,6 +138,7 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
                 model: None,
                 prompt: "hello".into(),
                 timeout_secs: None,
+                resolved_plan: None,
             },
         )
         .await;
@@ -287,6 +288,7 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
                 model: Some("gpt-6.3-astra".into()),
                 prompt: "say hi".into(),
                 timeout_secs: Some(1_800),
+                resolved_plan: None,
             },
         )
         .await

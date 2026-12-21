@@ -308,6 +308,8 @@ async fn execute_post_merge_base_check(
             verification_contract: None,
             autonomy_mode: base_chk.autonomy_mode,
             climb_name: None,
+            resolved_plan: None,
+            check_group_name: None,
         }),
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
         timing: trigger_input.timing,

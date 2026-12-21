@@ -23,14 +23,18 @@ use tsf_policy::capacity::{
 };
 use tsf_policy::config::RunnerPool;
 use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, SessionTurnState};
+use tsf_policy::execution_plan::ResolvedExecutionPlan;
 use tsf_policy::id::RunId;
 
 use crate::activities::{
-    ExecuteInteractiveTurnInput, MarkSessionTurnFailedInput, MarkSessionTurnInterruptedInput,
-    OrchestratorActivities,
+    ExecuteInteractiveTurnInput, ExecutionPlanTaskKind, MarkSessionTurnFailedInput,
+    MarkSessionTurnInterruptedInput, OrchestratorActivities, ResolveExecutionPlanInput,
 };
 use crate::coordinator::{CapacityCoordinatorWorkflow, WorkflowLeaseRequest};
-use crate::run::LeaseGrantNotice;
+use crate::run::{
+    LeaseGrantNotice, MAX_STALE_EXECUTION_PLAN_READMISSIONS, P4C_RESOLVED_EXECUTION_PLAN_PATCH,
+    is_stale_execution_plan_error,
+};
 use crate::select::{RaceOutcome, race_biased};
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -313,43 +317,259 @@ impl InteractiveTurnWorkflow {
             });
         }
 
-        // 1. Signal `CapacityCoordinatorWorkflow::request_workflow_lease` at `LeasePriority::P3`
-        //    requesting both Runner RAM and `CliSlotKind`, carrying our canonical owning workflow ID.
-        let lease_req = WorkflowLeaseRequest {
-            lease: LeaseRequest {
-                run_id: input.run_id,
-                pool: input.pool,
-                cli_slot: Some(input.cli_slot),
-                fallback_cli_slot: None,
-                workitem_id: None,
-                project_id: input
-                    .project_id
-                    .clone()
-                    .unwrap_or_else(|| format!("_session/{}", input.profile.as_db_str())),
-                max_project_workitems: DEFAULT_MAX_PROJECT_WORKITEMS,
-                priority: LeasePriority::P3,
-                maintenance_barrier: false,
-                trusted_macos_release: false,
-                capacity_group: None,
-                memory_mib: None,
-            },
-            target_workflow_id: owner_workflow_id,
+        let use_resolved_plan = ctx.patched(P4C_RESOLVED_EXECUTION_PLAN_PATCH);
+        let max_attempts = if use_resolved_plan {
+            MAX_STALE_EXECUTION_PLAN_READMISSIONS + 1
+        } else {
+            1
         };
 
-        if let Err(err) = ctx
-            .external_workflow(coord_id.clone(), None)
-            .signal(
-                CapacityCoordinatorWorkflow::request_workflow_lease,
-                lease_req,
-                SignalWorkflowOptions::default(),
-            )
-            .await
-        {
-            if let Some(reason) = ctx.state(|s| s.interrupt_reason.clone()).or_else(|| {
-                ctx.cancellation_token()
-                    .is_cancelled()
+        for attempt in 0..max_attempts {
+            let resolved_plan: Option<ResolvedExecutionPlan> = if use_resolved_plan {
+                let turn_timeout_mins =
+                    clamp_interactive_turn_timeout_secs(input.max_duration_secs).div_ceil(60) as u32;
+                let plan_opts =
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                        .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+                        .build();
+                let plan_req = ResolveExecutionPlanInput {
+                    run_id: input.run_id,
+                    workitem_id: Some(owner_workflow_id.clone()),
+                    project_id: input
+                        .project_id
+                        .clone()
+                        .unwrap_or_else(|| format!("_session/{}", input.profile.as_db_str())),
+                    owner: None,
+                    repo: None,
+                    commit_sha: None,
+                    task_kind: ExecutionPlanTaskKind::InteractiveTurn,
+                    task_name: Some(input.profile.as_db_str().to_string()),
+                    check_group_name: None,
+                    fallback_pool: input.pool,
+                    requested_timeout_minutes: Some(turn_timeout_mins),
+                    explicit_requirements: None,
+                };
+                match ctx
+                    .execute_activity(
+                        OrchestratorActivities::resolve_execution_plan,
+                        plan_req,
+                        plan_opts,
+                    )
+                    .await
+                {
+                    Ok(out) => Some(out.plan),
+                    Err(err) => {
+                        if let Some(reason) = ctx.state(|s| s.interrupt_reason.clone()).or_else(
+                            || {
+                                ctx.cancellation_token()
+                                    .is_cancelled()
+                                    .then(|| "workflow_cancelled".to_string())
+                            },
+                        ) {
+                            ctx.state_mut(|s| s.phase = "interrupted_before_lease".into());
+                            mark_turn_interrupted_best_effort(
+                                ctx,
+                                &input.session_id,
+                                &input.turn_id,
+                                &reason,
+                            )
+                            .await;
+                            return Ok(InteractiveTurnWorkflowOutput {
+                                session_id: input.session_id,
+                                turn_id: input.turn_id,
+                                run_id: input.run_id,
+                                state: SessionTurnState::Interrupted,
+                                lease_acquired: false,
+                                lease_released: true,
+                                interrupted: true,
+                                interrupt_reason: Some(reason),
+                                error_summary: None,
+                                committed_events: 0,
+                                yielded_awaiting_operator: false,
+                                yield_reason: None,
+                            });
+                        }
+                        ctx.state_mut(|s| s.phase = "failed_plan_resolution".into());
+                        let err_msg = format!("failed to resolve execution plan: {err}");
+                        mark_turn_failed_best_effort(
+                            ctx,
+                            &input.session_id,
+                            &input.turn_id,
+                            "capacity_admission_failed",
+                            Some("execution_plan_failed"),
+                            &err_msg,
+                        )
+                        .await;
+                        return Ok(InteractiveTurnWorkflowOutput {
+                            session_id: input.session_id,
+                            turn_id: input.turn_id,
+                            run_id: input.run_id,
+                            state: SessionTurnState::Failed,
+                            lease_acquired: false,
+                            lease_released: true,
+                            interrupted: false,
+                            interrupt_reason: None,
+                            error_summary: Some(err_msg),
+                            committed_events: 0,
+                            yielded_awaiting_operator: false,
+                            yield_reason: None,
+                        });
+                    }
+                }
+            } else {
+                None
+            };
+
+            if attempt > 0 {
+                ctx.state_mut(|s| {
+                    s.granted_lease_run_id = None;
+                    s.granted_cli_slot = None;
+                    s.lease_held = false;
+                    s.phase = "awaiting_capacity_lease".into();
+                });
+            }
+
+            if use_resolved_plan
+                && let Some(reason) = ctx.state(|s| s.interrupt_reason.clone()).or_else(|| {
+                    ctx.cancellation_token()
+                        .is_cancelled()
+                        .then(|| "workflow_cancelled".to_string())
+                })
+            {
+                ctx.state_mut(|s| s.phase = "interrupted_before_lease".into());
+                mark_turn_interrupted_best_effort(ctx, &input.session_id, &input.turn_id, &reason)
+                    .await;
+                return Ok(InteractiveTurnWorkflowOutput {
+                    session_id: input.session_id,
+                    turn_id: input.turn_id,
+                    run_id: input.run_id,
+                    state: SessionTurnState::Interrupted,
+                    lease_acquired: false,
+                    lease_released: true,
+                    interrupted: true,
+                    interrupt_reason: Some(reason),
+                    error_summary: None,
+                    committed_events: 0,
+                    yielded_awaiting_operator: false,
+                    yield_reason: None,
+                });
+            }
+
+            // 1. Signal `CapacityCoordinatorWorkflow::request_workflow_lease` at `LeasePriority::P3`
+            //    requesting both Runner RAM and `CliSlotKind`, carrying our canonical owning workflow ID.
+            let lease_req = WorkflowLeaseRequest {
+                lease: LeaseRequest {
+                    run_id: input.run_id,
+                    pool: input.pool,
+                    cli_slot: Some(input.cli_slot),
+                    fallback_cli_slot: None,
+                    workitem_id: None,
+                    project_id: input
+                        .project_id
+                        .clone()
+                        .unwrap_or_else(|| format!("_session/{}", input.profile.as_db_str())),
+                    max_project_workitems: DEFAULT_MAX_PROJECT_WORKITEMS,
+                    priority: LeasePriority::P3,
+                    maintenance_barrier: false,
+                    trusted_macos_release: false,
+                    capacity_group: resolved_plan.as_ref().map(|p| p.capacity_group.0.clone()),
+                    memory_mib: resolved_plan
+                        .as_ref()
+                        .and_then(|p| u32::try_from(p.allocation.memory_mib).ok()),
+                },
+                target_workflow_id: owner_workflow_id.clone(),
+            };
+
+            if let Err(err) = ctx
+                .external_workflow(coord_id.clone(), None)
+                .signal(
+                    CapacityCoordinatorWorkflow::request_workflow_lease,
+                    lease_req,
+                    SignalWorkflowOptions::default(),
+                )
+                .await
+            {
+                if let Some(reason) = ctx.state(|s| s.interrupt_reason.clone()).or_else(|| {
+                    ctx.cancellation_token()
+                        .is_cancelled()
+                        .then(|| "workflow_cancelled".to_string())
+                }) {
+                    let released = release_coordinator_lease_unconditionally(
+                        ctx,
+                        &coord_id,
+                        input.run_id,
+                        true,
+                        input.timing,
+                    )
+                    .await;
+                    mark_turn_interrupted_best_effort(
+                        ctx,
+                        &input.session_id,
+                        &input.turn_id,
+                        &reason,
+                    )
+                    .await;
+                    return Ok(InteractiveTurnWorkflowOutput {
+                        session_id: input.session_id,
+                        turn_id: input.turn_id,
+                        run_id: input.run_id,
+                        state: SessionTurnState::Interrupted,
+                        lease_acquired: false,
+                        lease_released: released,
+                        interrupted: true,
+                        interrupt_reason: Some(reason),
+                        error_summary: None,
+                        committed_events: 0,
+                        yielded_awaiting_operator: false,
+                        yield_reason: None,
+                    });
+                }
+                ctx.state_mut(|s| s.phase = "failed_lease_request".into());
+                let err_msg =
+                    format!("failed to request P3 capacity lease from '{coord_id}': {err}");
+                mark_turn_failed_best_effort(
+                    ctx,
+                    &input.session_id,
+                    &input.turn_id,
+                    "capacity_admission_failed",
+                    Some("lease_request_failed"),
+                    &err_msg,
+                )
+                .await;
+                return Ok(InteractiveTurnWorkflowOutput {
+                    session_id: input.session_id,
+                    turn_id: input.turn_id,
+                    run_id: input.run_id,
+                    state: SessionTurnState::Failed,
+                    lease_acquired: false,
+                    lease_released: true,
+                    interrupted: false,
+                    interrupt_reason: None,
+                    error_summary: Some(err_msg),
+                    committed_events: 0,
+                    yielded_awaiting_operator: false,
+                    yield_reason: None,
+                });
+            }
+
+            // 2. Wait for `lease_granted` OR `interrupt_turn` (or workflow cancellation).
+            let expected_run_id = input.run_id;
+            let wait_res = ctx
+                .wait_condition(|s| {
+                    s.granted_lease_run_id == Some(expected_run_id)
+                        || s.interrupt_reason.is_some()
+                })
+                .await;
+
+            let was_granted = ctx.state(|s| s.granted_lease_run_id == Some(expected_run_id));
+            let pre_exec_interrupt = ctx.state(|s| s.interrupt_reason.clone()).or_else(|| {
+                (wait_res.is_err() || ctx.cancellation_token().is_cancelled())
                     .then(|| "workflow_cancelled".to_string())
-            }) {
+            });
+
+            if let Some(reason) = pre_exec_interrupt {
+                ctx.state_mut(|s| s.phase = "interrupted_while_queued".into());
                 let released = release_coordinator_lease_unconditionally(
                     ctx,
                     &coord_id,
@@ -365,7 +585,7 @@ impl InteractiveTurnWorkflow {
                     turn_id: input.turn_id,
                     run_id: input.run_id,
                     state: SessionTurnState::Interrupted,
-                    lease_acquired: false,
+                    lease_acquired: was_granted,
                     lease_released: released,
                     interrupted: true,
                     interrupt_reason: Some(reason),
@@ -375,255 +595,204 @@ impl InteractiveTurnWorkflow {
                     yield_reason: None,
                 });
             }
-            ctx.state_mut(|s| s.phase = "failed_lease_request".into());
-            let err_msg = format!("failed to request P3 capacity lease from '{coord_id}': {err}");
-            mark_turn_failed_best_effort(
-                ctx,
-                &input.session_id,
-                &input.turn_id,
-                "capacity_admission_failed",
-                Some("lease_request_failed"),
-                &err_msg,
-            )
-            .await;
-            return Ok(InteractiveTurnWorkflowOutput {
-                session_id: input.session_id,
-                turn_id: input.turn_id,
-                run_id: input.run_id,
-                state: SessionTurnState::Failed,
-                lease_acquired: false,
-                lease_released: true,
-                interrupted: false,
-                interrupt_reason: None,
-                error_summary: Some(err_msg),
-                committed_events: 0,
-                yielded_awaiting_operator: false,
-                yield_reason: None,
+
+            // 3. Lease granted — execute `ExecuteInteractiveTurn` (`maximum_attempts = 1`,
+            //    20m default / 35m max, heartbeat-driven cancellation).
+            ctx.state_mut(|s| {
+                s.lease_held = true;
+                s.phase = "executing_turn".into();
             });
-        }
 
-        // 2. Wait for `lease_granted` OR `interrupt_turn` (or workflow cancellation).
-        let expected_run_id = input.run_id;
-        let wait_res = ctx
-            .wait_condition(|s| {
-                s.granted_lease_run_id == Some(expected_run_id) || s.interrupt_reason.is_some()
-            })
-            .await;
+            let turn_timeout_secs = clamp_interactive_turn_timeout_secs(input.max_duration_secs);
+            let turn_timeout = Duration::from_secs(turn_timeout_secs);
+            let heartbeat_timeout = interactive_heartbeat_timeout(input.timing);
+            let act_token = WorkflowCancellationToken::new();
 
-        let was_granted = ctx.state(|s| s.granted_lease_run_id == Some(expected_run_id));
-        let pre_exec_interrupt = ctx
-            .state(|s| s.interrupt_reason.clone())
-            .or_else(|| (wait_res.is_err() || ctx.cancellation_token().is_cancelled()).then(|| "workflow_cancelled".to_string()));
+            let act_opts = ActivityOptions::with_start_to_close_timeout(turn_timeout)
+                .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                .heartbeat_timeout(heartbeat_timeout)
+                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+                .cancellation_token(act_token.clone())
+                .build();
 
-        if let Some(reason) = pre_exec_interrupt {
-            ctx.state_mut(|s| s.phase = "interrupted_while_queued".into());
-            let released = release_coordinator_lease_unconditionally(
+            let act_input = ExecuteInteractiveTurnInput {
+                session_id: input.session_id.clone(),
+                turn_id: input.turn_id.clone(),
+                run_id: input.run_id,
+                project_id: input.project_id.clone(),
+                profile: input.profile,
+                execution_mode: input.execution_mode,
+                harness: input.harness.clone(),
+                adapter_mode: input.adapter_mode.clone(),
+                model: input.model.clone(),
+                prompt: input.prompt.clone(),
+                timeout_secs: Some(turn_timeout_secs),
+                resolved_plan,
+            };
+
+            let (act_res, interrupted_reason) = {
+                let mut act_fut = pin!(ctx.execute_activity(
+                    OrchestratorActivities::execute_interactive_turn,
+                    act_input,
+                    act_opts,
+                ));
+
+                match race_biased(
+                    &mut act_fut,
+                    ctx.wait_condition(|s| s.interrupt_reason.is_some()),
+                )
+                .await
+                {
+                    RaceOutcome::First(res) => (res, None),
+                    RaceOutcome::Second(wait_outcome) => {
+                        let reason = ctx
+                            .state(|s| s.interrupt_reason.clone())
+                            .unwrap_or_else(|| {
+                                if wait_outcome.is_err() || ctx.cancellation_token().is_cancelled()
+                                {
+                                    "workflow_cancelled".to_string()
+                                } else {
+                                    "operator".to_string()
+                                }
+                            });
+                        ctx.state_mut(|s| s.phase = "cancelling_turn".into());
+                        act_token.cancel_with_reason(reason.clone());
+                        // Wait for `WaitCancellationCompleted` so the container is killed before
+                        // releasing the capacity lease.
+                        let res = (&mut act_fut).await;
+                        (res, Some(reason))
+                    }
+                }
+            };
+
+            // 4. UNCONDITIONALLY release both CLI slot and Runner RAM lease before returning
+            //    (0 idle CLI slots and 0 idle Runner RAM).
+            ctx.state_mut(|s| s.phase = "releasing_capacity_lease".into());
+            let lease_released = release_coordinator_lease_unconditionally(
                 ctx,
                 &coord_id,
                 input.run_id,
-                true,
+                false,
                 input.timing,
             )
             .await;
-            mark_turn_interrupted_best_effort(ctx, &input.session_id, &input.turn_id, &reason)
-                .await;
-            return Ok(InteractiveTurnWorkflowOutput {
-                session_id: input.session_id,
-                turn_id: input.turn_id,
-                run_id: input.run_id,
-                state: SessionTurnState::Interrupted,
-                lease_acquired: was_granted,
-                lease_released: released,
-                interrupted: true,
-                interrupt_reason: Some(reason),
-                error_summary: None,
-                committed_events: 0,
-                yielded_awaiting_operator: false,
-                yield_reason: None,
-            });
-        }
 
-        // 3. Lease granted — execute `ExecuteInteractiveTurn` (`maximum_attempts = 1`,
-        //    20m default / 35m max, heartbeat-driven cancellation).
-        ctx.state_mut(|s| {
-            s.lease_held = true;
-            s.phase = "executing_turn".into();
-        });
-
-        let turn_timeout_secs = clamp_interactive_turn_timeout_secs(input.max_duration_secs);
-        let turn_timeout = Duration::from_secs(turn_timeout_secs);
-        let heartbeat_timeout = interactive_heartbeat_timeout(input.timing);
-        let act_token = WorkflowCancellationToken::new();
-
-        let act_opts = ActivityOptions::with_start_to_close_timeout(turn_timeout)
-            .task_queue(ORCHESTRATOR_TASK_QUEUE)
-            .heartbeat_timeout(heartbeat_timeout)
-            .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
-            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
-            .cancellation_token(act_token.clone())
-            .build();
-
-        let act_input = ExecuteInteractiveTurnInput {
-            session_id: input.session_id.clone(),
-            turn_id: input.turn_id.clone(),
-            run_id: input.run_id,
-            project_id: input.project_id.clone(),
-            profile: input.profile,
-            execution_mode: input.execution_mode,
-            harness: input.harness.clone(),
-            adapter_mode: input.adapter_mode.clone(),
-            model: input.model.clone(),
-            prompt: input.prompt.clone(),
-            timeout_secs: Some(turn_timeout_secs),
-        };
-
-        let (act_res, interrupted_reason) = {
-            let mut act_fut = pin!(ctx.execute_activity(
-                OrchestratorActivities::execute_interactive_turn,
-                act_input,
-                act_opts,
-            ));
-
-            match race_biased(
-                &mut act_fut,
-                ctx.wait_condition(|s| s.interrupt_reason.is_some()),
-            )
-            .await
+            if use_resolved_plan
+                && interrupted_reason.is_none()
+                && !ctx.cancellation_token().is_cancelled()
+                && let Err(ref err) = act_res
+                && is_stale_execution_plan_error(err)
+                && attempt + 1 < max_attempts
             {
-                RaceOutcome::First(res) => (res, None),
-                RaceOutcome::Second(wait_outcome) => {
-                    let reason = ctx
-                        .state(|s| s.interrupt_reason.clone())
-                        .unwrap_or_else(|| {
-                            if wait_outcome.is_err() || ctx.cancellation_token().is_cancelled() {
-                                "workflow_cancelled".to_string()
-                            } else {
-                                "operator".to_string()
-                            }
-                        });
-                    ctx.state_mut(|s| s.phase = "cancelling_turn".into());
-                    act_token.cancel_with_reason(reason.clone());
-                    // Wait for `WaitCancellationCompleted` so the container is killed before
-                    // releasing the capacity lease.
-                    let res = (&mut act_fut).await;
-                    (res, Some(reason))
-                }
+                continue;
             }
-        };
 
-        // 4. UNCONDITIONALLY release both CLI slot and Runner RAM lease before returning
-        //    (0 idle CLI slots and 0 idle Runner RAM).
-        ctx.state_mut(|s| s.phase = "releasing_capacity_lease".into());
-        let lease_released = release_coordinator_lease_unconditionally(
-            ctx,
-            &coord_id,
-            input.run_id,
-            false,
-            input.timing,
-        )
-        .await;
-
-        match act_res {
-            Ok(out) => {
-                let was_interrupted =
-                    out.state == SessionTurnState::Interrupted || interrupted_reason.is_some();
-                let final_state = if was_interrupted {
-                    SessionTurnState::Interrupted
-                } else {
-                    out.state
-                };
-                ctx.state_mut(|s| {
-                    s.phase = if out.yielded_awaiting_operator && !was_interrupted {
-                        "yielded_awaiting_operator".into()
+            return match act_res {
+                Ok(out) => {
+                    let was_interrupted =
+                        out.state == SessionTurnState::Interrupted || interrupted_reason.is_some();
+                    let final_state = if was_interrupted {
+                        SessionTurnState::Interrupted
                     } else {
-                        final_state.as_db_str().into()
+                        out.state
                     };
-                });
-                Ok(InteractiveTurnWorkflowOutput {
-                    session_id: input.session_id,
-                    turn_id: input.turn_id,
-                    run_id: input.run_id,
-                    state: final_state,
-                    lease_acquired: true,
-                    lease_released,
-                    interrupted: was_interrupted,
-                    interrupt_reason: interrupted_reason,
-                    error_summary: None,
-                    committed_events: out.committed_events,
-                    yielded_awaiting_operator: out.yielded_awaiting_operator && !was_interrupted,
-                    yield_reason: if out.yielded_awaiting_operator && !was_interrupted {
-                        out.yield_reason
-                    } else {
-                        None
-                    },
-                })
-            }
-            Err(err) => {
-                if let Some(reason) = interrupted_reason.or_else(|| {
-                    ctx.state(|s| s.interrupt_reason.clone()).or_else(|| {
-                        ctx.cancellation_token()
-                            .is_cancelled()
-                            .then(|| "workflow_cancelled".to_string())
-                    })
-                }) {
-                    mark_turn_interrupted_best_effort(
-                        ctx,
-                        &input.session_id,
-                        &input.turn_id,
-                        &reason,
-                    )
-                    .await;
-                    ctx.state_mut(|s| s.phase = "interrupted".into());
-                    Ok(InteractiveTurnWorkflowOutput {
-                        session_id: input.session_id,
-                        turn_id: input.turn_id,
-                        run_id: input.run_id,
-                        state: SessionTurnState::Interrupted,
-                        lease_acquired: true,
-                        lease_released,
-                        interrupted: true,
-                        interrupt_reason: Some(reason),
-                        error_summary: None,
-                        committed_events: 0,
-                        yielded_awaiting_operator: false,
-                        yield_reason: None,
-                    })
-                } else {
-                    let err_msg = err.to_string();
-                    let err_lower = err_msg.to_ascii_lowercase();
-                    let (failure_bucket, fault_code) =
-                        if err_lower.contains("timeout") || err_lower.contains("timedout") {
-                            ("timeout_exceeded", Some("activity_timeout"))
+                    ctx.state_mut(|s| {
+                        s.phase = if out.yielded_awaiting_operator && !was_interrupted {
+                            "yielded_awaiting_operator".into()
                         } else {
-                            ("runner_fault", Some("activity_failed"))
+                            final_state.as_db_str().into()
                         };
-                    mark_turn_failed_best_effort(
-                        ctx,
-                        &input.session_id,
-                        &input.turn_id,
-                        failure_bucket,
-                        fault_code,
-                        &err_msg,
-                    )
-                    .await;
-                    ctx.state_mut(|s| s.phase = "failed".into());
+                    });
                     Ok(InteractiveTurnWorkflowOutput {
                         session_id: input.session_id,
                         turn_id: input.turn_id,
                         run_id: input.run_id,
-                        state: SessionTurnState::Failed,
+                        state: final_state,
                         lease_acquired: true,
                         lease_released,
-                        interrupted: false,
-                        interrupt_reason: None,
-                        error_summary: Some(err_msg),
-                        committed_events: 0,
-                        yielded_awaiting_operator: false,
-                        yield_reason: None,
+                        interrupted: was_interrupted,
+                        interrupt_reason: interrupted_reason,
+                        error_summary: None,
+                        committed_events: out.committed_events,
+                        yielded_awaiting_operator: out.yielded_awaiting_operator
+                            && !was_interrupted,
+                        yield_reason: if out.yielded_awaiting_operator && !was_interrupted {
+                            out.yield_reason
+                        } else {
+                            None
+                        },
                     })
                 }
-            }
+                Err(err) => {
+                    if let Some(reason) = interrupted_reason.or_else(|| {
+                        ctx.state(|s| s.interrupt_reason.clone()).or_else(|| {
+                            ctx.cancellation_token()
+                                .is_cancelled()
+                                .then(|| "workflow_cancelled".to_string())
+                        })
+                    }) {
+                        mark_turn_interrupted_best_effort(
+                            ctx,
+                            &input.session_id,
+                            &input.turn_id,
+                            &reason,
+                        )
+                        .await;
+                        ctx.state_mut(|s| s.phase = "interrupted".into());
+                        Ok(InteractiveTurnWorkflowOutput {
+                            session_id: input.session_id,
+                            turn_id: input.turn_id,
+                            run_id: input.run_id,
+                            state: SessionTurnState::Interrupted,
+                            lease_acquired: true,
+                            lease_released,
+                            interrupted: true,
+                            interrupt_reason: Some(reason),
+                            error_summary: None,
+                            committed_events: 0,
+                            yielded_awaiting_operator: false,
+                            yield_reason: None,
+                        })
+                    } else {
+                        let err_msg = err.to_string();
+                        let err_lower = err_msg.to_ascii_lowercase();
+                        let (failure_bucket, fault_code) =
+                            if err_lower.contains("timeout") || err_lower.contains("timedout") {
+                                ("timeout_exceeded", Some("activity_timeout"))
+                            } else {
+                                ("runner_fault", Some("activity_failed"))
+                            };
+                        mark_turn_failed_best_effort(
+                            ctx,
+                            &input.session_id,
+                            &input.turn_id,
+                            failure_bucket,
+                            fault_code,
+                            &err_msg,
+                        )
+                        .await;
+                        ctx.state_mut(|s| s.phase = "failed".into());
+                        Ok(InteractiveTurnWorkflowOutput {
+                            session_id: input.session_id,
+                            turn_id: input.turn_id,
+                            run_id: input.run_id,
+                            state: SessionTurnState::Failed,
+                            lease_acquired: true,
+                            lease_released,
+                            interrupted: false,
+                            interrupt_reason: None,
+                            error_summary: Some(err_msg),
+                            committed_events: 0,
+                            yielded_awaiting_operator: false,
+                            yield_reason: None,
+                        })
+                    }
+                }
+            };
         }
+
+        unreachable!("interactive turn loop always returns")
     }
 
     /// Capacity lease grant notification delivered by `CapacityCoordinatorWorkflow` when the

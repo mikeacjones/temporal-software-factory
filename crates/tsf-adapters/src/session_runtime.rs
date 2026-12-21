@@ -52,6 +52,7 @@ use tsf_policy::console_contracts::{
     SessionEventKind, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionTurnDto,
     SessionTurnState,
 };
+use tsf_policy::execution_plan::ResolvedExecutionPlan;
 use tsf_policy::id::RunId;
 use tsf_policy::skills::{
     SkillResolutionProfile, resolve_skills_for_profile, validate_skill_rel_path,
@@ -87,7 +88,11 @@ use crate::reaper::{
     parse_tsf_runner_name,
 };
 use crate::runner::{
-    DEFAULT_LINUX_RUNNER_IMAGE, LINUX_RUNNER_IMAGE_ENV, Runner, TSF_MANAGED_LABEL,
+    DEFAULT_LINUX_RUNNER_IMAGE, LINUX_RUNNER_IMAGE_ENV, Runner, RunnerError, TSF_MANAGED_LABEL,
+};
+use crate::runner_backend::{
+    AdmittedExecutionPlan, CancellationToken as BackendCancellationToken, DEFAULT_MAX_OUTPUT_BYTES,
+    InteractiveTurnWorkload, RunnerBackendRegistry, RunnerWorkload,
 };
 use crate::time::current_unix_ms;
 
@@ -5160,6 +5165,12 @@ pub enum SessionRuntimeError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("stale execution plan for platform '{platform_id}': {reason}")]
+    StaleExecutionPlan {
+        platform_id: String,
+        reason: String,
+    },
+
     #[error("turn executor error: {0}")]
     Executor(String),
 }
@@ -8652,6 +8663,19 @@ pub trait SessionTurnExecutor: Send + Sync {
         })
     }
 
+    /// Execute one streaming attempt against an optional admitted Phase 4C [`ResolvedExecutionPlan`]
+    /// (Spec §3.3, ADR-0021). Defaults to [`Self::execute_attempt_streaming`].
+    fn execute_attempt_streaming_with_plan<'a>(
+        &'a self,
+        req: ExecuteTurnAttemptRequest,
+        cancel: TurnCancellationToken,
+        line_tx: mpsc::UnboundedSender<String>,
+        resolved_plan: Option<ResolvedExecutionPlan>,
+    ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
+        let _ = resolved_plan;
+        self.execute_attempt_streaming(req, cancel, line_tx)
+    }
+
     /// Tear down / kill an active disposable container cleanly during `/interrupt` or `/close`.
     fn kill_container<'a>(
         &'a self,
@@ -11075,10 +11099,12 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
 }
 
 /// Live disposable-container [`SessionTurnExecutor`] backed by [`DockerSessionContainerExecutor`]
-/// (and forwarding cleanup to [`Runner`] when provided).
+/// (and routing admitted `DisposableRunner` turns through [`RunnerBackendRegistry`] when provided,
+/// Spec §3.3, ADR-0021).
 pub struct RunnerSessionTurnExecutor {
     runner: Arc<dyn Runner>,
     docker_executor: DockerSessionContainerExecutor,
+    runner_backend_registry: Option<Arc<RunnerBackendRegistry>>,
 }
 
 impl RunnerSessionTurnExecutor {
@@ -11086,12 +11112,203 @@ impl RunnerSessionTurnExecutor {
         Self {
             runner,
             docker_executor: DockerSessionContainerExecutor::default(),
+            runner_backend_registry: None,
         }
     }
 
     pub fn with_docker_config(mut self, config: DockerSessionContainerConfig) -> Self {
         self.docker_executor = DockerSessionContainerExecutor::new(config);
         self
+    }
+
+    /// Wire the host-owned [`RunnerBackendRegistry`] so disposable interactive turns with a
+    /// [`ResolvedExecutionPlan`] verify live revisions and execute through [`RunnerBackend`]
+    /// (Spec §3.3, ADR-0021).
+    pub fn with_runner_backend_registry(
+        mut self,
+        registry: Arc<RunnerBackendRegistry>,
+    ) -> Self {
+        self.runner_backend_registry = Some(registry);
+        self
+    }
+
+    async fn execute_disposable_via_runner_backend(
+        &self,
+        registry: &RunnerBackendRegistry,
+        plan: ResolvedExecutionPlan,
+        req: ExecuteTurnAttemptRequest,
+        cancel: TurnCancellationToken,
+        line_tx: mpsc::UnboundedSender<String>,
+    ) -> Result<ExecuteTurnAttemptOutput, SessionRuntimeError> {
+        validate_session_execution_mode(req.profile, req.execution_mode)?;
+        validate_session_harness(
+            req.profile,
+            req.adapter_kind.harness_str(),
+            self.docker_executor.config.allow_claude_opt_in,
+        )?;
+        if cancel.is_cancelled() {
+            return Ok(ExecuteTurnAttemptOutput {
+                interrupted: true,
+                ..Default::default()
+            });
+        }
+
+        let Some(backend) = registry.get(&plan.platform_id) else {
+            return Err(SessionRuntimeError::StaleExecutionPlan {
+                platform_id: plan.platform_id.0.clone(),
+                reason: "platform not found in RunnerBackendRegistry".into(),
+            });
+        };
+
+        // Fail-closed live revision verification BEFORE launching any Runner (Spec §3.3).
+        let live = backend.inspect().await.map_err(|err| {
+            SessionRuntimeError::StaleExecutionPlan {
+                platform_id: plan.platform_id.0.clone(),
+                reason: format!("live platform inspection failed: {err}"),
+            }
+        })?;
+        plan.verify_matches_live(&live).map_err(|err| {
+            SessionRuntimeError::StaleExecutionPlan {
+                platform_id: plan.platform_id.0.clone(),
+                reason: err.to_string(),
+            }
+        })?;
+
+        let attempt_budget = match req.remaining_timeout {
+            Some(rem) => rem.min(MAX_SESSION_TURN_TIMEOUT),
+            None => match req.timeout_secs {
+                Some(secs) => Duration::from_secs(secs.clamp(
+                    MIN_SESSION_TURN_TIMEOUT_SECS,
+                    MAX_SESSION_TURN_TIMEOUT_SECS,
+                )),
+                None => self.docker_executor.config.turn_timeout.min(MAX_SESSION_TURN_TIMEOUT),
+            },
+        };
+        if attempt_budget.is_zero() {
+            return Ok(ExecuteTurnAttemptOutput {
+                timed_out: true,
+                ..Default::default()
+            });
+        }
+        let cli_timeout_secs = attempt_budget
+            .as_secs()
+            .saturating_add(u64::from(attempt_budget.subsec_nanos() > 0))
+            .clamp(1, MAX_SESSION_TURN_TIMEOUT_SECS);
+
+        let invocation = build_cli_turn_invocation_for_session(
+            req.adapter_kind,
+            &req.prompt,
+            req.cli_session_ref.as_deref(),
+            None,
+            &self.docker_executor.config.tsf_bin_container_path,
+            None,
+            req.profile,
+            &req.session_id,
+            &req.turn_id,
+            cli_timeout_secs,
+        );
+        let mut cmd_parts = Vec::with_capacity(invocation.args.len() + 1);
+        cmd_parts.push(
+            shell_single_quote(&invocation.program).map_err(SessionRuntimeError::Executor)?,
+        );
+        for arg in &invocation.args {
+            cmd_parts.push(shell_single_quote(arg).map_err(SessionRuntimeError::Executor)?);
+        }
+        let base_cmd = cmd_parts.join(" ");
+        let command = match invocation.stdin_payload.as_deref() {
+            Some(stdin_text) if !stdin_text.is_empty() => format!(
+                "printf '%s' {} | {base_cmd}",
+                shell_single_quote(stdin_text).map_err(SessionRuntimeError::Executor)?
+            ),
+            _ => base_cmd,
+        };
+
+        let mut env = invocation.env_set;
+        env.push(("TSF_SESSION_ID".to_string(), req.session_id.clone()));
+        env.push(("TSF_TURN_ID".to_string(), req.turn_id.clone()));
+
+        let run_id = parse_tsf_runner_name(&req.container_name).unwrap_or_else(|| {
+            RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce()))
+        });
+        let admitted = AdmittedExecutionPlan {
+            run_id,
+            workitem_id: Some(req.owner_workflow_id.clone()),
+            owner_workflow_id: Some(req.owner_workflow_id.clone()),
+            plan: plan.clone(),
+        };
+        let workload = RunnerWorkload::InteractiveTurn(InteractiveTurnWorkload {
+            session_id: req.session_id.clone(),
+            turn_id: req.turn_id.clone(),
+            workspace_tar: None,
+            caches: Vec::new(),
+            env,
+            command,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        });
+
+        let backend_cancel = BackendCancellationToken::new();
+        let cancel_bridge = cancel.clone();
+        let backend_cancel_bridge = backend_cancel.clone();
+        let cancel_task = tokio::spawn(async move {
+            cancel_bridge.cancelled().await;
+            backend_cancel_bridge.cancel();
+        });
+
+        let exec_res = tokio::time::timeout(
+            attempt_budget,
+            backend.execute(&admitted, workload, backend_cancel.clone()),
+        )
+        .await;
+        cancel_task.abort();
+
+        match exec_res {
+            Err(_elapsed) => {
+                backend_cancel.cancel();
+                Ok(ExecuteTurnAttemptOutput {
+                    timed_out: true,
+                    ..Default::default()
+                })
+            }
+            Ok(Err(RunnerError::StaleExecutionPlan {
+                expected_platform_rev,
+                live_platform_rev,
+                expected_image_rev,
+                live_image_rev,
+            })) => Err(SessionRuntimeError::StaleExecutionPlan {
+                platform_id: plan.platform_id.0,
+                reason: format!(
+                    "revision drift (platform {expected_platform_rev} != {live_platform_rev}, image {expected_image_rev} != {live_image_rev})"
+                ),
+            }),
+            Ok(Err(RunnerError::Cancelled { .. })) => Ok(ExecuteTurnAttemptOutput {
+                interrupted: true,
+                ..Default::default()
+            }),
+            Ok(Err(other)) => Err(SessionRuntimeError::Executor(format!(
+                "RunnerBackend interactive turn execution failed: {other}"
+            ))),
+            Ok(Ok(outcome)) => {
+                let raw_out = outcome
+                    .steps
+                    .first()
+                    .map(|s| s.output.as_str())
+                    .unwrap_or(outcome.combined_output.as_str());
+                let stdout_lines: Vec<String> = raw_out
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                for line in &stdout_lines {
+                    let _ = line_tx.send(line.clone());
+                }
+                Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines,
+                    cli_session_ref: req.cli_session_ref,
+                    exit_code: outcome.exit_code,
+                    interrupted: cancel.is_cancelled(),
+                    ..Default::default()
+                })
+            }
+        }
     }
 }
 
@@ -11110,6 +11327,27 @@ impl SessionTurnExecutor for RunnerSessionTurnExecutor {
         cancel: TurnCancellationToken,
         line_tx: mpsc::UnboundedSender<String>,
     ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
+        self.docker_executor
+            .execute_attempt_streaming(req, cancel, line_tx)
+    }
+
+    fn execute_attempt_streaming_with_plan<'a>(
+        &'a self,
+        req: ExecuteTurnAttemptRequest,
+        cancel: TurnCancellationToken,
+        line_tx: mpsc::UnboundedSender<String>,
+        resolved_plan: Option<ResolvedExecutionPlan>,
+    ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
+        if req.execution_mode == SessionExecutionMode::DisposableRunner
+            && let Some(plan) = resolved_plan
+            && let Some(registry) = self.runner_backend_registry.as_ref()
+        {
+            let registry = Arc::clone(registry);
+            return Box::pin(async move {
+                self.execute_disposable_via_runner_backend(&registry, plan, req, cancel, line_tx)
+                    .await
+            });
+        }
         self.docker_executor
             .execute_attempt_streaming(req, cancel, line_tx)
     }
@@ -11215,6 +11453,7 @@ pub struct InteractiveSessionRuntime {
     state_dir: PathBuf,
     continuations: ContinuationStore,
     executor: Arc<dyn SessionTurnExecutor>,
+    runner_backend_registry: Option<Arc<RunnerBackendRegistry>>,
     caps: SessionConcurrencyCaps,
     allow_claude_opt_in: bool,
     active_turns: Arc<Mutex<HashMap<(String, String), ActiveTurnHandle>>>,
@@ -11232,10 +11471,21 @@ impl InteractiveSessionRuntime {
             continuations: ContinuationStore::new(&state_dir_buf),
             state_dir: state_dir_buf,
             executor,
+            runner_backend_registry: None,
             caps: SessionConcurrencyCaps::default(),
             allow_claude_opt_in: false,
             active_turns: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attach a host-owned [`RunnerBackendRegistry`] for fail-closed live revision verification
+    /// when a turn carries an admitted [`ResolvedExecutionPlan`] (Spec §3.3, ADR-0021).
+    pub fn with_runner_backend_registry(
+        mut self,
+        registry: Arc<RunnerBackendRegistry>,
+    ) -> Self {
+        self.runner_backend_registry = Some(registry);
+        self
     }
 
     pub fn with_concurrency_caps(mut self, caps: SessionConcurrencyCaps) -> Self {
@@ -11362,6 +11612,16 @@ impl InteractiveSessionRuntime {
         &self,
         req: RunInteractiveTurnRequest,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
+        self.execute_turn_with_plan(req, None).await
+    }
+
+    /// Execute one interactive turn end-to-end against an optional admitted Phase 4C
+    /// [`ResolvedExecutionPlan`] (Spec §3.3, ADR-0021).
+    pub async fn execute_turn_with_plan(
+        &self,
+        req: RunInteractiveTurnRequest,
+        resolved_plan: Option<ResolvedExecutionPlan>,
+    ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
         let (cancel, container_name) = match self.check_and_register_turn(&req) {
             Ok(pair) => pair,
             Err(err) => {
@@ -11377,7 +11637,7 @@ impl InteractiveSessionRuntime {
                 return Err(err);
             }
         };
-        self.execute_turn_with_registered_handle(req, cancel, container_name)
+        self.execute_turn_with_registered_handle_and_plan(req, cancel, container_name, resolved_plan)
             .await
     }
 
@@ -11387,6 +11647,19 @@ impl InteractiveSessionRuntime {
         req: RunInteractiveTurnRequest,
         cancel: TurnCancellationToken,
         container_name: String,
+    ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
+        self.execute_turn_with_registered_handle_and_plan(req, cancel, container_name, None)
+            .await
+    }
+
+    /// Execute a pre-registered turn against an optional admitted Phase 4C [`ResolvedExecutionPlan`]
+    /// (Spec §3.3, ADR-0021).
+    pub async fn execute_turn_with_registered_handle_and_plan(
+        &self,
+        req: RunInteractiveTurnRequest,
+        cancel: TurnCancellationToken,
+        container_name: String,
+        resolved_plan: Option<ResolvedExecutionPlan>,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
         let mut permit_guard = ActiveTurnPermitGuard {
             active_turns: Arc::clone(&self.active_turns),
@@ -11423,10 +11696,13 @@ impl InteractiveSessionRuntime {
                 &container_name,
                 cancel,
                 started_ms,
+                resolved_plan,
             )
             .await;
 
-        if let Err(ref err) = result {
+        if let Err(ref err) = result
+            && !matches!(err, SessionRuntimeError::StaleExecutionPlan { .. })
+        {
             self.fail_turn_best_effort(
                 &req.session_id,
                 &req.turn_id,
@@ -11440,6 +11716,7 @@ impl InteractiveSessionRuntime {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_turn_inner(
         &self,
         req: &RunInteractiveTurnRequest,
@@ -11448,7 +11725,32 @@ impl InteractiveSessionRuntime {
         container_name: &str,
         cancel: TurnCancellationToken,
         started_ms: i64,
+        resolved_plan: Option<ResolvedExecutionPlan>,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
+        // Defense-in-depth fail-closed live revision check when an admitted plan + registry are present.
+        if req.execution_mode == SessionExecutionMode::DisposableRunner
+            && let Some(ref plan) = resolved_plan
+            && let Some(ref registry) = self.runner_backend_registry
+        {
+            let Some(backend) = registry.get(&plan.platform_id) else {
+                return Err(SessionRuntimeError::StaleExecutionPlan {
+                    platform_id: plan.platform_id.0.clone(),
+                    reason: "platform not found in RunnerBackendRegistry".into(),
+                });
+            };
+            let live = backend.inspect().await.map_err(|err| {
+                SessionRuntimeError::StaleExecutionPlan {
+                    platform_id: plan.platform_id.0.clone(),
+                    reason: format!("live platform inspection failed: {err}"),
+                }
+            })?;
+            plan.verify_matches_live(&live).map_err(|err| {
+                SessionRuntimeError::StaleExecutionPlan {
+                    platform_id: plan.platform_id.0.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+        }
         // Round-5 #14 & #7: For `BootstrapContainer` turns, enforce the B2 skip gate fail-closed
         // across BOTH `bootstrap-checkpoint.json` and SQLite `RunsLedger` AND enforce Spec §5.2
         // `gpt-6.3-astra` High BEFORE launching any executor!
@@ -11673,9 +11975,12 @@ impl InteractiveSessionRuntime {
             .with_initial_context(req.model.clone(), cli_session_ref.clone());
 
             let cancel_on_terminal = cancel.clone();
-            let exec_fut =
-                self.executor
-                    .execute_attempt_streaming(attempt_req, cancel.clone(), line_tx);
+            let exec_fut = self.executor.execute_attempt_streaming_with_plan(
+                attempt_req,
+                cancel.clone(),
+                line_tx,
+                resolved_plan.clone(),
+            );
             let consume_fut = async move {
                 let mut stream_err: Option<SessionRuntimeError> = None;
                 let mut turn_already_terminal = false;

@@ -117,6 +117,8 @@ impl GatedAgentActivities {
             perf_guard_results: Vec::new(),
             perf_evidence: None,
             verified_companions: Vec::new(),
+            check_group_name: None,
+            failure_artifact_paths: Vec::new(),
         })
     }
 
@@ -384,6 +386,18 @@ impl GatedAgentActivities {
     ) -> Result<ReconcileOrphanResourcesOutput, ActivityError> {
         unreachable!()
     }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
+    }
 }
 
 fn make_agent_run_input(
@@ -421,6 +435,7 @@ fn make_agent_run_input(
             verification_contract: None,
             contract_sha256: None,
             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+            resolved_plan: None,
         }),
         coordinator_workflow_id: Some(coord_id.into()),
         timing: WorkflowTimingConfig::fast_test(),
@@ -709,6 +724,8 @@ impl LifecycleActivities {
             perf_guard_results: Vec::new(),
             perf_evidence: None,
             verified_companions: Vec::new(),
+            check_group_name: None,
+            failure_artifact_paths: Vec::new(),
         })
     }
 
@@ -1066,6 +1083,18 @@ impl LifecycleActivities {
         _input: ReconcileOrphanResourcesInput,
     ) -> Result<ReconcileOrphanResourcesOutput, ActivityError> {
         unreachable!()
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 
@@ -1486,6 +1515,8 @@ impl BaseCheckGateActivities {
             perf_guard_results: Vec::new(),
             perf_evidence: None,
             verified_companions: Vec::new(),
+            check_group_name: None,
+            failure_artifact_paths: Vec::new(),
         })
     }
 
@@ -1596,6 +1627,18 @@ impl BaseCheckGateActivities {
             status: tsf_policy::trigger::BrakePublicationStatus::Exhausted,
             inbox_event_recorded: true,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 
@@ -1771,6 +1814,8 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                             verification_contract: None,
                             autonomy_mode: AutonomyMode::HumanMerge,
                             climb_name: None,
+                            resolved_plan: None,
+                            check_group_name: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -1943,6 +1988,18 @@ impl FallbackAgentActivities {
             started_at_ms: 1,
             finished_at_ms: 11,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 
@@ -2378,6 +2435,18 @@ impl NeonAstraV2RebindActivities {
             finished_at_ms: 13,
         })
     }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
+    }
 }
 
 #[tokio::test]
@@ -2471,6 +2540,7 @@ async fn run_workflow_selects_neon_astra_high_v2_and_rebinds_slot_to_codex() {
                             verification_contract: None,
                             contract_sha256: None,
                             autonomy_mode: AutonomyMode::HumanMerge,
+                            resolved_plan: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::default(),

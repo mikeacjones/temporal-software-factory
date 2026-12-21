@@ -242,6 +242,7 @@ mod main_v1_workitem_fixture {
                             verification_contract: None,
                             contract_sha256: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            resolved_plan: None,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,
@@ -333,6 +334,8 @@ mod main_v1_workitem_fixture {
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                             climb_name: None,
+                            resolved_plan: None,
+                            check_group_name: None,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,
@@ -650,6 +653,8 @@ mod main_v1_workitem_fixture {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             })
         }
 
@@ -666,6 +671,18 @@ mod main_v1_workitem_fixture {
                 base_cache_written: false,
                 pinned_comment_id: Some(77),
             })
+        }
+
+        #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+        async fn resolve_execution_plan(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            input: tsf_workflows::activities::ResolveExecutionPlanInput,
+        ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+            Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+                input.fallback_pool,
+                input.requested_timeout_minutes,
+            ))
         }
     }
 
@@ -963,6 +980,7 @@ mod compat_20406fa_feature_fixture {
                         verification_contract: None,
                         contract_sha256: None,
                         autonomy_mode: input.autonomy_mode,
+                        resolved_plan: None,
                     }),
                     coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                     timing: input.timing,
@@ -1449,6 +1467,18 @@ mod compat_20406fa_feature_fixture {
                 failure_code: None,
             })
         }
+
+        #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+        async fn resolve_execution_plan(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            input: tsf_workflows::activities::ResolveExecutionPlanInput,
+        ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+            Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+                input.fallback_pool,
+                input.requested_timeout_minutes,
+            ))
+        }
     }
 
     #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
@@ -1859,6 +1889,7 @@ mod compat_d3fef61_feature_fixture {
                         verification_contract: None,
                         contract_sha256: None,
                         autonomy_mode: input.autonomy_mode,
+                        resolved_plan: None,
                     }),
                     coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                     timing: input.timing,
@@ -2563,6 +2594,18 @@ mod compat_d3fef61_feature_fixture {
                 detail: "verified".into(),
             })
         }
+
+        #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+        async fn resolve_execution_plan(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            input: tsf_workflows::activities::ResolveExecutionPlanInput,
+        ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+            Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+                input.fallback_pool,
+                input.requested_timeout_minutes,
+            ))
+        }
     }
 
     #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
@@ -3082,6 +3125,8 @@ mod p4a_publish_recovery_fixture {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             })
         }
 
@@ -3109,6 +3154,18 @@ mod p4a_publish_recovery_fixture {
                 base_cache_written: false,
                 pinned_comment_id: Some(56),
             })
+        }
+
+        #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+        async fn resolve_execution_plan(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            input: tsf_workflows::activities::ResolveExecutionPlanInput,
+        ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+            Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+                input.fallback_pool,
+                input.requested_timeout_minutes,
+            ))
         }
     }
 

@@ -1470,6 +1470,7 @@ async fn worker_tsf_otlp_endpoint_exports_correlated_tracer_data_workflow_activi
                         context_markdown: None,
                         pool: tsf_policy::config::RunnerPool::LinuxStandard,
                         checkout_target: None,
+                        resolved_plan: None,
                         timeout_minutes: Some(15),
                         extra_refspecs: Vec::new(),
                         immutable_globs: Vec::new(),

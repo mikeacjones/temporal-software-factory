@@ -779,6 +779,7 @@ async fn explore_executes_read_only_at_base_branch_records_discoveries_stamps_co
                             verification_contract: None,
                             contract_sha256: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            resolved_plan: None,
                         }),
                         coordinator_workflow_id: None,
                         timing: WorkflowTimingConfig::fast_test(),

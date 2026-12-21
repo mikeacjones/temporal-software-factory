@@ -151,6 +151,7 @@ pub async fn execute_scheduled_upstream_watch(
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             };
 
             let started = ctx

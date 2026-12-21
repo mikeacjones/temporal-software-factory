@@ -809,6 +809,8 @@ async fn public_release_two_step_pipeline_extracts_whitelist_enforces_public_own
                     perf_guard_results: Vec::new(),
                     perf_evidence: None,
                     verified_companions: Vec::new(),
+                    check_group_name: None,
+                    failure_artifact_paths: Vec::new(),
                 })
             })
         }

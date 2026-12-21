@@ -117,6 +117,18 @@ impl RecordingOrchestratorActivities {
     ) -> Result<ExecuteAutonomousMergeOutput, ActivityError> {
         panic!("INVARIANT VIOLATION: ReleaseStagingWorkflow must NEVER auto-merge either Draft PR");
     }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    pub async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -335,6 +347,18 @@ impl RecordingTrustedReleaseActivities {
             attached_internal_groups: vec!["internal-qa-group-uuid".into()],
             summary: "Upserted en-US What to Test and attached internal group".into(),
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    pub async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 
@@ -1090,6 +1114,8 @@ async fn release_staging_workflow_enforces_real_coordinator_admission_queuing_an
                             maintenance_barrier: false,
                             trusted_macos_release: true,
                             owner_workflow_id: None,
+                            capacity_group: None,
+                            memory_mib: None,
                         },
                         WorkflowSignalOptions::default(),
                     )

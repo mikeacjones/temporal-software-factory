@@ -19,6 +19,7 @@ use tsf_policy::config::{
 use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, SessionTurnState};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
+use tsf_policy::execution_plan::{ResolvedExecutionPlan, RunnerRequirements};
 use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::feature::{
@@ -92,6 +93,13 @@ pub struct ExecuteCheckRunInput {
     pub autonomy_mode: AutonomyMode,
     #[serde(default)]
     pub climb_name: Option<String>,
+    /// Phase 4C immutable admitted execution plan recorded in workflow history before capacity
+    /// admission (Spec §3.3, ADR-0021).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_plan: Option<ResolvedExecutionPlan>,
+    /// Optional `.tsf.toml` v2 Check group name executed atomically by this Run (Spec §3.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_group_name: Option<String>,
 }
 
 const fn default_linux_standard() -> RunnerPool {
@@ -244,6 +252,12 @@ pub struct ExecuteCheckRunOutput {
     /// during this Check Run so external Brake publication never posts to a moved companion head.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_companions: Vec<VerifiedCompanionRepo>,
+    /// Optional `.tsf.toml` v2 Check group name executed by this Run (Spec §3.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_group_name: Option<String>,
+    /// Bounded failure artifact paths captured when a `.tsf.toml` v2 Check group fails (Spec §3.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_artifact_paths: Vec<String>,
 }
 
 /// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.
@@ -349,6 +363,10 @@ pub struct ExecuteAgentRunInput {
     pub contract_sha256: Option<String>,
     #[serde(default = "default_autonomy_mode")]
     pub autonomy_mode: AutonomyMode,
+    /// Phase 4C immutable admitted execution plan recorded in workflow history before capacity
+    /// admission (Spec §3.3, ADR-0021).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_plan: Option<ResolvedExecutionPlan>,
 }
 
 /// Structured outcome returned by `RunnerActivities::execute_agent_run` after atomically
@@ -1757,6 +1775,15 @@ impl OrchestratorActivities {
     pub fn mark_session_turn_failed(
         input: MarkSessionTurnFailedInput,
     ) -> MarkSessionTurnFailedOutput {
+        unimplemented!()
+    }
+
+    // --- Phase 4C: Host-Owned Execution Platform Admission & .tsf.toml v2 Check Groups ---
+    /// Resolve pinned repository requirements + verified host capabilities into an immutable
+    /// [`ResolvedExecutionPlan`] (plus ordered `.tsf.toml` v2 Check group plans for Checks)
+    /// BEFORE requesting capacity from `CapacityCoordinatorWorkflow` (Spec §3.2, §3.3, ADR-0021).
+    #[activity(name = "resolve_execution_plan")]
+    pub fn resolve_execution_plan(input: ResolveExecutionPlanInput) -> ResolveExecutionPlanOutput {
         unimplemented!()
     }
 }
@@ -3738,6 +3765,10 @@ pub struct ExecuteInteractiveTurnInput {
     /// Optional per-turn execution deadline in seconds (clamped to `60s..=2100s`, 20m default / 35m max).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Phase 4C immutable admitted execution plan recorded in workflow history before capacity
+    /// admission (Spec §3.3, ADR-0021).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_plan: Option<ResolvedExecutionPlan>,
 }
 
 /// Output from `OrchestratorActivities::execute_interactive_turn`.
@@ -3802,4 +3833,133 @@ pub struct MarkSessionTurnFailedInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkSessionTurnFailedOutput {
     pub transitioned: bool,
+}
+
+// --- Phase 4C Spec §3.2–§3.3: Execution Plan Resolution & Ordered Check Groups ---
+
+/// Workload kind resolved into an immutable [`ResolvedExecutionPlan`] (Spec §3.3, ADR-0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionPlanTaskKind {
+    Check,
+    Agent,
+    InteractiveTurn,
+}
+
+/// One ordered `.tsf.toml` v2 Check group paired with its admitted [`ResolvedExecutionPlan`]
+/// (Spec §3.2, ADR-0021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedCheckGroupPlan {
+    pub name: String,
+    pub plan: ResolvedExecutionPlan,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts_on_failure: Vec<String>,
+}
+
+/// Input to `OrchestratorActivities::resolve_execution_plan` (Spec §3.2, §3.3, ADR-0021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveExecutionPlanInput {
+    pub run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workitem_id: Option<String>,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    pub task_kind: ExecutionPlanTaskKind,
+    /// Optional task/role name for `.tsf.toml` `task_pools` overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_name: Option<String>,
+    /// Optional explicit Check group name when resolving a single `.tsf.toml` v2 Check group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_group_name: Option<String>,
+    /// Legacy fallback `RunnerPool` used when `.tsf.toml` is absent or for v1 compatibility.
+    #[serde(default = "default_linux_standard")]
+    pub fallback_pool: RunnerPool,
+    /// Optional explicit timeout request (minutes), clamped by host/project ceilings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_timeout_minutes: Option<u32>,
+    /// Optional explicit portable requirements override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_requirements: Option<RunnerRequirements>,
+}
+
+/// Output from `OrchestratorActivities::resolve_execution_plan` (Spec §3.2, §3.3, ADR-0021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveExecutionPlanOutput {
+    pub plan: ResolvedExecutionPlan,
+    /// Ordered resolved `.tsf.toml` v2 Check groups when resolving a Check task.
+    /// Empty or single-element for `.tsf.toml` v1 repositories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_groups: Vec<ResolvedCheckGroupPlan>,
+}
+
+impl ResolveExecutionPlanOutput {
+    /// Synthesize a deterministic backward-compatible [`ResolveExecutionPlanOutput`] for a legacy
+    /// [`RunnerPool`] (used in lightweight test harnesses and unconfigured fallback workers).
+    pub fn fallback_for_pool(pool: RunnerPool, timeout_minutes: Option<u32>) -> Self {
+        use std::collections::BTreeSet;
+        use tsf_policy::execution_plan::{
+            CapacityGroupId, PlatformId, ResourceAllocation, RunnerCapability,
+            RunnerIsolationProfile,
+        };
+        let timeout = timeout_minutes.map(|t| t.clamp(1, tsf_policy::config::HOST_MAX_TIMEOUT_MINUTES));
+        let plan = match pool {
+            RunnerPool::LinuxStandard => ResolvedExecutionPlan {
+                platform_id: PlatformId("studio-linux-base".to_string()),
+                platform_revision: "fallback-v1".to_string(),
+                image_revision: "fallback-linux".to_string(),
+                capabilities: BTreeSet::from([RunnerCapability("linux".to_string())]),
+                allocation: ResourceAllocation {
+                    memory_mib: 8 * 1024,
+                    vcpus: 4,
+                    ephemeral_disk_gib: None,
+                },
+                capacity_group: CapacityGroupId("studio-linux".to_string()),
+                task_queue: "runner-linux".to_string(),
+                isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+                timeout_minutes: timeout,
+            },
+            RunnerPool::LinuxHeavy => ResolvedExecutionPlan {
+                platform_id: PlatformId("studio-linux-base".to_string()),
+                platform_revision: "fallback-v1".to_string(),
+                image_revision: "fallback-linux".to_string(),
+                capabilities: BTreeSet::from([RunnerCapability("linux".to_string())]),
+                allocation: ResourceAllocation {
+                    memory_mib: 16 * 1024,
+                    vcpus: 8,
+                    ephemeral_disk_gib: None,
+                },
+                capacity_group: CapacityGroupId("studio-linux".to_string()),
+                task_queue: "runner-linux".to_string(),
+                isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+                timeout_minutes: timeout,
+            },
+            RunnerPool::MacosXcode => ResolvedExecutionPlan {
+                platform_id: PlatformId("studio-macos-xcode".to_string()),
+                platform_revision: "fallback-v1".to_string(),
+                image_revision: "fallback-macos".to_string(),
+                capabilities: BTreeSet::from([
+                    RunnerCapability("macos".to_string()),
+                    RunnerCapability("xcode".to_string()),
+                ]),
+                allocation: ResourceAllocation {
+                    memory_mib: 24 * 1024,
+                    vcpus: 6,
+                    ephemeral_disk_gib: None,
+                },
+                capacity_group: CapacityGroupId("studio-macos".to_string()),
+                task_queue: "runner-macos".to_string(),
+                isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+                timeout_minutes: timeout,
+            },
+        };
+        Self {
+            plan,
+            check_groups: Vec::new(),
+        }
+    }
 }

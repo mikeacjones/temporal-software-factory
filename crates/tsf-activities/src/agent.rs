@@ -37,6 +37,7 @@ use tsf_adapters::runner::{
     AgentArchiveInput, RunArchiveManifest, Runner, RunnerCliExecRequest, RunnerContainerSpec,
     RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
 };
+use tsf_adapters::runner_backend::RunnerBackendRegistry;
 use tsf_adapters::stage_home::{
     AgyUsageRunner, BasePinnedInstructions, COLD_CHECKOUT_QUARANTINE_SHELL_CMD, HostAgyUsageRunner,
     StageRunnerHomeOptions, StageRunnerHomeRequest, StagedRunnerHome,
@@ -78,6 +79,7 @@ use tsf_policy::wayfinder::{
 };
 use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteAgentRunOutput};
 
+use crate::execution_plan::stale_execution_plan_activity_error;
 use crate::runner_common::{
     CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     PersistedCompanionBundleMeta, ensure_egress_guard, find_delivery_branch_at_sha,
@@ -159,6 +161,9 @@ pub struct RunnerAgentRunConfig {
     pub override_guest_cli_script: Option<String>,
     /// Optional wall-clock deadline override in seconds (for fast tests).
     pub deadline_budget_override: Option<Duration>,
+    /// Optional Phase 4C host-owned [`RunnerBackendRegistry`] used to verify live platform/image
+    /// revisions against `input.resolved_plan` before launching any Agent Runner (Spec §3.3).
+    pub runner_backend_registry: Option<Arc<RunnerBackendRegistry>>,
 }
 
 impl RunnerAgentRunConfig {
@@ -196,7 +201,17 @@ impl RunnerAgentRunConfig {
             committer_email: "tsf-runner@local".into(),
             override_guest_cli_script: None,
             deadline_budget_override: None,
+            runner_backend_registry: None,
         }
+    }
+
+    /// Attach a host-owned [`RunnerBackendRegistry`] for Phase 4C admitted execution (Spec §3.3).
+    pub fn with_runner_backend_registry(
+        mut self,
+        registry: Arc<RunnerBackendRegistry>,
+    ) -> Self {
+        self.runner_backend_registry = Some(registry);
+        self
     }
 
     /// Override the git `user.name` and `user.email` written to `<guest_home>/.gitconfig`.
@@ -437,6 +452,32 @@ impl RunnerAgentRunExecutor {
                 }));
             }
         }
+
+        // 1b. Phase 4C fail-closed live revision verification BEFORE quota preflight or Runner launch (Spec §3.3).
+        let admitted_platform_image: Option<String> = if let (Some(plan), Some(registry)) = (
+            input.resolved_plan.as_ref(),
+            self.cfg.runner_backend_registry.as_ref(),
+        ) {
+            let Some(backend) = registry.get(&plan.platform_id) else {
+                return Err(stale_execution_plan_activity_error(format!(
+                    "admitted platform '{}' not found in RunnerBackendRegistry",
+                    plan.platform_id
+                )));
+            };
+            let live_caps = backend.inspect().await.map_err(|err| {
+                stale_execution_plan_activity_error(format!(
+                    "failed to inspect admitted platform '{}': {err}",
+                    plan.platform_id
+                ))
+            })?;
+            if let Err(drift_err) = plan.verify_matches_live(&live_caps) {
+                return Err(stale_execution_plan_activity_error(drift_err.to_string()));
+            }
+            let pcfg = backend.platform_config();
+            pcfg.image.clone().or_else(|| pcfg.base_image.clone())
+        } else {
+            None
+        };
 
         // 2. Serialized quota preflight & Gemini-first routing across standard/heavy/cross-family tiers.
         let availability = self
@@ -1054,7 +1095,7 @@ impl RunnerAgentRunExecutor {
             run_id: input.run_id,
             workitem_id: input.workitem_id.clone(),
             pool: input.pool,
-            image: self.cfg.runner.image().to_string(),
+            image: admitted_platform_image.unwrap_or_else(|| self.cfg.runner.image().to_string()),
             caches,
             env: container_env,
         };

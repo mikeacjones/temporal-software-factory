@@ -300,6 +300,8 @@ fn check_input(
         verification_contract: None,
         autonomy_mode,
         climb_name: None,
+        resolved_plan: None,
+        check_group_name: None,
     }
 }
 

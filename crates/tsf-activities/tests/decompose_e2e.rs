@@ -791,6 +791,8 @@ impl CheckRunExecutor for StubCheckExecutor {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             })
         })
     }

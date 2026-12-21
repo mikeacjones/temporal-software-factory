@@ -489,6 +489,8 @@ async fn check_and_adversarial_gate0_reconcile_missing_egress_guard_automaticall
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -535,6 +537,8 @@ async fn check_and_adversarial_gate0_reconcile_missing_egress_guard_automaticall
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -659,6 +663,8 @@ async fn check_container_stages_base_branch_and_origin_refs_for_git_diff_contrac
                 verification_contract: Some(untouched_contract),
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -724,6 +730,8 @@ async fn check_container_stages_base_branch_and_origin_refs_for_git_diff_contrac
                 verification_contract: Some(diff_contract),
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -838,6 +846,7 @@ async fn agent_run_reconciles_egress_guard_and_maps_trapped_sigterm_timeout_to_t
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: AutonomyMode::HumanMerge,
+        resolved_plan: None,
     };
 
     let out = RunnerAgentRunExecutor::new(cfg)

@@ -333,6 +333,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )

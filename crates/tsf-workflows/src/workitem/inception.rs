@@ -143,6 +143,7 @@ async fn run_stage1_child(
             verification_contract: None,
             contract_sha256: None,
             autonomy_mode: input.autonomy_mode,
+            resolved_plan: None,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,

@@ -146,6 +146,7 @@ pub(crate) async fn run_wayfinder_task(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
     };
 
     let agent_out = match execute_child_agent_run(

@@ -158,6 +158,18 @@ impl ScriptedInceptionActivities {
             issue_created: true,
         })
     }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
+    }
 }
 
 fn build_inception_workflow_input(

@@ -340,6 +340,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
         verification_contract: context.verification_contract.clone(),
         contract_sha256: context.contract_sha256.clone(),
         autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
     };
 
     let agent_out = match execute_child_agent_run(

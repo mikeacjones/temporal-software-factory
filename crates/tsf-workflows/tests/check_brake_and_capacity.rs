@@ -142,6 +142,8 @@ impl ScriptedActivities {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             }),
             "sha-flaky" if attempt == 1 => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -168,6 +170,8 @@ impl ScriptedActivities {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             }),
             "sha-broken-head" | "sha-broken-base" => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -194,6 +198,8 @@ impl ScriptedActivities {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             }),
             _ => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -220,6 +226,8 @@ impl ScriptedActivities {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             }),
         }
     }
@@ -417,6 +425,18 @@ impl ScriptedActivities {
         _input: ReconcileOrphanResourcesInput,
     ) -> Result<ReconcileOrphanResourcesOutput, ActivityError> {
         Ok(ReconcileOrphanResourcesOutput::default())
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 
@@ -750,6 +770,8 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                             climb_name: None,
+                            resolved_plan: None,
+                            check_group_name: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -785,6 +807,8 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                             climb_name: None,
+                            resolved_plan: None,
+                            check_group_name: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -830,6 +854,8 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                             climb_name: None,
+                            resolved_plan: None,
+                            check_group_name: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),

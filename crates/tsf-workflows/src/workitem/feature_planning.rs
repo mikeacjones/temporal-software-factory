@@ -819,6 +819,7 @@ async fn run_decision_arbiter_rounds_internal(
                     verification_contract: None,
                     contract_sha256: None,
                     autonomy_mode: input.autonomy_mode,
+                    resolved_plan: None,
                 };
 
                 let proposer_out = match execute_child_agent_run(
@@ -942,6 +943,7 @@ async fn run_decision_arbiter_rounds_internal(
             verification_contract: None,
             contract_sha256: None,
             autonomy_mode: input.autonomy_mode,
+            resolved_plan: None,
         };
 
         let challenger_out = match execute_child_agent_run(
@@ -2493,6 +2495,7 @@ async fn execute_feature_wayfinder_stage(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
     };
 
     let out = match execute_child_agent_run(
@@ -2811,6 +2814,7 @@ async fn execute_feature_spec_stage(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
     };
 
     let out = match execute_child_agent_run(
@@ -2989,6 +2993,7 @@ async fn execute_feature_decompose_stage(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
     };
 
     let agent_out = match execute_child_agent_run(

@@ -12,6 +12,7 @@ use tsf_activities::check::{
     LiveCheckEffectsPublisher, RunnerCheckRunConfig, RunnerCheckRunExecutor,
     RunnerReapOrphanExecutor,
 };
+use tsf_activities::execution_plan::LiveExecutionPlanResolver;
 use tsf_activities::implement::{
     ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
 };
@@ -41,6 +42,7 @@ use tsf_adapters::github_ticket_tracker::GitHubTicketTracker;
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
+use tsf_adapters::runner_backend::RunnerBackendRegistry;
 use tsf_adapters::ticket_tracker::TicketTracker;
 use tsf_adapters::upstream_watch::UpstreamSourceClient;
 use tsf_policy::capacity::CapacityBudget;
@@ -499,7 +501,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         WorkerSupervisorConfig::production(build_id, namespace.clone(), state_dir.clone());
     cfg.cache_dir = cache_dir.clone();
     if let Some(hc) = &host_cfg {
-        cfg.coordinator_budget = CapacityBudget::from(&hc.capacity);
+        cfg.coordinator_budget = CapacityBudget::from(hc);
     }
     cfg.contracts_dir = args.contracts_dir;
     if let Some(secs) = args.drain_timeout_secs {
@@ -524,6 +526,10 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         .ok()
         .map(|l| Arc::new(Mutex::new(l)));
 
+    let runner_backend_registry: Option<Arc<RunnerBackendRegistry>> = host_cfg
+        .as_ref()
+        .map(|hc| Arc::new(RunnerBackendRegistry::from_host_config(hc, None, None, None)));
+
     let docker = DockerRunner::new(DockerRunnerConfig::default());
     let mut check_cfg =
         RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
@@ -540,6 +546,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     adv_cfg.github_client = gh_client.clone();
     check_cfg.ledger = shared_ledger.clone();
     adv_cfg.ledger = shared_ledger.clone();
+    check_cfg.runner_backend_registry = runner_backend_registry.clone();
 
     let mut runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
         .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)))
@@ -576,6 +583,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     macos_adv_cfg.github_client = gh_client.clone();
     macos_check_cfg.ledger = shared_ledger.clone();
     macos_adv_cfg.ledger = shared_ledger.clone();
+    macos_check_cfg.runner_backend_registry = runner_backend_registry.clone();
     let mut macos_runner_impl =
         RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
             .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(macos_check_cfg)))
@@ -611,6 +619,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
         agent_cfg.embedded_linux_musl_relay =
             Some(Arc::from(crate::relay_assets::EMBEDDED_LINUX_MUSL_RELAY));
+        agent_cfg.runner_backend_registry = runner_backend_registry.clone();
         runner_impl =
             runner_impl.with_agent_executor(Arc::new(RunnerAgentRunExecutor::new(agent_cfg)));
 
@@ -634,12 +643,22 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         macos_agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
         macos_agent_cfg.embedded_macos_darwin_relay =
             Some(Arc::from(crate::relay_assets::EMBEDDED_MACOS_DARWIN_RELAY));
+        macos_agent_cfg.runner_backend_registry = runner_backend_registry.clone();
         macos_runner_impl = macos_runner_impl
             .with_agent_executor(Arc::new(RunnerAgentRunExecutor::new(macos_agent_cfg)));
     }
     cfg.macos_runner_activities = Some(macos_runner_impl);
 
     let mut orch_impl = OrchestratorActivitiesImpl::default();
+    if let (Some(hc), Some(reg)) = (&host_cfg, &runner_backend_registry) {
+        let mut plan_resolver =
+            LiveExecutionPlanResolver::new(state_dir.clone(), Arc::clone(reg), hc)
+                .with_sync_mirror_if_missing(true);
+        if let Some(gh) = &gh_client {
+            plan_resolver = plan_resolver.with_github_client(Some(Arc::clone(gh)));
+        }
+        orch_impl = orch_impl.with_execution_plan_resolver(Arc::new(plan_resolver));
+    }
     if let Some(sink) = &ops_sink {
         orch_impl = orch_impl.with_ops_sink(Arc::clone(sink));
     }
@@ -680,21 +699,28 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                 max_concurrent_claude: hc.capacity.max_concurrent_claude as usize,
             })
             .unwrap_or_default();
-        let session_runtime = Arc::new(
+        let mut session_turn_exec =
+            tsf_adapters::session_runtime::RunnerSessionTurnExecutor::new(Arc::new(
+                tsf_adapters::runner::DockerRunner::new(
+                    tsf_adapters::runner::DockerRunnerConfig::default(),
+                ),
+            ))
+            .with_docker_config(session_docker_cfg);
+        if let Some(reg) = &runner_backend_registry {
+            session_turn_exec = session_turn_exec.with_runner_backend_registry(Arc::clone(reg));
+        }
+        let mut session_runtime_builder =
             tsf_adapters::session_runtime::InteractiveSessionRuntime::new(
                 Arc::clone(&ledger),
                 &state_dir,
-                Arc::new(
-                    tsf_adapters::session_runtime::RunnerSessionTurnExecutor::new(Arc::new(
-                        tsf_adapters::runner::DockerRunner::new(
-                            tsf_adapters::runner::DockerRunnerConfig::default(),
-                        ),
-                    ))
-                    .with_docker_config(session_docker_cfg),
-                ),
+                Arc::new(session_turn_exec),
             )
-            .with_concurrency_caps(session_caps),
-        );
+            .with_concurrency_caps(session_caps);
+        if let Some(reg) = &runner_backend_registry {
+            session_runtime_builder =
+                session_runtime_builder.with_runner_backend_registry(Arc::clone(reg));
+        }
+        let session_runtime = Arc::new(session_runtime_builder);
         orch_impl = orch_impl.with_interactive_session_runtime(session_runtime);
         let human_surface_opt: Option<Arc<dyn HumanSurface>> = gh_client
             .as_ref()

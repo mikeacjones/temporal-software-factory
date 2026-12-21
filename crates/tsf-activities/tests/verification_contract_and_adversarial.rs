@@ -994,6 +994,8 @@ cmd = "echo extra-ok"
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::AutonomousSquash,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -1029,6 +1031,8 @@ cmd = "echo extra-ok"
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -1076,6 +1080,8 @@ cmd = "echo extra-ok"
                 verification_contract: Some(bad_ui_contract),
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -1126,6 +1132,8 @@ cmd = "echo extra-ok"
                 verification_contract: Some(failing_contract),
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -1767,6 +1775,8 @@ fi
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -1794,6 +1804,8 @@ fi
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )
@@ -1821,6 +1833,8 @@ fi
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
                 climb_name: None,
+                resolved_plan: None,
+                check_group_name: None,
             },
             None,
         )

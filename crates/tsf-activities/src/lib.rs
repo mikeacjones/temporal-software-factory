@@ -7,6 +7,7 @@ pub mod automerge;
 pub mod check;
 pub mod climb;
 pub mod decompose;
+pub mod execution_plan;
 pub mod explore;
 pub mod implement;
 pub mod inception;
@@ -35,7 +36,9 @@ use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
 use tsf_adapters::git_host::GitHostError;
 use tsf_adapters::github::{GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
-use tsf_adapters::session_runtime::{InteractiveSessionRuntime, RunInteractiveTurnRequest};
+use tsf_adapters::session_runtime::{
+    InteractiveSessionRuntime, RunInteractiveTurnRequest, SessionRuntimeError,
+};
 use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::ticket_tracker::TicketTrackerError;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
@@ -84,7 +87,7 @@ use tsf_workflows::activities::{
     RecordBrakePublicationExhaustedInput, RecordBrakePublicationExhaustedOutput,
     RecordClimbBaseScoreInput,
     ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput, ReportOpsFaultInput,
-    RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
+    ResolveExecutionPlanInput, ResolveExecutionPlanOutput, RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
     StageAndScanPublicReleaseOutput, StageReleaseMetadataInput, StageReleaseMetadataOutput,
     StageSpokenShelfDraftPrInput, StageSpokenShelfDraftPrOutput, SyncFeatureLedgerStateInput,
     SyncFeatureLedgerStateOutput, UpsertTestFlightWhatToTestInput,
@@ -99,6 +102,9 @@ use crate::automerge::AutonomousMergeExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::climb::ClimbExecutor;
 use crate::decompose::{DecomposeExecutor, HumanBlockerVerifier};
+use crate::execution_plan::{
+    ExecutionPlanResolver, default_fallback_execution_plan, stale_execution_plan_activity_error,
+};
 use crate::explore::{ExploreContextFetcher, ExploreEffectsPublisher};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
@@ -413,6 +419,8 @@ impl RunnerActivitiesImpl {
                 perf_guard_results: Vec::new(),
                 perf_evidence: None,
                 verified_companions: Vec::new(),
+                check_group_name: None,
+                failure_artifact_paths: Vec::new(),
             })
         };
 
@@ -677,6 +685,7 @@ pub struct OrchestratorActivitiesImpl {
     upstream_watch_executor: Option<Arc<dyn UpstreamWatchExecutor>>,
     release_staging_executor: Option<Arc<dyn ReleaseStagingExecutor>>,
     interactive_session_runtime: Option<Arc<InteractiveSessionRuntime>>,
+    execution_plan_resolver: Option<Arc<dyn ExecutionPlanResolver>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -696,6 +705,14 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_ledger(mut self, ledger: Arc<std::sync::Mutex<RunsLedger>>) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    pub fn with_execution_plan_resolver(
+        mut self,
+        resolver: Arc<dyn ExecutionPlanResolver>,
+    ) -> Self {
+        self.execution_plan_resolver = Some(resolver);
         self
     }
 
@@ -1812,7 +1829,12 @@ impl OrchestratorActivitiesImpl {
         });
 
         let exec_res = runtime
-            .execute_turn_with_registered_handle(run_req, cancel, container_name)
+            .execute_turn_with_registered_handle_and_plan(
+                run_req,
+                cancel,
+                container_name,
+                input.resolved_plan.clone(),
+            )
             .await;
 
         hb_stop.store(true, Ordering::Release);
@@ -1833,6 +1855,12 @@ impl OrchestratorActivitiesImpl {
                 yielded_awaiting_operator: out.yielded_awaiting_operator,
                 yield_reason: out.yield_reason.map(|r| r.as_str().to_string()),
             }),
+            Err(SessionRuntimeError::StaleExecutionPlan {
+                platform_id,
+                reason,
+            }) => Err(stale_execution_plan_activity_error(format!(
+                "stale execution plan for platform '{platform_id}': {reason}"
+            ))),
             Err(err) => Err(ActivityError::Application(Box::new(
                 ApplicationFailure::non_retryable(err.to_string()),
             ))),
@@ -1919,6 +1947,18 @@ impl OrchestratorActivitiesImpl {
                 })?
         };
         Ok(MarkSessionTurnFailedOutput { transitioned })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    pub async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ResolveExecutionPlanInput,
+    ) -> Result<ResolveExecutionPlanOutput, ActivityError> {
+        if let Some(resolver) = &self.execution_plan_resolver {
+            return resolver.resolve_execution_plan(input).await;
+        }
+        Ok(default_fallback_execution_plan(&input))
     }
 }
 

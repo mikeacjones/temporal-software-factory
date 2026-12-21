@@ -98,6 +98,7 @@ pub async fn execute_scheduled_scout(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: AutonomyMode::HumanMerge,
+        resolved_plan: None,
     };
 
     let child_input = RunWorkflowInput {

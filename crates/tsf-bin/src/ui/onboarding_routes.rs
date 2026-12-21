@@ -7,9 +7,10 @@
 //!   (`403 local_uds_required` on any remote caller).
 //! - Untrusted repository scripts and hooks are NEVER executed on the host shell:
 //!   - All host `git` invocations pass `-c core.hooksPath=/dev/null` and `GIT_TERMINAL_PROMPT=0`.
-//!   - Dry-run `[preflight]` + `[[checks]]` execute strictly inside a disposable isolated Runner
-//!     (OrbStack Docker `--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true`
-//!     or a cloned macOS Tart VM over `softnet`).
+//!   - Dry-run `[preflight]` + `[[checks]]` (v1) and `[[check_groups]]` + `prep_commands` (v2)
+//!     execute strictly inside a disposable isolated Runner exclusively through
+//!     `tsf_adapters::runner_backend::RunnerBackendRegistry` (`DockerRunnerBackend` /
+//!     `TartMacosRunnerBackend`, ADR-0021).
 //! - Passing dry-run receipts are written atomically (`0600`) via
 //!   `write_onboarding_dry_run_check_receipt` for fail-closed verification by
 //!   `HostOnboardingDryRunCheckVerifier` before Approval Card #1 and Approval Card #2.
@@ -23,6 +24,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
@@ -39,9 +41,7 @@ use tsf_adapters::github_inception::{
     ProjectsRegistryReadError, read_projects_registry_raw_and_revision,
 };
 use tsf_adapters::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
-use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_SOFTNET_PATH, check_softnet_suid, validate_project_entry_testflight,
-};
+use tsf_adapters::host_checks::{DEFAULT_SOFTNET_PATH, validate_project_entry_testflight};
 use tsf_adapters::keychain::random_hex;
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, CreateProposalAndApprovalParams, CreateSessionParams, SessionLedgerError,
@@ -51,11 +51,22 @@ use tsf_adapters::mcp_session::{
     extract_exact_github_default_branch, github_git_ref_head_endpoint,
     parse_and_verify_github_git_ref_head,
 };
-use tsf_adapters::runner::DEFAULT_LINUX_RUNNER_IMAGE;
-use tsf_policy::config::{
-    AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole,
-    RunnerPool, ScheduledTicketPolicy,
+use tsf_adapters::runner::{DEFAULT_LINUX_RUNNER_IMAGE, RunnerError};
+use tsf_adapters::runner_backend::{
+    AdmittedExecutionPlan, CancellationToken, DEFAULT_MAX_ARTIFACT_BYTES, DockerRunnerBackend,
+    ExecutionOutcome, OnboardingDryRunWorkload, ResourceOwnership, RunnerBackend,
+    RunnerBackendRegistry, RunnerWorkload, TartMacosRunnerBackend,
 };
+use tsf_policy::capacity::CapacityGroupBudget;
+use tsf_policy::config::{
+    AutonomyMode, CheckStepConfig, CheckTier, HostConfig, ProjectEntry, ProjectRepoEntry,
+    ProjectsConfig, RepoConfig, RepoRole, RunnerAdapterKind, RunnerArch, RunnerOs,
+    RunnerPlatformConfig, RunnerPool, ScheduledTicketPolicy,
+};
+use tsf_policy::execution_plan::{
+    PlatformId, RunnerIsolationProfile, portable_requirements_from_v1_pool,
+};
+use tsf_policy::id::RunId;
 use tsf_policy::console_contracts::{
     ApprovalDecisionRequest, ApprovalManifest, ApprovalStatus, AttachmentMode,
     ConflictErrorResponse, ConsoleOperation, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
@@ -2627,10 +2638,13 @@ pub fn build_disposable_docker_dry_run_args(
     )
 }
 
-/// Production [`OnboardingDryRunExecutor`] running drafted `[preflight]` + `[[checks]]` strictly
-/// inside an ephemeral OrbStack Docker container (`--network=none --read-only --cap-drop=ALL`)
-/// for Linux pools or a cloned Tart VM over `softnet` for `macos-xcode` (NEVER on the host shell).
-#[derive(Debug, Clone)]
+/// Production [`OnboardingDryRunExecutor`] running drafted `.tsf.toml` v1 (`[preflight]` +
+/// `[[checks]]`) and v2 (`[[check_groups]]` + optional credential-free `prep_commands`)
+/// EXCLUSIVELY through [`RunnerBackendRegistry`] (`DockerRunnerBackend` /
+/// `TartMacosRunnerBackend`, Spec §3.3, ADR-0021).
+///
+/// NEVER executes untrusted repository commands on the host shell.
+#[derive(Clone)]
 pub struct LiveDisposableOnboardingDryRunExecutor {
     pub docker_bin: PathBuf,
     pub linux_image: String,
@@ -2639,6 +2653,32 @@ pub struct LiveDisposableOnboardingDryRunExecutor {
     pub softnet_bin: PathBuf,
     pub gh_bin: Option<PathBuf>,
     pub remote_url_override: Option<String>,
+    /// Optional pre-constructed [`RunnerBackendRegistry`] override (for host wiring or tests).
+    pub registry_override: Option<Arc<RunnerBackendRegistry>>,
+    /// Optional capacity group budgets paired with `registry_override`.
+    pub capacity_groups_override: Option<BTreeMap<String, CapacityGroupBudget>>,
+}
+
+impl std::fmt::Debug for LiveDisposableOnboardingDryRunExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveDisposableOnboardingDryRunExecutor")
+            .field("docker_bin", &self.docker_bin)
+            .field("linux_image", &self.linux_image)
+            .field("tart_bin", &self.tart_bin)
+            .field("tart_base_image", &self.tart_base_image)
+            .field("softnet_bin", &self.softnet_bin)
+            .field("gh_bin", &self.gh_bin)
+            .field("remote_url_override", &self.remote_url_override)
+            .field(
+                "registry_override_platforms",
+                &self
+                    .registry_override
+                    .as_ref()
+                    .map(|reg| reg.platform_ids()),
+            )
+            .field("capacity_groups_override", &self.capacity_groups_override)
+            .finish()
+    }
 }
 
 impl Default for LiveDisposableOnboardingDryRunExecutor {
@@ -2651,246 +2691,166 @@ impl Default for LiveDisposableOnboardingDryRunExecutor {
             softnet_bin: PathBuf::from(DEFAULT_SOFTNET_PATH),
             gh_bin: None,
             remote_url_override: None,
+            registry_override: None,
+            capacity_groups_override: None,
         }
     }
 }
 
-/// Bounded `docker rm -f <container_name>` teardown helper ensuring untrusted containers are
-/// forcibly terminated and removed when `docker run` times out, errors, or is cancelled (P2 #14).
-fn force_remove_docker_container_bounded(
-    docker_bin: &Path,
-    container_name: &str,
-    timeout: Duration,
-) {
-    let Ok(mut child) = Command::new(docker_bin)
-        .args(["rm", "-f", container_name])
+/// Gate-0 zero-Apple-Developer-certificate verification command executed inside a macOS Tart VM
+/// BEFORE any untrusted repository `[preflight]`, `prep_commands`, or `[[checks]]` command runs.
+const MACOS_GATE0_ZERO_CERTS_CMD: &str = r#"_tsf_ids=$(security find-identity -v -p codesigning 2>&1) || { printf '%s\n' "$_tsf_ids"; exit 1; }
+printf '%s\n' "$_tsf_ids"
+printf '%s\n' "$_tsf_ids" | grep -q '0 valid identities found' || exit 1"#;
+
+fn mint_onboarding_run_id() -> Result<RunId, String> {
+    let now_ms = current_unix_ms().max(0) as u64;
+    let entropy_hex = random_hex(10)
+        .map_err(|e| format!("failed to mint onboarding dry-run RunId entropy: {e}"))?;
+    let random_80 = u128::from_str_radix(entropy_hex.as_str(), 16)
+        .map_err(|e| format!("failed to parse onboarding dry-run RunId entropy: {e}"))?;
+    Ok(RunId::from_parts(now_ms, random_80))
+}
+
+fn create_workspace_tar_bytes(workspace: &Path) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("tar");
+    cmd.env("COPYFILE_DISABLE", "1");
+    if cfg!(target_os = "macos") {
+        cmd.args(["--no-xattrs", "--no-mac-metadata"]);
+    }
+    cmd.args(["-cf", "-", "-C"])
+        .arg(workspace)
+        .arg(".")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to spawn tar for dry-run workspace: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to archive dry-run workspace: {}",
+            truncate_and_scrub(&String::from_utf8_lossy(&output.stderr), 1024)
+        ));
     }
+    Ok(output.stdout)
 }
 
-struct DockerContainerCleanupGuard {
-    docker_bin: PathBuf,
-    container_name: String,
-    active: bool,
+/// Async drop guard ensuring cancellation and [`RunnerBackend::reconcile`] cleanup run even if
+/// the onboarding dry-run future is dropped mid-flight (e.g., client disconnect or task abort).
+struct RunnerBackendReconcileDropGuard {
+    backend: Arc<dyn RunnerBackend>,
+    ownership: ResourceOwnership,
+    cancel: CancellationToken,
+    armed: bool,
 }
 
-impl DockerContainerCleanupGuard {
-    fn new(docker_bin: PathBuf, container_name: String) -> Self {
+impl RunnerBackendReconcileDropGuard {
+    fn new(
+        backend: Arc<dyn RunnerBackend>,
+        ownership: ResourceOwnership,
+        cancel: CancellationToken,
+    ) -> Self {
         Self {
-            docker_bin,
-            container_name,
-            active: true,
+            backend,
+            ownership,
+            cancel,
+            armed: true,
         }
-    }
-
-    fn force_remove_now(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        force_remove_docker_container_bounded(
-            &self.docker_bin,
-            &self.container_name,
-            Duration::from_secs(10),
-        );
     }
 
     fn disarm(&mut self) {
-        self.active = false;
+        self.armed = false;
     }
 }
 
-impl Drop for DockerContainerCleanupGuard {
+impl Drop for RunnerBackendReconcileDropGuard {
     fn drop(&mut self) {
-        self.force_remove_now();
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        self.cancel.cancel();
+        let backend = Arc::clone(&self.backend);
+        let ownership = self.ownership.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    backend.reconcile(&ownership),
+                )
+                .await;
+            });
+        }
     }
 }
 
-struct TartVmCleanupGuard {
-    tart_bin: PathBuf,
-    vm_name: String,
-}
-
-impl Drop for TartVmCleanupGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(&self.tart_bin)
-            .args(["stop", "--timeout", "5", &self.vm_name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new(&self.tart_bin)
-            .args(["delete", &self.vm_name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-struct BoundedCommandResult {
-    exit_code: i32,
-    output: String,
-    duration_ms: u64,
-    timed_out: bool,
-    terminated_by_signal: bool,
-}
-
-fn run_command_bounded(
-    cmd: &mut Command,
+async fn execute_admitted_with_deadline_and_reconcile(
+    backend: Arc<dyn RunnerBackend>,
+    admitted: &AdmittedExecutionPlan,
+    workload: RunnerWorkload,
+    ownership: ResourceOwnership,
     deadline: Instant,
-) -> Result<BoundedCommandResult, String> {
-    let started = Instant::now();
-    if Instant::now() >= deadline {
-        return Ok(BoundedCommandResult {
-            exit_code: 124,
-            output: "disposable runner step exceeded bounded timeout ceiling".to_string(),
-            duration_ms: 0,
-            timed_out: true,
-            terminated_by_signal: false,
-        });
+) -> (Result<ExecutionOutcome, RunnerError>, bool) {
+    let cancel = CancellationToken::new();
+    let mut guard = RunnerBackendReconcileDropGuard::new(
+        Arc::clone(&backend),
+        ownership.clone(),
+        cancel.clone(),
+    );
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await;
+        guard.disarm();
+        return (
+            Err(RunnerError::Cancelled {
+                reason: "disposable runner step exceeded bounded timeout ceiling".into(),
+            }),
+            true,
+        );
     }
-    use std::os::unix::process::CommandExt as _;
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn disposable runner command: {e}"))?;
-    let pgid = child.id() as libc::pid_t;
-    let kill_pgid_and_reap = |child: &mut std::process::Child| {
-        if pgid > 0 {
-            // SAFETY: `pgid` was created as the child's own process group via `process_group(0)`,
-            // so `killpg(pgid, SIGKILL)` strictly targets this disposable runner subprocess tree.
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    };
+    let timed_out_flag = Arc::new(AtomicBool::new(false));
+    let timed_out_for_timer = Arc::clone(&timed_out_flag);
+    let cancel_for_timer = cancel.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(remaining).await;
+        timed_out_for_timer.store(true, Ordering::SeqCst);
+        cancel_for_timer.cancel();
+    });
 
-    // Round-7 P2 #12: Drain stdout/stderr ALL THE WAY TO EOF discarding bytes past the capture
-    // cap (never dropping pipes early and sending `SIGPIPE` to verbose runners!), and send
-    // captured buffers over bounded `sync_channel`s so reader joins can NEVER outlive `deadline`!
-    let capture_cap = MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2;
-    let spawn_drainer = |pipe: Option<Box<dyn std::io::Read + Send>>| -> std::sync::mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = pipe {
-                let mut chunk = [0u8; 8192];
-                loop {
-                    match r.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if buf.len() < capture_cap {
-                                let take = (capture_cap - buf.len()).min(n);
-                                buf.extend_from_slice(&chunk[..take]);
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = tx.send(buf);
-        });
-        rx
-    };
-    let stdout_rx = spawn_drainer(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let stderr_rx = spawn_drainer(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_pgid_and_reap(&mut child);
-                    return Ok(BoundedCommandResult {
-                        exit_code: 124,
-                        output: "disposable runner step timed out before completing".to_string(),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        timed_out: true,
-                        terminated_by_signal: false,
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                kill_pgid_and_reap(&mut child);
-                return Err(format!("failed waiting on disposable runner process: {err}"));
-            }
-        }
-    };
-
-    let mut combined = String::new();
-    let recv_bounded = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Result<Vec<u8>, ()> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(remaining) {
-            Ok(bytes) => Ok(bytes),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(()),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
-        }
-    };
-    let out_res = recv_bounded(stdout_rx);
-    let err_res = recv_bounded(stderr_rx);
-    if out_res.is_err() || err_res.is_err() {
-        kill_pgid_and_reap(&mut child);
-        return Ok(BoundedCommandResult {
-            exit_code: 124,
-            output: "disposable runner step timed out waiting for output pipes to close (lingering descendant process)".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            timed_out: true,
-            terminated_by_signal: false,
-        });
-    }
-    if let Ok(out) = out_res
-        && !out.is_empty()
+    let outer_limit = remaining.saturating_add(Duration::from_secs(5));
+    let exec_res = match tokio::time::timeout(
+        outer_limit,
+        backend.execute(admitted, workload, cancel.clone()),
+    )
+    .await
     {
-        combined.push_str(&String::from_utf8_lossy(&out));
-    }
-    if let Ok(err) = err_res
-        && !err.is_empty()
-    {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
+        Ok(res) => res,
+        Err(_) => {
+            timed_out_flag.store(true, Ordering::SeqCst);
+            cancel.cancel();
+            Err(RunnerError::Cancelled {
+                reason: "disposable runner execution timed out".into(),
+            })
         }
-        combined.push_str(&String::from_utf8_lossy(&err));
+    };
+    timer.abort();
+
+    let timed_out = timed_out_flag.load(Ordering::SeqCst);
+    let needs_reconcile = match &exec_res {
+        Ok(outcome) => !outcome.passed || outcome.exit_code.is_none(),
+        Err(RunnerError::StaleExecutionPlan { .. }) => false,
+        Err(_) => true,
+    };
+    if needs_reconcile || timed_out {
+        let _ = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await;
     }
-    use std::os::unix::process::ExitStatusExt as _;
-    let terminated_by_signal = status.signal().is_some();
-    let exit_code = status.code().unwrap_or(-1);
-    let duration_ms = started.elapsed().as_millis() as u64;
-    Ok(BoundedCommandResult {
-        exit_code,
-        output: truncate_and_scrub(&combined, MAX_DRY_RUN_CHECK_OUTPUT_BYTES),
-        duration_ms,
-        timed_out: false,
-        terminated_by_signal,
-    })
+    guard.disarm();
+
+    (exec_res, timed_out)
 }
 
 fn prepare_pinned_scratch_checkout(
@@ -2987,6 +2947,8 @@ fn prepare_pinned_scratch_checkout(
     // P1 #1: Overlay the candidate `.tsf.toml` strictly via symlink-rejecting confined write!
     write_confined_file(&workspace, Path::new(".tsf.toml"), tsf_toml.as_bytes())
         .map_err(|e| format!("failed to overlay candidate .tsf.toml safely: {e}"))?;
+    // Defense-in-depth: strip any `.git/hooks` directory before archiving into a Runner tar stream.
+    let _ = fs::remove_dir_all(workspace.join(".git").join("hooks"));
     Ok((scratch, workspace))
 }
 
@@ -3097,194 +3059,576 @@ where
 }
 
 impl LiveDisposableOnboardingDryRunExecutor {
-    /// Execute one isolated Docker dry-run step with an explicit unique container `--name` and
-    /// guaranteed bounded `docker rm -f <container_name>` teardown on timeout, error, or drop
-    /// (P2 #14). Returns `(exit_code, output, duration_ms, timed_out, container_name)`.
-    pub fn run_disposable_docker_step(
+    /// Construct a default [`RunnerBackendRegistry`] and [`CapacityGroupBudget`] map from the
+    /// executor's configured `docker_bin`/`linux_image` and `tart_bin`/`tart_base_image`/`softnet_bin`
+    /// (used when `<state_dir>/host.toml` is absent).
+    fn build_default_registry_and_groups(
+        &self,
+        include_macos: bool,
+    ) -> (Arc<RunnerBackendRegistry>, BTreeMap<String, CapacityGroupBudget>) {
+        let mut reg = RunnerBackendRegistry::new();
+        let linux_platform = RunnerPlatformConfig {
+            id: PlatformId("studio-linux-base".to_string()),
+            adapter: RunnerAdapterKind::Docker,
+            runtime: Some("orbstack".to_string()),
+            image: Some(self.linux_image.clone()),
+            base_image: None,
+            capacity_group: "studio-linux".to_string(),
+            os: RunnerOs::Linux,
+            arch: RunnerArch::Arm64,
+            isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+            capabilities: BTreeSet::from([
+                "arm64".to_string(),
+                "linux".to_string(),
+                "python3".to_string(),
+                "rust".to_string(),
+                "zig".to_string(),
+            ]),
+        };
+        reg.register(Arc::new(DockerRunnerBackend::new(
+            linux_platform,
+            Some(self.docker_bin.clone()),
+        )));
+
+        let mut groups = BTreeMap::from([(
+            "studio-linux".to_string(),
+            CapacityGroupBudget {
+                memory_mib: 48 * 1024,
+                max_concurrent_runs: 6,
+                is_macos_guest: false,
+            },
+        )]);
+
+        if include_macos {
+            let macos_platform = RunnerPlatformConfig {
+                id: PlatformId("studio-macos-xcode".to_string()),
+                adapter: RunnerAdapterKind::TartMacos,
+                runtime: None,
+                image: None,
+                base_image: Some(self.tart_base_image.clone()),
+                capacity_group: "studio-macos".to_string(),
+                os: RunnerOs::Macos,
+                arch: RunnerArch::Arm64,
+                isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+                capabilities: BTreeSet::from([
+                    "arm64".to_string(),
+                    "ios-simulator".to_string(),
+                    "macos".to_string(),
+                    "xcode".to_string(),
+                ]),
+            };
+            reg.register(Arc::new(TartMacosRunnerBackend::new(
+                macos_platform,
+                Some(self.tart_bin.clone()),
+                Some(self.softnet_bin.clone()),
+            )));
+            groups.insert(
+                "studio-macos".to_string(),
+                CapacityGroupBudget {
+                    memory_mib: 48 * 1024,
+                    max_concurrent_runs: 2,
+                    is_macos_guest: true,
+                },
+            );
+        }
+
+        (Arc::new(reg), groups)
+    }
+
+    /// Resolve the active [`RunnerBackendRegistry`] and capacity group budgets from
+    /// `registry_override`, `<state_dir>/host.toml` (fail-closed on symlink or parse errors),
+    /// or the synthesized host defaults.
+    fn build_registry_and_groups(
+        &self,
+        state_dir: &Path,
+    ) -> Result<(Arc<RunnerBackendRegistry>, BTreeMap<String, CapacityGroupBudget>), String> {
+        if let Some(reg) = &self.registry_override {
+            let groups = match &self.capacity_groups_override {
+                Some(g) => g.clone(),
+                None => {
+                    let mut g = BTreeMap::from([
+                        (
+                            "studio-linux".to_string(),
+                            CapacityGroupBudget {
+                                memory_mib: 48 * 1024,
+                                max_concurrent_runs: 6,
+                                is_macos_guest: false,
+                            },
+                        ),
+                        (
+                            "studio-linux-vm".to_string(),
+                            CapacityGroupBudget {
+                                memory_mib: 12 * 1024,
+                                max_concurrent_runs: 1,
+                                is_macos_guest: false,
+                            },
+                        ),
+                        (
+                            "studio-macos".to_string(),
+                            CapacityGroupBudget {
+                                memory_mib: 48 * 1024,
+                                max_concurrent_runs: 2,
+                                is_macos_guest: true,
+                            },
+                        ),
+                    ]);
+                    for id in reg.platform_ids() {
+                        if let Some(backend) = reg.get(&id) {
+                            let cfg = backend.platform_config();
+                            let is_macos = cfg.adapter == RunnerAdapterKind::TartMacos;
+                            g.entry(cfg.capacity_group.clone()).or_insert(CapacityGroupBudget {
+                                memory_mib: 48 * 1024,
+                                max_concurrent_runs: if is_macos { 2 } else { 6 },
+                                is_macos_guest: is_macos,
+                            });
+                        }
+                    }
+                    g
+                }
+            };
+            return Ok((Arc::clone(reg), groups));
+        }
+
+        let host_path = state_dir.join("host.toml");
+        match fs::symlink_metadata(&host_path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                Ok(self.build_default_registry_and_groups(true))
+            }
+            Err(e) => Err(format!("failed to stat {}: {e}", host_path.display())),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlinked host.toml at {}",
+                        host_path.display()
+                    ));
+                }
+                let raw = fs::read_to_string(&host_path)
+                    .map_err(|e| format!("failed to read {}: {e}", host_path.display()))?;
+                let host_cfg = HostConfig::from_toml_str(&raw)
+                    .map_err(|e| format!("failed to parse {}: {e}", host_path.display()))?;
+                let platforms = host_cfg.effective_runner_platforms();
+                let groups: BTreeMap<String, CapacityGroupBudget> = host_cfg
+                    .effective_capacity_groups()
+                    .into_iter()
+                    .map(|g| {
+                        let is_macos_guest = g.id == "studio-macos"
+                            || platforms.iter().any(|p| {
+                                p.capacity_group == g.id
+                                    && p.adapter == RunnerAdapterKind::TartMacos
+                            });
+                        (
+                            g.id,
+                            CapacityGroupBudget {
+                                memory_mib: g.memory_mib,
+                                max_concurrent_runs: g.max_concurrent_runs,
+                                is_macos_guest,
+                            },
+                        )
+                    })
+                    .collect();
+
+                let registry = if host_cfg.runner_platforms.is_empty()
+                    && (self.linux_image != DEFAULT_LINUX_RUNNER_IMAGE
+                        || self.tart_base_image != DEFAULT_ONBOARDING_TART_BASE_IMAGE)
+                {
+                    let mut reg = RunnerBackendRegistry::new();
+                    for mut platform in platforms {
+                        match platform.adapter {
+                            RunnerAdapterKind::Docker => {
+                                platform.image = Some(self.linux_image.clone());
+                                reg.register(Arc::new(DockerRunnerBackend::new(
+                                    platform,
+                                    Some(self.docker_bin.clone()),
+                                )));
+                            }
+                            RunnerAdapterKind::TartMacos => {
+                                platform.base_image = Some(self.tart_base_image.clone());
+                                reg.register(Arc::new(TartMacosRunnerBackend::new(
+                                    platform,
+                                    Some(self.tart_bin.clone()),
+                                    Some(self.softnet_bin.clone()),
+                                )));
+                            }
+                            RunnerAdapterKind::TartLinux => {}
+                        }
+                    }
+                    reg
+                } else {
+                    RunnerBackendRegistry::from_host_config(
+                        &host_cfg,
+                        Some(self.docker_bin.clone()),
+                        Some(self.tart_bin.clone()),
+                        Some(self.softnet_bin.clone()),
+                    )
+                };
+                Ok((Arc::new(registry), groups))
+            }
+        }
+    }
+
+    /// Execute one isolated Linux Docker dry-run step exclusively through [`RunnerBackendRegistry`]
+    /// -> [`DockerRunnerBackend`] with deadline-driven cancellation and guaranteed
+    /// [`RunnerBackend::reconcile`] cleanup on timeout, abnormal exit, error, or drop.
+    ///
+    /// Returns `(exit_code, output, duration_ms, timed_out, container_name)`.
+    pub async fn run_disposable_docker_step(
         &self,
         workspace: &Path,
         pool: RunnerPool,
         script: &str,
         deadline: Instant,
     ) -> Result<(i32, String, u64, bool, String), String> {
-        let container_name = mint_disposable_docker_container_name()?;
-        let args = build_disposable_docker_dry_run_args_with_name(
-            workspace,
-            &self.linux_image,
-            pool,
-            &container_name,
-            script,
-        )?;
-        let mut cleanup =
-            DockerContainerCleanupGuard::new(self.docker_bin.clone(), container_name.clone());
-        let mut cmd = Command::new(&self.docker_bin);
-        cmd.args(&args);
-        let res = run_command_bounded(&mut cmd, deadline)?;
-        // Round-8 P2 #11: ONLY disarm cleanup when `docker run` exited cleanly with a real
-        // non-signal exit status (`!timed_out && exit_code >= 0 && !terminated_by_signal`).
-        // On timeout OR abnormal Docker CLI death (signal / `exit_code == -1`), force-remove
-        // the named container unconditionally in case the daemon workload is still running!
-        if !res.timed_out && res.exit_code >= 0 && !res.terminated_by_signal {
-            cleanup.disarm();
-        } else {
-            cleanup.force_remove_now();
+        if pool == RunnerPool::MacosXcode {
+            return Err(
+                "macos-xcode dry-runs MUST run inside a disposable Tart VM, never Docker".into(),
+            );
         }
+        let started = Instant::now();
+        let workspace_buf = workspace.to_path_buf();
+        let workspace_tar =
+            tokio::task::spawn_blocking(move || create_workspace_tar_bytes(&workspace_buf))
+                .await
+                .map_err(|e| format!("workspace archive task failed: {e}"))??;
+
+        let (registry, groups) = self.build_default_registry_and_groups(false);
+        let req = portable_requirements_from_v1_pool(pool);
+        let resolved = registry
+            .resolve_plan(
+                &req,
+                &groups,
+                MAX_DRY_RUN_TIMEOUT_MINUTES,
+                Some(req.timeout_minutes),
+            )
+            .await
+            .map_err(|e| format!("failed to resolve Docker RunnerBackend execution plan: {e}"))?;
+        let backend = Arc::clone(
+            registry
+                .get(&resolved.platform_id)
+                .ok_or_else(|| format!("missing platform '{}'", resolved.platform_id))?,
+        );
+        let run_id = mint_onboarding_run_id()?;
+        let container_name = run_id.runner_name();
+        let workitem_id = "onboarding/dry-run-step".to_string();
+        let owner_workflow_id = format!("onboarding-dry-run/{run_id}");
+        let admitted = AdmittedExecutionPlan {
+            run_id,
+            workitem_id: Some(workitem_id.clone()),
+            owner_workflow_id: Some(owner_workflow_id.clone()),
+            plan: resolved,
+        };
+        let ownership = ResourceOwnership {
+            run_id: Some(run_id),
+            workitem_id: Some(workitem_id),
+            owner_workflow_id: Some(owner_workflow_id),
+            active_run_ids: BTreeSet::new(),
+        };
+        let workload = RunnerWorkload::OnboardingDryRun(OnboardingDryRunWorkload {
+            group_name: "step".to_string(),
+            workspace_tar: Some(workspace_tar),
+            caches: Vec::new(),
+            env: Vec::new(),
+            prep_commands: Vec::new(),
+            checks: vec![CheckStepConfig {
+                name: "step".to_string(),
+                tier: CheckTier::Hermetic,
+                cmd: script.to_string(),
+            }],
+            artifacts_on_failure: Vec::new(),
+            max_output_bytes: MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2,
+            max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+        });
+
+        let (exec_res, timed_out) = execute_admitted_with_deadline_and_reconcile(
+            backend,
+            &admitted,
+            workload,
+            ownership,
+            deadline,
+        )
+        .await;
+
+        if timed_out {
+            return Ok((
+                124,
+                "disposable runner step timed out before completing".to_string(),
+                started.elapsed().as_millis() as u64,
+                true,
+                container_name,
+            ));
+        }
+        let outcome =
+            exec_res.map_err(|e| format!("disposable Docker RunnerBackend failed: {e}"))?;
+        let (exit_code, raw_output) = outcome
+            .steps
+            .last()
+            .map(|s| (s.exit_code.unwrap_or(-1), s.output.as_str()))
+            .unwrap_or((outcome.exit_code.unwrap_or(-1), outcome.combined_output.as_str()));
         Ok((
-            res.exit_code,
-            res.output,
-            res.duration_ms,
-            res.timed_out,
+            exit_code,
+            truncate_and_scrub(raw_output, MAX_DRY_RUN_CHECK_OUTPUT_BYTES),
+            outcome.duration_ms.max(started.elapsed().as_millis() as u64),
+            false,
             container_name,
         ))
     }
 
-    fn execute_linux_docker(
+    async fn execute_dry_run_via_runner_backend(
         &self,
-        workspace: &Path,
-        input: &OnboardingDryRunExecutionInput,
-        deadline: Instant,
+        input: OnboardingDryRunExecutionInput,
     ) -> Result<OnboardingDryRunExecutionOutput, String> {
-        let mut results = Vec::new();
+        let gh_bin = self.gh_bin.clone();
+        let remote_url_override = self.remote_url_override.clone();
+        let state_dir_for_git = input.state_dir.clone();
+        let owner_for_git = input.owner.clone();
+        let repo_for_git = input.repo.clone();
+        let base_sha_for_git = input.base_sha.clone();
+        let tsf_toml_for_git = input.tsf_toml.clone();
 
-        // P1 #7: Execute every `[preflight]` step in its own independent disposable shell!
-        for (step_name, step_script) in build_preflight_steps(&input.repo_cfg) {
-            let (code, output, duration_ms, _timed_out, _container_name) =
-                self.run_disposable_docker_step(workspace, input.pool, &step_script, deadline)?;
-            let passed = code == 0;
-            results.push(OnboardingDryRunCheckResult {
-                name: step_name,
-                kind: "preflight".to_string(),
-                passed,
-                exit_code: code,
-                duration_ms,
-                output,
-            });
-            if !passed {
-                return Ok(OnboardingDryRunExecutionOutput {
-                    runner_isolation: "disposable_runner".to_string(),
-                    preflight_passed: false,
-                    checks_passed: false,
-                    check_results: results,
-                });
-            }
+        let workspace_tar = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let (_scratch, workspace) = prepare_pinned_scratch_checkout(
+                &state_dir_for_git,
+                &owner_for_git,
+                &repo_for_git,
+                &base_sha_for_git,
+                &tsf_toml_for_git,
+                gh_bin.as_deref(),
+                remote_url_override.as_deref(),
+            )?;
+            create_workspace_tar_bytes(&workspace)
+        })
+        .await
+        .map_err(|e| format!("disposable dry-run checkout task join failed: {e}"))??;
+
+        let (registry, capacity_groups) = self.build_registry_and_groups(&input.state_dir)?;
+        let timeout_mins = input.timeout_minutes.clamp(1, MAX_DRY_RUN_TIMEOUT_MINUTES);
+        let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_mins) * 60);
+        let check_groups = input.repo_cfg.effective_check_groups();
+        if check_groups.is_empty() {
+            return Err("candidate .tsf.toml defines zero check groups to execute".to_string());
         }
+        let is_multi_group = !input.repo_cfg.check_groups.is_empty();
+        let preflight_steps = build_preflight_steps(&input.repo_cfg);
 
+        let mut all_results: Vec<OnboardingDryRunCheckResult> = Vec::new();
+        let mut preflight_passed = true;
         let mut checks_passed = true;
-        for check in &input.repo_cfg.checks {
-            let (code, output, duration_ms, _timed_out, _container_name) =
-                self.run_disposable_docker_step(workspace, input.pool, &check.cmd, deadline)?;
-            let passed = code == 0;
-            if !passed {
-                checks_passed = false;
+
+        for (group_idx, group) in check_groups.iter().enumerate() {
+            let group_req = group.effective_requirements(&input.repo_cfg.runner);
+            let resolved = registry
+                .resolve_plan(
+                    &group_req,
+                    &capacity_groups,
+                    timeout_mins,
+                    Some(timeout_mins),
+                )
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to resolve execution plan for check group '{}': {err}",
+                        group.name
+                    )
+                })?;
+
+            let backend = Arc::clone(
+                registry
+                    .get(&resolved.platform_id)
+                    .ok_or_else(|| {
+                        format!(
+                            "resolved platform '{}' missing from RunnerBackendRegistry",
+                            resolved.platform_id
+                        )
+                    })?,
+            );
+
+            // Build independent prep commands:
+            // 1. Gate-0 zero-Apple-certs check for macOS Tart VMs BEFORE any untrusted repo command.
+            // 2. Repository `[preflight]` steps (run once on the first group; each in its own shell).
+            // 3. `.tsf.toml` v2 group `prep_commands` (credential-free under verified egress blocking).
+            let needs_macos_gate0 =
+                backend.platform_config().adapter == RunnerAdapterKind::TartMacos
+                    || (resolved.isolation == RunnerIsolationProfile::DisposableVmSoftnet
+                        && group_req.os == "macos");
+            let mut prep_commands: Vec<String> = Vec::new();
+            let mut prep_meta: Vec<(String, String, bool)> = Vec::new();
+
+            if needs_macos_gate0 {
+                prep_commands.push(MACOS_GATE0_ZERO_CERTS_CMD.to_string());
+                prep_meta.push((
+                    "gate0:zero-apple-certs".to_string(),
+                    "gate0".to_string(),
+                    true,
+                ));
             }
-            results.push(OnboardingDryRunCheckResult {
-                name: check.name.clone(),
-                kind: "check".to_string(),
-                passed,
-                exit_code: code,
-                duration_ms,
-                output,
+            if group_idx == 0 {
+                for (step_name, step_cmd) in &preflight_steps {
+                    prep_commands.push(step_cmd.clone());
+                    prep_meta.push((step_name.clone(), "preflight".to_string(), false));
+                }
+            }
+            for (prep_idx, prep_cmd) in group.prep_commands.iter().enumerate() {
+                prep_commands.push(prep_cmd.clone());
+                prep_meta.push((
+                    format!("prep:{}:{}", group.name, prep_idx + 1),
+                    "prep".to_string(),
+                    false,
+                ));
+            }
+
+            let run_id = mint_onboarding_run_id()?;
+            let workitem_id = format!("onboarding/{}/{}", input.owner, input.repo);
+            let owner_workflow_id = format!("onboarding-dry-run/{run_id}");
+            let admitted = AdmittedExecutionPlan {
+                run_id,
+                workitem_id: Some(workitem_id.clone()),
+                owner_workflow_id: Some(owner_workflow_id.clone()),
+                plan: resolved,
+            };
+            let ownership = ResourceOwnership {
+                run_id: Some(run_id),
+                workitem_id: Some(workitem_id),
+                owner_workflow_id: Some(owner_workflow_id),
+                active_run_ids: BTreeSet::new(),
+            };
+            let workload = RunnerWorkload::OnboardingDryRun(OnboardingDryRunWorkload {
+                group_name: group.name.clone(),
+                workspace_tar: Some(workspace_tar.clone()),
+                caches: input.repo_cfg.runner.caches.clone(),
+                env: vec![("CI".to_string(), "true".to_string())],
+                prep_commands,
+                checks: group.checks.clone(),
+                artifacts_on_failure: group.artifacts_on_failure.clone(),
+                max_output_bytes: MAX_DRY_RUN_CHECK_OUTPUT_BYTES * 2,
+                max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             });
+
+            let (exec_res, timed_out) = execute_admitted_with_deadline_and_reconcile(
+                backend,
+                &admitted,
+                workload,
+                ownership,
+                deadline,
+            )
+            .await;
+
+            if timed_out {
+                checks_passed = false;
+                all_results.push(OnboardingDryRunCheckResult {
+                    name: if is_multi_group {
+                        format!("{}/timeout", group.name)
+                    } else {
+                        "timeout".to_string()
+                    },
+                    kind: "check".to_string(),
+                    passed: false,
+                    exit_code: 124,
+                    duration_ms: 0,
+                    output: "disposable runner step timed out before completing".to_string(),
+                });
+                break;
+            }
+
+            let outcome = match exec_res {
+                Ok(out) => out,
+                Err(err @ RunnerError::StaleExecutionPlan { .. }) => {
+                    return Err(format!(
+                        "StaleExecutionPlan for check group '{}': {err}",
+                        group.name
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "disposable Runner backend failed for check group '{}': {err}",
+                        group.name
+                    ));
+                }
+            };
+
+            let mut prep_cursor = 0usize;
+            let mut check_cursor = 0usize;
+            for step in &outcome.steps {
+                if step.phase == "prep" {
+                    let (display_name, kind, is_gate0) = prep_meta
+                        .get(prep_cursor)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            (
+                                format!("prep:{}:{}", group.name, prep_cursor + 1),
+                                "prep".to_string(),
+                                false,
+                            )
+                        });
+                    prep_cursor += 1;
+
+                    if is_gate0 {
+                        if !step.passed {
+                            return Err(format!(
+                                "refusing macos-xcode dry-run: Gate-0 zero-Apple-certs check failed: {}",
+                                truncate_and_scrub(&step.output, 512)
+                            ));
+                        }
+                        if let Err(detail) = verify_zero_codesign_identities(&step.output) {
+                            return Err(format!(
+                                "refusing macos-xcode dry-run: Gate-0 zero-Apple-certs check failed ({detail})"
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if !step.passed {
+                        preflight_passed = false;
+                        checks_passed = false;
+                    }
+                    all_results.push(OnboardingDryRunCheckResult {
+                        name: display_name,
+                        kind,
+                        passed: step.passed,
+                        exit_code: step.exit_code.unwrap_or(-1),
+                        duration_ms: outcome.duration_ms,
+                        output: truncate_and_scrub(&step.output, MAX_DRY_RUN_CHECK_OUTPUT_BYTES),
+                    });
+                } else {
+                    let display_name = if is_multi_group {
+                        format!("{}/{}", group.name, step.name)
+                    } else {
+                        step.name.clone()
+                    };
+                    if !step.passed {
+                        checks_passed = false;
+                    }
+                    all_results.push(OnboardingDryRunCheckResult {
+                        name: display_name,
+                        kind: "check".to_string(),
+                        passed: step.passed,
+                        exit_code: step.exit_code.unwrap_or(-1),
+                        duration_ms: outcome.duration_ms,
+                        output: truncate_and_scrub(&step.output, MAX_DRY_RUN_CHECK_OUTPUT_BYTES),
+                    });
+                    check_cursor += 1;
+                }
+            }
+
+            if !outcome.passed {
+                if prep_cursor < prep_meta.len() || !preflight_passed {
+                    preflight_passed = false;
+                    checks_passed = false;
+                } else {
+                    checks_passed = false;
+                }
+                break;
+            }
+            if check_cursor != group.checks.len() {
+                checks_passed = false;
+                break;
+            }
         }
 
         Ok(OnboardingDryRunExecutionOutput {
             runner_isolation: "disposable_runner".to_string(),
-            preflight_passed: true,
-            checks_passed,
-            check_results: results,
+            preflight_passed,
+            checks_passed: preflight_passed && checks_passed,
+            check_results: all_results,
         })
-    }
-
-    fn execute_macos_tart(
-        &self,
-        workspace: &Path,
-        input: &OnboardingDryRunExecutionInput,
-        deadline: Instant,
-    ) -> Result<OnboardingDryRunExecutionOutput, String> {
-        let softnet_check = check_softnet_suid(&self.softnet_bin);
-        if softnet_check.status != CheckStatus::Pass {
-            return Err(format!(
-                "refusing macos-xcode dry-run: softnet Gate-0 check failed ({})",
-                softnet_check.detail
-            ));
-        }
-
-        let suffix = random_hex(8)
-            .map_err(|e| format!("failed to mint disposable Tart VM identifier: {e}"))?;
-        let vm_name = format!("tsf-onboard-{}", suffix.as_str());
-        let clone_out = Command::new(&self.tart_bin)
-            .args(["clone", &self.tart_base_image, &vm_name])
-            .output()
-            .map_err(|e| format!("failed to clone disposable Tart VM: {e}"))?;
-        if !clone_out.status.success() {
-            return Err(format!(
-                "tart clone failed: {}",
-                truncate_and_scrub(&String::from_utf8_lossy(&clone_out.stderr), 1024)
-            ));
-        }
-        let _cleanup_guard = TartVmCleanupGuard {
-            tart_bin: self.tart_bin.clone(),
-            vm_name: vm_name.clone(),
-        };
-
-        let ws_str = workspace
-            .to_str()
-            .ok_or_else(|| "non-UTF-8 workspace path for Tart mount".to_string())?;
-        let vm_proc = Command::new(&self.tart_bin)
-            .args([
-                "run",
-                "--no-graphics",
-                "--net-softnet",
-                "--root-disk-opts=caching=cached,sync=none",
-                &format!("--dir=workspace:{ws_str}"),
-                &vm_name,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("failed to start disposable Tart VM over softnet: {e}"))?;
-
-        struct TartVmProcGuard(std::process::Child);
-        impl Drop for TartVmProcGuard {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let _vm_proc_guard = TartVmProcGuard(vm_proc);
-
-        let run_in_vm = |script: &str| -> Result<(i32, String, u64), String> {
-            let mut cmd = Command::new(&self.tart_bin);
-            cmd.args([
-                "exec",
-                &vm_name,
-                "sh",
-                "-eu",
-                "-c",
-                &format!("cd '/Volumes/My Shared Files/workspace' && {script}"),
-            ]);
-            let res = run_command_bounded(&mut cmd, deadline)?;
-            Ok((res.exit_code, res.output, res.duration_ms))
-        };
-
-        // Wait briefly for Tart guest agent readiness.
-        let ready_deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if Instant::now() >= deadline || Instant::now() >= ready_deadline {
-                return Err(format!(
-                    "disposable Tart VM '{vm_name}' did not become exec-ready within 30s"
-                ));
-            }
-            if let Ok((0, _, _)) = run_in_vm("true") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-
-        // P1 #6 & P1 #7: Enforce Gate-0 zero-Apple-certs check BEFORE any repo command, then
-        // execute each `[preflight]` command and `[[checks]]` entry independently!
-        run_macos_tart_dry_run_steps(&input.repo_cfg, run_in_vm)
     }
 }
 
@@ -3294,32 +3638,45 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
         input: OnboardingDryRunExecutionInput,
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
         let executor = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || -> Result<OnboardingDryRunExecutionOutput, String> {
-                let (_scratch, workspace) = prepare_pinned_scratch_checkout(
-                    &input.state_dir,
-                    &input.owner,
-                    &input.repo,
-                    &input.base_sha,
-                    &input.tsf_toml,
-                    executor.gh_bin.as_deref(),
-                    executor.remote_url_override.as_deref(),
-                )?;
-                let timeout_mins = input.timeout_minutes.clamp(1, MAX_DRY_RUN_TIMEOUT_MINUTES);
-                let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_mins) * 60);
-                match input.pool {
-                    RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy => {
-                        executor.execute_linux_docker(&workspace, &input, deadline)
-                    }
-                    RunnerPool::MacosXcode => {
-                        executor.execute_macos_tart(&workspace, &input, deadline)
-                    }
-                }
-            })
-            .await
-            .map_err(|e| format!("disposable dry-run task join failed: {e}"))?
-        })
+        Box::pin(async move { executor.execute_dry_run_via_runner_backend(input).await })
     }
+}
+
+fn all_declared_dry_run_checks_passed(
+    repo_cfg: &RepoConfig,
+    passed_check_names: &[String],
+) -> bool {
+    let groups = repo_cfg.effective_check_groups();
+    if groups.is_empty() {
+        return false;
+    }
+    let multi_group = !repo_cfg.check_groups.is_empty();
+    let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for group in &groups {
+        for check in &group.checks {
+            *name_counts.entry(check.name.as_str()).or_insert(0) += 1;
+        }
+    }
+    for group in &groups {
+        for check in &group.checks {
+            let qualified = format!("{}/{}", group.name, check.name);
+            let matched = if multi_group {
+                if name_counts.get(check.name.as_str()).copied().unwrap_or(0) > 1 {
+                    passed_check_names.iter().any(|n| n == &qualified)
+                } else {
+                    passed_check_names
+                        .iter()
+                        .any(|n| n == &qualified || n == &check.name)
+                }
+            } else {
+                passed_check_names.iter().any(|n| n == &check.name)
+            };
+            if !matched {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3603,11 +3960,18 @@ pub async fn handle_onboarding_dry_run(
                     );
                 }
             }
+            let (status, code) = if err.contains("StaleExecutionPlan")
+                || err.contains("stale execution plan")
+            {
+                (StatusCode::CONFLICT, "stale_execution_plan")
+            } else {
+                (StatusCode::BAD_GATEWAY, "disposable_runner_failed")
+            };
             return json_no_store(
-                StatusCode::BAD_GATEWAY,
+                status,
                 &json!({
                     "error": truncate_and_scrub(&err, 2048),
-                    "code": "disposable_runner_failed",
+                    "code": code,
                 }),
             );
         }
@@ -3628,13 +3992,11 @@ pub async fn handle_onboarding_dry_run(
         .filter(|r| r.kind == "check" && r.passed)
         .map(|r| r.name.clone())
         .collect();
-    let all_declared_checks_passed = repo_cfg
-        .checks
-        .iter()
-        .all(|c| passed_check_names.iter().any(|n| n == &c.name));
+    let all_declared_checks_passed =
+        all_declared_dry_run_checks_passed(&repo_cfg, &passed_check_names);
     let all_preflight_results_passed = scrubbed_results
         .iter()
-        .filter(|r| r.kind == "preflight")
+        .filter(|r| r.kind == "preflight" || r.kind == "prep")
         .all(|r| r.passed);
     let isolated = exec_out.runner_isolation == "disposable_runner";
     let preflight_passed = exec_out.preflight_passed && all_preflight_results_passed;

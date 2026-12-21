@@ -138,6 +138,7 @@ pub async fn execute_scheduled_ratchet(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: context.autonomy_mode,
+        resolved_plan: None,
     };
 
     let child_input = RunWorkflowInput {
@@ -283,6 +284,7 @@ pub(crate) async fn run_climb_issue_task(
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: context.autonomy_mode,
+        resolved_plan: None,
     };
 
     let agent_out = match execute_child_agent_run(

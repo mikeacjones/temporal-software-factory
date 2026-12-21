@@ -2577,44 +2577,136 @@ async fn p3f_finding12_post_mutation_failure_and_evidence_write_failure_enter_un
     assert_eq!(dec_b.status, ApprovalStatus::UncertainReconciling);
 }
 
-#[test]
-fn p3f_finding14_docker_timeout_passes_explicit_name_and_forces_rm_f() {
+/// Build a fake `docker` CLI script compatible with `DockerRunnerBackend`
+/// (`image inspect`, `DOCKER-USER` egress guard probe, tool probe, detached `run -d --name`,
+/// `exec -i` workspace tar drain, `exec -w /workspace` step execution, `inspect`, `ps`, `rm -f`).
+fn write_runner_backend_fake_docker(
+    path: &Path,
+    log_path: Option<&Path>,
+    exec_body: &str,
+) {
+    let log_stmt = match log_path {
+        Some(p) => format!("printf '%s\\n' \"$*\" >> '{}'", p.display()),
+        None => ":".to_string(),
+    };
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+{log_stmt}
+case "${{1:-}}" in
+  image)
+    printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111|["tsf-linux-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111"]\n'
+    exit 0
+    ;;
+  run)
+    shift
+    IS_RM=0
+    IS_PRIV=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --rm) IS_RM=1; shift ;;
+        --privileged) IS_PRIV=1; shift ;;
+        -c)
+          if [ "$IS_RM" = "1" ] && [ "$IS_PRIV" = "0" ]; then
+            echo "CAP_OK:rust"
+            echo "CAP_OK:zig"
+            echo "CAP_OK:python3"
+            exit 0
+          fi
+          shift 2
+          ;;
+        *) shift ;;
+      esac
+    done
+    if [ "$IS_PRIV" = "1" ]; then
+      cat <<'EOF'
+-N DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -d 0.250.250.200/32 ! -i eth0 -p udp -m udp --dport 53 -j RETURN
+-A DOCKER-USER -d 0.250.250.200/32 ! -i eth0 -p tcp -m tcp --dport 53 -j RETURN
+-A DOCKER-USER -d 0.250.250.254/32 ! -i eth0 -m comment --comment "tsf-egress-guard" -j REJECT
+-A DOCKER-USER -d 192.168.0.0/16 ! -i eth0 -m comment --comment "tsf-egress-guard" -j REJECT
+-A DOCKER-USER -d 10.0.0.0/8 ! -i eth0 -m comment --comment "tsf-egress-guard" -j REJECT
+-A DOCKER-USER -d 172.16.0.0/12 ! -i eth0 -m comment --comment "tsf-egress-guard" -j REJECT
+-A DOCKER-USER -j RETURN
+---TSF-IPV6---
+-N DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -d fd07:b51a:cc66::/48 ! -i eth0 -m comment --comment "tsf-egress-guard" -j REJECT
+-A DOCKER-USER -j RETURN
+EOF
+      exit 0
+    fi
+    exit 0
+    ;;
+  exec)
+    shift
+    IS_STDIN=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -i) IS_STDIN=1; shift ;;
+        -u|-w|-e) shift 2 ;;
+        *) break ;;
+      esac
+    done
+    # $1 = container_name, $2 = sh, $3 = -c/-ec, $4 = script
+    CNAME="$1"
+    shift
+    if [ "$IS_STDIN" = "1" ]; then
+      cat >/dev/null
+      exit 0
+    fi
+    SH_BIN="$1"; SH_FLAG="$2"; SCRIPT="$3"
+    {exec_body}
+    ;;
+  inspect)
+    printf 'false 0\n'
+    exit 0
+    ;;
+  ps)
+    exit 0
+    ;;
+  rm)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#
+    );
+    write_executable_script(path, &script);
+}
+
+#[tokio::test]
+async fn p3f_finding14_docker_timeout_passes_explicit_name_and_forces_rm_f() {
     let tmp = TempDir::new().unwrap();
     let log_file = tmp.path().join("docker-invocations.log");
     let fake_docker = tmp.path().join("fake-docker");
-    write_executable_script(
-        &fake_docker,
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> "{log}"
-if [ "$1" = "run" ]; then
-  exec sleep 10
-fi
-exit 0
-"#,
-            log = log_file.display()
-        ),
-    );
+    write_runner_backend_fake_docker(&fake_docker, Some(&log_file), "exec sleep 10");
 
     let executor = LiveDisposableOnboardingDryRunExecutor {
         docker_bin: fake_docker,
         ..Default::default()
     };
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
     let (code, output, _dur_ms, timed_out, container_name) = executor
         .run_disposable_docker_step(
-            tmp.path(),
+            &ws,
             RunnerPool::LinuxStandard,
             "sleep 10",
-            Instant::now() + Duration::from_millis(150),
+            Instant::now() + Duration::from_millis(600),
         )
+        .await
         .expect("timed-out step should return Ok with timed_out=true");
 
     assert!(timed_out, "expected timed_out=true");
     assert_eq!(code, 124);
     assert!(output.contains("timed out"));
     assert!(
-        container_name.starts_with("tsf-onboard-dryrun-"),
-        "expected unique tsf-onboard-dryrun-* name, got '{container_name}'"
+        container_name.starts_with("tsf-run-"),
+        "expected canonical RunnerBackend tsf-run-* name, got '{container_name}'"
     );
 
     let invocations = fs::read_to_string(&log_file).unwrap();
@@ -7824,7 +7916,6 @@ async fn p3f_round6_p2_1_2_session_pinned_sha_drift_and_case_sensitive_branch_ta
 #[tokio::test]
 async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_check_turn_ownership_and_safe_pipe_drain()
 {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::process::Command;
     use std::time::{Duration, Instant};
     use tsf_adapters::git_mirror::BareMirrorStore;
@@ -8122,12 +8213,11 @@ async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_che
     // 4. P2 #12: Safe non-blocking output draining (NO SIGPIPE on verbose runner > 200 KiB!)
     //    AND bounded reader join timeout when a lingering descendant holds pipes open!
     let fake_docker_verbose = tmp.path().join("fake-docker-verbose.sh");
-    fs::write(
+    write_runner_backend_fake_docker(
         &fake_docker_verbose,
-        "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  python3 -c 'import sys; sys.stdout.write(\"A\" * 262144); sys.stdout.flush()'\n  exit $?\nfi\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_docker_verbose, fs::Permissions::from_mode(0o755)).unwrap();
+        None,
+        "python3 -c 'import sys; sys.stdout.write(\"A\" * 262144); sys.stdout.flush()'\nexit $?",
+    );
     let verbose_exec = LiveDisposableOnboardingDryRunExecutor {
         docker_bin: fake_docker_verbose,
         ..Default::default()
@@ -8139,6 +8229,7 @@ async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_che
             "echo verbose",
             Instant::now() + Duration::from_secs(5),
         )
+        .await
         .expect("verbose step succeeds without SIGPIPE");
     assert_eq!(code_v, 0, "verbose runner > capture cap MUST NOT die with SIGPIPE (141)");
     assert!(!timed_out_v);
@@ -8146,15 +8237,11 @@ async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_che
 
     let rm_log = tmp.path().join("rm-lingering.log");
     let fake_docker_linger = tmp.path().join("fake-docker-linger.sh");
-    fs::write(
+    write_runner_backend_fake_docker(
         &fake_docker_linger,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  sleep 3 &\n  echo fast-exit\n  exit 0\nfi\nif [ \"$1\" = \"rm\" ]; then\n  printf '%s\\n' \"$*\" >> {:?}\n  exit 0\nfi\nexit 0\n",
-            rm_log
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_docker_linger, fs::Permissions::from_mode(0o755)).unwrap();
+        Some(&rm_log),
+        "sleep 3 &\necho fast-exit\nexit 0",
+    );
     let linger_exec = LiveDisposableOnboardingDryRunExecutor {
         docker_bin: fake_docker_linger,
         ..Default::default()
@@ -8165,19 +8252,20 @@ async fn round7_p2_9_p2_10_p2_11_p2_12_companion_dry_run_ceilings_mcp_branch_che
             &ws,
             RunnerPool::LinuxStandard,
             "echo linger",
-            Instant::now() + Duration::from_millis(250),
+            Instant::now() + Duration::from_millis(600),
         )
+        .await
         .expect("lingering descendant returns bounded timeout");
     let elapsed = started.elapsed();
     assert!(timed_out_l, "lingering descendant holding stdout MUST time out under deadline");
     assert_eq!(code_l, 124);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < Duration::from_secs(2),
         "reader join MUST be bounded by deadline (took {elapsed:?})"
     );
     let rm_recorded = fs::read_to_string(&rm_log).unwrap_or_default();
     assert!(
-        rm_recorded.contains(&cname_l),
+        rm_recorded.contains(&format!("rm -f {cname_l}")),
         "timed-out lingering reader MUST trigger docker rm -f <container>: {rm_recorded}"
     );
 }
@@ -8201,9 +8289,8 @@ fn seed_onboarding_default_branch_meta(
     .unwrap();
 }
 
-#[test]
-fn round8_p2_11_docker_cleanup_stays_armed_on_signal_terminated_cli() {
-    use std::os::unix::fs::PermissionsExt as _;
+#[tokio::test]
+async fn round8_p2_11_docker_cleanup_stays_armed_on_signal_terminated_cli() {
     use std::time::{Duration, Instant};
     use tsf_bin::ui::onboarding_routes::LiveDisposableOnboardingDryRunExecutor;
     use tsf_policy::config::RunnerPool;
@@ -8214,15 +8301,11 @@ fn round8_p2_11_docker_cleanup_stays_armed_on_signal_terminated_cli() {
 
     let log_path = tmp.path().join("docker-signal-death.log");
     let fake_docker = tmp.path().join("fake-docker-sigterm.sh");
-    fs::write(
+    write_runner_backend_fake_docker(
         &fake_docker,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  printf 'RUN %s\\n' \"$*\" >> {0:?}\n  kill -TERM $$\n  sleep 1\nfi\nif [ \"$1\" = \"rm\" ]; then\n  printf 'RM %s\\n' \"$*\" >> {0:?}\n  exit 0\nfi\nexit 0\n",
-            log_path
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+        Some(&log_path),
+        "kill -TERM $$\nsleep 1",
+    );
 
     let exec = LiveDisposableOnboardingDryRunExecutor {
         docker_bin: fake_docker,
@@ -8235,6 +8318,7 @@ fn round8_p2_11_docker_cleanup_stays_armed_on_signal_terminated_cli() {
             "echo signal-death",
             Instant::now() + Duration::from_secs(5),
         )
+        .await
         .expect("signal-terminated docker CLI returns exit_code=-1 cleanly");
 
     assert_eq!(exit_code, -1, "signal-terminated docker CLI must report exit_code=-1");
@@ -8242,8 +8326,8 @@ fn round8_p2_11_docker_cleanup_stays_armed_on_signal_terminated_cli() {
 
     let recorded = fs::read_to_string(&log_path).unwrap_or_default();
     assert!(
-        recorded.contains(&format!("RM rm -f {container_name}")),
-        "DockerContainerCleanupGuard MUST stay armed and run `docker rm -f {container_name}` on signal death (exit_code=-1), got log:\n{recorded}"
+        recorded.contains(&format!("rm -f {container_name}")),
+        "RunnerBackend cleanup MUST run `docker rm -f {container_name}` on signal death (exit_code=-1), got log:\n{recorded}"
     );
 }
 
@@ -8528,7 +8612,6 @@ tier = "hermetic"
 
 #[tokio::test]
 async fn round9_p1_7_preflight_commands_run_independently_so_exit_0_cannot_skip_false() {
-    use std::os::unix::fs::PermissionsExt as _;
     use tsf_bin::ui::onboarding_routes::LiveDisposableOnboardingDryRunExecutor;
 
     let tmp = TempDir::new().unwrap();
@@ -8578,21 +8661,10 @@ async fn round9_p1_7_preflight_commands_run_independently_so_exit_0_cannot_skip_
     );
     run_git(&seed_repo, &["push", "-u", "origin", "main"]);
 
-    // Fake `docker` CLI that executes the `sh -eu -c <script>` argument inside a real shell!
+    // Fake `docker` CLI speaking the `DockerRunnerBackend` protocol and executing each
+    // `docker exec ... sh -c <script>` command in its own real shell invocation!
     let fake_docker = tmp.path().join("fake-docker-exec.sh");
-    fs::write(
-        &fake_docker,
-        r#"#!/bin/sh
-if [ "$1" = "run" ]; then
-    # The last 4 arguments are: sh -eu -c <script>
-    while [ "$#" -gt 4 ]; do shift; done
-    exec "$@"
-fi
-exit 0
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+    write_runner_backend_fake_docker(&fake_docker, None, "exec \"$SH_BIN\" \"$SH_FLAG\" \"$SCRIPT\"");
 
     let live_exec = Arc::new(LiveDisposableOnboardingDryRunExecutor {
         docker_bin: fake_docker,

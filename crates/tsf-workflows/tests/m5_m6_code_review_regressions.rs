@@ -195,6 +195,8 @@ impl RegressionActivities {
             perf_guard_results: Vec::new(),
             perf_evidence: None,
             verified_companions: Vec::new(),
+            check_group_name: None,
+            failure_artifact_paths: Vec::new(),
         })
     }
 
@@ -733,6 +735,18 @@ impl RegressionActivities {
         _input: tsf_workflows::activities::ApplyJudgementCallDispositionsInput,
     ) -> Result<tsf_workflows::activities::ApplyJudgementCallDispositionsOutput, ActivityError> {
         Ok(Default::default())
+    }
+
+    #[activity(definition = tsf_workflows::activities::ResolveExecutionPlan)]
+    async fn resolve_execution_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ResolveExecutionPlanInput,
+    ) -> Result<tsf_workflows::activities::ResolveExecutionPlanOutput, ActivityError> {
+        Ok(tsf_workflows::activities::ResolveExecutionPlanOutput::fallback_for_pool(
+            input.fallback_pool,
+            input.requested_timeout_minutes,
+        ))
     }
 }
 

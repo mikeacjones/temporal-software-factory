@@ -51,6 +51,12 @@ pub struct ActiveLease {
     pub trusted_macos_release: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_workflow_id: Option<String>,
+    /// Admitted Phase 4C capacity group ID (`None` for legacy pool leases, Spec §3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_group: Option<String>,
+    /// Admitted Phase 4C memory allocation in MiB (`None` for legacy pool leases, Spec §3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
 }
 
 impl ActiveLease {
@@ -69,6 +75,8 @@ impl ActiveLease {
             maintenance_barrier: granted.maintenance_barrier,
             trusted_macos_release: granted.trusted_macos_release,
             owner_workflow_id,
+            capacity_group: granted.capacity_group.clone(),
+            memory_mib: granted.memory_mib,
         }
     }
 
@@ -92,8 +100,8 @@ impl ActiveLease {
             priority: self.priority,
             maintenance_barrier: self.maintenance_barrier,
             trusted_macos_release: self.trusted_macos_release,
-            capacity_group: None,
-            memory_mib: None,
+            capacity_group: self.capacity_group.clone(),
+            memory_mib: self.memory_mib,
         }
     }
 }

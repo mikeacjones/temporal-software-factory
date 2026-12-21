@@ -201,6 +201,7 @@ async fn execute_agent_run_maximum_attempts_one_routes_crash_to_reap_and_classif
                     verification_contract: None,
                     contract_sha256: None,
                     autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                    resolved_plan: None,
                 }),
                 coordinator_workflow_id: None,
                 timing: WorkflowTimingConfig::fast_test(),
@@ -344,6 +345,7 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -608,6 +610,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -869,6 +872,7 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1032,6 +1036,7 @@ async fn orbstack_live_codex_brake_roundtrip_verifies_mcp_hooks_and_strict_schem
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1171,6 +1176,7 @@ fn build_broker_context_data_hydrates_input_slices_prior_attempts_and_archived_c
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+        resolved_plan: None,
     };
 
     let hydrated = build_broker_context_data(&input, &ledger, &state_dir);
@@ -1460,6 +1466,7 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1880,6 +1887,7 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
         verification_contract: None,
         contract_sha256: None,
         autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+        resolved_plan: None,
     };
 
     // 1. Defense-in-depth check on `build_broker_context_data`: cold roles scrub forbidden streams!
@@ -2198,6 +2206,7 @@ async fn execute_agent_run_streams_guest_gitconfig_and_sets_submit_proposal_env_
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )

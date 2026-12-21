@@ -172,6 +172,7 @@ async fn execute_agent_run_exports_tracer_data_parented_gen_ai_span_strictly_fro
                 verification_contract: None,
                 contract_sha256: None,
                 autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
         )
         .await
