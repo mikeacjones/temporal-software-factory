@@ -17,6 +17,7 @@ use crate::config::{
     ClimbDirection, EvidenceConfig, PerfGuardConfig, PerfGuardMode, PerfOptimizeConfig, RepoConfig,
     TriageConfig,
 };
+use crate::execution_plan::{ResourceTier, RunnerArch, RunnerOs};
 use crate::fault::FaultCode;
 use crate::implement::{PromptCommentInput, is_bot_status_comment};
 use crate::mcp::{ChangeKind, CodeChangeProposal, glob_match, validate_glob_pattern};
@@ -481,6 +482,33 @@ const fn probe_strictness_rank(mode: AdversarialProbeMode) -> u8 {
     }
 }
 
+const fn resource_tier_rank(tier: ResourceTier) -> u8 {
+    match tier {
+        ResourceTier::Standard => 1,
+        ResourceTier::Heavy => 2,
+        ResourceTier::MacosSlot => 3,
+    }
+}
+
+fn prep_commands_preserve_base_order(base: &[String], head: &[String]) -> bool {
+    let mut head_idx = 0usize;
+    for b in base {
+        let mut found = false;
+        while head_idx < head.len() {
+            if &head[head_idx] == b {
+                head_idx += 1;
+                found = true;
+                break;
+            }
+            head_idx += 1;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 /// Compare `head_sha:.tsf.toml` against `base_sha:.tsf.toml`:
 /// - Anchors `[[checks]]` / `[[check_groups]]`, `[adversarial]`, `[evidence]`, `[triage]`, and
 ///   `[[climbs]]` to `base_sha`.
@@ -531,16 +559,162 @@ pub fn evaluate_base_anchored_repo_config(
 
     for base_group in &base_groups {
         base_group_names.insert(base_group.name.as_str());
+        let base_req = base_group.effective_requirements(&base.runner);
         match head_groups.iter().find(|h| h.name == base_group.name) {
             None => {
                 relaxations.push(format!(
                     "[[check_groups]] '{}' was deleted from base_sha .tsf.toml",
                     base_group.name
                 ));
-                effective_check_groups.push(base_group.clone());
+                let mut restored_group = base_group.clone();
+                restored_group.os = base_req.os.parse::<RunnerOs>().ok().or(base_group.os);
+                restored_group.arch = base_req
+                    .arch
+                    .as_deref()
+                    .and_then(|a| a.parse::<RunnerArch>().ok())
+                    .or(base_group.arch);
+                restored_group.resources = Some(base_req.resources);
+                if restored_group.requires.is_empty() {
+                    restored_group.requires = base_req
+                        .requires
+                        .iter()
+                        .map(|c| c.as_str().to_string())
+                        .collect();
+                }
+                effective_check_groups.push(restored_group);
             }
             Some(head_group) => {
+                let head_req = head_group.effective_requirements(&head_cfg.runner);
                 let mut merged_group = base_group.clone();
+
+                // a. Base-anchored floor on `os`, `arch`, `resources`, and `requires`.
+                if head_req.os != base_req.os {
+                    relaxations.push(format!(
+                        "[[check_groups]] '{}' os was altered from '{}' to '{}'",
+                        base_group.name, base_req.os, head_req.os
+                    ));
+                    merged_group.os = base_req.os.parse::<RunnerOs>().ok().or(base_group.os);
+                } else if merged_group.os.is_none() && head_group.os.is_some() {
+                    merged_group.os = head_group.os;
+                }
+
+                if base_req.arch.is_some() && head_req.arch != base_req.arch {
+                    relaxations.push(format!(
+                        "[[check_groups]] '{}' arch was altered from '{:?}' to '{:?}'",
+                        base_group.name, base_req.arch, head_req.arch
+                    ));
+                    merged_group.arch = base_req
+                        .arch
+                        .as_deref()
+                        .and_then(|a| a.parse::<RunnerArch>().ok())
+                        .or(base_group.arch);
+                } else if base_req.arch.is_none() && head_req.arch.is_some() {
+                    merged_group.arch = head_group.arch;
+                }
+
+                if resource_tier_rank(head_req.resources) < resource_tier_rank(base_req.resources) {
+                    relaxations.push(format!(
+                        "[[check_groups]] '{}' resources was downgraded from {:?} to {:?}",
+                        base_group.name, base_req.resources, head_req.resources
+                    ));
+                    merged_group.resources = Some(base_req.resources);
+                } else if resource_tier_rank(head_req.resources)
+                    > resource_tier_rank(base_req.resources)
+                {
+                    merged_group.resources = Some(head_req.resources);
+                } else if merged_group.resources.is_none()
+                    && head_cfg.runner.resources != base.runner.resources
+                {
+                    merged_group.resources = Some(base_req.resources);
+                }
+
+                let mut removed_any_cap = false;
+                for base_cap in &base_req.requires {
+                    if !head_req.requires.contains(base_cap) {
+                        removed_any_cap = true;
+                        relaxations.push(format!(
+                            "[[check_groups]] '{}' removed required capability '{}'",
+                            base_group.name,
+                            base_cap.as_str()
+                        ));
+                    }
+                }
+                if removed_any_cap
+                    || (!merged_group.requires.is_empty() && !head_group.requires.is_empty())
+                {
+                    if merged_group.requires.is_empty() {
+                        merged_group.requires = base_req
+                            .requires
+                            .iter()
+                            .map(|c| c.as_str().to_string())
+                            .collect();
+                    }
+                    let mut seen_caps: BTreeSet<String> =
+                        merged_group.requires.iter().cloned().collect();
+                    for base_cap in &base_req.requires {
+                        if seen_caps.insert(base_cap.as_str().to_string()) {
+                            merged_group.requires.push(base_cap.as_str().to_string());
+                        }
+                    }
+                    for head_cap in &head_group.requires {
+                        if seen_caps.insert(head_cap.clone()) {
+                            merged_group.requires.push(head_cap.clone());
+                        }
+                    }
+                } else if !head_group.requires.is_empty() {
+                    let mut merged_caps: Vec<String> = base_req
+                        .requires
+                        .iter()
+                        .map(|c| c.as_str().to_string())
+                        .collect();
+                    let mut seen_caps: BTreeSet<String> = merged_caps.iter().cloned().collect();
+                    for head_cap in &head_group.requires {
+                        if seen_caps.insert(head_cap.clone()) {
+                            merged_caps.push(head_cap.clone());
+                        }
+                    }
+                    merged_group.requires = merged_caps;
+                }
+
+                // b. Base-anchored floor on `prep_commands`.
+                if !base_group.prep_commands.is_empty() {
+                    let mut prep_relaxed = false;
+                    let head_prep_set: BTreeSet<&str> = head_group
+                        .prep_commands
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    for base_cmd in &base_group.prep_commands {
+                        if !head_prep_set.contains(base_cmd.as_str()) {
+                            prep_relaxed = true;
+                            relaxations.push(format!(
+                                "[[check_groups]] '{}' prep_command '{}' was removed or altered from base_sha .tsf.toml",
+                                base_group.name, base_cmd
+                            ));
+                        }
+                    }
+                    if !prep_relaxed
+                        && !prep_commands_preserve_base_order(
+                            &base_group.prep_commands,
+                            &head_group.prep_commands,
+                        )
+                    {
+                        prep_relaxed = true;
+                        relaxations.push(format!(
+                            "[[check_groups]] '{}' prep_commands order was altered from base_sha .tsf.toml",
+                            base_group.name
+                        ));
+                    }
+                    if prep_relaxed {
+                        merged_group.prep_commands = base_group.prep_commands.clone();
+                    } else {
+                        merged_group.prep_commands = head_group.prep_commands.clone();
+                    }
+                } else if !head_group.prep_commands.is_empty() {
+                    merged_group.prep_commands = head_group.prep_commands.clone();
+                }
+
+                // c. Base-anchored floor on `checks` steps + additive union.
                 let mut base_step_names = BTreeSet::new();
                 for base_step in &base_group.checks {
                     base_step_names.insert(base_step.name.as_str());
@@ -591,6 +765,21 @@ pub fn evaluate_base_anchored_repo_config(
                 for head_step in &head_group.checks {
                     if !base_step_names.contains(head_step.name.as_str()) {
                         merged_group.checks.push(head_step.clone());
+                    }
+                }
+
+                // d. Base-anchored floor on `artifacts_on_failure` + additive union.
+                let head_art_set: BTreeSet<&str> = head_group
+                    .artifacts_on_failure
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for base_glob in &base_group.artifacts_on_failure {
+                    if !head_art_set.contains(base_glob.as_str()) {
+                        relaxations.push(format!(
+                            "[[check_groups]] '{}' artifacts_on_failure removed base_sha pattern '{base_glob}'",
+                            base_group.name
+                        ));
                     }
                 }
                 let base_art_set: BTreeSet<&str> = base_group

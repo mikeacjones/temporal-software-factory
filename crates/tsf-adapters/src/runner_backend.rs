@@ -6,13 +6,15 @@
 //! live revision-verification boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
@@ -807,7 +809,14 @@ impl DockerRunnerBackend {
         )
         .await;
         if let Err(err) = start_res {
-            let _ = self.runner.remove_container(&container_name).await;
+            if let Err(rm_err) = self.runner.remove_container(&container_name).await {
+                return Err(RunnerError::CleanupFailed {
+                    runner_name: container_name,
+                    reason: format!(
+                        "container start failed ({err}) and container removal also failed: {rm_err}"
+                    ),
+                });
+            }
             return Err(err);
         }
 
@@ -822,12 +831,27 @@ impl DockerRunnerBackend {
             .is_ok_and(|o| o.is_oom());
 
         // ALWAYS stop & delete the disposable container BEFORE returning (completion, error, or cancel).
-        let _ = self.runner.remove_container(&container_name).await;
+        // Propagate removal failures so callers NEVER release capacity while a live container remains.
+        let remove_res = self.runner.remove_container(&container_name).await;
 
-        let mut outcome = exec_result?;
-        outcome.oom_killed = oom_killed;
-        outcome.duration_ms = started.elapsed().as_millis() as u64;
-        Ok(outcome)
+        match (exec_result, remove_res) {
+            (Ok(mut outcome), Ok(())) => {
+                outcome.oom_killed = oom_killed;
+                outcome.duration_ms = started.elapsed().as_millis() as u64;
+                Ok(outcome)
+            }
+            (Ok(_), Err(rm_err)) => Err(RunnerError::CleanupFailed {
+                runner_name: container_name,
+                reason: format!("disposable container removal failed after execution: {rm_err}"),
+            }),
+            (Err(exec_err), Ok(())) => Err(exec_err),
+            (Err(exec_err), Err(rm_err)) => Err(RunnerError::CleanupFailed {
+                runner_name: container_name,
+                reason: format!(
+                    "execution failed ({exec_err}) and disposable container removal also failed: {rm_err}"
+                ),
+            }),
+        }
     }
 
     async fn run_workload_inside_container(
@@ -1146,6 +1170,11 @@ impl RunnerBackend for DockerRunnerBackend {
 pub struct TartMacosRunnerBackend {
     platform: RunnerPlatformConfig,
     runner: TartRunner,
+    /// Optional explicit directory containing Tart VM bundles (`<vms_dir>/<base_image>/`),
+    /// overriding `$TART_HOME/vms` and `$HOME/.tart/vms` for deterministic inspection & tests.
+    vms_dir: Option<PathBuf>,
+    /// Optional explicit verified capability set (test seam when no VM bundle exists on disk).
+    verified_capabilities_override: Option<BTreeSet<String>>,
 }
 
 impl TartMacosRunnerBackend {
@@ -1168,16 +1197,60 @@ impl TartMacosRunnerBackend {
         Self {
             platform,
             runner: TartRunner::new(cfg),
+            vms_dir: None,
+            verified_capabilities_override: None,
         }
     }
 
     /// Construct from an explicit [`TartRunner`] instance.
     pub fn with_runner(platform: RunnerPlatformConfig, runner: TartRunner) -> Self {
-        Self { platform, runner }
+        Self {
+            platform,
+            runner,
+            vms_dir: None,
+            verified_capabilities_override: None,
+        }
+    }
+
+    /// Override the directory scanned for Tart VM bundles (`<vms_dir>/<base_image>/`).
+    pub fn with_vms_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.vms_dir = Some(dir.into());
+        self
+    }
+
+    /// Attach an explicit verified capability probe set (for deterministic tests when no
+    /// `tsf-capabilities.json` sidecar or `tart get` capability metadata is present).
+    pub fn with_verified_capabilities_override(mut self, caps: BTreeSet<String>) -> Self {
+        self.verified_capabilities_override = Some(
+            caps.into_iter()
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect(),
+        );
+        self
     }
 
     pub fn tart_runner(&self) -> &TartRunner {
         &self.runner
+    }
+
+    fn resolve_vm_bundle_dir(&self) -> Option<PathBuf> {
+        let base_image = self.runner.config().base_image.as_str();
+        let root = self
+            .vms_dir
+            .clone()
+            .or_else(|| {
+                std::env::var_os("TART_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join("vms"))
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".tart").join("vms"))
+            })?;
+        let candidate = root.join(base_image);
+        candidate.is_dir().then_some(candidate)
     }
 
     async fn probe_base_image_metadata(&self) -> Result<TartBaseImageMetadata, RunnerError> {
@@ -1214,10 +1287,57 @@ impl TartMacosRunnerBackend {
                 None
             }
         };
-        let image_revision = metadata
-            .as_ref()
-            .map(|m| m.image_revision.clone())
-            .unwrap_or_default();
+
+        let bundle_inspection = self
+            .resolve_vm_bundle_dir()
+            .map(|dir| inspect_tart_vm_bundle(&dir));
+
+        let image_revision = match (metadata.as_ref(), bundle_inspection.as_ref()) {
+            (Some(meta), Some(Ok(bundle))) => {
+                if let Some(ref bundle_fp) = bundle.bundle_fingerprint {
+                    format!(
+                        "sha256:{}",
+                        sha256_hex(
+                            format!(
+                                "tart-vm-image-v2:{}:{}:bundle:{bundle_fp}",
+                                self.runner.config().base_image,
+                                meta.image_revision
+                            )
+                            .as_bytes()
+                        )
+                    )
+                } else {
+                    meta.image_revision.clone()
+                }
+            }
+            (Some(meta), Some(Err(err))) => {
+                verified = false;
+                diagnostics.push(format!(
+                    "failed inspecting Tart VM bundle for '{}': {err}",
+                    self.runner.config().base_image
+                ));
+                meta.image_revision.clone()
+            }
+            (Some(meta), None) => meta.image_revision.clone(),
+            (None, _) => String::new(),
+        };
+
+        let mut sidecar_caps: Option<BTreeSet<String>> = None;
+        if let Some(Ok(bundle)) = bundle_inspection.as_ref() {
+            match &bundle.sidecar_capabilities {
+                Some(Ok(caps)) => {
+                    sidecar_caps = Some(caps.clone());
+                }
+                Some(Err(err)) => {
+                    verified = false;
+                    diagnostics.push(format!(
+                        "invalid tsf-capabilities.json in Tart VM bundle '{}': {err}",
+                        self.runner.config().base_image
+                    ));
+                }
+                None => {}
+            }
+        }
 
         let softnet_verified = match self.runner.verify_egress_guard().await {
             Ok(EgressGuardStatus::Verified) => true,
@@ -1248,6 +1368,8 @@ impl TartMacosRunnerBackend {
                 &self.runner.config().base_image,
                 meta,
                 softnet_verified,
+                sidecar_caps.as_ref(),
+                self.verified_capabilities_override.as_ref(),
             );
             capabilities = verified_caps;
             if !cap_diags.is_empty() {
@@ -1318,7 +1440,14 @@ impl TartMacosRunnerBackend {
         )
         .await;
         if let Err(err) = start_res {
-            let _ = self.runner.remove_container(&vm_name).await;
+            if let Err(rm_err) = self.runner.remove_container(&vm_name).await {
+                return Err(RunnerError::CleanupFailed {
+                    runner_name: vm_name,
+                    reason: format!(
+                        "Tart VM start failed ({err}) and VM removal also failed: {rm_err}"
+                    ),
+                });
+            }
             return Err(err);
         }
 
@@ -1327,11 +1456,26 @@ impl TartMacosRunnerBackend {
             .await;
 
         // ALWAYS stop & delete the disposable Tart VM BEFORE returning (completion, error, or cancel).
-        let _ = self.runner.remove_container(&vm_name).await;
+        // Propagate removal failures so callers NEVER release capacity while a live VM remains.
+        let remove_res = self.runner.remove_container(&vm_name).await;
 
-        let mut outcome = exec_result?;
-        outcome.duration_ms = started.elapsed().as_millis() as u64;
-        Ok(outcome)
+        match (exec_result, remove_res) {
+            (Ok(mut outcome), Ok(())) => {
+                outcome.duration_ms = started.elapsed().as_millis() as u64;
+                Ok(outcome)
+            }
+            (Ok(_), Err(rm_err)) => Err(RunnerError::CleanupFailed {
+                runner_name: vm_name,
+                reason: format!("disposable Tart VM removal failed after execution: {rm_err}"),
+            }),
+            (Err(exec_err), Ok(())) => Err(exec_err),
+            (Err(exec_err), Err(rm_err)) => Err(RunnerError::CleanupFailed {
+                runner_name: vm_name,
+                reason: format!(
+                    "execution failed ({exec_err}) and disposable Tart VM removal also failed: {rm_err}"
+                ),
+            }),
+        }
     }
 
     async fn run_workload_inside_vm(
@@ -2192,11 +2336,139 @@ fn parse_tart_get_json_metadata(
     })
 }
 
+#[derive(Debug, Clone)]
+struct TartVmBundleInspection {
+    bundle_fingerprint: Option<String>,
+    sidecar_capabilities: Option<Result<BTreeSet<String>, String>>,
+}
+
+/// Inspect on-disk Tart VM bundle files (`config.json`, `disk.img`, `nvram.bin`,
+/// `manifest.json`, and optional `tsf-capabilities.json`) into a deterministic SHA-256
+/// fingerprint so replacing a VM disk with identical `tart get` JSON always changes
+/// `image_revision` and triggers `StaleExecutionPlan`.
+fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspection, String> {
+    const DISK_SAMPLE_BYTES: usize = 64 * 1024;
+
+    let mut hash_parts: Vec<String> = Vec::new();
+    let mut sidecar_capabilities: Option<Result<BTreeSet<String>, String>> = None;
+
+    let config_path = vm_dir.join("config.json");
+    if config_path.is_file() {
+        let raw = fs::read(&config_path)
+            .map_err(|e| format!("failed reading {}: {e}", config_path.display()))?;
+        let canonical = serde_json::from_slice::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| serde_json::to_vec(&canonicalize_json_value(&v)).ok())
+            .unwrap_or(raw);
+        hash_parts.push(format!("config.json:{}", sha256_hex(&canonical)));
+    }
+
+    let disk_path = vm_dir.join("disk.img");
+    if disk_path.is_file() {
+        let meta = fs::metadata(&disk_path)
+            .map_err(|e| format!("failed statting {}: {e}", disk_path.display()))?;
+        let len = meta.len();
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+
+        let mut f = fs::File::open(&disk_path)
+            .map_err(|e| format!("failed opening {}: {e}", disk_path.display()))?;
+        let head_len = (len as usize).min(DISK_SAMPLE_BYTES);
+        let mut head_buf = vec![0u8; head_len];
+        if head_len > 0 {
+            f.read_exact(&mut head_buf)
+                .map_err(|e| format!("failed reading head of {}: {e}", disk_path.display()))?;
+        }
+        let head_hash = sha256_hex(&head_buf);
+
+        let tail_hash = if len > DISK_SAMPLE_BYTES as u64 {
+            let tail_len = (len as usize).min(DISK_SAMPLE_BYTES);
+            let offset = len.saturating_sub(tail_len as u64);
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("failed seeking tail of {}: {e}", disk_path.display()))?;
+            let mut tail_buf = vec![0u8; tail_len];
+            f.read_exact(&mut tail_buf)
+                .map_err(|e| format!("failed reading tail of {}: {e}", disk_path.display()))?;
+            sha256_hex(&tail_buf)
+        } else {
+            head_hash.clone()
+        };
+
+        hash_parts.push(format!(
+            "disk.img:len={len}:mtime={mtime_secs}.{mtime_nanos}:head={head_hash}:tail={tail_hash}"
+        ));
+    }
+
+    for extra_file in ["nvram.bin", "manifest.json"] {
+        let path = vm_dir.join(extra_file);
+        if path.is_file() {
+            let raw = fs::read(&path)
+                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+            hash_parts.push(format!("{extra_file}:{}", sha256_hex(&raw)));
+        }
+    }
+
+    let caps_path = vm_dir.join("tsf-capabilities.json");
+    if caps_path.is_file() {
+        let raw = fs::read(&caps_path)
+            .map_err(|e| format!("failed reading {}: {e}", caps_path.display()))?;
+        hash_parts.push(format!("tsf-capabilities.json:{}", sha256_hex(&raw)));
+        sidecar_capabilities = Some(parse_tart_capabilities_sidecar(&raw));
+    }
+
+    let bundle_fingerprint = if hash_parts.is_empty() {
+        None
+    } else {
+        Some(sha256_hex(hash_parts.join("\n").as_bytes()))
+    };
+
+    Ok(TartVmBundleInspection {
+        bundle_fingerprint,
+        sidecar_capabilities,
+    })
+}
+
+fn parse_tart_capabilities_sidecar(raw: &[u8]) -> Result<BTreeSet<String>, String> {
+    let val: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let arr = if let Some(list) = val.as_array() {
+        list
+    } else if let Some(list) = val
+        .as_object()
+        .and_then(|o| o.get("capabilities").or_else(|| o.get("Capabilities")))
+        .and_then(|v| v.as_array())
+    {
+        list
+    } else {
+        return Err(
+            "expected JSON array of capability strings or object with 'capabilities' array".into(),
+        );
+    };
+
+    let mut caps = BTreeSet::new();
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("non-string capability entry: {item}"));
+        };
+        let norm = s.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            caps.insert(norm);
+        }
+    }
+    Ok(caps)
+}
+
 fn verify_tart_macos_capabilities(
     declared: &BTreeSet<String>,
     base_image: &str,
     meta: &TartBaseImageMetadata,
     softnet_verified: bool,
+    sidecar_caps: Option<&BTreeSet<String>>,
+    override_caps: Option<&BTreeSet<String>>,
 ) -> (BTreeSet<RunnerCapability>, Vec<String>) {
     let mut verified = BTreeSet::new();
     let mut diagnostics = Vec::new();
@@ -2207,8 +2479,29 @@ fn verify_tart_macos_capabilities(
     } else {
         "x86_64"
     });
-    let base_name_has_xcode = base_image.to_ascii_lowercase().contains("xcode");
     let disk_ok = meta.vm_disk_gb.is_none_or(|d| d > 0);
+
+    // Build strict verified capability evidence from explicit inspected sources ONLY
+    // (`tsf-capabilities.json` sidecar, `tart get` metadata, or test override).
+    // NEVER infer `xcode`/`ios-simulator` from the VM image name string or silently accept
+    // unknown capabilities when verified metadata is absent!
+    let mut verified_evidence: BTreeSet<String> = BTreeSet::new();
+    if let Some(caps) = sidecar_caps {
+        verified_evidence.extend(caps.iter().cloned());
+    }
+    if let Some(caps) = &meta.declared_vm_capabilities {
+        verified_evidence.extend(caps.iter().cloned());
+    }
+    if let Some(caps) = override_caps {
+        verified_evidence.extend(caps.iter().cloned());
+    }
+    if meta.xcode_present == Some(true) {
+        verified_evidence.insert("xcode".to_string());
+    }
+    if meta.xcode_present == Some(false) {
+        verified_evidence.remove("xcode");
+        verified_evidence.remove("ios-simulator");
+    }
 
     for cap in declared {
         let cap_lc = cap.to_ascii_lowercase();
@@ -2272,41 +2565,28 @@ fn verify_tart_macos_capabilities(
                         meta.vm_disk_gb
                     ));
                     false
-                } else if let Some(vm_caps) = &meta.declared_vm_capabilities {
-                    if vm_caps.contains(&cap_lc) {
-                        true
-                    } else {
-                        diagnostics.push(format!(
-                            "capability '{cap}' missing from Tart VM '{base_image}' metadata capabilities {vm_caps:?}"
-                        ));
-                        false
-                    }
                 } else if meta.xcode_present == Some(false) {
                     diagnostics.push(format!(
                         "capability '{cap}' rejected: Tart VM '{base_image}' metadata explicitly reports xcode=false"
                     ));
                     false
-                } else if meta.xcode_present == Some(true) || base_name_has_xcode {
+                } else if verified_evidence.contains(&cap_lc) {
                     true
                 } else {
                     diagnostics.push(format!(
-                        "capability '{cap}' failed metadata verification for Tart VM '{base_image}': no Xcode metadata or Xcode base image marker found"
+                        "capability '{cap}' failed verification for Tart VM '{base_image}': no verified capability evidence in tsf-capabilities.json or tart metadata (image name alone is never accepted)"
                     ));
                     false
                 }
             }
             _ => {
-                if let Some(vm_caps) = &meta.declared_vm_capabilities {
-                    if vm_caps.contains(&cap_lc) {
-                        true
-                    } else {
-                        diagnostics.push(format!(
-                            "capability '{cap}' missing from Tart VM '{base_image}' metadata capabilities {vm_caps:?}"
-                        ));
-                        false
-                    }
-                } else {
+                if verified_evidence.contains(&cap_lc) {
                     true
+                } else {
+                    diagnostics.push(format!(
+                        "capability '{cap}' failed verification for Tart VM '{base_image}': unverified/unknown capability absent from tsf-capabilities.json and tart metadata"
+                    ));
+                    false
                 }
             }
         };

@@ -739,31 +739,47 @@ impl RunnerCheckRunExecutor {
                     Some(group.name),
                 )
             } else if effective_check_groups.len() > 1 {
-                // Multi-group `.tsf.toml` v2 repo invoked without an explicit `check_group_name`
-                // (e.g. legacy unnamed path): execute EVERY effective group in declared order so
-                // later groups are NEVER silently dropped!
-                let mut combined_checks = Vec::new();
-                let mut combined_prep = Vec::new();
-                let mut combined_artifacts = Vec::new();
-                for group in effective_check_groups {
-                    combined_prep.extend(group.prep_commands);
-                    for mut step in group.checks {
-                        step.name = format!("{}/{}", group.name, step.name);
-                        combined_checks.push(step);
-                    }
-                    combined_artifacts.extend(group.artifacts_on_failure);
-                }
-                (combined_checks, combined_prep, combined_artifacts, None)
-            } else if effective_checks.is_empty() && !effective_check_groups.is_empty() {
+                // Spec §3.2 / ADR-0021: Multi-group `.tsf.toml` v2 repos MUST execute each
+                // Check group in its own independently admitted child Run via `check_group_name`.
+                // Never concatenate heterogeneous groups (e.g. Linux + macOS) onto a single Runner!
+                let group_names: Vec<&str> = effective_check_groups
+                    .iter()
+                    .map(|g| g.name.as_str())
+                    .collect();
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "multi-group .tsf.toml defines {} check groups ({}); each check group requires independent execution via check_group_name",
+                        effective_check_groups.len(),
+                        group_names.join(", ")
+                    )),
+                )));
+            } else if effective_check_groups.len() == 1 {
+                // Single effective group (v2 single-group or base-anchored floor): ALWAYS preserve
+                // `prep_commands` and `artifacts_on_failure` even when `effective_checks` was
+                // already populated by `EffectiveRepoPolicyFloor`!
                 let only_group = effective_check_groups
                     .into_iter()
                     .next()
-                    .expect("non-empty groups");
+                    .expect("single effective group");
+                let is_v2_group = repo_cfg.version >= 2
+                    || !repo_cfg.check_groups.is_empty()
+                    || base_repo_cfg
+                        .as_ref()
+                        .is_some_and(|b| b.version >= 2 || !b.check_groups.is_empty());
+                let checks = if !only_group.checks.is_empty() {
+                    only_group.checks
+                } else {
+                    effective_checks
+                };
                 (
-                    only_group.checks,
+                    checks,
                     only_group.prep_commands,
                     only_group.artifacts_on_failure,
-                    Some(only_group.name),
+                    if is_v2_group {
+                        Some(only_group.name)
+                    } else {
+                        None
+                    },
                 )
             } else {
                 (effective_checks, Vec::new(), Vec::new(), None)
@@ -1444,7 +1460,7 @@ impl RunnerCheckRunExecutor {
             let admitted_plan = AdmittedExecutionPlan {
                 run_id: input.run_id,
                 workitem_id: input.workitem_id.clone(),
-                owner_workflow_id: input.workitem_id.clone(),
+                owner_workflow_id: Some(input.run_id.workflow_id()),
                 plan: plan.clone(),
             };
             let workload = RunnerWorkload::CheckGroup(CheckGroupWorkload {
@@ -1721,7 +1737,7 @@ impl RunnerCheckRunExecutor {
             let admitted_plan = AdmittedExecutionPlan {
                 run_id: shared.input.run_id,
                 workitem_id: shared.input.workitem_id.clone(),
-                owner_workflow_id: shared.input.workitem_id.clone(),
+                owner_workflow_id: Some(shared.input.run_id.workflow_id()),
                 plan: plan.clone(),
             };
             let workload = RunnerWorkload::CheckGroup(CheckGroupWorkload {

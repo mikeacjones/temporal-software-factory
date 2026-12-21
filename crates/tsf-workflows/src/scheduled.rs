@@ -398,6 +398,7 @@ async fn execute_post_merge_base_check(
                 owner: Some(base_chk.owner.clone()),
                 repo: Some(base_chk.repo.clone()),
                 commit_sha: Some(base_chk.base_sha.clone()),
+                base_sha: None,
                 task_kind: ExecutionPlanTaskKind::Check,
                 task_name: None,
                 check_group_name: None,

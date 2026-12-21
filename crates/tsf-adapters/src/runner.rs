@@ -108,6 +108,9 @@ pub enum RunnerError {
     #[error("runner preflight verification failed: {reason}")]
     VerificationFailed { reason: String },
 
+    #[error("disposable runner cleanup failed for '{runner_name}': {reason}")]
+    CleanupFailed { runner_name: String, reason: String },
+
     #[error("runner I/O error: {0}")]
     Io(#[from] std::io::Error),
 

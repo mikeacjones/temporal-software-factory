@@ -339,9 +339,10 @@ pub async fn promote_worker_deployment_version(
     })
 }
 
-/// Ensure `coordinator/mac-studio` is running, clear drain mode (`SetDraining(false)`),
-/// and reconcile the live `host.toml` [`CapacityBudget`] (including newly added
-/// `[[capacity_groups]]`) via `update_budget`.
+/// Ensure `coordinator/mac-studio` is running, reconcile the live `host.toml`
+/// [`CapacityBudget`] (including newly added `[[capacity_groups]]`) via `update_budget` FIRST,
+/// and ONLY THEN clear drain mode (`set_draining(false)`) so pending requests are never admitted
+/// under an obsolete larger budget.
 pub async fn ensure_coordinator_started_and_clear_drain(
     client: &Client,
     timing: WorkflowTimingConfig,
@@ -354,8 +355,8 @@ pub async fn ensure_coordinator_started_and_clear_drain(
                 timing,
                 budget: budget.clone(),
             },
-            CapacityCoordinatorWorkflow::set_draining,
-            false,
+            CapacityCoordinatorWorkflow::update_budget,
+            budget,
             WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID).build(),
         )
         .await
@@ -365,8 +366,8 @@ pub async fn ensure_coordinator_started_and_clear_drain(
         client.get_workflow_handle::<CapacityCoordinatorWorkflow>(COORDINATOR_WORKFLOW_ID);
     coord_handle
         .signal(
-            CapacityCoordinatorWorkflow::update_budget,
-            budget,
+            CapacityCoordinatorWorkflow::set_draining,
+            false,
             WorkflowSignalOptions::default(),
         )
         .await

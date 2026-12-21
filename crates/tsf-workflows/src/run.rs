@@ -690,6 +690,7 @@ impl RunWorkflow {
                                     owner: Some(req.owner.clone()),
                                     repo: Some(req.repo.clone()),
                                     commit_sha: Some(req.head_sha.clone()),
+                                    base_sha: req.base_sha.clone(),
                                     task_kind: ExecutionPlanTaskKind::Check,
                                     task_name: None,
                                     check_group_name: req.check_group_name.clone(),
@@ -1263,6 +1264,7 @@ impl RunWorkflow {
                                         .head_sha
                                         .clone()
                                         .or_else(|| Some(req.base_sha.clone())),
+                                    base_sha: None,
                                     task_kind: ExecutionPlanTaskKind::Agent,
                                     task_name: Some(format!("{:?}", req.role).to_ascii_lowercase()),
                                     check_group_name: None,

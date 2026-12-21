@@ -25,7 +25,7 @@ use tsf_policy::config::{
     RunnerPlatformConfig,
 };
 use tsf_policy::execution_plan::{
-    CapacityGroupId, PlatformId, RunnerCapability, RunnerIsolationProfile,
+    CapacityGroupId, PlatformId, ResolvedExecutionPlan, RunnerCapability, RunnerIsolationProfile,
     RunnerPlatformDescriptor, RunnerRequirements, resolve_execution_plan,
 };
 use tsf_policy::id::RunId;
@@ -909,6 +909,17 @@ async fn tart_macos_runner_backend_passes_shared_conformance_suite_and_rejects_n
         return;
     }
 
+    let vm_bundles_dir = tmp.path().join("vm-bundles");
+    let base_bundle = vm_bundles_dir.join(base_image);
+    fs::create_dir_all(&base_bundle).unwrap();
+    fs::write(base_bundle.join("config.json"), r#"{"os":"darwin","arch":"arm64"}"#).unwrap();
+    fs::write(base_bundle.join("disk.img"), b"tart-base-disk-image-v1").unwrap();
+    fs::write(
+        base_bundle.join("tsf-capabilities.json"),
+        r#"{"capabilities":["xcode","ios-simulator"]}"#,
+    )
+    .unwrap();
+
     let tart_runner = TartRunner::new(TartRunnerConfig {
         tart_bin: fake_tart,
         base_image: base_image.into(),
@@ -917,7 +928,8 @@ async fn tart_macos_runner_backend_passes_shared_conformance_suite_and_rejects_n
         exec_ready_poll_interval: Duration::from_millis(50),
         ..TartRunnerConfig::default()
     });
-    let mac_backend = TartMacosRunnerBackend::with_runner(mac_platform, tart_runner);
+    let mac_backend = TartMacosRunnerBackend::with_runner(mac_platform, tart_runner)
+        .with_vms_dir(&vm_bundles_dir);
 
     let groups = BTreeMap::from([(
         "studio-macos".to_string(),
@@ -1172,5 +1184,825 @@ const { chromium } = require("playwright");
         leftover.is_empty(),
         "expected live container {} removed, found '{leftover}'",
         live_run_id.runner_name()
+    );
+}
+
+#[tokio::test]
+async fn tart_disk_replacement_with_identical_json_changes_image_revision_and_triggers_stale_plan() {
+    let tmp = TempDir::new().unwrap();
+    let base_image = "tsf-macos-xcode-disktest";
+    let fake_tart = create_fake_tart_script(tmp.path(), base_image);
+
+    let vm_bundles_dir = tmp.path().join("vm-bundles");
+    let base_bundle = vm_bundles_dir.join(base_image);
+    fs::create_dir_all(&base_bundle).unwrap();
+    fs::write(base_bundle.join("config.json"), r#"{"os":"darwin","arch":"arm64"}"#).unwrap();
+    fs::write(base_bundle.join("disk.img"), b"ORIGINAL-DISK-CONTENT-0001").unwrap();
+    fs::write(
+        base_bundle.join("tsf-capabilities.json"),
+        r#"{"capabilities":["xcode","ios-simulator"]}"#,
+    )
+    .unwrap();
+
+    let mac_platform = RunnerPlatformConfig {
+        id: PlatformId::new("studio-macos-disk").unwrap(),
+        adapter: RunnerAdapterKind::TartMacos,
+        runtime: None,
+        image: None,
+        allow_mutable_tag: false,
+        base_image: Some(base_image.into()),
+        capacity_group: "studio-macos".into(),
+        os: RunnerOs::Macos,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from([
+            "macos".into(),
+            "arm64".into(),
+            "xcode".into(),
+            "ios-simulator".into(),
+        ]),
+    };
+
+    let backend = TartMacosRunnerBackend::new(
+        mac_platform,
+        Some(fake_tart),
+        Some(PathBuf::from(DEFAULT_SOFTNET_PATH)),
+    )
+    .with_vms_dir(&vm_bundles_dir);
+
+    let caps_before = backend.inspect().await.expect("inspect before disk swap");
+    assert!(
+        caps_before.image_revision.starts_with("sha256:"),
+        "expected sha256 image_revision, got {}",
+        caps_before.image_revision
+    );
+
+    // Replace `disk.img` with identical length & IDENTICAL `tart get --format json` output!
+    fs::write(base_bundle.join("disk.img"), b"REPLACED-DISK-CONTENT-9999").unwrap();
+
+    let caps_after = backend.inspect().await.expect("inspect after disk swap");
+    assert_ne!(
+        caps_before.image_revision, caps_after.image_revision,
+        "replacing disk.img with identical tart get JSON MUST produce a different image_revision"
+    );
+    assert_ne!(
+        caps_before.platform_revision, caps_after.platform_revision,
+        "platform_revision MUST reflect updated disk-inclusive image_revision"
+    );
+
+    // Admitted plan pinned to `caps_before` MUST fail closed with StaleExecutionPlan!
+    let stale_plan = ResolvedExecutionPlan {
+        platform_id: PlatformId::new("studio-macos-disk").unwrap(),
+        platform_revision: caps_before.platform_revision.clone(),
+        image_revision: caps_before.image_revision.clone(),
+        capabilities: caps_before.capabilities.clone(),
+        allocation: ResourceTier::MacosSlot.default_allocation(),
+        capacity_group: tsf_policy::execution_plan::CapacityGroupId::new("studio-macos").unwrap(),
+        task_queue: "runner-macos".into(),
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        timeout_minutes: Some(10),
+    };
+    let admitted = AdmittedExecutionPlan {
+        run_id: RunId::from_parts(1_766_500_000_701, 701),
+        workitem_id: Some("workitem/test/1".into()),
+        owner_workflow_id: Some(RunId::from_parts(1_766_500_000_701, 701).workflow_id()),
+        plan: stale_plan,
+    };
+    let err = backend
+        .execute(
+            &admitted,
+            RunnerWorkload::CheckGroup(CheckGroupWorkload {
+                group_name: "ios".into(),
+                workspace_tar: None,
+                caches: Vec::new(),
+                env: Vec::new(),
+                prep_commands: Vec::new(),
+                checks: vec![CheckStepConfig {
+                    name: "noop".into(),
+                    tier: CheckTier::Hermetic,
+                    cmd: "true".into(),
+                }],
+                artifacts_on_failure: Vec::new(),
+                max_output_bytes: 64 * 1024,
+                max_artifact_bytes: 64 * 1024,
+                options: Default::default(),
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("stale plan after disk swap MUST fail closed");
+    assert!(
+        matches!(err, RunnerError::StaleExecutionPlan { .. }),
+        "expected RunnerError::StaleExecutionPlan, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn tart_capabilities_fail_closed_without_verified_evidence_never_inferring_from_image_name() {
+    let tmp = TempDir::new().unwrap();
+    // Name deliberately contains "xcode", but VM bundle has NO `tsf-capabilities.json` and
+    // `tart get --format json` emits NO `Capabilities` / `Xcode` fields!
+    let base_image = "tsf-macos-xcode-unverified";
+    let fake_tart = create_fake_tart_script(tmp.path(), base_image);
+    let empty_vms_dir = tmp.path().join("empty-vm-bundles");
+    fs::create_dir_all(&empty_vms_dir).unwrap();
+
+    let platform = RunnerPlatformConfig {
+        id: PlatformId::new("studio-macos-unverified").unwrap(),
+        adapter: RunnerAdapterKind::TartMacos,
+        runtime: None,
+        image: None,
+        allow_mutable_tag: false,
+        base_image: Some(base_image.into()),
+        capacity_group: "studio-macos".into(),
+        os: RunnerOs::Macos,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from([
+            "macos".into(),
+            "arm64".into(),
+            "xcode".into(),
+            "ios-simulator".into(),
+            "mystery-unverified-tool".into(),
+        ]),
+    };
+
+    let backend = TartMacosRunnerBackend::new(
+        platform,
+        Some(fake_tart),
+        Some(PathBuf::from(DEFAULT_SOFTNET_PATH)),
+    )
+    .with_vms_dir(&empty_vms_dir);
+
+    let caps = backend.inspect().await.expect("inspect returns caps");
+    assert!(
+        !caps.verified,
+        "VM without verified capability evidence MUST fail closed (verified=false)"
+    );
+    assert!(
+        !caps.capabilities.contains(&RunnerCapability::new("xcode").unwrap()),
+        "xcode MUST NOT be inferred solely from image name"
+    );
+    assert!(
+        !caps
+            .capabilities
+            .contains(&RunnerCapability::new("ios-simulator").unwrap()),
+        "ios-simulator MUST NOT be advertised without verified evidence"
+    );
+    assert!(
+        !caps
+            .capabilities
+            .contains(&RunnerCapability::new("mystery-unverified-tool").unwrap()),
+        "unknown declared capability MUST fail closed when unverified"
+    );
+}
+
+#[tokio::test]
+async fn docker_runner_backend_propagates_container_removal_failure() {
+    let tmp = TempDir::new().unwrap();
+    let base_docker = create_fake_docker_script(tmp.path());
+    // Wrap fake docker so `rm` always fails with exit 1!
+    let failing_rm_docker = tmp.path().join("fake-docker-rm-fail.sh");
+    write_executable(
+        &failing_rm_docker,
+        &format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"rm\" ]; then\n  echo \"permission denied removing container\" >&2\n  exit 1\nfi\nexec '{}' \"$@\"\n",
+            base_docker.display()
+        ),
+    );
+
+    let platform = RunnerPlatformConfig {
+        id: PlatformId::new("studio-linux-rmfail").unwrap(),
+        adapter: RunnerAdapterKind::Docker,
+        runtime: Some("orbstack".into()),
+        image: Some("tsf-linux-base@sha256:1111111111111111111111111111111111111111111111111111111111111111".into()),
+        allow_mutable_tag: false,
+        base_image: None,
+        capacity_group: "studio-linux".into(),
+        os: RunnerOs::Linux,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+        capabilities: BTreeSet::from(["linux".into(), "arm64".into(), "rust".into()]),
+    };
+
+    let backend = DockerRunnerBackend::new(platform, Some(failing_rm_docker));
+    let caps = backend.inspect().await.expect("inspect succeeds");
+    assert!(caps.verified);
+
+    let run_id = RunId::from_parts(1_766_500_000_702, 702);
+    let admitted = AdmittedExecutionPlan {
+        run_id,
+        workitem_id: None,
+        owner_workflow_id: Some(run_id.workflow_id()),
+        plan: ResolvedExecutionPlan {
+            platform_id: caps.platform_id,
+            platform_revision: caps.platform_revision,
+            image_revision: caps.image_revision,
+            capabilities: caps.capabilities,
+            allocation: ResourceTier::Standard.default_allocation(),
+            capacity_group: tsf_policy::execution_plan::CapacityGroupId::new("studio-linux")
+                .unwrap(),
+            task_queue: "runner-linux".into(),
+            isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+            timeout_minutes: Some(10),
+        },
+    };
+    let err = backend
+        .execute(
+            &admitted,
+            RunnerWorkload::CheckGroup(CheckGroupWorkload {
+                group_name: "unit".into(),
+                workspace_tar: None,
+                caches: Vec::new(),
+                env: Vec::new(),
+                prep_commands: Vec::new(),
+                checks: vec![CheckStepConfig {
+                    name: "ok".into(),
+                    tier: CheckTier::Hermetic,
+                    cmd: "echo ok".into(),
+                }],
+                artifacts_on_failure: Vec::new(),
+                max_output_bytes: 64 * 1024,
+                max_artifact_bytes: 64 * 1024,
+                options: Default::default(),
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("container removal failure MUST NOT be discarded");
+    assert!(
+        matches!(err, RunnerError::CleanupFailed { .. }),
+        "expected RunnerError::CleanupFailed, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn onboarding_reaper_preserves_fresh_heartbeat_and_reaps_stale_or_missing_heartbeat() {
+    use std::sync::{Arc, Mutex};
+    use tsf_adapters::reaper::{
+        CoordinatorLeaseEntry, ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OrphanReaper,
+        OrphanResourceBackend, RunWorkflowFenceStatus, WorkflowStatusFence,
+        onboarding_heartbeat_path, touch_onboarding_heartbeat,
+    };
+
+    struct AlwaysNotFoundFence;
+    impl WorkflowStatusFence for AlwaysNotFoundFence {
+        fn describe_run_workflow<'a>(
+            &'a self,
+            _workflow_id: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<RunWorkflowFenceStatus, tsf_adapters::reaper::FenceError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(RunWorkflowFenceStatus::NotFound) })
+        }
+    }
+
+    struct MemBackend {
+        containers: Mutex<Vec<ManagedContainer>>,
+        leases: Mutex<Vec<CoordinatorLeaseEntry>>,
+        removed_containers: Mutex<Vec<String>>,
+        released_leases: Mutex<Vec<RunId>>,
+    }
+    impl OrphanResourceBackend for MemBackend {
+        fn current_boot_session_uuid(&self) -> Result<String, String> {
+            Ok("boot-1".into())
+        }
+        fn process_start_time_secs(&self, _pid: i32) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn kill_process_group(&self, _pgid: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_managed_docker_containers<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<ManagedContainer>, String>> + Send + 'a>,
+        > {
+            let list = self.containers.lock().unwrap().clone();
+            Box::pin(async move { Ok(list) })
+        }
+        fn remove_docker_container<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            self.removed_containers.lock().unwrap().push(name.to_string());
+            Box::pin(async { Ok(()) })
+        }
+        fn list_tart_vms<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_tart_vm<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_staging_refs<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<tsf_adapters::reaper::StagingRefEntry>, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn delete_staging_ref<'a>(
+            &'a self,
+            _entry: &'a tsf_adapters::reaper::StagingRefEntry,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_active_run_dirs<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<tsf_adapters::reaper::ActiveRunDirEntry>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_active_run_dir<'a>(
+            &'a self,
+            _path: &'a Path,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_coordinator_leases<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let list = self.leases.lock().unwrap().clone();
+            Box::pin(async move { Ok(list) })
+        }
+        fn release_coordinator_lease<'a>(
+            &'a self,
+            run_id: RunId,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            self.released_leases.lock().unwrap().push(run_id);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // Both runs started 25 minutes ago (well past 2m grace window!).
+    let started_25m_ago = now_ms.saturating_sub(25 * 60 * 1000);
+    let live_run = RunId::from_parts(started_25m_ago, 11);
+    let dead_run = RunId::from_parts(started_25m_ago, 22);
+
+    // Touch fresh heartbeat ONLY for `live_run` (simulating active 40-minute onboarding dry-run).
+    touch_onboarding_heartbeat(tmp.path(), live_run).expect("touch live heartbeat");
+
+    let backend = Arc::new(MemBackend {
+        containers: Mutex::new(vec![
+            ManagedContainer {
+                name: live_run.runner_name(),
+                run_id: live_run,
+                owner_workflow_id: Some(format!("onboarding-dry-run/{live_run}")),
+                run_kind: Some("onboarding".into()),
+            },
+            ManagedContainer {
+                name: dead_run.runner_name(),
+                run_id: dead_run,
+                owner_workflow_id: Some(format!("onboarding-dry-run/{dead_run}")),
+                run_kind: Some("onboarding".into()),
+            },
+        ]),
+        leases: Mutex::new(vec![
+            CoordinatorLeaseEntry::new(live_run, Some(format!("onboarding-dry-run/{live_run}"))),
+            CoordinatorLeaseEntry::new(dead_run, Some(format!("onboarding-dry-run/{dead_run}"))),
+        ]),
+        removed_containers: Mutex::new(Vec::new()),
+        released_leases: Mutex::new(Vec::new()),
+    });
+
+    let reaper = OrphanReaper::new(Arc::new(AlwaysNotFoundFence), Arc::clone(&backend) as _)
+        .with_state_dir_onboarding_fence(tmp.path());
+
+    // 1. At `now_ms`, `live_run` has fresh heartbeat (< 120s) -> preserved; `dead_run` has no heartbeat -> reaped!
+    let report1 = reaper.reconcile_at(now_ms).await.expect("sweep 1");
+    assert_eq!(report1.reaped_containers, vec![dead_run.runner_name()]);
+    assert_eq!(report1.released_leases, vec![dead_run]);
+    assert!(
+        onboarding_heartbeat_path(tmp.path(), live_run).is_file(),
+        "live heartbeat must remain intact"
+    );
+
+    // 2. Advance clock by > 120s without refreshing heartbeat (simulating crashed onboarding dry-run) -> reaped!
+    let report2 = reaper
+        .reconcile_at(now_ms + ORPHAN_GRACE_WINDOW_MS + 10_000)
+        .await
+        .expect("sweep 2");
+    assert!(
+        report2.reaped_containers.contains(&live_run.runner_name()),
+        "stale onboarding dry-run container MUST be reaped: {report2:?}"
+    );
+    assert!(
+        report2.released_leases.contains(&live_run),
+        "stale onboarding dry-run lease MUST be released: {report2:?}"
+    );
+    assert!(
+        !onboarding_heartbeat_path(tmp.path(), live_run).exists(),
+        "stale heartbeat file should be cleaned up on reap"
+    );
+}
+
+#[tokio::test]
+async fn interactive_turn_tart_staging_uses_tars_and_task_abort_triggers_backend_reconcile() {
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{Notify, mpsc};
+    use tsf_adapters::ledger::RunsLedger;
+    use tsf_adapters::ledger_sessions::{CreateSessionParams, SubmitTurnParams};
+    use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig};
+    use tsf_adapters::runner_backend::{
+        CleanupOutcome, ExecutionOutcome, RunnerBackend, RunnerBackendRegistry,
+    };
+    use tsf_adapters::session_runtime::{
+        DockerSessionContainerConfig, ExecuteTurnAttemptRequest, InteractiveCliAdapterKind,
+        InteractiveSessionRuntime, RunInteractiveTurnRequest, RunnerSessionTurnExecutor,
+        SessionTurnExecutor, TurnCancellationToken,
+    };
+    use tsf_policy::console_contracts::{CallerAuthority, SessionExecutionMode, SessionProfile};
+    use tsf_policy::execution_plan::{CapacityGroupId, RunnerCapabilities};
+
+    #[derive(Default)]
+    struct RecordedTartBackend {
+        platform: Option<RunnerPlatformConfig>,
+        captured_mounts: Mutex<usize>,
+        captured_has_workspace_tar: Mutex<bool>,
+        captured_extra_tars: Mutex<Vec<String>>,
+        captured_injected_files: Mutex<Vec<String>>,
+        reconcile_calls: Mutex<Vec<ResourceOwnership>>,
+        block_on_execute: bool,
+        execute_started: Arc<Notify>,
+        reconcile_notified: Arc<Notify>,
+    }
+
+    impl RunnerBackend for RecordedTartBackend {
+        fn platform_id(&self) -> &PlatformId {
+            &self.platform.as_ref().unwrap().id
+        }
+        fn platform_config(&self) -> &RunnerPlatformConfig {
+            self.platform.as_ref().unwrap()
+        }
+        fn inspect(&self) -> tsf_adapters::runner_backend::BoxRunnerBackendFuture<'_, RunnerCapabilities> {
+            let p = self.platform.as_ref().unwrap().clone();
+            Box::pin(async move {
+                Ok(RunnerCapabilities {
+                    platform_id: p.id,
+                    platform_revision: "sha256:tart-rev-1".into(),
+                    image_revision: "sha256:tart-img-1".into(),
+                    os: "macos".into(),
+                    arch: "arm64".into(),
+                    isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+                    capabilities: BTreeSet::from([
+                        RunnerCapability::new("macos").unwrap(),
+                        RunnerCapability::new("arm64").unwrap(),
+                        RunnerCapability::new("xcode").unwrap(),
+                    ]),
+                    verified: true,
+                    diagnostics: Vec::new(),
+                })
+            })
+        }
+        fn execute(
+            &self,
+            plan: &AdmittedExecutionPlan,
+            workload: RunnerWorkload,
+            _cancel: CancellationToken,
+        ) -> tsf_adapters::runner_backend::BoxRunnerBackendFuture<'_, ExecutionOutcome> {
+            let plan = plan.clone();
+            if let RunnerWorkload::InteractiveTurn(w) = workload {
+                *self.captured_mounts.lock().unwrap() = w.options.extra_mounts.len();
+                *self.captured_has_workspace_tar.lock().unwrap() = w.workspace_tar.is_some();
+                *self.captured_extra_tars.lock().unwrap() = w
+                    .options
+                    .extra_tars
+                    .iter()
+                    .map(|t| t.guest_path.clone())
+                    .collect();
+                *self.captured_injected_files.lock().unwrap() = w
+                    .options
+                    .injected_files
+                    .iter()
+                    .map(|f| f.guest_path.clone())
+                    .collect();
+            }
+            let block = self.block_on_execute;
+            let started = Arc::clone(&self.execute_started);
+            Box::pin(async move {
+                started.notify_one();
+                if block {
+                    std::future::pending::<()>().await;
+                }
+                Ok(ExecutionOutcome {
+                    platform_id: plan.plan.platform_id,
+                    platform_revision: plan.plan.platform_revision,
+                    image_revision: plan.plan.image_revision,
+                    run_id: plan.run_id,
+                    passed: true,
+                    exit_code: Some(0),
+                    combined_output: String::new(),
+                    steps: Vec::new(),
+                    failure_artifacts: Vec::new(),
+                    extracted_files: Vec::new(),
+                    duration_ms: 1,
+                    oom_killed: false,
+                })
+            })
+        }
+        fn reconcile(
+            &self,
+            ownership: &ResourceOwnership,
+        ) -> tsf_adapters::runner_backend::BoxRunnerBackendFuture<'_, CleanupOutcome> {
+            self.reconcile_calls.lock().unwrap().push(ownership.clone());
+            self.reconcile_notified.notify_one();
+            Box::pin(async { Ok(CleanupOutcome::default()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let workspace_dir = tmp.path().join("checkout");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    fs::write(workspace_dir.join("README.md"), "hello tart\n").unwrap();
+
+    let platform = RunnerPlatformConfig {
+        id: PlatformId::new("studio-macos-interactive").unwrap(),
+        adapter: RunnerAdapterKind::TartMacos,
+        runtime: None,
+        image: None,
+        allow_mutable_tag: false,
+        base_image: Some("tsf-macos-xcode".into()),
+        capacity_group: "studio-macos".into(),
+        os: RunnerOs::Macos,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from(["macos".into(), "arm64".into(), "xcode".into()]),
+    };
+
+    // Part A: Tart VM interactive staging populates workspace_tar, extra_tars, injected_files, and 0 extra_mounts!
+    let tart_backend = Arc::new(RecordedTartBackend {
+        platform: Some(platform.clone()),
+        block_on_execute: false,
+        ..Default::default()
+    });
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(Arc::clone(&tart_backend) as Arc<dyn RunnerBackend>);
+    let registry = Arc::new(reg);
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let (sess, _) = {
+        let g = ledger.lock().unwrap();
+        g.create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("ios-app".into()),
+            repo: None,
+            pinned_sha: None,
+            workitem_id: None,
+            harness: Some("codex".into()),
+            adapter_mode: "codex_app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Tart interactive test".into(),
+            created_by_device: "dev-local".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: None,
+            now_ms: 1_766_500_000_000,
+        })
+        .unwrap()
+    };
+    let turn = {
+        let g = ledger.lock().unwrap();
+        g.submit_interactive_turn(&SubmitTurnParams {
+            session_id: sess.session_id.clone(),
+            caller_device_id: "dev-local".into(),
+            idempotency_key: "tart-stage-1".into(),
+            prompt: "check swift build".into(),
+            harness: "codex".into(),
+            model: None,
+            writer_revision: 1,
+            now_ms: 1_766_500_000_001,
+        })
+        .unwrap()
+    };
+
+    let docker_cfg = DockerSessionContainerConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        scratch_root: Some(tmp.path().join("scratch")),
+        workspace_checkout_dir: Some(workspace_dir.clone()),
+        ledger: Some(Arc::clone(&ledger)),
+        ..Default::default()
+    };
+    let executor =
+        RunnerSessionTurnExecutor::new(DockerRunner::new(DockerRunnerConfig::default()).into())
+            .with_docker_config(docker_cfg.clone())
+            .with_runner_backend_registry(Arc::clone(&registry));
+
+    let plan = ResolvedExecutionPlan {
+        platform_id: platform.id.clone(),
+        platform_revision: "sha256:tart-rev-1".into(),
+        image_revision: "sha256:tart-img-1".into(),
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("macos").unwrap(),
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("xcode").unwrap(),
+        ]),
+        allocation: ResourceTier::MacosSlot.default_allocation(),
+        capacity_group: CapacityGroupId::new("studio-macos").unwrap(),
+        task_queue: "runner-macos".into(),
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        timeout_minutes: Some(15),
+    };
+
+    let run_id = RunId::from_parts(1_766_500_000_801, 801);
+    let (line_tx, _line_rx) = mpsc::unbounded_channel();
+    let _ = executor
+        .execute_attempt_streaming_with_plan(
+            ExecuteTurnAttemptRequest {
+                session_id: sess.session_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                adapter_kind: InteractiveCliAdapterKind::CodexAppServer,
+                prompt: "check swift build".into(),
+                model: None,
+                project_id: Some("ios-app".into()),
+                repo: None,
+                pinned_sha: None,
+                authorized_principal: Some("local-op".into()),
+                cli_session_ref: None,
+                restored_continuation: None,
+                owner_workflow_id: format!("session-turn/{}/{}", sess.session_id, turn.turn_id),
+                container_name: format!("tsf-session-{run_id}"),
+                resumed_from_summary: false,
+                fallback_reason: None,
+                timeout_secs: Some(60),
+                remaining_timeout: Some(Duration::from_secs(30)),
+            },
+            TurnCancellationToken::new(),
+            line_tx,
+            Some(plan.clone()),
+        )
+        .await
+        .expect("tart turn execution completes");
+
+    assert_eq!(
+        *tart_backend.captured_mounts.lock().unwrap(),
+        0,
+        "Tart macOS interactive turn MUST NOT use Docker host bind mounts"
+    );
+    assert!(
+        *tart_backend.captured_has_workspace_tar.lock().unwrap(),
+        "Tart macOS interactive turn MUST stage checkout via workspace_tar"
+    );
+    let extra_tars = tart_backend.captured_extra_tars.lock().unwrap().clone();
+    assert!(
+        extra_tars.iter().any(|p| p == "/home/runner"),
+        "Tart macOS interactive turn MUST stage provider home via extra_tars: {extra_tars:?}"
+    );
+    assert!(
+        extra_tars.iter().any(|p| p.contains("continuation") || p.contains(".codex")),
+        "Tart macOS interactive turn MUST stage continuation dir via extra_tars: {extra_tars:?}"
+    );
+    let injected = tart_backend.captured_injected_files.lock().unwrap().clone();
+    assert!(
+        injected.iter().any(|p| p.ends_with("tsf-mcp-session.json")),
+        "Tart macOS interactive turn MUST inject MCP config file: {injected:?}"
+    );
+    assert!(
+        injected.iter().any(|p| p.ends_with("prompt.txt")),
+        "Tart macOS interactive turn MUST inject prompt file: {injected:?}"
+    );
+
+    // Part B: Aborting (`handle.abort()`) an in-flight interactive turn triggers `backend.reconcile(&ownership)` via drop guard!
+    let blocking_backend = Arc::new(RecordedTartBackend {
+        platform: Some(platform.clone()),
+        block_on_execute: true,
+        ..Default::default()
+    });
+    let mut abort_reg = RunnerBackendRegistry::new();
+    abort_reg.register(Arc::clone(&blocking_backend) as Arc<dyn RunnerBackend>);
+    let abort_registry = Arc::new(abort_reg);
+
+    let turn2 = {
+        let g = ledger.lock().unwrap();
+        g.mark_turn_failed(
+            &sess.session_id,
+            &turn.turn_id,
+            "done",
+            None,
+            "done",
+            true,
+            1_766_500_000_002,
+        )
+        .unwrap();
+        g.submit_interactive_turn(&SubmitTurnParams {
+            session_id: sess.session_id.clone(),
+            caller_device_id: "dev-local".into(),
+            idempotency_key: "tart-abort-1".into(),
+            prompt: "hang forever until aborted".into(),
+            harness: "codex".into(),
+            model: None,
+            writer_revision: 1,
+            now_ms: 1_766_500_000_003,
+        })
+        .unwrap()
+    };
+
+    let abort_executor = Arc::new(
+        RunnerSessionTurnExecutor::new(DockerRunner::new(DockerRunnerConfig::default()).into())
+            .with_docker_config(docker_cfg)
+            .with_runner_backend_registry(Arc::clone(&abort_registry)),
+    );
+    let runtime = Arc::new(
+        InteractiveSessionRuntime::new(Arc::clone(&ledger), tmp.path(), abort_executor)
+            .with_runner_backend_registry(Arc::clone(&abort_registry)),
+    );
+
+    let abort_run_id = RunId::from_parts(1_766_500_000_802, 802);
+    let expected_owner_wf = format!("session-turn/{}/{}", sess.session_id, turn2.turn_id);
+    let runtime_c = Arc::clone(&runtime);
+    let sess_id = sess.session_id.clone();
+    let turn2_id = turn2.turn_id.clone();
+    let plan_c = plan.clone();
+
+    let handle = tokio::spawn(async move {
+        let _ = runtime_c
+            .execute_turn_with_plan(
+                RunInteractiveTurnRequest {
+                    session_id: sess_id,
+                    turn_id: turn2_id,
+                    profile: SessionProfile::ProjectAssist,
+                    execution_mode: SessionExecutionMode::DisposableRunner,
+                    harness: "codex".into(),
+                    adapter_mode: None,
+                    model: None,
+                    prompt: "hang forever until aborted".into(),
+                    run_id: Some(abort_run_id),
+                    timeout_secs: Some(60),
+                },
+                Some(plan_c),
+            )
+            .await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        blocking_backend.execute_started.notified(),
+    )
+    .await
+    .expect("blocking turn entered backend.execute");
+
+    // Abruptly abort the enclosing Tokio task!
+    handle.abort();
+    let _ = handle.await;
+
+    // Drop guard MUST spawn detached `backend.reconcile(&ownership)`!
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        blocking_backend.reconcile_notified.notified(),
+    )
+    .await
+    .expect("aborting interactive turn MUST trigger backend.reconcile via drop guard");
+
+    let reconciled = blocking_backend.reconcile_calls.lock().unwrap().clone();
+    assert!(
+        !reconciled.is_empty(),
+        "expected at least one reconcile call after task abort"
+    );
+    assert!(
+        reconciled
+            .iter()
+            .any(|o| o.run_id == Some(abort_run_id)
+                && o.owner_workflow_id.as_deref() == Some(expected_owner_wf.as_str())),
+        "reconcile ownership must identify aborted run_id and session-turn workflow: {reconciled:?}"
     );
 }

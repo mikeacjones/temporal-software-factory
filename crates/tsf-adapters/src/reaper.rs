@@ -45,6 +45,17 @@ pub const DOCKER_LABEL_OWNER_WORKFLOW_ID: &str = "tsf.owner_workflow_id";
 /// Docker label carrying the run kind (`"workitem"` | `"session_turn"`).
 pub const DOCKER_LABEL_RUN_KIND: &str = "tsf.run_kind";
 
+/// Canonical owning workflow ID prefix for non-workflow onboarding dry-runs (`onboarding-dry-run/<run_id>`).
+pub const ONBOARDING_WORKFLOW_ID_PREFIX: &str = "onboarding-dry-run/";
+
+/// Filename suffix for per-run onboarding dry-run heartbeat marker files under
+/// `<state_dir>/active-runs/<run_id>.onboarding-heartbeat`.
+pub const ONBOARDING_HEARTBEAT_SUFFIX: &str = ".onboarding-heartbeat";
+
+/// Maximum age (`120 seconds = 120,000 ms`) of an onboarding dry-run heartbeat marker before
+/// `OrphanReaper` treats the onboarding dry-run as crashed and reaps its container/VM/lease.
+pub const ONBOARDING_HEARTBEAT_TTL_MS: u64 = ORPHAN_GRACE_WINDOW_MS;
+
 #[derive(Debug, Error)]
 pub enum ReaperError {
     #[error("Temporal gRPC fence unreachable (fail-closed, reaped nothing): {0}")]
@@ -399,11 +410,80 @@ pub trait OrphanResourceBackend: Send + Sync {
     }
 }
 
+/// Optional secondary fence checking whether a non-workflow onboarding dry-run
+/// (`onboarding-dry-run/<run_id>` or `run/<run_id>`) holds a fresh heartbeat marker in
+/// `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` (`mtime < 120s`), so live long-running
+/// onboarding dry-runs (up to 40 minutes) are NEVER reaped as `NotFound` after 2 minutes while
+/// crashed onboarding dry-runs whose heartbeat goes stale or missing ARE cleanly reaped.
+pub trait OnboardingLeaseFence: Send + Sync {
+    fn is_onboarding_run_active(
+        &self,
+        run_id: RunId,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<bool, FenceError>;
+
+    /// Best-effort cleanup of a stale onboarding heartbeat marker after reaping its run.
+    fn remove_stale_onboarding_heartbeat(&self, run_id: RunId) {
+        let _ = run_id;
+    }
+}
+
+/// Filesystem-backed [`OnboardingLeaseFence`] reading `<state_dir>/active-runs/<run_id>.onboarding-heartbeat`.
+pub struct StateDirOnboardingFence {
+    state_dir: PathBuf,
+    heartbeat_ttl_ms: u64,
+}
+
+impl StateDirOnboardingFence {
+    pub fn new(state_dir: impl AsRef<Path>) -> Self {
+        Self {
+            state_dir: state_dir.as_ref().to_path_buf(),
+            heartbeat_ttl_ms: ONBOARDING_HEARTBEAT_TTL_MS,
+        }
+    }
+
+    pub fn with_heartbeat_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.heartbeat_ttl_ms = ttl_ms;
+        self
+    }
+
+    pub fn heartbeat_ttl_ms(&self) -> u64 {
+        self.heartbeat_ttl_ms
+    }
+}
+
+impl OnboardingLeaseFence for StateDirOnboardingFence {
+    fn is_onboarding_run_active(
+        &self,
+        run_id: RunId,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<bool, FenceError> {
+        let effective_ttl = if self.heartbeat_ttl_ms == 0 {
+            ttl_ms
+        } else {
+            self.heartbeat_ttl_ms
+        };
+        Ok(is_onboarding_heartbeat_fresh(
+            &self.state_dir,
+            run_id,
+            now_ms,
+            effective_ttl,
+        ))
+    }
+
+    fn remove_stale_onboarding_heartbeat(&self, run_id: RunId) {
+        let _ = remove_onboarding_heartbeat(&self.state_dir, run_id);
+    }
+}
+
 /// Fail-closed Temporal-fenced orphan resource sweeper (ADR-0008, ADR-0017).
 pub struct OrphanReaper {
     fence: Arc<dyn WorkflowStatusFence>,
     backend: Arc<dyn OrphanResourceBackend>,
     session_turn_fence: Option<Arc<dyn SessionTurnLeaseFence>>,
+    onboarding_fence: Option<Arc<dyn OnboardingLeaseFence>>,
     grace_window_ms: u64,
 }
 
@@ -416,6 +496,7 @@ impl OrphanReaper {
             fence,
             backend,
             session_turn_fence: None,
+            onboarding_fence: None,
             grace_window_ms: ORPHAN_GRACE_WINDOW_MS,
         }
     }
@@ -434,6 +515,22 @@ impl OrphanReaper {
     ) -> Self {
         self.session_turn_fence = Some(session_turn_fence);
         self
+    }
+
+    /// Attach a secondary [`OnboardingLeaseFence`] (e.g. [`StateDirOnboardingFence`]) so live
+    /// long-running onboarding dry-runs with a fresh `<state_dir>/active-runs/<run_id>.onboarding-heartbeat`
+    /// marker are never reaped while crashed dry-runs with stale/missing heartbeats are reaped.
+    pub fn with_onboarding_fence(
+        mut self,
+        onboarding_fence: Arc<dyn OnboardingLeaseFence>,
+    ) -> Self {
+        self.onboarding_fence = Some(onboarding_fence);
+        self
+    }
+
+    /// Convenience helper attaching a [`StateDirOnboardingFence`] rooted at `state_dir`.
+    pub fn with_state_dir_onboarding_fence(self, state_dir: impl AsRef<Path>) -> Self {
+        self.with_onboarding_fence(Arc::new(StateDirOnboardingFence::new(state_dir)))
     }
 
     /// Execute one fail-closed reconciliation sweep anchored at `now_ms`.
@@ -600,6 +697,7 @@ impl OrphanReaper {
         // Fail-closed fencing phase: abort sweep on ANY Temporal gRPC transport failure.
         let mut reapable_workflows: BTreeMap<String, bool> = BTreeMap::new();
         let mut stale_session_turns: Vec<String> = Vec::new();
+        let mut stale_onboarding_runs: Vec<RunId> = Vec::new();
         for wf_id in candidate_workflows.keys() {
             let status = self
                 .fence
@@ -628,6 +726,27 @@ impl OrphanReaper {
                             continue;
                         }
                         stale_session_turns.push(wf_id.clone());
+                    }
+                    // For non-workflow onboarding dry-runs (`onboarding-dry-run/<run_id>` or
+                    // `run/<run_id>`), consult optional onboarding heartbeat liveness fence so
+                    // live 40m dry-runs with fresh heartbeat (`mtime < 120s`) are preserved while
+                    // crashed dry-runs with stale/missing heartbeats are cleanly reaped.
+                    if let Some(onboarding_run_id) = extract_onboarding_run_id(wf_id)
+                        && let Some(onboarding_fence) = &self.onboarding_fence
+                    {
+                        let active = onboarding_fence
+                            .is_onboarding_run_active(
+                                onboarding_run_id,
+                                now_ms,
+                                ONBOARDING_HEARTBEAT_TTL_MS,
+                            )
+                            .map_err(|e| ReaperError::FailClosed(e.to_string()))?;
+                        if active {
+                            report.skipped_running += 1;
+                            reapable_workflows.insert(wf_id.clone(), false);
+                            continue;
+                        }
+                        stale_onboarding_runs.push(onboarding_run_id);
                     }
                     reapable_workflows.insert(wf_id.clone(), true);
                 }
@@ -744,9 +863,21 @@ impl OrphanReaper {
                 let _ = turn_fence.mark_stale_session_turn_failed(wf_id, now_ms);
             }
         }
+        if let Some(onboarding_fence) = &self.onboarding_fence {
+            for run_id in &stale_onboarding_runs {
+                onboarding_fence.remove_stale_onboarding_heartbeat(*run_id);
+            }
+        }
 
         Ok(report)
     }
+}
+
+fn extract_onboarding_run_id(wf_id: &str) -> Option<RunId> {
+    let rest = wf_id
+        .strip_prefix(ONBOARDING_WORKFLOW_ID_PREFIX)
+        .or_else(|| wf_id.strip_prefix("run/"))?;
+    rest.parse::<RunId>().ok()
 }
 
 fn normalized_non_empty(val: Option<&str>) -> Option<&str> {
@@ -965,6 +1096,74 @@ pub fn wipe_active_run_dir(cache_dir: &Path, run_id: RunId) -> Result<(), std::i
         fs::remove_dir_all(&run_dir)?;
     }
     Ok(())
+}
+
+/// Canonical path to an onboarding dry-run heartbeat liveness marker:
+/// `<state_dir>/active-runs/<run_id>.onboarding-heartbeat`.
+pub fn onboarding_heartbeat_path(state_dir: &Path, run_id: RunId) -> PathBuf {
+    state_dir
+        .join("active-runs")
+        .join(format!("{run_id}{ONBOARDING_HEARTBEAT_SUFFIX}"))
+}
+
+/// Atomically create or refresh `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` (`0600`)
+/// so [`OrphanReaper`] preserves an actively running onboarding dry-run beyond the 2m grace window.
+pub fn touch_onboarding_heartbeat(state_dir: &Path, run_id: RunId) -> Result<PathBuf, ReaperError> {
+    let active_root = state_dir.join("active-runs");
+    fs::create_dir_all(&active_root)?;
+    let _ = fs::set_permissions(&active_root, fs::Permissions::from_mode(0o700));
+
+    let path = onboarding_heartbeat_path(state_dir, run_id);
+    let tmp = active_root.join(format!("{run_id}{ONBOARDING_HEARTBEAT_SUFFIX}.tmp"));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = format!("{now_ms}\n");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Remove `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` when an onboarding dry-run completes.
+pub fn remove_onboarding_heartbeat(state_dir: &Path, run_id: RunId) -> Result<(), std::io::Error> {
+    let path = onboarding_heartbeat_path(state_dir, run_id);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Return `true` iff `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` exists and its
+/// filesystem modification time is strictly fresher than `ttl_ms` relative to `now_ms`.
+pub fn is_onboarding_heartbeat_fresh(
+    state_dir: &Path,
+    run_id: RunId,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> bool {
+    let path = onboarding_heartbeat_path(state_dir, run_id);
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Some(mtime_ms) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+    else {
+        return false;
+    };
+    now_ms.saturating_sub(mtime_ms) < ttl_ms
 }
 
 /// Scan `<mirrors_dir>/*.git` for bare-mirror staging refs `refs/tsf-staging/<ulid>`.

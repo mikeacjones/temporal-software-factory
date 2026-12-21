@@ -49,6 +49,11 @@ pub const P4B_DURABLE_BRAKE_PUBLICATION_PATCH: &str = "p4b_durable_brake_publica
 /// deterministic single-`tsf/check` Brake aggregation (Spec §3.2, §2.6, ADR-0021).
 pub const P4C_CHECK_GROUPS_PATCH: &str = "p4c_check_groups_v1";
 
+/// Distinct Temporal patch marker enabling Phase 4C grouped execution on the Gate-5 base-check
+/// cache-miss path so any workflow history that already recorded `p4c_check_groups_v1` prior to
+/// Gate-5 grouped execution replays deterministically.
+pub const P4C_GATE5_BASE_CHECK_GROUPS_PATCH: &str = "p4c_gate5_base_check_groups_v1";
+
 pub(crate) fn publish_brake_retry_policy(timing: WorkflowTimingConfig) -> RetryPolicy {
     if timing.stall_deadline_secs < 60 {
         RetryPolicy::builder()
@@ -626,13 +631,20 @@ pub(crate) fn aggregate_check_group_outcomes(
         force_human_merge,
         policy_floor_relaxations,
         forbidden_path_failure,
-        climb_measurement: None,
+        climb_measurement: outcomes
+            .iter()
+            .find_map(|(_, o)| o.climb_measurement.clone()),
         executed_tests: outcomes
             .iter()
             .filter_map(|(_, o)| o.executed_tests)
             .reduce(u64::saturating_add),
-        perf_guard_results: Vec::new(),
-        perf_evidence: None,
+        perf_guard_results: outcomes
+            .iter()
+            .flat_map(|(_, o)| o.perf_guard_results.iter().cloned())
+            .collect(),
+        perf_evidence: outcomes
+            .iter()
+            .find_map(|(_, o)| o.perf_evidence.clone()),
         verified_companions,
         check_group_name: None,
         failure_artifact_paths,
@@ -656,7 +668,7 @@ async fn execute_planned_check_groups(
     if resolved_groups.len() > 1 {
         let mut group_outcomes: Vec<(ResolvedCheckGroupPlan, ExecuteCheckRunOutput)> =
             Vec::with_capacity(resolved_groups.len());
-        for group in resolved_groups {
+        for (idx, group) in resolved_groups.iter().enumerate() {
             match execute_child_check_run(
                 ctx,
                 input,
@@ -668,7 +680,11 @@ async fn execute_planned_check_groups(
                     pr_number: pending.pr_number,
                     is_base_check: false,
                     watch_head_sha: &pending.head_sha,
-                    climb_name: None,
+                    climb_name: if idx == 0 {
+                        active_climb_name.clone()
+                    } else {
+                        None
+                    },
                     resolved_plan: Some(group.plan.clone()),
                     check_group_name: Some(group.name.clone()),
                 },
@@ -844,7 +860,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
     let mut single_fallback_plan: Option<ResolvedExecutionPlan> = None;
     let mut group_summary_md: Option<String> = None;
 
-    if !is_companion && active_climb_name.is_none() && ctx.patched(P4C_CHECK_GROUPS_PATCH) {
+    if ctx.patched(P4C_CHECK_GROUPS_PATCH) {
         let plan_run_id = allocate_deterministic_run_id(ctx);
         let plan_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
             .task_queue(ORCHESTRATOR_TASK_QUEUE)
@@ -857,6 +873,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
             owner: Some(eff_owner.clone()),
             repo: Some(eff_repo.clone()),
             commit_sha: Some(pending.head_sha.clone()),
+            base_sha: effective_base_sha.clone(),
             task_kind: ExecutionPlanTaskKind::Check,
             task_name: None,
             check_group_name: None,
@@ -1351,10 +1368,12 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 }
 
                 // Cache miss: execute clean-room `Check` on `base_sha` once across all Work items.
-                // Under `p4c_check_groups_v1`, resolve and execute ALL base Check groups sequentially
-                // and aggregate deterministically so a failing group 1 ALWAYS fails the base check!
+                // Under `p4c_gate5_base_check_groups_v1`, resolve and execute ALL base Check groups
+                // sequentially and aggregate deterministically so a failing group 1 ALWAYS fails the
+                // base check without breaking replay of histories that already recorded
+                // `p4c_check_groups_v1` prior to Gate-5 grouped execution!
                 let base_exec: Option<(ExecuteCheckRunOutput, Option<String>)> =
-                    if ctx.patched(P4C_CHECK_GROUPS_PATCH) {
+                    if ctx.patched(P4C_GATE5_BASE_CHECK_GROUPS_PATCH) {
                         let base_plan_run_id = allocate_deterministic_run_id(ctx);
                         let plan_opts =
                             ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
@@ -1368,6 +1387,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                             owner: Some(eff_owner.clone()),
                             repo: Some(eff_repo.clone()),
                             commit_sha: Some(base_sha.clone()),
+                            base_sha: None,
                             task_kind: ExecutionPlanTaskKind::Check,
                             task_name: None,
                             check_group_name: None,

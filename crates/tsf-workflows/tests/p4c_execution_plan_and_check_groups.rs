@@ -2229,3 +2229,210 @@ async fn p2_3_aggregate_brake_summary_reports_readmitted_platform_id_after_stale
         })
         .await;
 }
+
+#[tokio::test]
+async fn coordinator_enqueue_lease_respects_priority_queue_without_external_workflow_signal() {
+    let env = start_env().await;
+    let client = env.client().clone();
+
+    let rt = Runtime::from_current_tokio(Default::default()).expect("runtime");
+    let mut orch_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .build(),
+    )
+    .expect("orch worker");
+    let orch_handle = orch_worker.shutdown_handle();
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let w1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+
+            let mut tight_groups = BTreeMap::new();
+            tight_groups.insert(
+                "studio-linux".to_string(),
+                CapacityGroupBudget {
+                    memory_mib: 8 * 1024,
+                    max_concurrent_runs: 1,
+                    is_macos_guest: false,
+                },
+            );
+            let tight_budget = CapacityBudget {
+                capacity_groups: tight_groups,
+                total_ram_gib: 128,
+                host_reserve_gib: 32,
+                ..CapacityBudget::default()
+            };
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: tight_budget,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start coordinator");
+
+            let holder_run = RunId::from_parts(1_766_500_000_950, 950);
+            let onboarding_p3 = RunId::from_parts(1_766_500_000_951, 951);
+            let urgent_p1 = RunId::from_parts(1_766_500_000_952, 952);
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    tsf_policy::capacity::LeaseRequest {
+                        run_id: holder_run,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(format!("onboarding-dry-run/{holder_run}")),
+                        project_id: "proj-a".into(),
+                        max_project_workitems: 2,
+                        priority: tsf_policy::capacity::LeasePriority::P2,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some("studio-linux".into()),
+                        memory_mib: Some(8 * 1024),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("enqueue holder");
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    tsf_policy::capacity::LeaseRequest {
+                        run_id: onboarding_p3,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(format!("onboarding-dry-run/{onboarding_p3}")),
+                        project_id: "proj-b".into(),
+                        max_project_workitems: 2,
+                        priority: tsf_policy::capacity::LeasePriority::P3,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some("studio-linux".into()),
+                        memory_mib: Some(8 * 1024),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("enqueue P3");
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    tsf_policy::capacity::LeaseRequest {
+                        run_id: urgent_p1,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(format!("onboarding-dry-run/{urgent_p1}")),
+                        project_id: "proj-c".into(),
+                        max_project_workitems: 2,
+                        priority: tsf_policy::capacity::LeasePriority::P1,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some("studio-linux".into()),
+                        memory_mib: Some(8 * 1024),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("enqueue P1");
+
+            let st1: CoordinatorStatus = coord_handle
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query status 1");
+            assert!(
+                st1.active_leases.contains_key(&holder_run),
+                "holder_run MUST stay active without needing an external workflow signal"
+            );
+            assert_eq!(
+                st1.active_leases[&holder_run].owner_workflow_id.as_deref(),
+                Some(format!("onboarding-dry-run/{holder_run}").as_str())
+            );
+            assert!(!st1.active_leases.contains_key(&onboarding_p3));
+            assert!(!st1.active_leases.contains_key(&urgent_p1));
+            assert_eq!(st1.queued_run_ids, vec![urgent_p1, onboarding_p3]);
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    holder_run,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("release holder");
+
+            let st2: CoordinatorStatus = coord_handle
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query status 2");
+            assert!(
+                st2.active_leases.contains_key(&urgent_p1),
+                "P1 must be admitted ahead of P3: {st2:?}"
+            );
+            assert!(!st2.active_leases.contains_key(&onboarding_p3));
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    onboarding_p3,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("cancel queued P3 via release_lease");
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    urgent_p1,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("release P1");
+
+            let st3: CoordinatorStatus = coord_handle
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query status 3");
+            assert!(st3.active_leases.is_empty());
+            assert!(st3.queued_run_ids.is_empty());
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("shutdown coordinator");
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_handle();
+            let _ = w1.await;
+        })
+        .await;
+}

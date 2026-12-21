@@ -1818,9 +1818,13 @@ checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
             );
             assert_eq!(active_lease.memory_mib, Some(8 * 1024));
             assert_eq!(active_lease.priority, LeasePriority::P2);
+            let expected_owner_wf = format!(
+                "{}{active_run_id}",
+                tsf_adapters::reaper::ONBOARDING_WORKFLOW_ID_PREFIX
+            );
             assert_eq!(
-                active_lease.workitem_id.as_deref(),
-                Some("onboarding/dry-run/mikeacjones/temporal-lease-repo/unit")
+                active_lease.owner_workflow_id.as_deref(),
+                Some(expected_owner_wf.as_str())
             );
 
             // Second concurrent dry-run MUST see the coordinator's active lease and fail closed!
@@ -1960,4 +1964,845 @@ checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
             let _ = worker_handle.await;
         })
         .await;
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Codex Remediation Tests — Standards #3a, #3b & Spec #3
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p4c_onboarding_temporal_enqueue_lease_respects_p1_priority_and_cancels_on_timeout() {
+    use std::net::TcpListener;
+    use temporalio_client::{
+        ClientOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    };
+    use temporalio_sdk::testing::{
+        EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
+    };
+    use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+    use tokio::task::LocalSet;
+    use tsf_adapters::reaper::ONBOARDING_WORKFLOW_ID_PREFIX;
+    use tsf_bin::ui::{
+        OnboardingCapacityAdmitter, OnboardingCapacityError, OnboardingCapacityLeaseRequest,
+        TemporalOnboardingCapacityAdmitter,
+    };
+    use tsf_policy::capacity::{CapacityBudget, LeasePriority, LeaseRequest};
+    use tsf_policy::config::RunnerPool;
+    use tsf_policy::id::RunId;
+    use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+    use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
+
+    let temporal_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .port(temporal_port)
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let worker_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .build();
+    let mut worker = Worker::new(&runtime, client.clone(), worker_opts).unwrap();
+    let worker_shutdown = worker.shutdown_handle();
+
+    let groups_1slot = BTreeMap::from([(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 1,
+            is_macos_guest: false,
+        },
+    )]);
+    let coord_budget = CapacityBudget {
+        capacity_groups: groups_1slot,
+        ..CapacityBudget::default()
+    };
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let worker_handle = tokio::task::spawn_local(async move { worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: coord_budget.clone(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start CapacityCoordinatorWorkflow");
+            let coord =
+                client.get_workflow_handle::<CapacityCoordinatorWorkflow>(COORDINATOR_WORKFLOW_ID);
+
+            let holder_run = RunId::from_parts(1_765_400_000_000, 101);
+            let p1_run = RunId::from_parts(1_765_400_000_001, 102);
+            let p2_onboard_run = RunId::from_parts(1_765_400_000_002, 103);
+
+            // 1. Occupy the single `studio-linux` slot with `holder_run`.
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    LeaseRequest {
+                        run_id: holder_run,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(format!("{ONBOARDING_WORKFLOW_ID_PREFIX}{holder_run}")),
+                        project_id: "test/holder".into(),
+                        max_project_workitems: u32::MAX,
+                        priority: LeasePriority::P2,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some("studio-linux".into()),
+                        memory_mib: Some(8 * 1024),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            // Wait until holder_run is active.
+            for _ in 0..40 {
+                let st = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.active_leases.contains_key(&holder_run) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // 2. Enqueue a higher-priority P1 request behind `holder_run`.
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    LeaseRequest {
+                        run_id: p1_run,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        workitem_id: Some(format!("workitem/urgent/{p1_run}")),
+                        project_id: "test/urgent".into(),
+                        max_project_workitems: u32::MAX,
+                        priority: LeasePriority::P1,
+                        maintenance_barrier: false,
+                        trusted_macos_release: false,
+                        capacity_group: Some("studio-linux".into()),
+                        memory_mib: Some(8 * 1024),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            // 3. Concurrently request a P2 onboarding lease via `TemporalOnboardingCapacityAdmitter`.
+            //    It MUST enqueue behind P1 and NEVER jump ahead when `holder_run` releases!
+            let admitter = TemporalOnboardingCapacityAdmitter::new(client.clone())
+                .with_admission_wait_timeout(Duration::from_millis(500))
+                .with_poll_interval(Duration::from_millis(20));
+            let p2_budget = coord_budget.clone();
+            let p2_task = tokio::spawn(async move {
+                admitter
+                    .acquire_lease(
+                        OnboardingCapacityLeaseRequest {
+                            lease: LeaseRequest {
+                                run_id: p2_onboard_run,
+                                pool: RunnerPool::LinuxStandard,
+                                cli_slot: None,
+                                fallback_cli_slot: None,
+                                workitem_id: Some("onboarding/dry-run/test/repo/unit".into()),
+                                project_id: "onboarding/test/repo".into(),
+                                max_project_workitems: u32::MAX,
+                                priority: LeasePriority::P2,
+                                maintenance_barrier: false,
+                                trusted_macos_release: false,
+                                capacity_group: Some("studio-linux".into()),
+                                memory_mib: Some(8 * 1024),
+                            },
+                            owner_workflow_id: format!(
+                                "{ONBOARDING_WORKFLOW_ID_PREFIX}{p2_onboard_run}"
+                            ),
+                            budget: p2_budget,
+                        },
+                        std::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+            });
+
+            // Wait until BOTH P1 and P2 onboarding are visible in `queued_run_ids`.
+            let mut both_queued = false;
+            for _ in 0..40 {
+                let st = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.queued_run_ids.contains(&p1_run) && st.queued_run_ids.contains(&p2_onboard_run)
+                {
+                    both_queued = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                both_queued,
+                "both P1 and P2 onboarding requests must enter coordinator wait queue"
+            );
+
+            // 4. Release `holder_run`: P1 MUST win the freed slot, NEVER P2 onboarding!
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    holder_run,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut p1_admitted = false;
+            for _ in 0..40 {
+                let st = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.active_leases.contains_key(&p1_run) {
+                    assert!(
+                        !st.active_leases.contains_key(&p2_onboard_run),
+                        "P2 onboarding dry-run MUST NOT jump ahead of queued P1 request"
+                    );
+                    p1_admitted = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(p1_admitted, "queued P1 request must beat P2 onboarding dry-run");
+
+            // 5. Wait for P2 onboarding poll to time out -> MUST fail closed with
+            //    `CapacityUnavailable` AND cancel its queued reservation via `release_lease`!
+            let p2_res = p2_task.await.unwrap();
+            assert!(
+                matches!(p2_res, Err(OnboardingCapacityError::CapacityUnavailable(_))),
+                "expected CapacityUnavailable on P2 timeout while P1 holds slot, got: {p2_res:?}"
+            );
+
+            let mut p2_cancelled_cleanly = false;
+            for _ in 0..40 {
+                let st = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if !st.active_leases.contains_key(&p2_onboard_run)
+                    && !st.queued_run_ids.contains(&p2_onboard_run)
+                {
+                    p2_cancelled_cleanly = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                p2_cancelled_cleanly,
+                "timed-out onboarding lease poll MUST cancel its reservation via release_lease"
+            );
+
+            // Clean up P1 and verify zero leaked leases or waiters.
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    p1_run,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            for _ in 0..40 {
+                let st = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.active_leases.is_empty() && st.queued_run_ids.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let final_st = coord
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(final_st.active_leases.is_empty());
+            assert!(final_st.queued_run_ids.is_empty());
+
+            let _ = coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await;
+            worker_shutdown();
+            let _ = worker_handle.await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn p4c_onboarding_dry_run_heartbeat_lifecycle_and_orphan_reaper_fencing() {
+    use std::fs::FileTimes;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tsf_adapters::reaper::{
+        ActiveRunDirEntry, CoordinatorLeaseEntry, FenceError, InceptionReservationEntry,
+        ManagedContainer, ONBOARDING_HEARTBEAT_TTL_MS, ONBOARDING_WORKFLOW_ID_PREFIX,
+        OrphanReaper, OrphanResourceBackend, RunWorkflowFenceStatus, StagingRefEntry,
+        WorkflowStatusFence, is_onboarding_heartbeat_fresh, onboarding_heartbeat_path,
+        touch_onboarding_heartbeat,
+    };
+    use tsf_bin::ui::onboarding_routes::{
+        OnboardingDryRunExecutionInput, OnboardingDryRunExecutor,
+    };
+    use tsf_policy::config::{RepoConfig, RunnerPool};
+    use tsf_policy::id::RunId;
+
+    // --- Part A: Live dry-run creates heartbeat before `execute` and removes it after cleanup ---
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (bare_repo, base_sha) = create_bare_repo_with_commit(tmp.path());
+
+    let v2_toml = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+    let repo_cfg = RepoConfig::from_toml_str(v2_toml).unwrap();
+    let groups = BTreeMap::from([(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 6,
+            is_macos_guest: false,
+        },
+    )]);
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let observed_run_id = Arc::new(Mutex::new(None));
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(Arc::new(ControlledRunnerBackend {
+        platform: mock_linux_platform(),
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("linux").unwrap(),
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("rust").unwrap(),
+        ]),
+        fail_with_error: false,
+        launch_count: Arc::new(AtomicUsize::new(0)),
+        events: None,
+        admitter_check: None,
+        observed_lease_held_during_execute: Arc::new(AtomicBool::new(false)),
+        observed_run_id: Arc::clone(&observed_run_id),
+        entered_notify: Some(Arc::clone(&entered)),
+        release_notify: Some(Arc::clone(&release)),
+    }));
+    let exec = Arc::new(LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(reg)),
+        capacity_groups_override: Some(groups),
+        ..Default::default()
+    });
+    let exec_state_dir = state_dir.clone();
+    let run_task = tokio::spawn(async move {
+        exec.execute_dry_run(OnboardingDryRunExecutionInput {
+            owner: "mikeacjones".into(),
+            repo: "heartbeat-repo".into(),
+            base_sha,
+            tsf_toml: v2_toml.into(),
+            repo_cfg,
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+            state_dir: exec_state_dir,
+        })
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("dry-run must enter RunnerBackend::execute");
+    let run_id = observed_run_id
+        .lock()
+        .unwrap()
+        .expect("observed RunId in execute");
+    let hb_path = onboarding_heartbeat_path(&state_dir, run_id);
+    assert!(
+        hb_path.exists(),
+        "heartbeat marker {} MUST exist while RunnerBackend::execute is running",
+        hb_path.display()
+    );
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        is_onboarding_heartbeat_fresh(&state_dir, run_id, now_ms, ONBOARDING_HEARTBEAT_TTL_MS),
+        "live dry-run heartbeat marker must be fresh"
+    );
+
+    release.notify_waiters();
+    let out = run_task.await.unwrap().expect("dry-run should pass");
+    assert!(out.checks_passed);
+    assert!(
+        !hb_path.exists(),
+        "heartbeat marker {} MUST be removed strictly after cleanup succeeds",
+        hb_path.display()
+    );
+
+    // --- Part B: OrphanReaper preserves fresh onboarding heartbeat and reaps stale heartbeat ---
+    struct AlwaysNotFoundFence;
+    impl WorkflowStatusFence for AlwaysNotFoundFence {
+        fn describe_run_workflow<'a>(
+            &'a self,
+            _workflow_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<RunWorkflowFenceStatus, FenceError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(RunWorkflowFenceStatus::NotFound) })
+        }
+    }
+
+    struct OnboardingReaperMockBackend {
+        containers: Vec<ManagedContainer>,
+        leases: Vec<CoordinatorLeaseEntry>,
+    }
+
+    impl OrphanResourceBackend for OnboardingReaperMockBackend {
+        fn current_boot_session_uuid(&self) -> Result<String, String> {
+            Ok("BOOT-TEST".into())
+        }
+        fn process_start_time_secs(&self, _pid: i32) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn kill_process_group(&self, _pgid: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_managed_docker_containers<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ManagedContainer>, String>> + Send + 'a>>
+        {
+            let containers = self.containers.clone();
+            Box::pin(async move { Ok(containers) })
+        }
+        fn remove_docker_container<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_tart_vms<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_tart_vm<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_staging_refs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<StagingRefEntry>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn delete_staging_ref<'a>(
+            &'a self,
+            _entry: &'a StagingRefEntry,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_active_run_dirs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ActiveRunDirEntry>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_active_run_dir<'a>(
+            &'a self,
+            _path: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_coordinator_leases<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>>
+        {
+            let leases = self.leases.clone();
+            Box::pin(async move { Ok(leases) })
+        }
+        fn release_coordinator_lease<'a>(
+            &'a self,
+            _run_id: RunId,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_inception_reservations<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<InceptionReservationEntry>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let now_sys = SystemTime::now();
+    let now_reap_ms = now_sys.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let old_run_ts = now_reap_ms.saturating_sub(10 * 60 * 1000);
+    let live_run = RunId::from_parts(old_run_ts, 201);
+    let stale_run = RunId::from_parts(old_run_ts, 202);
+
+    let live_hb = touch_onboarding_heartbeat(&state_dir, live_run).unwrap();
+    let stale_hb = touch_onboarding_heartbeat(&state_dir, stale_run).unwrap();
+    // Backdate stale_run's heartbeat mtime past the 120s TTL.
+    let stale_mtime = now_sys - Duration::from_secs(600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_hb)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(stale_mtime))
+        .unwrap();
+
+    let live_owner = format!("{ONBOARDING_WORKFLOW_ID_PREFIX}{live_run}");
+    let stale_owner = format!("{ONBOARDING_WORKFLOW_ID_PREFIX}{stale_run}");
+    let backend = Arc::new(OnboardingReaperMockBackend {
+        containers: vec![
+            ManagedContainer {
+                name: live_run.runner_name(),
+                run_id: live_run,
+                owner_workflow_id: Some(live_owner.clone()),
+                run_kind: None,
+            },
+            ManagedContainer {
+                name: stale_run.runner_name(),
+                run_id: stale_run,
+                owner_workflow_id: Some(stale_owner.clone()),
+                run_kind: None,
+            },
+        ],
+        leases: vec![
+            CoordinatorLeaseEntry::new(live_run, Some(live_owner)),
+            CoordinatorLeaseEntry::new(stale_run, Some(stale_owner)),
+        ],
+    });
+
+    let reaper = OrphanReaper::new(Arc::new(AlwaysNotFoundFence), backend)
+        .with_state_dir_onboarding_fence(&state_dir);
+    let report = reaper.reconcile_at(now_reap_ms).await.unwrap();
+
+    assert_eq!(
+        report.reaped_containers,
+        vec![stale_run.runner_name()],
+        "OrphanReaper must reap stale onboarding container and preserve fresh heartbeat"
+    );
+    assert_eq!(
+        report.released_leases,
+        vec![stale_run],
+        "OrphanReaper must release stale onboarding lease and preserve live lease"
+    );
+    assert!(report.skipped_running >= 1);
+    assert!(live_hb.exists(), "fresh onboarding heartbeat must remain");
+    assert!(
+        !stale_hb.exists(),
+        "stale onboarding heartbeat must be removed after reaping"
+    );
+}
+
+/// Mock `RunnerBackend` whose `execute` either fails with `CleanupFailed` or blocks until
+/// cancelled, AND whose `reconcile` ALWAYS fails with an error (simulating a hung Docker/Tart
+/// daemon leaving a live container/VM consuming host RAM).
+struct FailingCleanupAndReconcileBackend {
+    platform: RunnerPlatformConfig,
+    block_until_cancel: bool,
+    events: Arc<Mutex<Vec<String>>>,
+    entered_notify: Option<Arc<tokio::sync::Notify>>,
+    reconcile_done_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl RunnerBackend for FailingCleanupAndReconcileBackend {
+    fn platform_id(&self) -> &PlatformId {
+        &self.platform.id
+    }
+
+    fn platform_config(&self) -> &RunnerPlatformConfig {
+        &self.platform
+    }
+
+    fn inspect(&self) -> BoxRunnerBackendFuture<'_, RunnerCapabilities> {
+        let platform = self.platform.clone();
+        Box::pin(async move {
+            Ok(RunnerCapabilities {
+                platform_id: platform.id.clone(),
+                platform_revision: "sha256:rev-fail-cleanup".into(),
+                image_revision: "sha256:img-fail-cleanup".into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+                capabilities: BTreeSet::from([
+                    RunnerCapability::new("linux").unwrap(),
+                    RunnerCapability::new("arm64").unwrap(),
+                    RunnerCapability::new("rust").unwrap(),
+                ]),
+                verified: true,
+                diagnostics: Vec::new(),
+            })
+        })
+    }
+
+    fn execute(
+        &self,
+        plan: &AdmittedExecutionPlan,
+        _workload: RunnerWorkload,
+        cancel: CancellationToken,
+    ) -> BoxRunnerBackendFuture<'_, ExecutionOutcome> {
+        let runner_name = plan.run_id.runner_name();
+        let block_until_cancel = self.block_until_cancel;
+        let events = Arc::clone(&self.events);
+        let entered_notify = self.entered_notify.clone();
+        Box::pin(async move {
+            if block_until_cancel {
+                events.lock().unwrap().push("execute_blocked".into());
+                if let Some(notify) = entered_notify {
+                    notify.notify_one();
+                }
+                cancel.cancelled().await;
+                return Err(RunnerError::Cancelled {
+                    reason: "cancelled mid-flight".into(),
+                });
+            }
+            if let Some(notify) = entered_notify {
+                notify.notify_one();
+            }
+            events.lock().unwrap().push("execute_cleanup_failed".into());
+            Err(RunnerError::CleanupFailed {
+                runner_name,
+                reason: "docker rm -f failed: daemon unresponsive".into(),
+            })
+        })
+    }
+
+    fn reconcile(
+        &self,
+        ownership: &ResourceOwnership,
+    ) -> BoxRunnerBackendFuture<'_, CleanupOutcome> {
+        let events = Arc::clone(&self.events);
+        let runner_name = ownership
+            .run_id
+            .map(|r| r.runner_name())
+            .unwrap_or_else(|| "unknown".into());
+        let reconcile_done_notify = self.reconcile_done_notify.clone();
+        Box::pin(async move {
+            events.lock().unwrap().push("reconcile_err".into());
+            if let Some(notify) = reconcile_done_notify {
+                notify.notify_one();
+            }
+            Err(RunnerError::DockerCommandFailed {
+                args: format!("rm -f {runner_name}"),
+                stderr: "daemon still unresponsive during reconcile".into(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn p4c_onboarding_dry_run_retains_capacity_lease_when_cleanup_and_reconcile_fail() {
+    use tsf_bin::ui::onboarding_routes::{
+        OnboardingDryRunExecutionInput, OnboardingDryRunExecutor,
+    };
+    use tsf_policy::capacity::CapacityBudget;
+    use tsf_policy::config::{RepoConfig, RunnerPool};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (bare_repo, base_sha) = create_bare_repo_with_commit(tmp.path());
+
+    let v2_toml = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+    let repo_cfg = RepoConfig::from_toml_str(v2_toml).unwrap();
+    let groups = BTreeMap::from([(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 6,
+            is_macos_guest: false,
+        },
+    )]);
+    let budget = CapacityBudget {
+        capacity_groups: groups.clone(),
+        ..CapacityBudget::default()
+    };
+
+    // 1. Direct execution error (`RunnerError::CleanupFailed`) + failing `backend.reconcile`:
+    //    `admitter.release_lease` MUST NOT be called so capacity is NOT freed while live Runner remains!
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let admitter = Arc::new(RecordingCapacityAdmitter::new(
+        budget.clone(),
+        Arc::clone(&events),
+    ));
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(Arc::new(FailingCleanupAndReconcileBackend {
+        platform: mock_linux_platform(),
+        block_until_cancel: false,
+        events: Arc::clone(&events),
+        entered_notify: None,
+        reconcile_done_notify: None,
+    }));
+    let exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(reg)),
+        capacity_groups_override: Some(groups.clone()),
+        capacity_admitter: Some(admitter.clone()),
+        ..Default::default()
+    };
+
+    let err = exec
+        .execute_dry_run(OnboardingDryRunExecutionInput {
+            owner: "mikeacjones".into(),
+            repo: "cleanup-fail-repo".into(),
+            base_sha: base_sha.clone(),
+            tsf_toml: v2_toml.into(),
+            repo_cfg: repo_cfg.clone(),
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+            state_dir: state_dir.clone(),
+        })
+        .await
+        .expect_err("failed cleanup + failed reconcile MUST return Err");
+    assert!(
+        err.contains("cleanup failed") && err.contains("reconcile failed"),
+        "expected explicit cleanup-failed error, got: {err}"
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["acquire", "execute_cleanup_failed", "reconcile_err"],
+        "admitter.release_lease MUST NOT be called when cleanup & reconcile fail!"
+    );
+    assert_eq!(
+        admitter.inner.active_lease_count(),
+        1,
+        "capacity lease MUST stay held for OrphanReaper when container/VM removal fails!"
+    );
+
+    // 2. Drop guard path: dropped future mid-flight + failing `backend.reconcile`:
+    //    drop guard MUST ALSO retain capacity lease rather than releasing prematurely!
+    let drop_events = Arc::new(Mutex::new(Vec::new()));
+    let drop_admitter = Arc::new(RecordingCapacityAdmitter::new(
+        budget,
+        Arc::clone(&drop_events),
+    ));
+    let drop_entered = Arc::new(tokio::sync::Notify::new());
+    let drop_reconcile_done = Arc::new(tokio::sync::Notify::new());
+    let mut drop_reg = RunnerBackendRegistry::new();
+    drop_reg.register(Arc::new(FailingCleanupAndReconcileBackend {
+        platform: mock_linux_platform(),
+        block_until_cancel: true,
+        events: Arc::clone(&drop_events),
+        entered_notify: Some(Arc::clone(&drop_entered)),
+        reconcile_done_notify: Some(Arc::clone(&drop_reconcile_done)),
+    }));
+    let drop_exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(drop_reg)),
+        capacity_groups_override: Some(groups),
+        capacity_admitter: Some(drop_admitter.clone()),
+        ..Default::default()
+    };
+    let handle = tokio::spawn(async move {
+        let _ = drop_exec
+            .execute_dry_run(OnboardingDryRunExecutionInput {
+                owner: "mikeacjones".into(),
+                repo: "cleanup-fail-drop".into(),
+                base_sha,
+                tsf_toml: v2_toml.into(),
+                repo_cfg,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: 5,
+                state_dir,
+            })
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), drop_entered.notified())
+        .await
+        .expect("drop test must enter execute");
+    handle.abort();
+    let _ = handle.await;
+    tokio::time::timeout(Duration::from_secs(5), drop_reconcile_done.notified())
+        .await
+        .expect("drop guard must attempt backend.reconcile");
+    // Give any erroneous release_lease a chance to run before asserting it never ran.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *drop_events.lock().unwrap(),
+        vec!["acquire", "execute_blocked", "reconcile_err"],
+        "drop guard MUST NOT call release_lease when reconcile fails!"
+    );
+    assert_eq!(
+        drop_admitter.inner.active_lease_count(),
+        1,
+        "drop guard MUST retain capacity lease when reconcile fails!"
+    );
 }

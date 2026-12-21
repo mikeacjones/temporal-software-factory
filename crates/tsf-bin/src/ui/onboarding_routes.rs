@@ -52,6 +52,9 @@ use tsf_adapters::mcp_session::{
     extract_exact_github_default_branch, github_git_ref_head_endpoint,
     parse_and_verify_github_git_ref_head,
 };
+use tsf_adapters::reaper::{
+    ONBOARDING_WORKFLOW_ID_PREFIX, remove_onboarding_heartbeat, touch_onboarding_heartbeat,
+};
 use tsf_adapters::runner::{DEFAULT_LINUX_RUNNER_IMAGE, RunnerError};
 use tsf_adapters::runner_backend::{
     AdmittedExecutionPlan, CancellationToken, DEFAULT_MAX_ARTIFACT_BYTES, DockerRunnerBackend,
@@ -59,8 +62,8 @@ use tsf_adapters::runner_backend::{
     RunnerBackendRegistry, RunnerWorkload, TartMacosRunnerBackend,
 };
 use tsf_policy::capacity::{
-    CapacityAdmissionState, CapacityBudget, CapacityGroupBudget, GrantedLease, LeasePriority,
-    LeaseRequest, parse_runner_pool_name, pool_ram_gib, runner_pool_as_str,
+    CapacityAdmissionState, CapacityBudget, CapacityGroupBudget, LeasePriority, LeaseRequest,
+    pool_ram_gib,
 };
 use tsf_policy::config::{
     AutonomyMode, CheckStepConfig, CheckTier, HostConfig, MAX_MACOS_SLOTS, ProjectEntry,
@@ -82,7 +85,7 @@ use tsf_policy::console_contracts::{
 use tsf_policy::macos::verify_zero_codesign_identities;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 use tsf_workflows::COORDINATOR_WORKFLOW_ID;
-use tsf_workflows::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
+use tsf_workflows::coordinator::CapacityCoordinatorWorkflow;
 
 use crate::project::resolve_onboard_git_auth;
 use crate::ui::UiConsoleState;
@@ -2631,79 +2634,9 @@ pub trait OnboardingCapacityAdmitter: Send + Sync {
     ) -> BoxOnboardingCapacityFuture<'a, ()>;
 }
 
-fn active_lease_to_granted(active: &ActiveLease) -> GrantedLease {
-    let pool = parse_runner_pool_name(&active.pool);
-    let ram_gib = if active.maintenance_barrier {
-        0
-    } else if active.ram_gib > 0 {
-        active.ram_gib
-    } else {
-        pool_ram_gib(pool)
-    };
-    GrantedLease {
-        run_id: active.run_id,
-        pool,
-        ram_gib,
-        cli_slot: active.cli_slot,
-        requested_cli_slot: active.cli_slot,
-        workitem_id: active.workitem_id.clone(),
-        project_id: active.project_id.clone(),
-        priority: active.priority,
-        maintenance_barrier: active.maintenance_barrier,
-        trusted_macos_release: active.trusted_macos_release,
-        capacity_group: active.capacity_group.clone(),
-        memory_mib: active.memory_mib,
-    }
-}
-
-fn verify_active_leases_within_budget(
-    active_leases: &BTreeMap<RunId, ActiveLease>,
-    budget: &CapacityBudget,
-    target_group: &str,
-    target_run_id: RunId,
-) -> Result<(), String> {
-    let mut state = CapacityAdmissionState::new(budget.clone());
-    for lease in active_leases.values() {
-        if lease.maintenance_barrier && lease.run_id != target_run_id {
-            return Err("coordinator holds an active maintenance barrier".to_string());
-        }
-        state.insert_active_direct(active_lease_to_granted(lease));
-    }
-    let used_total = state.used_total_ram_mib();
-    let usable_total = state.usable_ram_mib();
-    if used_total > usable_total {
-        return Err(format!(
-            "unified memory ceiling exceeded ({used_total} MiB > {usable_total} MiB)"
-        ));
-    }
-    let active_macos = state.active_macos_guest_count();
-    if active_macos > MAX_MACOS_SLOTS {
-        return Err(format!(
-            "Apple macOS guest VM EULA cap exceeded ({active_macos} > {MAX_MACOS_SLOTS})"
-        ));
-    }
-    if let Some(group_budget) = budget.capacity_groups.get(target_group) {
-        let max_runs = if group_budget.is_macos_guest {
-            group_budget.max_concurrent_runs.min(MAX_MACOS_SLOTS)
-        } else {
-            group_budget.max_concurrent_runs
-        };
-        let active_group = state.active_group_count(target_group);
-        let used_group_mib = state.used_group_memory_mib(target_group);
-        if active_group > max_runs {
-            return Err(format!(
-                "capacity_group '{target_group}' concurrent run limit exceeded ({active_group} > {max_runs})"
-            ));
-        }
-        if used_group_mib > group_budget.memory_mib {
-            return Err(format!(
-                "capacity_group '{target_group}' memory budget exceeded ({used_group_mib} MiB > {} MiB)",
-                group_budget.memory_mib
-            ));
-        }
-    }
-    Ok(())
-}
+/// Periodic refresh interval for `<state_dir>/active-runs/<run_id>.onboarding-heartbeat`
+/// while an onboarding dry-run executes (well within `OrphanReaper`'s 120s heartbeat TTL).
+const ONBOARDING_HEARTBEAT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Process-local fallback [`OnboardingCapacityAdmitter`] backed by
 /// [`CapacityAdmissionState`] (`CapacityBudget::from(&host_cfg)`), enforcing the unified `96 GiB`
@@ -2859,14 +2792,14 @@ impl OnboardingCapacityAdmitter for LocalCapacityAdmissionGuard {
 }
 
 /// Live Temporal [`OnboardingCapacityAdmitter`] coordinating onboarding dry-run capacity leases
-/// with the singleton `CapacityCoordinatorWorkflow` (`coordinator/mac-studio`).
+/// with the singleton `CapacityCoordinatorWorkflow` (`coordinator/mac-studio`) strictly through
+/// its `P1–P4` priority queue (`enqueue_lease` + `status` poll + `release_lease`).
 #[derive(Clone)]
 pub struct TemporalOnboardingCapacityAdmitter {
     client: TemporalClient,
     coordinator_workflow_id: String,
     admission_wait_timeout: Duration,
     poll_interval: Duration,
-    handshake_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for TemporalOnboardingCapacityAdmitter {
@@ -2886,7 +2819,6 @@ impl TemporalOnboardingCapacityAdmitter {
             coordinator_workflow_id: COORDINATOR_WORKFLOW_ID.to_string(),
             admission_wait_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(50),
-            handshake_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -2903,6 +2835,48 @@ impl TemporalOnboardingCapacityAdmitter {
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval.max(Duration::from_millis(5));
         self
+    }
+}
+
+/// Drop guard cancelling a pending `enqueue_lease` reservation via `release_lease(run_id)` if
+/// the `acquire_lease` poll future is dropped/aborted mid-flight.
+struct PendingEnqueueCancelGuard {
+    client: TemporalClient,
+    coordinator_workflow_id: String,
+    run_id: RunId,
+    armed: bool,
+}
+
+impl PendingEnqueueCancelGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingEnqueueCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let client = self.client.clone();
+        let coordinator_workflow_id = self.coordinator_workflow_id.clone();
+        let run_id = self.run_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let coord = client
+                    .get_workflow_handle::<CapacityCoordinatorWorkflow>(&coordinator_workflow_id);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    coord.signal(
+                        CapacityCoordinatorWorkflow::release_lease,
+                        run_id,
+                        WorkflowSignalOptions::default(),
+                    ),
+                )
+                .await;
+            });
+        }
     }
 }
 
@@ -2931,165 +2905,103 @@ impl OnboardingCapacityAdmitter for TemporalOnboardingCapacityAdmitter {
                 .client
                 .get_workflow_handle::<CapacityCoordinatorWorkflow>(&self.coordinator_workflow_id);
 
+            let mut enqueue_req = request.lease.clone();
+            if !request.owner_workflow_id.trim().is_empty() {
+                enqueue_req.workitem_id = Some(request.owner_workflow_id.clone());
+            }
+
+            // Route strictly through `CapacityCoordinatorWorkflow::enqueue_lease` so onboarding
+            // dry-runs (`LeasePriority::P2`) enter the coordinator's real P1–P4 priority queue
+            // and NEVER jump ahead of queued higher-priority P1 requests.
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    enqueue_req,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .map_err(|err| {
+                    OnboardingCapacityError::CoordinatorUnavailable(format!(
+                        "failed to signal enqueue_lease on '{}': {err}",
+                        self.coordinator_workflow_id
+                    ))
+                })?;
+
+            let mut cancel_guard = PendingEnqueueCancelGuard {
+                client: self.client.clone(),
+                coordinator_workflow_id: self.coordinator_workflow_id.clone(),
+                run_id,
+                armed: true,
+            };
+
             loop {
-                let block_reason = {
-                    let _handshake = self.handshake_lock.lock().await;
-                    let status = coord
-                        .query(
-                            CapacityCoordinatorWorkflow::status,
-                            (),
-                            WorkflowQueryOptions::default(),
-                        )
-                        .await
-                        .map_err(|err| {
-                            OnboardingCapacityError::CoordinatorUnavailable(format!(
-                                "failed to query CapacityCoordinatorWorkflow '{}': {err}",
-                                self.coordinator_workflow_id
-                            ))
-                        })?;
-
-                    if status.draining {
-                        Some(format!(
-                            "coordinator '{}' is draining (drain_generation={})",
-                            self.coordinator_workflow_id, status.drain_generation
-                        ))
-                    } else {
-                        let mut sim = CapacityAdmissionState::new(request.budget.clone());
-                        for active in status.active_leases.values() {
-                            sim.insert_active_direct(active_lease_to_granted(active));
-                        }
-                        sim.enqueue(request.lease.clone());
-                        let admitted = sim.admit_ready(false);
-                        if let Some(granted) = admitted.into_iter().find(|g| g.run_id == run_id) {
-                            let active_lease = ActiveLease {
-                                run_id: granted.run_id,
-                                pool: runner_pool_as_str(granted.pool).to_string(),
-                                workitem_id: granted.workitem_id.clone(),
-                                project_id: granted.project_id.clone(),
-                                ram_gib: granted.ram_gib,
-                                cli_slot: None,
-                                priority: granted.priority,
-                                maintenance_barrier: false,
-                                trusted_macos_release: false,
-                                owner_workflow_id: Some(request.owner_workflow_id.clone()),
-                                capacity_group: granted.capacity_group.clone(),
-                                memory_mib: granted.memory_mib,
-                            };
-
-                            coord
-                                .signal(
-                                    CapacityCoordinatorWorkflow::acquire_lease,
-                                    active_lease,
-                                    WorkflowSignalOptions::default(),
-                                )
-                                .await
-                                .map_err(|err| {
-                                    OnboardingCapacityError::CoordinatorUnavailable(format!(
-                                        "failed to signal acquire_lease on '{}': {err}",
-                                        self.coordinator_workflow_id
-                                    ))
-                                })?;
-
-                            // Confirm the coordinator recorded the lease AND verify no concurrent
-                            // workflow raced past the unified 96 GiB / group / 2-macOS-VM ceiling.
-                            let confirm_deadline =
-                                Instant::now() + Duration::from_secs(3).min(wait_deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(250)));
-                            let mut confirmed_status = None;
-                            loop {
-                                let post = coord
-                                    .query(
-                                        CapacityCoordinatorWorkflow::status,
-                                        (),
-                                        WorkflowQueryOptions::default(),
-                                    )
-                                    .await
-                                    .map_err(|err| {
-                                        OnboardingCapacityError::CoordinatorUnavailable(format!(
-                                            "failed to confirm lease on '{}': {err}",
-                                            self.coordinator_workflow_id
-                                        ))
-                                    })?;
-                                if post.active_leases.contains_key(&run_id) {
-                                    confirmed_status = Some(post);
-                                    break;
-                                }
-                                if Instant::now() >= confirm_deadline {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(15)).await;
-                            }
-
-                            let Some(post_status) = confirmed_status else {
-                                let _ = coord
-                                    .signal(
-                                        CapacityCoordinatorWorkflow::release_lease,
-                                        run_id,
-                                        WorkflowSignalOptions::default(),
-                                    )
-                                    .await;
-                                return Err(OnboardingCapacityError::CoordinatorUnavailable(
-                                    format!(
-                                        "coordinator '{}' did not confirm onboarding lease {run_id} before timeout",
-                                        self.coordinator_workflow_id
-                                    ),
-                                ));
-                            };
-
-                            if post_status.draining {
-                                let _ = coord
-                                    .signal(
-                                        CapacityCoordinatorWorkflow::release_lease,
-                                        run_id,
-                                        WorkflowSignalOptions::default(),
-                                    )
-                                    .await;
-                                Some(format!(
-                                    "coordinator '{}' entered drain during lease confirmation",
-                                    self.coordinator_workflow_id
-                                ))
-                            } else if let Err(overcommit_reason) = verify_active_leases_within_budget(
-                                &post_status.active_leases,
-                                &request.budget,
-                                &group_id,
+                let status = match coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(err) => {
+                        // ALWAYS release/cancel the queued or granted reservation on ANY
+                        // confirmation query RPC error so no coordinator slot leaks.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            coord.signal(
+                                CapacityCoordinatorWorkflow::release_lease,
                                 run_id,
-                            ) {
-                                let _ = coord
-                                    .signal(
-                                        CapacityCoordinatorWorkflow::release_lease,
-                                        run_id,
-                                        WorkflowSignalOptions::default(),
-                                    )
-                                    .await;
-                                Some(format!(
-                                    "concurrent coordinator admission race detected ({overcommit_reason})"
-                                ))
-                            } else {
-                                return Ok(GrantedOnboardingCapacityLease {
-                                    run_id,
-                                    capacity_group: granted.capacity_group.unwrap_or(group_id),
-                                    memory_mib: granted.memory_mib.unwrap_or(requested_mib),
-                                });
-                            }
-                        } else {
-                            Some(format!(
-                                "coordinator '{}' capacity saturated for group '{group_id}' requesting {requested_mib} MiB \
-                                 (active_total={} / {} MiB, group_active={}, macos_guests={} / {})",
-                                self.coordinator_workflow_id,
-                                sim.used_total_ram_mib(),
-                                sim.usable_ram_mib(),
-                                sim.active_group_count(&group_id),
-                                sim.active_macos_guest_count(),
-                                MAX_MACOS_SLOTS,
-                            ))
-                        }
+                                WorkflowSignalOptions::default(),
+                            ),
+                        )
+                        .await;
+                        cancel_guard.disarm();
+                        return Err(OnboardingCapacityError::CoordinatorUnavailable(format!(
+                            "failed to query CapacityCoordinatorWorkflow '{}' while confirming onboarding lease {run_id}: {err}",
+                            self.coordinator_workflow_id
+                        )));
                     }
                 };
 
-                let reason = block_reason.unwrap_or_else(|| "capacity unavailable".to_string());
+                if let Some(active) = status.active_leases.get(&run_id) {
+                    cancel_guard.disarm();
+                    return Ok(GrantedOnboardingCapacityLease {
+                        run_id,
+                        capacity_group: active.capacity_group.clone().unwrap_or(group_id),
+                        memory_mib: active.memory_mib.unwrap_or(requested_mib),
+                    });
+                }
+
+                let block_reason = if status.draining {
+                    format!(
+                        "coordinator '{}' is draining (drain_generation={})",
+                        self.coordinator_workflow_id, status.drain_generation
+                    )
+                } else {
+                    format!(
+                        "coordinator '{}' capacity saturated for group '{group_id}' requesting {requested_mib} MiB (active_leases={}, queued={})",
+                        self.coordinator_workflow_id,
+                        status.active_leases.len(),
+                        status.queued_run_ids.len(),
+                    )
+                };
+
                 let now = Instant::now();
                 if now >= wait_deadline {
-                    return Err(OnboardingCapacityError::CapacityUnavailable(reason));
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        coord.signal(
+                            CapacityCoordinatorWorkflow::release_lease,
+                            run_id,
+                            WorkflowSignalOptions::default(),
+                        ),
+                    )
+                    .await;
+                    cancel_guard.disarm();
+                    return Err(OnboardingCapacityError::CapacityUnavailable(block_reason));
                 }
+
                 let sleep_for = self
                     .poll_interval
                     .min(wait_deadline.saturating_duration_since(now));
@@ -3230,25 +3142,33 @@ fn create_workspace_tar_bytes(workspace: &Path) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-/// Async drop guard ensuring cancellation, [`RunnerBackend::reconcile`] cleanup, and
-/// [`OnboardingCapacityAdmitter::release_lease`] (strictly AFTER `reconcile` finishes!) run
-/// even if the onboarding dry-run future is dropped mid-flight (e.g., client disconnect or task abort).
+/// Async drop guard ensuring cancellation, [`RunnerBackend::reconcile`] cleanup, heartbeat
+/// removal, and [`OnboardingCapacityAdmitter::release_lease`] (strictly AFTER `reconcile`
+/// SUCCEEDS!) run even if the onboarding dry-run future is dropped mid-flight (e.g., client
+/// disconnect or task abort).
 struct RunnerBackendReconcileDropGuard {
     backend: Arc<dyn RunnerBackend>,
     ownership: ResourceOwnership,
     cancel: CancellationToken,
     admitter: Arc<dyn OnboardingCapacityAdmitter>,
     lease: Option<GrantedOnboardingCapacityLease>,
+    heartbeat_state_dir: Option<PathBuf>,
+    run_id: RunId,
+    heartbeat_abort: Option<tokio::task::AbortHandle>,
     armed: bool,
 }
 
 impl RunnerBackendReconcileDropGuard {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         backend: Arc<dyn RunnerBackend>,
         ownership: ResourceOwnership,
         cancel: CancellationToken,
         admitter: Arc<dyn OnboardingCapacityAdmitter>,
         lease: GrantedOnboardingCapacityLease,
+        heartbeat_state_dir: Option<PathBuf>,
+        run_id: RunId,
+        heartbeat_abort: Option<tokio::task::AbortHandle>,
     ) -> Self {
         Self {
             backend,
@@ -3256,13 +3176,27 @@ impl RunnerBackendReconcileDropGuard {
             cancel,
             admitter,
             lease: Some(lease),
+            heartbeat_state_dir,
+            run_id,
+            heartbeat_abort,
             armed: true,
         }
     }
 
     fn disarm_and_take_lease(&mut self) -> Option<GrantedOnboardingCapacityLease> {
         self.armed = false;
+        if let Some(abort) = self.heartbeat_abort.take() {
+            abort.abort();
+        }
         self.lease.take()
+    }
+
+    fn disarm_without_release(&mut self) {
+        self.armed = false;
+        if let Some(abort) = self.heartbeat_abort.take() {
+            abort.abort();
+        }
+        let _ = self.lease.take();
     }
 }
 
@@ -3273,29 +3207,51 @@ impl Drop for RunnerBackendReconcileDropGuard {
         }
         self.armed = false;
         self.cancel.cancel();
+        if let Some(abort) = self.heartbeat_abort.take() {
+            abort.abort();
+        }
         let backend = Arc::clone(&self.backend);
         let ownership = self.ownership.clone();
         let admitter = Arc::clone(&self.admitter);
         let lease = self.lease.take();
+        let heartbeat_state_dir = self.heartbeat_state_dir.take();
+        let run_id = self.run_id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    backend.reconcile(&ownership),
-                )
-                .await;
-                if let Some(lease) = lease {
-                    let _ = tokio::time::timeout(
+                let reconcile_ok = matches!(
+                    tokio::time::timeout(
                         Duration::from_secs(10),
-                        admitter.release_lease(lease),
+                        backend.reconcile(&ownership),
                     )
-                    .await;
+                    .await,
+                    Ok(Ok(_))
+                );
+                if reconcile_ok {
+                    if let Some(state_dir) = heartbeat_state_dir {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_onboarding_heartbeat(&state_dir, run_id)
+                        })
+                        .await;
+                    }
+                    if let Some(lease) = lease {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            admitter.release_lease(lease),
+                        )
+                        .await;
+                    }
+                } else {
+                    tracing::error!(
+                        run_id = %run_id,
+                        "onboarding dry-run drop guard reconcile failed or timed out; retaining capacity lease for OrphanReaper"
+                    );
                 }
             });
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_admitted_with_deadline_and_reconcile(
     backend: Arc<dyn RunnerBackend>,
     admitted: &AdmittedExecutionPlan,
@@ -3303,25 +3259,16 @@ async fn execute_admitted_with_deadline_and_reconcile(
     ownership: ResourceOwnership,
     admitter: Arc<dyn OnboardingCapacityAdmitter>,
     granted_lease: GrantedOnboardingCapacityLease,
+    heartbeat_state_dir: Option<PathBuf>,
     deadline: Instant,
 ) -> (Result<ExecutionOutcome, RunnerError>, bool) {
-    let cancel = CancellationToken::new();
-    let mut guard = RunnerBackendReconcileDropGuard::new(
-        Arc::clone(&backend),
-        ownership.clone(),
-        cancel.clone(),
-        Arc::clone(&admitter),
-        granted_lease,
-    );
-
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await;
-        if let Some(lease) = guard.disarm_and_take_lease() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), admitter.release_lease(lease))
-                .await;
-        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            admitter.release_lease(granted_lease),
+        )
+        .await;
         return (
             Err(RunnerError::Cancelled {
                 reason: "disposable runner step exceeded bounded timeout ceiling".into(),
@@ -3329,6 +3276,57 @@ async fn execute_admitted_with_deadline_and_reconcile(
             true,
         );
     }
+
+    let run_id = admitted.run_id;
+    let cancel = CancellationToken::new();
+
+    // Create/refresh `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` immediately BEFORE
+    // launching `RunnerBackend::execute` and refresh periodically so `OrphanReaper` preserves
+    // live long-running onboarding dry-runs beyond the 2m grace window.
+    if let Some(ref state_dir) = heartbeat_state_dir
+        && let Err(err) = touch_onboarding_heartbeat(state_dir, run_id)
+    {
+        tracing::warn!(
+            run_id = %run_id,
+            state_dir = %state_dir.display(),
+            error = %err,
+            "failed to create initial onboarding dry-run heartbeat marker"
+        );
+    }
+    let heartbeat_task = heartbeat_state_dir.as_ref().map(|state_dir| {
+        let dir = state_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(ONBOARDING_HEARTBEAT_REFRESH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let touch_dir = dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = touch_onboarding_heartbeat(&touch_dir, run_id) {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            state_dir = %touch_dir.display(),
+                            error = %err,
+                            "failed to refresh onboarding dry-run heartbeat marker"
+                        );
+                    }
+                })
+                .await;
+            }
+        })
+    });
+
+    let mut guard = RunnerBackendReconcileDropGuard::new(
+        Arc::clone(&backend),
+        ownership.clone(),
+        cancel.clone(),
+        Arc::clone(&admitter),
+        granted_lease,
+        heartbeat_state_dir.clone(),
+        run_id,
+        heartbeat_task.as_ref().map(|h| h.abort_handle()),
+    );
 
     let timed_out_flag = Arc::new(AtomicBool::new(false));
     let timed_out_for_timer = Arc::clone(&timed_out_flag);
@@ -3356,21 +3354,78 @@ async fn execute_admitted_with_deadline_and_reconcile(
         }
     };
     timer.abort();
+    if let Some(hb) = heartbeat_task {
+        hb.abort();
+    }
 
     let timed_out = timed_out_flag.load(Ordering::SeqCst);
+
+    // Spec #3 (Strict Cleanup-Before-Release):
+    // - `Ok(_)` (not timed out): `RunnerBackend::execute` guarantees container/VM removal already
+    //   succeeded (otherwise it returns `Err(RunnerError::CleanupFailed)`).
+    // - `Err(RunnerError::StaleExecutionPlan { .. })` (not timed out): aborted before launch.
+    // - ANY other `Err(_)` (including `CleanupFailed`, timeout, cancel, or execution error) OR
+    //   `timed_out`: MUST invoke `backend.reconcile(&ownership)` and CHECK its `Result`!
     let needs_reconcile = match &exec_res {
-        Ok(outcome) => !outcome.passed || outcome.exit_code.is_none(),
-        Err(RunnerError::StaleExecutionPlan { .. }) => false,
+        Ok(_) => timed_out,
+        Err(RunnerError::StaleExecutionPlan { .. }) => timed_out,
         Err(_) => true,
     };
-    if needs_reconcile || timed_out {
-        let _ = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await;
-    }
-    if let Some(lease) = guard.disarm_and_take_lease() {
-        let _ = tokio::time::timeout(Duration::from_secs(10), admitter.release_lease(lease)).await;
-    }
 
-    (exec_res, timed_out)
+    let cleanup_result: Result<(), RunnerError> = if needs_reconcile {
+        match tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await {
+            Ok(Ok(_outcome)) => Ok(()),
+            Ok(Err(reconcile_err)) => Err(RunnerError::CleanupFailed {
+                runner_name: run_id.runner_name(),
+                reason: format!(
+                    "reconcile failed after runner error (retaining capacity lease for OrphanReaper): {reconcile_err}"
+                ),
+            }),
+            Err(_) => Err(RunnerError::CleanupFailed {
+                runner_name: run_id.runner_name(),
+                reason: "reconcile timed out after 10s (retaining capacity lease for OrphanReaper)"
+                    .to_string(),
+            }),
+        }
+    } else {
+        Ok(())
+    };
+
+    match cleanup_result {
+        Ok(()) => {
+            // Strictly AFTER confirmed cleanup: remove heartbeat marker and release capacity lease.
+            if let Some(state_dir) = heartbeat_state_dir {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = remove_onboarding_heartbeat(&state_dir, run_id) {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            state_dir = %state_dir.display(),
+                            error = %err,
+                            "failed to remove onboarding dry-run heartbeat marker after cleanup"
+                        );
+                    }
+                })
+                .await;
+            }
+            if let Some(lease) = guard.disarm_and_take_lease() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), admitter.release_lease(lease))
+                    .await;
+            }
+            (exec_res, timed_out)
+        }
+        Err(cleanup_err) => {
+            // CRITICAL: Cleanup/reconciliation failed or timed out — DO NOT release the capacity
+            // lease while the container/VM may still hold host RAM/slots! Leave the lease held for
+            // `OrphanReaper` to reap the live Runner and then release the lease safely.
+            guard.disarm_without_release();
+            tracing::error!(
+                run_id = %run_id,
+                error = %cleanup_err,
+                "disposable onboarding Runner cleanup failed; retaining capacity lease for OrphanReaper"
+            );
+            (Err(cleanup_err), false)
+        }
+    }
 }
 
 fn prepare_pinned_scratch_checkout(
@@ -3847,7 +3902,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let run_id = mint_onboarding_run_id()?;
         let container_name = run_id.runner_name();
         let workitem_id = format!("onboarding/dry-run/step/{run_id}");
-        let owner_workflow_id = format!("onboarding-dry-run/{run_id}");
+        let owner_workflow_id = format!("{ONBOARDING_WORKFLOW_ID_PREFIX}{run_id}");
         let admitter = self.resolve_admitter(None);
         let granted_lease = admitter
             .acquire_lease(
@@ -3911,6 +3966,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
             ownership,
             admitter,
             granted_lease,
+            None,
             deadline,
         )
         .await;
@@ -4059,7 +4115,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 "onboarding/dry-run/{}/{}/{}",
                 input.owner, input.repo, group.name
             );
-            let owner_workflow_id = format!("onboarding-dry-run/{run_id}");
+            let owner_workflow_id = format!("{ONBOARDING_WORKFLOW_ID_PREFIX}{run_id}");
 
             // Acquire strict capacity admission BEFORE constructing `AdmittedExecutionPlan`
             // or launching any Runner (ADR-0021, unified 96 GiB budget + per-group + 2-macOS-VM cap).
@@ -4127,6 +4183,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 ownership,
                 Arc::clone(&admitter),
                 granted_lease,
+                Some(input.state_dir.clone()),
                 deadline,
             )
             .await;

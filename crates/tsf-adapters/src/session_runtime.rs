@@ -52,7 +52,7 @@ use tsf_policy::console_contracts::{
     SessionEventKind, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionTurnDto,
     SessionTurnState,
 };
-use tsf_policy::execution_plan::ResolvedExecutionPlan;
+use tsf_policy::execution_plan::{ResolvedExecutionPlan, RunnerIsolationProfile, RunnerOs};
 use tsf_policy::id::RunId;
 use tsf_policy::skills::{
     SkillResolutionProfile, resolve_skills_for_profile, validate_skill_rel_path,
@@ -92,9 +92,11 @@ use crate::runner::{
 };
 use crate::runner_backend::{
     AdmittedExecutionPlan, CancellationToken as BackendCancellationToken, ContainerMount,
-    DEFAULT_MAX_OUTPUT_BYTES, HookExecutionResult, InteractiveTurnWorkload, ResourceOwnership,
-    RunnerBackendRegistry, RunnerExecutionHook, RunnerWorkload, WorkloadExecutionOptions,
+    DEFAULT_MAX_OUTPUT_BYTES, GuestFileInjection, GuestTarInjection, HookExecutionResult,
+    InteractiveTurnWorkload, ResourceOwnership, RunnerBackend, RunnerBackendRegistry,
+    RunnerExecutionHook, RunnerWorkload, WorkloadExecutionOptions,
 };
+use crate::tart_runner::TART_GUEST_HOME;
 use crate::time::current_unix_ms;
 
 /// Environment variable overriding the digest-pinned Linux bootstrap container image.
@@ -11418,59 +11420,119 @@ impl RunnerSessionTurnExecutor {
         }
         let base_cmd = cmd_parts.join(" ");
         let fallback_command = match invocation.stdin_payload.as_deref() {
-            Some(stdin_text) if !stdin_text.is_empty() => format!(
-                "printf '%s' {} | {base_cmd}",
-                shell_single_quote(stdin_text).map_err(SessionRuntimeError::Executor)?
-            ),
+            Some(stdin_text) if !stdin_text.is_empty() => {
+                if stdin_text.contains('\0') {
+                    return Err(SessionRuntimeError::Executor(
+                        "stdin payload contains forbidden NUL byte".into(),
+                    ));
+                }
+                let quoted_stdin = format!("'{}'", stdin_text.replace('\'', "'\\''"));
+                format!("printf '%s' {quoted_stdin} | {base_cmd}")
+            }
             _ => base_cmd,
         };
 
-        // 2. Construct admitted mounts + env matching `DisposableRunner` invariants.
+        // 2. Construct admitted staging + env matching `DisposableRunner` invariants.
+        //    For Tart macOS VMs (`DisposableVmSoftnet` / `os == "macos"`), stage workspace,
+        //    provider home, continuation dir, and MCP/prompt files via tar/vsock payloads
+        //    (`workspace_tar`, `extra_tars`, `injected_files`) instead of Docker host bind mounts!
+        let is_tart_vm = plan.isolation == RunnerIsolationProfile::DisposableVmSoftnet
+            || backend.platform_config().os == RunnerOs::Macos;
         let vendor_cont_dir = vendor_continuation_container_dir(req.adapter_kind);
         let mut extra_mounts = Vec::new();
-        if let Some(ref ws) = staged_workspace {
-            extra_mounts.push(ContainerMount {
-                host_path: ws.clone(),
-                guest_path: "/workspace".to_string(),
-                read_only: true,
+        let mut workspace_tar: Option<Vec<u8>> = None;
+        let mut extra_tars: Vec<GuestTarInjection> = Vec::new();
+        let mut injected_files: Vec<GuestFileInjection> = Vec::new();
+
+        if is_tart_vm {
+            if let Some(ref ws) = staged_workspace {
+                workspace_tar = Some(tar_directory_to_bytes(ws)?);
+            }
+            extra_tars.push(GuestTarInjection {
+                guest_path: CONTAINER_RUNNER_HOME.to_string(),
+                tar_bytes: tar_directory_to_bytes(&staging.home_dir)?,
+                owner: None,
             });
-        }
-        extra_mounts.push(ContainerMount {
-            host_path: staging.home_dir.clone(),
-            guest_path: CONTAINER_RUNNER_HOME.to_string(),
-            read_only: false,
-        });
-        extra_mounts.push(ContainerMount {
-            host_path: staging.continuation_dir.clone(),
-            guest_path: vendor_cont_dir.to_string(),
-            read_only: false,
-        });
-        extra_mounts.push(ContainerMount {
-            host_path: staging.mcp_dir.clone(),
-            guest_path: CONTAINER_MCP_CONFIG_DIR.to_string(),
-            read_only: true,
-        });
-        if let Some(ref broker) = broker_guard {
+            extra_tars.push(GuestTarInjection {
+                guest_path: vendor_cont_dir.to_string(),
+                tar_bytes: tar_directory_to_bytes(&staging.continuation_dir)?,
+                owner: None,
+            });
+            injected_files.extend(collect_injected_files_from_dir(
+                &staging.mcp_dir,
+                CONTAINER_MCP_CONFIG_DIR,
+                "0600",
+            )?);
+            injected_files.push(GuestFileInjection {
+                guest_path: format!("{CONTAINER_MCP_CONFIG_DIR}/prompt.txt"),
+                bytes: req.prompt.as_bytes().to_vec(),
+                mode: "0600".to_string(),
+                owner: None,
+            });
+            if let Some(ref host_tsf_bin) = cfg.tsf_bin_host_mount
+                && host_tsf_bin.is_file()
+                && let Ok(bin_bytes) = fs::read(host_tsf_bin)
+            {
+                injected_files.push(GuestFileInjection {
+                    guest_path: cfg.tsf_bin_container_path.clone(),
+                    bytes: bin_bytes,
+                    mode: "0755".to_string(),
+                    owner: None,
+                });
+            }
+        } else {
+            if let Some(ref ws) = staged_workspace {
+                extra_mounts.push(ContainerMount {
+                    host_path: ws.clone(),
+                    guest_path: "/workspace".to_string(),
+                    read_only: true,
+                });
+            }
             extra_mounts.push(ContainerMount {
-                host_path: broker.socket_path().to_path_buf(),
-                guest_path: CONTAINER_MCP_BROKER_SOCKET_PATH.to_string(),
+                host_path: staging.home_dir.clone(),
+                guest_path: CONTAINER_RUNNER_HOME.to_string(),
                 read_only: false,
             });
-        }
-        if let Some(ref host_tsf_bin) = cfg.tsf_bin_host_mount {
             extra_mounts.push(ContainerMount {
-                host_path: host_tsf_bin.clone(),
-                guest_path: cfg.tsf_bin_container_path.clone(),
+                host_path: staging.continuation_dir.clone(),
+                guest_path: vendor_cont_dir.to_string(),
+                read_only: false,
+            });
+            extra_mounts.push(ContainerMount {
+                host_path: staging.mcp_dir.clone(),
+                guest_path: CONTAINER_MCP_CONFIG_DIR.to_string(),
                 read_only: true,
             });
+            if let Some(ref broker) = broker_guard {
+                extra_mounts.push(ContainerMount {
+                    host_path: broker.socket_path().to_path_buf(),
+                    guest_path: CONTAINER_MCP_BROKER_SOCKET_PATH.to_string(),
+                    read_only: false,
+                });
+            }
+            if let Some(ref host_tsf_bin) = cfg.tsf_bin_host_mount {
+                extra_mounts.push(ContainerMount {
+                    host_path: host_tsf_bin.clone(),
+                    guest_path: cfg.tsf_bin_container_path.clone(),
+                    read_only: true,
+                });
+            }
         }
 
+        let guest_home = if is_tart_vm {
+            TART_GUEST_HOME
+        } else {
+            CONTAINER_RUNNER_HOME
+        };
+        let guest_cont_dir = if is_tart_vm {
+            vendor_cont_dir.replacen(CONTAINER_RUNNER_HOME, TART_GUEST_HOME, 1)
+        } else {
+            vendor_cont_dir.to_string()
+        };
+
         let mut env = vec![
-            ("HOME".to_string(), CONTAINER_RUNNER_HOME.to_string()),
-            (
-                "TSF_CONTINUATION_DIR".to_string(),
-                vendor_cont_dir.to_string(),
-            ),
+            ("HOME".to_string(), guest_home.to_string()),
+            ("TSF_CONTINUATION_DIR".to_string(), guest_cont_dir),
             ("TSF_SESSION_ID".to_string(), req.session_id.clone()),
             ("TSF_TURN_ID".to_string(), req.turn_id.clone()),
             (
@@ -11481,25 +11543,22 @@ impl RunnerSessionTurnExecutor {
         match req.adapter_kind {
             InteractiveCliAdapterKind::CodexAppServer
             | InteractiveCliAdapterKind::CodexExecFallback => {
-                env.push((
-                    "CODEX_HOME".to_string(),
-                    format!("{CONTAINER_RUNNER_HOME}/.codex"),
-                ));
+                env.push(("CODEX_HOME".to_string(), format!("{guest_home}/.codex")));
             }
             InteractiveCliAdapterKind::AgyStreamJson => {
                 env.push((
                     "AGY_HOME".to_string(),
-                    format!("{CONTAINER_RUNNER_HOME}/.gemini/antigravity-cli"),
+                    format!("{guest_home}/.gemini/antigravity-cli"),
                 ));
                 env.push((
                     "XDG_CONFIG_HOME".to_string(),
-                    format!("{CONTAINER_RUNNER_HOME}/.config"),
+                    format!("{guest_home}/.config"),
                 ));
             }
             InteractiveCliAdapterKind::ClaudeStreamJson => {
                 env.push((
                     "CLAUDE_CONFIG_DIR".to_string(),
-                    format!("{CONTAINER_RUNNER_HOME}/.claude"),
+                    format!("{guest_home}/.claude"),
                 ));
             }
         }
@@ -11952,13 +12011,15 @@ impl RunnerSessionTurnExecutor {
         let workload = RunnerWorkload::InteractiveTurn(InteractiveTurnWorkload {
             session_id: req.session_id.clone(),
             turn_id: req.turn_id.clone(),
-            workspace_tar: None,
+            workspace_tar,
             caches: Vec::new(),
             env,
             command: fallback_command,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             options: WorkloadExecutionOptions {
                 extra_mounts,
+                extra_tars,
+                injected_files,
                 network,
                 workdir: staged_workspace.as_ref().map(|_| "/workspace".to_string()),
                 output_tx: Some(chunk_tx),
@@ -11970,8 +12031,22 @@ impl RunnerSessionTurnExecutor {
         // 4. Cancellation-before-drop: signal `backend_cancel` on deadline timeout, interrupt, or
         //    cooperative yield, and ALWAYS AWAIT `backend.execute(...)` to finish its guaranteed
         //    stop+remove teardown (NEVER dropping `backend.execute` before cancellation!).
+        //    Attach a task-abort RAII drop guard so even an abrupt `JoinHandle::abort()` spawns
+        //    detached `backend.reconcile(&ownership)` and never leaks a live container/VM!
         let backend_cancel = BackendCancellationToken::new();
         let timed_out_flag = Arc::new(AtomicBool::new(false));
+        let ownership = ResourceOwnership {
+            run_id: Some(run_id),
+            workitem_id: None,
+            owner_workflow_id: Some(req.owner_workflow_id.clone()),
+            active_run_ids: BTreeSet::new(),
+        };
+        let mut abort_reconcile_guard = BackendAbortCleanupGuard {
+            backend: Some(Arc::clone(backend)),
+            ownership: ownership.clone(),
+            cancel: backend_cancel.clone(),
+            disarmed: false,
+        };
 
         let cancel_bridge = cancel.clone();
         let backend_cancel_for_cancel = backend_cancel.clone();
@@ -12010,14 +12085,9 @@ impl RunnerSessionTurnExecutor {
         // Safety-net `reconcile(&ownership)` on timeout, cancel, yield, or error BEFORE returning
         // / releasing coordinator capacity so zero orphan containers can survive!
         if did_timeout || cancel.is_cancelled() || did_yield.is_some() || exec_res.is_err() {
-            let ownership = ResourceOwnership {
-                run_id: Some(run_id),
-                workitem_id: None,
-                owner_workflow_id: Some(req.owner_workflow_id.clone()),
-                active_run_ids: BTreeSet::new(),
-            };
             let _ = backend.reconcile(&ownership).await;
         }
+        abort_reconcile_guard.disarmed = true;
 
         if let Some(broker) = broker_guard.take() {
             broker.shutdown().await;
@@ -12265,12 +12335,128 @@ struct ActiveTurnHandle {
     cancel: TurnCancellationToken,
 }
 
-/// RAII guard guaranteeing the local concurrency permit in `active_turns` is released even on
-/// early error returns, panics, or Tokio task aborts.
+/// RAII drop guard ensuring an abruptly aborted Tokio task executing an admitted
+/// `RunnerBackend` turn immediately cancels the backend token and spawns a detached
+/// `backend.reconcile(&ownership)` cleanup task so no container or Tart VM leaks.
+struct BackendAbortCleanupGuard {
+    backend: Option<Arc<dyn RunnerBackend>>,
+    ownership: ResourceOwnership,
+    cancel: BackendCancellationToken,
+    disarmed: bool,
+}
+
+impl Drop for BackendAbortCleanupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.cancel.cancel();
+            if let Some(backend) = self.backend.take() {
+                let ownership = self.ownership.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = backend.reconcile(&ownership).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn tar_directory_to_bytes(dir: &Path) -> Result<Vec<u8>, SessionRuntimeError> {
+    let mut cmd = std::process::Command::new("tar");
+    cmd.env("COPYFILE_DISABLE", "1");
+    if cfg!(target_os = "macos") {
+        cmd.args(["--no-xattrs", "--no-mac-metadata"]);
+    }
+    cmd.args(["-cf", "-", "-C"])
+        .arg(dir)
+        .arg(".")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let out = cmd.output().map_err(|e| {
+        SessionRuntimeError::Executor(format!(
+            "failed to invoke `tar` for Tart interactive staging ({}): {e}",
+            dir.display()
+        ))
+    })?;
+    if !out.status.success() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "`tar` failed for Tart interactive staging ({}): {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+fn collect_injected_files_from_dir(
+    root: &Path,
+    guest_prefix: &str,
+    mode: &str,
+) -> Result<Vec<GuestFileInjection>, SessionRuntimeError> {
+    fn walk(
+        base: &Path,
+        current: &Path,
+        guest_prefix: &str,
+        mode: &str,
+        out: &mut Vec<GuestFileInjection>,
+    ) -> Result<(), SessionRuntimeError> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(current)
+            .map_err(|e| {
+                SessionRuntimeError::Executor(format!(
+                    "failed reading staging dir {}: {e}",
+                    current.display()
+                ))
+            })?
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(base, &path, guest_prefix, mode, out)?;
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .map_err(|e| SessionRuntimeError::Executor(e.to_string()))?;
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let bytes = fs::read(&path).map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "failed reading staged file {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                out.push(GuestFileInjection {
+                    guest_path: format!("{}/{rel_str}", guest_prefix.trim_end_matches('/')),
+                    bytes,
+                    mode: mode.to_string(),
+                    owner: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    if root.is_dir() {
+        walk(root, root, guest_prefix, mode, &mut files)?;
+    }
+    Ok(files)
+}
+
+/// RAII guard guaranteeing the local concurrency permit in `active_turns` is released AND any
+/// admitted `RunnerBackend` container/VM is reconciled even on early error returns, panics, or
+/// abrupt Tokio task aborts (`JoinHandle::abort()`).
 struct ActiveTurnPermitGuard {
     active_turns: Arc<Mutex<HashMap<(String, String), ActiveTurnHandle>>>,
     ledger: Arc<Mutex<RunsLedger>>,
     key: (String, String),
+    backend_cleanup: Option<(Arc<dyn RunnerBackend>, ResourceOwnership)>,
     disarmed: bool,
 }
 
@@ -12279,18 +12465,25 @@ impl Drop for ActiveTurnPermitGuard {
         if let Ok(mut map) = self.active_turns.lock() {
             map.remove(&self.key);
         }
-        if !self.disarmed
-            && let Ok(guard) = self.ledger.lock()
-        {
-            let _ = guard.mark_turn_failed(
-                &self.key.0,
-                &self.key.1,
-                "runner_aborted",
-                Some("task_dropped"),
-                "interactive turn task aborted before reaching a terminal state",
-                true,
-                current_unix_ms(),
-            );
+        if !self.disarmed {
+            if let Some((backend, ownership)) = self.backend_cleanup.take()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    let _ = backend.reconcile(&ownership).await;
+                });
+            }
+            if let Ok(guard) = self.ledger.lock() {
+                let _ = guard.mark_turn_failed(
+                    &self.key.0,
+                    &self.key.1,
+                    "runner_aborted",
+                    Some("task_dropped"),
+                    "interactive turn task aborted before reaching a terminal state",
+                    true,
+                    current_unix_ms(),
+                );
+            }
         }
     }
 }
@@ -12512,10 +12705,31 @@ impl InteractiveSessionRuntime {
         container_name: String,
         resolved_plan: Option<ResolvedExecutionPlan>,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
+        let owner_workflow_id = session_turn_workflow_id(&req.session_id, &req.turn_id);
+        let backend_cleanup = resolved_plan
+            .as_ref()
+            .and_then(|plan| {
+                self.runner_backend_registry
+                    .as_ref()
+                    .and_then(|reg| reg.get(&plan.platform_id))
+            })
+            .map(|backend| {
+                let run_id = req.run_id.or_else(|| parse_tsf_runner_name(&container_name));
+                (
+                    Arc::clone(backend),
+                    ResourceOwnership {
+                        run_id,
+                        workitem_id: None,
+                        owner_workflow_id: Some(owner_workflow_id.clone()),
+                        active_run_ids: BTreeSet::new(),
+                    },
+                )
+            });
         let mut permit_guard = ActiveTurnPermitGuard {
             active_turns: Arc::clone(&self.active_turns),
             ledger: Arc::clone(&self.ledger),
             key: (req.session_id.clone(), req.turn_id.clone()),
+            backend_cleanup,
             disarmed: false,
         };
 
@@ -12529,11 +12743,11 @@ impl InteractiveSessionRuntime {
                 None,
                 &err.to_string(),
             );
+            permit_guard.disarmed = true;
             return Err(err);
         }
 
         let started_ms = current_unix_ms();
-        let owner_workflow_id = session_turn_workflow_id(&req.session_id, &req.turn_id);
         let adapter_kind = InteractiveCliAdapterKind::from_harness_and_mode(
             &req.harness,
             req.adapter_mode.as_deref(),

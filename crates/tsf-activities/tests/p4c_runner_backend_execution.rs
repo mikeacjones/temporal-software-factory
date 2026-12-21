@@ -128,6 +128,7 @@ struct MockRunnerBackend {
     live_image_rev: Mutex<String>,
     verified: AtomicBool,
     execute_calls: AtomicUsize,
+    recorded_plans: Mutex<Vec<AdmittedExecutionPlan>>,
     recorded_workloads: Mutex<Vec<RunnerWorkload>>,
     fail_check_with_artifact: AtomicBool,
 }
@@ -140,6 +141,7 @@ impl MockRunnerBackend {
             live_image_rev: Mutex::new(image_rev.to_string()),
             verified: AtomicBool::new(true),
             execute_calls: AtomicUsize::new(0),
+            recorded_plans: Mutex::new(Vec::new()),
             recorded_workloads: Mutex::new(Vec::new()),
             fail_check_with_artifact: AtomicBool::new(false),
         }
@@ -202,6 +204,7 @@ impl RunnerBackend for MockRunnerBackend {
                     live_image_rev: live.image_revision.clone(),
                 }
             })?;
+            self.recorded_plans.lock().unwrap().push(plan.clone());
             self.recorded_workloads.lock().unwrap().push(workload.clone());
             let fail_art = self.fail_check_with_artifact.load(Ordering::SeqCst);
             match workload {
@@ -533,6 +536,7 @@ cmd = "cargo test"
             owner: Some("mikeacjones".into()),
             repo: Some("legacy-v1".into()),
             commit_sha: Some(v1_sha),
+            base_sha: None,
             task_kind: ExecutionPlanTaskKind::Check,
             task_name: None,
             check_group_name: None,
@@ -591,6 +595,7 @@ artifacts_on_failure = ["web/test-results/**", "web/playwright-report/**"]
             owner: Some("mikeacjones".into()),
             repo: Some("shelfarr".into()),
             commit_sha: Some(v2_sha),
+            base_sha: None,
             task_kind: ExecutionPlanTaskKind::Check,
             task_name: None,
             check_group_name: None,
@@ -678,6 +683,7 @@ checks = [{ name = "ok", tier = "hermetic", cmd = "echo ok" }]
             owner: Some("mikeacjones".into()),
             repo: Some("shelfarr".into()),
             commit_sha: Some(head_sha.clone()),
+            base_sha: None,
             task_kind: ExecutionPlanTaskKind::Check,
             task_name: None,
             check_group_name: None,
@@ -979,6 +985,7 @@ artifacts_on_failure = ["web/test-results/**"]
             owner: Some("mikeacjones".into()),
             repo: Some("shelfarr".into()),
             commit_sha: Some(head_sha.clone()),
+            base_sha: None,
             task_kind: ExecutionPlanTaskKind::Check,
             task_name: None,
             check_group_name: Some("rust-and-web".into()),
@@ -1876,9 +1883,10 @@ checks = [
         "autonomous_squash MUST reject v2 check group relaxation as ForbiddenPath"
     );
 
-    // (b) Unnamed Check (`check_group_name: None`) on 2-group v2 base commit MUST execute BOTH
-    //     `core/unit` AND `security/audit` — NEVER silently dropping group 1!
-    let unnamed_out = exec
+    // (b) Unnamed Check (`check_group_name: None`) on 2-group v2 repo MUST FAIL CLOSED with a
+    //     non-retryable ApplicationFailure requiring independent per-group execution via
+    //     `check_group_name` (NEVER concatenating multiple groups onto a single Runner!).
+    let unnamed_err = exec
         .run_without_temporal_ctx(
             ExecuteCheckRunInput {
                 run_id: RunId::from_parts(1_766_500_000_105, 105),
@@ -1903,17 +1911,11 @@ checks = [
             None,
         )
         .await
-        .expect("unnamed multi-group check");
-    assert!(unnamed_out.passed);
-    let step_names: Vec<&str> = unnamed_out
-        .step_results
-        .iter()
-        .map(|s| s.name.as_str())
-        .collect();
-    assert_eq!(
-        step_names,
-        vec!["core/unit", "security/audit"],
-        "unnamed multi-group Check MUST execute ALL groups, never silently dropping group 1"
+        .expect_err("unnamed multi-group check MUST fail closed");
+    let unnamed_err_str = format!("{unnamed_err:?}");
+    assert!(
+        unnamed_err_str.contains("check_group_name") && unnamed_err_str.contains("non_retryable: true"),
+        "unnamed multi-group Check MUST fail closed with non-retryable ApplicationFailure, got: {unnamed_err_str}"
     );
 }
 
@@ -2101,6 +2103,7 @@ exit 0
             owner: None,
             repo: None,
             commit_sha: None,
+            base_sha: None,
             task_kind: ExecutionPlanTaskKind::InteractiveTurn,
             task_name: Some("project_assist".into()),
             check_group_name: None,
@@ -2317,5 +2320,286 @@ exit 0
     assert!(
         log_after_timeout.contains("ps -a --filter label=tsf.managed=true"),
         "backend.reconcile safety net MUST run BEFORE returning on timeout!\nLOG:\n{log_after_timeout}"
+    );
+}
+
+#[tokio::test]
+async fn base_anchored_plan_restores_deleted_group_multi_group_fails_closed_and_ownership_uses_run_id()
+{
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // Seed a repo with base_sha having 2 groups (rust-core + web-e2e), and head_sha deleting web-e2e!
+    let base_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "heavy"
+requires = ["rust", "node22"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "rust-core"
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+prep_commands = ["echo prep-rust"]
+checks = [
+  { name = "unit", tier = "hermetic", cmd = "echo unit-ok" },
+]
+artifacts_on_failure = ["target/failure.log"]
+
+[[check_groups]]
+name = "web-e2e"
+os = "linux"
+resources = "heavy"
+requires = ["node22", "playwright-chromium"]
+prep_commands = ["npm ci"]
+checks = [
+  { name = "e2e", tier = "host", cmd = "npx playwright test" },
+]
+artifacts_on_failure = ["web/playwright-report/**"]
+"#;
+    let head_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "rust-core"
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+prep_commands = ["echo prep-rust"]
+checks = [
+  { name = "unit", tier = "hermetic", cmd = "echo unit-ok" },
+]
+artifacts_on_failure = ["target/failure.log"]
+"#;
+
+    let work = state_dir.join("seed-base-head");
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    fs::write(work.join(".tsf.toml"), base_toml).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "base"]);
+    let base_sha = git(&work, &["rev-parse", "HEAD"]);
+
+    fs::write(work.join(".tsf.toml"), head_toml).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "delete web-e2e"]);
+    let head_sha = git(&work, &["rev-parse", "HEAD"]);
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "floor-test".into(),
+            remote_url: work.display().to_string(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: Some(head_sha.clone()),
+        })
+        .unwrap();
+
+    let base_backend = Arc::new(MockRunnerBackend::new(
+        sample_platform_cfg(
+            "studio-linux-base",
+            "tsf-linux-base@sha256:base",
+            &["linux", "arm64", "rust"],
+        ),
+        "sha256:plat-base",
+        "sha256:img-base",
+    ));
+    let web_backend = Arc::new(MockRunnerBackend::new(
+        sample_platform_cfg(
+            "studio-linux-web",
+            "tsf-linux-web@sha256:web",
+            &["linux", "arm64", "rust", "node22", "playwright-chromium"],
+        ),
+        "sha256:plat-web",
+        "sha256:img-web",
+    ));
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(Arc::clone(&base_backend) as Arc<dyn RunnerBackend>);
+    reg.register(Arc::clone(&web_backend) as Arc<dyn RunnerBackend>);
+    let registry = Arc::new(reg);
+
+    // 1. LiveExecutionPlanResolver with base_sha restores deleted `web-e2e` group onto `studio-linux-web`!
+    let resolver = LiveExecutionPlanResolver::with_capacity_groups(
+        state_dir.clone(),
+        Arc::clone(&registry),
+        default_linux_groups(),
+    );
+    let resolved = resolver
+        .resolve_direct(ResolveExecutionPlanInput {
+            run_id: RunId::from_parts(1_766_500_000_901, 901),
+            workitem_id: Some("workitem/floor-test/1".into()),
+            project_id: "floor-test".into(),
+            owner: Some("mikeacjones".into()),
+            repo: Some("floor-test".into()),
+            commit_sha: Some(head_sha.clone()),
+            base_sha: Some(base_sha.clone()),
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: None,
+            check_group_name: None,
+            fallback_pool: RunnerPool::LinuxStandard,
+            requested_timeout_minutes: None,
+            explicit_requirements: None,
+        })
+        .await
+        .expect("resolve base-anchored check groups");
+    assert_eq!(
+        resolved.check_groups.len(),
+        2,
+        "deleted base group web-e2e MUST still be planned as its own independent Run!"
+    );
+    assert_eq!(resolved.check_groups[0].name, "rust-core");
+    assert_eq!(
+        resolved.check_groups[0].plan.platform_id.as_str(),
+        "studio-linux-base"
+    );
+    assert_eq!(resolved.check_groups[1].name, "web-e2e");
+    assert_eq!(
+        resolved.check_groups[1].plan.platform_id.as_str(),
+        "studio-linux-web"
+    );
+
+    // 2. ExecuteCheckRun with check_group_name = None on multi-group repo MUST FAIL CLOSED!
+    let dummy_runner = Arc::new(CountingDummyRunner::default());
+    let mut check_cfg = RunnerCheckRunConfig::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        Arc::clone(&dummy_runner) as Arc<dyn Runner>,
+    )
+    .with_runner_backend_registry(Arc::clone(&registry));
+    check_cfg.free_ssd_floor_gib = 0;
+    check_cfg.sync_mirror_before_checkout = false;
+    let executor = RunnerCheckRunExecutor::new(check_cfg);
+
+    let err = executor
+        .run_without_temporal_ctx(
+            ExecuteCheckRunInput {
+                run_id: RunId::from_parts(1_766_500_000_902, 902),
+                workitem_id: Some("workitem/floor-test/1".into()),
+                project_id: "floor-test".into(),
+                owner: "mikeacjones".into(),
+                repo: "floor-test".into(),
+                head_sha: head_sha.clone(),
+                base_sha: Some(base_sha.clone()),
+                pr_number: Some(1),
+                is_base_check: false,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(20),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: None,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
+                resolved_plan: Some(resolved.check_groups[0].plan.clone()),
+                check_group_name: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("multi-group check without check_group_name MUST fail closed");
+    assert!(
+        format!("{err:?}").contains("check_group_name"),
+        "expected fail-closed check_group_name error, got: {err:?}"
+    );
+    assert_eq!(base_backend.execute_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Single-group base-anchored v2 repo preserves prep_commands + artifacts_on_failure AND
+    //    sets AdmittedExecutionPlan.owner_workflow_id = run/<ulid> (NEVER workitem_id)!
+    let single_v2_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "solo"
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+prep_commands = ["echo solo-prep"]
+checks = [
+  { name = "unit", tier = "hermetic", cmd = "echo ok" },
+]
+artifacts_on_failure = ["reports/**"]
+"#;
+    let solo_sha = seed_repo_mirror(&state_dir, "mikeacjones", "solo-v2", single_v2_toml);
+    let solo_run_id = RunId::from_parts(1_766_500_000_903, 903);
+    let _out = executor
+        .run_without_temporal_ctx(
+            ExecuteCheckRunInput {
+                run_id: solo_run_id,
+                workitem_id: Some("workitem/solo-v2/99".into()),
+                project_id: "solo-v2".into(),
+                owner: "mikeacjones".into(),
+                repo: "solo-v2".into(),
+                head_sha: solo_sha.clone(),
+                base_sha: Some(solo_sha),
+                pr_number: Some(99),
+                is_base_check: false,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(20),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: None,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
+                resolved_plan: Some(resolved.check_groups[0].plan.clone()),
+                check_group_name: None,
+            },
+            None,
+        )
+        .await
+        .expect("single-group base-anchored v2 check executes");
+
+    let captured_plan = base_backend
+        .recorded_plans
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("backend executed admitted plan");
+    assert_eq!(
+        captured_plan.owner_workflow_id.as_deref(),
+        Some(solo_run_id.workflow_id().as_str()),
+        "child runner ownership MUST identify run/<ulid>, NOT workitem_id"
+    );
+    let captured_workload = base_backend
+        .recorded_workloads
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("backend recorded CheckGroup workload");
+    let RunnerWorkload::CheckGroup(cg) = captured_workload else {
+        panic!("expected CheckGroup workload");
+    };
+    assert!(
+        cg.prep_commands.iter().any(|c| c.contains("solo-prep")),
+        "single-group base-anchored v2 check MUST preserve prep_commands: {:?}",
+        cg.prep_commands
+    );
+    assert!(
+        cg.artifacts_on_failure
+            .iter()
+            .any(|a| a.contains("reports/**")),
+        "single-group base-anchored v2 check MUST preserve artifacts_on_failure: {:?}",
+        cg.artifacts_on_failure
     );
 }

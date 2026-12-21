@@ -1197,7 +1197,7 @@ impl RunnerAgentRunExecutor {
             let admitted_plan = AdmittedExecutionPlan {
                 run_id: input.run_id,
                 workitem_id: input.workitem_id.clone(),
-                owner_workflow_id: input.workitem_id.clone(),
+                owner_workflow_id: Some(input.run_id.workflow_id()),
                 plan: plan.clone(),
             };
             let workload = RunnerWorkload::Agent(AgentWorkload {

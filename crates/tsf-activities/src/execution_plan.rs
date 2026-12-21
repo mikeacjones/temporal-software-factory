@@ -15,8 +15,9 @@ use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner_backend::RunnerBackendRegistry;
 use tsf_policy::capacity::{CapacityBudget, CapacityGroupBudget};
 use tsf_policy::config::{
-    HOST_MAX_TIMEOUT_MINUTES, HostConfig, ProjectsConfig, RepoConfig, RunnerPool,
+    AutonomyMode, HOST_MAX_TIMEOUT_MINUTES, HostConfig, ProjectsConfig, RepoConfig, RunnerPool,
 };
+use tsf_policy::contract::evaluate_base_anchored_repo_config;
 use tsf_policy::execution_plan::{
     CapacityGroupId, PlatformId, ResolvedExecutionPlan, ResourceAllocation, RunnerCapability,
     RunnerIsolationProfile, portable_requirements_from_v1_pool, resolve_execution_plan,
@@ -315,8 +316,42 @@ impl LiveExecutionPlanResolver {
 
         match input.task_kind {
             ExecutionPlanTaskKind::Check => {
-                if let Some(cfg) = repo_cfg {
-                    let groups = cfg.effective_check_groups();
+                let base_cfg = if input.base_sha.is_some() {
+                    self.read_pinned_repo_config(
+                        eff_owner.as_deref(),
+                        eff_repo.as_deref(),
+                        input.base_sha.as_deref(),
+                    )
+                    .await?
+                } else {
+                    None
+                };
+
+                let effective_plan_source = match (base_cfg.as_ref(), repo_cfg.as_ref()) {
+                    (Some(b_cfg), Some(h_cfg)) => {
+                        let floor = evaluate_base_anchored_repo_config(
+                            Some(b_cfg),
+                            h_cfg,
+                            AutonomyMode::HumanMerge,
+                        );
+                        let is_pure_v1 = h_cfg.version == 1
+                            && h_cfg.check_groups.is_empty()
+                            && b_cfg.version == 1
+                            && b_cfg.check_groups.is_empty();
+                        Some((floor.effective_check_groups, &h_cfg.runner, is_pure_v1))
+                    }
+                    (None, Some(h_cfg)) => {
+                        let is_pure_v1 = h_cfg.version == 1 && h_cfg.check_groups.is_empty();
+                        Some((h_cfg.effective_check_groups(), &h_cfg.runner, is_pure_v1))
+                    }
+                    (Some(b_cfg), None) => {
+                        let is_pure_v1 = b_cfg.version == 1 && b_cfg.check_groups.is_empty();
+                        Some((b_cfg.effective_check_groups(), &b_cfg.runner, is_pure_v1))
+                    }
+                    (None, None) => None,
+                };
+
+                if let Some((groups, base_runner, is_pure_v1)) = effective_plan_source {
                     if let Some(ref target_name) = input.check_group_name {
                         let Some(group) = groups.into_iter().find(|g| g.name == *target_name)
                         else {
@@ -326,7 +361,7 @@ impl LiveExecutionPlanResolver {
                                 )),
                             )));
                         };
-                        let req = group.effective_requirements(&cfg.runner);
+                        let req = group.effective_requirements(base_runner);
                         let plan = resolve_execution_plan(
                             &req,
                             &descriptors,
@@ -351,7 +386,7 @@ impl LiveExecutionPlanResolver {
 
                     let mut resolved_groups = Vec::with_capacity(groups.len());
                     for group in groups {
-                        let req = group.effective_requirements(&cfg.runner);
+                        let req = group.effective_requirements(base_runner);
                         let plan = resolve_execution_plan(
                             &req,
                             &descriptors,
@@ -380,8 +415,8 @@ impl LiveExecutionPlanResolver {
                             )))
                         })?;
 
-                    // Preserve v1 single-Run behavior when a v1 repo has only the synthetic default group.
-                    let out_groups = if cfg.version == 1 && cfg.check_groups.is_empty() {
+                    // Preserve v1 single-Run behavior when both base and head are v1 with no check_groups.
+                    let out_groups = if is_pure_v1 {
                         Vec::new()
                     } else {
                         resolved_groups

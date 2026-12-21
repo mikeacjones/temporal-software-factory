@@ -3869,6 +3869,10 @@ pub struct ResolveExecutionPlanInput {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    /// Optional PR `base_sha` for ADR-0013 base-anchored Check group floor resolution so base
+    /// `[[check_groups]]` deleted or weakened on PR head still receive independent admitted Runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     pub task_kind: ExecutionPlanTaskKind,
     /// Optional task/role name for `.tsf.toml` `task_pools` overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]

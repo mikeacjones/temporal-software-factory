@@ -966,6 +966,215 @@ checks = [
     assert_eq!(add_eval.effective_checks.len(), 5);
 }
 
+#[test]
+fn base_anchored_v2_policy_floor_enforces_requires_resources_os_arch_prep_commands_and_artifacts_on_failure()
+{
+    let base_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+arch = "arm64"
+resources = "heavy"
+requires = ["rust", "node22"]
+timeout_minutes = 30
+
+[[check_groups]]
+name = "web-e2e"
+os = "linux"
+arch = "arm64"
+resources = "heavy"
+requires = ["node22", "playwright-chromium"]
+prep_commands = ["npm ci"]
+checks = [
+  { name = "e2e", tier = "host", cmd = "npx playwright test" },
+]
+artifacts_on_failure = ["playwright-report/**", "test-results/**"]
+"#;
+    let base_cfg = RepoConfig::from_toml_str(base_toml).unwrap();
+
+    // 1. Removing required capability `playwright-chromium` -> relaxation, rejects autonomous_squash,
+    //    sets force_human_merge = true, and restores `playwright-chromium` in effective_check_groups!
+    let drop_cap_toml = base_toml.replace(
+        r#"requires = ["node22", "playwright-chromium"]"#,
+        r#"requires = ["node22"]"#,
+    );
+    let drop_cap_cfg = RepoConfig::from_toml_str(&drop_cap_toml).unwrap();
+    let cap_auto = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &drop_cap_cfg,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert_eq!(cap_auto.rejected_fault, Some(FaultCode::ForbiddenPath));
+    assert!(!cap_auto.force_human_merge);
+    assert!(
+        cap_auto
+            .relaxations
+            .iter()
+            .any(|r| r.contains("playwright-chromium")),
+        "expected playwright-chromium relaxation, got {:?}",
+        cap_auto.relaxations
+    );
+    assert!(
+        cap_auto.effective_check_groups[0]
+            .requires
+            .iter()
+            .any(|c| c == "playwright-chromium"),
+        "base capability must be restored in effective_check_groups: {:?}",
+        cap_auto.effective_check_groups[0].requires
+    );
+    let cap_human = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &drop_cap_cfg,
+        AutonomyMode::HumanMerge,
+    );
+    assert_eq!(cap_human.rejected_fault, None);
+    assert!(cap_human.force_human_merge);
+
+    // 2. Removing or altering `prep_commands` (`npm ci`) -> relaxation, rejects autonomous_squash,
+    //    sets force_human_merge = true, and restores `["npm ci"]` in effective_check_groups!
+    for tampered_prep in [r#"prep_commands = []"#, r#"prep_commands = ["echo skip"]"#] {
+        let drop_prep_toml = base_toml.replace(r#"prep_commands = ["npm ci"]"#, tampered_prep);
+        let drop_prep_cfg = RepoConfig::from_toml_str(&drop_prep_toml).unwrap();
+        let prep_auto = evaluate_base_anchored_repo_config(
+            Some(&base_cfg),
+            &drop_prep_cfg,
+            AutonomyMode::AutonomousSquash,
+        );
+        assert_eq!(prep_auto.rejected_fault, Some(FaultCode::ForbiddenPath));
+        assert!(!prep_auto.force_human_merge);
+        assert!(
+            prep_auto
+                .relaxations
+                .iter()
+                .any(|r| r.contains("prep_command") && r.contains("npm ci")),
+            "expected npm ci prep_command relaxation for {tampered_prep}, got {:?}",
+            prep_auto.relaxations
+        );
+        assert_eq!(
+            prep_auto.effective_check_groups[0].prep_commands,
+            vec!["npm ci".to_string()],
+            "base prep_commands must be restored verbatim"
+        );
+        let prep_human = evaluate_base_anchored_repo_config(
+            Some(&base_cfg),
+            &drop_prep_cfg,
+            AutonomyMode::HumanMerge,
+        );
+        assert_eq!(prep_human.rejected_fault, None);
+        assert!(prep_human.force_human_merge);
+        assert_eq!(
+            prep_human.effective_check_groups[0].prep_commands,
+            vec!["npm ci".to_string()]
+        );
+    }
+
+    // 3. Removing a base `artifacts_on_failure` pattern -> relaxation, rejects autonomous_squash,
+    //    sets force_human_merge = true, and restores the base artifact pattern!
+    let drop_art_toml = base_toml.replace(
+        r#"artifacts_on_failure = ["playwright-report/**", "test-results/**"]"#,
+        r#"artifacts_on_failure = ["playwright-report/**"]"#,
+    );
+    let drop_art_cfg = RepoConfig::from_toml_str(&drop_art_toml).unwrap();
+    let art_auto = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &drop_art_cfg,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert_eq!(art_auto.rejected_fault, Some(FaultCode::ForbiddenPath));
+    assert!(!art_auto.force_human_merge);
+    assert!(
+        art_auto
+            .relaxations
+            .iter()
+            .any(|r| r.contains("artifacts_on_failure") && r.contains("test-results/**")),
+        "expected artifacts_on_failure relaxation, got {:?}",
+        art_auto.relaxations
+    );
+    assert_eq!(
+        art_auto.effective_check_groups[0].artifacts_on_failure,
+        vec![
+            "playwright-report/**".to_string(),
+            "test-results/**".to_string()
+        ]
+    );
+    let art_human = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &drop_art_cfg,
+        AutonomyMode::HumanMerge,
+    );
+    assert_eq!(art_human.rejected_fault, None);
+    assert!(art_human.force_human_merge);
+
+    // 4. Downgrading `resources` (`heavy` -> `standard`) or changing `os` / `arch` -> relaxation,
+    //    rejects autonomous_squash, sets force_human_merge = true, and restores base floor!
+    let downgrade_res_toml = base_toml
+        .replace(r#"resources = "heavy""#, r#"resources = "standard""#)
+        .replace(r#"arch = "arm64""#, r#"arch = "x86_64""#);
+    let downgrade_res_cfg = RepoConfig::from_toml_str(&downgrade_res_toml).unwrap();
+    let res_auto = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &downgrade_res_cfg,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert_eq!(res_auto.rejected_fault, Some(FaultCode::ForbiddenPath));
+    assert!(!res_auto.force_human_merge);
+    let res_human = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &downgrade_res_cfg,
+        AutonomyMode::HumanMerge,
+    );
+    assert_eq!(res_human.rejected_fault, None);
+    assert!(res_human.force_human_merge);
+    assert!(
+        res_auto.relaxations.iter().any(|r| r.contains("resources")),
+        "expected resources relaxation, got {:?}",
+        res_auto.relaxations
+    );
+    assert!(
+        res_auto.relaxations.iter().any(|r| r.contains("arch")),
+        "expected arch relaxation, got {:?}",
+        res_auto.relaxations
+    );
+    assert_eq!(
+        res_auto.effective_check_groups[0].resources,
+        Some(tsf_policy::execution_plan::ResourceTier::Heavy)
+    );
+    assert_eq!(
+        res_auto.effective_check_groups[0].arch,
+        Some(tsf_policy::execution_plan::RunnerArch::Arm64)
+    );
+
+    // 5. Purely additive prep_command, capability, and artifact pattern produce 0 relaxations!
+    let additive_toml = base_toml
+        .replace(
+            r#"requires = ["node22", "playwright-chromium"]"#,
+            r#"requires = ["node22", "playwright-chromium", "rust"]"#,
+        )
+        .replace(
+            r#"prep_commands = ["npm ci"]"#,
+            r#"prep_commands = ["npm ci", "npm run build:fixtures"]"#,
+        )
+        .replace(
+            r#"artifacts_on_failure = ["playwright-report/**", "test-results/**"]"#,
+            r#"artifacts_on_failure = ["playwright-report/**", "test-results/**", "logs/**"]"#,
+        );
+    let additive_cfg = RepoConfig::from_toml_str(&additive_toml).unwrap();
+    let add_eval = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &additive_cfg,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert!(add_eval.relaxations.is_empty(), "{:?}", add_eval.relaxations);
+    assert_eq!(add_eval.rejected_fault, None);
+    assert!(!add_eval.force_human_merge);
+    assert_eq!(
+        add_eval.effective_check_groups[0].prep_commands,
+        vec!["npm ci".to_string(), "npm run build:fixtures".to_string()]
+    );
+    assert_eq!(add_eval.effective_check_groups[0].artifacts_on_failure.len(), 3);
+}
+
 
 
 

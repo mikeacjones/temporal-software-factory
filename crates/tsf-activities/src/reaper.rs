@@ -20,12 +20,13 @@ use tsf_adapters::github_inception::{
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::reaper::{
     ActiveRunDirEntry, CoordinatorLeaseEntry, FenceError, InceptionReservationEntry,
-    LedgerSessionTurnFence, ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OrphanReaper,
-    OrphanReconcileReport, OrphanResourceBackend, RunWorkflowFenceStatus, SessionTurnLeaseFence,
-    StagingRefEntry, WorkflowStatusFence, current_boot_session_uuid,
-    delete_bare_mirror_staging_ref, list_active_run_directories, list_bare_mirror_staging_refs,
-    list_host_managed_docker_containers, list_host_tart_vms, process_start_time_secs,
-    remove_host_docker_container, remove_host_tart_vm, send_sigkill_process_group,
+    LedgerSessionTurnFence, ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OnboardingLeaseFence,
+    OrphanReaper, OrphanReconcileReport, OrphanResourceBackend, RunWorkflowFenceStatus,
+    SessionTurnLeaseFence, StagingRefEntry, StateDirOnboardingFence, WorkflowStatusFence,
+    current_boot_session_uuid, delete_bare_mirror_staging_ref, list_active_run_directories,
+    list_bare_mirror_staging_refs, list_host_managed_docker_containers, list_host_tart_vms,
+    process_start_time_secs, remove_host_docker_container, remove_host_tart_vm,
+    send_sigkill_process_group,
 };
 use tsf_policy::id::RunId;
 use tsf_workflows::COORDINATOR_WORKFLOW_ID;
@@ -342,6 +343,7 @@ pub struct LiveOrphanReconcileExecutor {
     fence: Arc<dyn WorkflowStatusFence>,
     backend: Arc<dyn OrphanResourceBackend>,
     session_turn_fence: Option<Arc<dyn SessionTurnLeaseFence>>,
+    onboarding_fence: Option<Arc<dyn OnboardingLeaseFence>>,
 }
 
 impl LiveOrphanReconcileExecutor {
@@ -353,6 +355,7 @@ impl LiveOrphanReconcileExecutor {
             fence,
             backend,
             session_turn_fence: None,
+            onboarding_fence: None,
         }
     }
 
@@ -361,6 +364,14 @@ impl LiveOrphanReconcileExecutor {
         session_turn_fence: Arc<dyn SessionTurnLeaseFence>,
     ) -> Self {
         self.session_turn_fence = Some(session_turn_fence);
+        self
+    }
+
+    pub fn with_onboarding_fence(
+        mut self,
+        onboarding_fence: Arc<dyn OnboardingLeaseFence>,
+    ) -> Self {
+        self.onboarding_fence = Some(onboarding_fence);
         self
     }
 
@@ -392,15 +403,18 @@ impl LiveOrphanReconcileExecutor {
             } else {
                 Arc::new(StateDirLedgerSessionTurnFence::new(state_dir))
             };
+        let onboarding_fence: Arc<dyn OnboardingLeaseFence> =
+            Arc::new(StateDirOnboardingFence::new(state_dir));
         Self {
             fence,
             backend,
             session_turn_fence: Some(session_turn_fence),
+            onboarding_fence: Some(onboarding_fence),
         }
     }
 
-    /// Construct the configured [`OrphanReaper`] wired with optional grace window and
-    /// [`SessionTurnLeaseFence`].
+    /// Construct the configured [`OrphanReaper`] wired with optional grace window,
+    /// [`SessionTurnLeaseFence`], and [`OnboardingLeaseFence`].
     pub fn build_orphan_reaper(&self, grace_window_ms: Option<u64>) -> OrphanReaper {
         let mut reaper = OrphanReaper::new(self.fence.clone(), self.backend.clone());
         if let Some(grace) = grace_window_ms {
@@ -408,6 +422,9 @@ impl LiveOrphanReconcileExecutor {
         }
         if let Some(turn_fence) = &self.session_turn_fence {
             reaper = reaper.with_session_turn_fence(turn_fence.clone());
+        }
+        if let Some(onboarding_fence) = &self.onboarding_fence {
+            reaper = reaper.with_onboarding_fence(onboarding_fence.clone());
         }
         reaper
     }

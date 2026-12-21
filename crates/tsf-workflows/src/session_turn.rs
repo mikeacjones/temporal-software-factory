@@ -375,6 +375,7 @@ impl InteractiveTurnWorkflow {
                     owner: hint_owner,
                     repo: hint_repo,
                     commit_sha: hint_sha,
+                    base_sha: None,
                     task_kind: ExecutionPlanTaskKind::InteractiveTurn,
                     task_name: Some(input.profile.as_db_str().to_string()),
                     check_group_name: None,
