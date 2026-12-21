@@ -469,38 +469,49 @@ impl GitHost for ForgejoGitHost {
                 .list_branch_protections(owner, repo, AuthorityContext::Operator)
                 .await
                 .map_err(Self::map_forgejo_error)?;
-            let desired = ForgejoBranchProtectionPayload {
-                branch_name: default_branch.clone(),
-                rule_name: default_branch.clone(),
-                enable_push: !intent.default_branch_pr_only,
-                enable_status_check: !intent.required_check_contexts.is_empty(),
-                status_check_contexts: intent.required_check_contexts.iter().cloned().collect(),
-                required_approvals: intent.required_approving_review_count,
-                dismiss_stale_approvals: true,
-                block_on_rejected_reviews: true,
-                block_on_official_review_requests: true,
-                block_on_outdated_branch: false,
-                require_signed_commits: intent.require_signed_commits,
-            };
-
-            let reconciled = if let Some(found) = existing.iter().find(|bp| {
+            let existing_rule = existing.iter().find(|bp| {
                 bp.effective_rule_name() == default_branch || bp.branch_name == default_branch
-            }) {
-                self.client
-                    .update_branch_protection(
-                        owner,
-                        repo,
-                        found.effective_rule_name(),
-                        &desired,
-                        AuthorityContext::Operator,
-                    )
-                    .await
-                    .map_err(Self::map_forgejo_error)?
+            });
+            // Fail closed against weakening or mutating existing human protections (ADR-0020):
+            // Forgejo cannot satisfy `autonomous_squash` (lacks GitHub-App `integration_id`
+            // provenance pinning and native immutable tag/release rulesets). If an existing
+            // protection rule already enforces stricter human review approvals than `intent`,
+            // preserve it untouched and return the honest `ProtectionReport`.
+            let reconciled = if let Some(found) = existing_rule
+                && intent.required_approving_review_count < found.required_approvals
+            {
+                found.clone()
             } else {
-                self.client
-                    .create_branch_protection(owner, repo, &desired, AuthorityContext::Operator)
-                    .await
-                    .map_err(Self::map_forgejo_error)?
+                let desired = ForgejoBranchProtectionPayload {
+                    branch_name: default_branch.clone(),
+                    rule_name: default_branch.clone(),
+                    enable_push: !intent.default_branch_pr_only,
+                    enable_status_check: !intent.required_check_contexts.is_empty(),
+                    status_check_contexts: intent.required_check_contexts.iter().cloned().collect(),
+                    required_approvals: intent.required_approving_review_count,
+                    dismiss_stale_approvals: true,
+                    block_on_rejected_reviews: true,
+                    block_on_official_review_requests: true,
+                    block_on_outdated_branch: false,
+                    require_signed_commits: intent.require_signed_commits,
+                };
+                if let Some(found) = existing_rule {
+                    self.client
+                        .update_branch_protection(
+                            owner,
+                            repo,
+                            found.effective_rule_name(),
+                            &desired,
+                            AuthorityContext::Operator,
+                        )
+                        .await
+                        .map_err(Self::map_forgejo_error)?
+                } else {
+                    self.client
+                        .create_branch_protection(owner, repo, &desired, AuthorityContext::Operator)
+                        .await
+                        .map_err(Self::map_forgejo_error)?
+                }
             };
 
             let branch_protection_verified =
@@ -587,10 +598,11 @@ impl GitHost for ForgejoGitHost {
                     .list_pull_requests(owner, repo, "open", authority)
                     .await
                     .map_err(Self::map_forgejo_error)?;
-                if let Some(existing) = open_prs
-                    .into_iter()
-                    .find(|p| p.head.git_ref == req.head_branch && p.base.git_ref == req.base_branch)
-                {
+                if let Some(existing) = open_prs.into_iter().find(|p| {
+                    p.head.git_ref == req.head_branch
+                        && p.base.git_ref == req.base_branch
+                        && p.head.is_same_repo(owner, repo)
+                }) {
                     self.client
                         .update_pull_request(
                             owner,
@@ -913,5 +925,46 @@ mod tests {
                 "expected InvalidTarget for bad sha '{bad_sha}', got {merge_err:?}"
             );
         }
+    }
+
+    #[test]
+    fn pr_adoption_head_repo_check_rejects_forks_and_missing_head_repo() {
+        use crate::forgejo_client::{ForgejoPrBranchInfo, ForgejoPrBranchRepo, ForgejoUser};
+
+        let same_repo = ForgejoPrBranchInfo {
+            git_ref: "tsf/issue-7".into(),
+            sha: "abc".into(),
+            repo: Some(ForgejoPrBranchRepo {
+                full_name: "operator/demo".into(),
+                name: "demo".into(),
+                owner: Some(ForgejoUser {
+                    login: "operator".into(),
+                    ..Default::default()
+                }),
+            }),
+        };
+        assert!(same_repo.is_same_repo("operator", "demo"));
+        assert!(same_repo.is_same_repo("Operator", "DEMO"));
+
+        let fork_repo = ForgejoPrBranchInfo {
+            git_ref: "tsf/issue-7".into(),
+            sha: "abc".into(),
+            repo: Some(ForgejoPrBranchRepo {
+                full_name: "attacker/demo".into(),
+                name: "demo".into(),
+                owner: Some(ForgejoUser {
+                    login: "attacker".into(),
+                    ..Default::default()
+                }),
+            }),
+        };
+        assert!(!fork_repo.is_same_repo("operator", "demo"));
+
+        let missing_repo = ForgejoPrBranchInfo {
+            git_ref: "tsf/issue-7".into(),
+            sha: "abc".into(),
+            repo: None,
+        };
+        assert!(!missing_repo.is_same_repo("operator", "demo"));
     }
 }

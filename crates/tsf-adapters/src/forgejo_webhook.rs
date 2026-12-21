@@ -425,7 +425,7 @@ fn decode_forgejo_webhook_with_target_repo(
                     event_type: event_type.to_string(),
                     field: "issue.number",
                 })?;
-            let comment_body =
+            let _comment_body =
                 str_at(payload, &["comment", "body"]).ok_or(WebhookRouteError::MissingField {
                     event_type: event_type.to_string(),
                     field: "comment.body",
@@ -451,6 +451,8 @@ fn decode_forgejo_webhook_with_target_repo(
             {
                 delivery.actor = Some(comment_author.to_string());
             }
+            let issue_body_sha256 =
+                str_at(payload, &["issue", "body"]).map(compute_issue_body_sha256);
             Ok(ForgejoWebhookDecoded::Trigger(Box::new(
                 NormalizedTrigger::TicketChanged {
                     repository,
@@ -458,7 +460,7 @@ fn decode_forgejo_webhook_with_target_repo(
                     change_kind: TicketChangeKind::Commented,
                     labels,
                     comment_id,
-                    body_sha256: Some(compute_issue_body_sha256(comment_body)),
+                    body_sha256: issue_body_sha256,
                     delivery,
                 },
             )))
@@ -738,21 +740,28 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
 
     // Resolve enrolled project either directly via `git_host` repository enrollment OR, for ticket
     // events in hybrid configurations (e.g. GitHub Git host + Forgejo Ticket tracker), via an
-    // explicit `ForgejoTrackerProjectBinding`.
+    // explicit `ForgejoTrackerProjectBinding`. Independent provider IDs are permitted per ADR-0020
+    // (`tracker_id` does not have to equal `git_host`).
     let (project, enrolled_repo, target_repo_override) =
         if let Some((p, r)) = projects.find_enrolled_repo_ref(&forgejo_repo_ref) {
             (p, r, None)
         } else if matches!(event_type, "issues" | "issue_comment") {
-            let Some(binding) = tracker_bindings.iter().find(|b| {
-                b.tracker_id.as_str() == git_host.as_str()
-                    && b.tracker_repository
-                        .trim()
-                        .eq_ignore_ascii_case(&source_repo_slug)
-            }) else {
+            let mut matching_bindings = tracker_bindings.iter().filter(|b| {
+                b.tracker_repository
+                    .trim()
+                    .eq_ignore_ascii_case(&source_repo_slug)
+            });
+            let Some(binding) = matching_bindings.next() else {
                 return Ok(WebhookRouteDecision::Drop {
                     reason: WebhookDropReason::UnenrolledOrPausedRepo,
                 });
             };
+            // Fail closed if multiple ambiguous tracker bindings match the same repository.
+            if matching_bindings.next().is_some() {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnenrolledOrPausedRepo,
+                });
+            }
             let Some(p) = projects.projects.iter().find(|p| {
                 p.enabled
                     && p.project_id == binding.project_id
@@ -931,11 +940,6 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
                 "label_cleared" => "unlabeled",
                 other => other,
             };
-            let label = str_at(payload, &["label", "name"]).map(str::to_string);
-            let raw_issue_body = str_at(payload, &["issue", "body"]);
-            let contract_sha256 = raw_issue_body
-                .and_then(|b| parse_verification_contract(b).ok().flatten())
-                .map(|p| p.contract_sha256);
             let labels_vec: Vec<String> = extract_label_set(
                 payload,
                 &["issue", "labels"],
@@ -945,6 +949,22 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
             )
             .into_iter()
             .collect();
+            // Forgejo's `label_updated` webhook carries the full `issue.labels` array rather than
+            // a single top-level `label.name` field. Populate `label` deterministically from the
+            // highest-priority factory trigger label present so `WorkItemWorkflow`'s `labeled`
+            // transition triggers Implement / Explore / Decompose / Climb / Wayfinder identically
+            // to GitHub's single-label webhook.
+            let label = str_at(payload, &["label", "name"])
+                .map(str::to_string)
+                .or_else(|| {
+                    (normalized_act == "labeled")
+                        .then(|| infer_forgejo_trigger_label(&labels_vec))
+                        .flatten()
+                });
+            let raw_issue_body = str_at(payload, &["issue", "body"]);
+            let contract_sha256 = raw_issue_body
+                .and_then(|b| parse_verification_contract(b).ok().flatten())
+                .map(|p| p.contract_sha256);
             let wayfinder_mode = if normalized_act == "labeled" {
                 label
                     .as_deref()
@@ -1241,6 +1261,7 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
                 is_pr_comment: ref mut d_is_pr,
                 linked_issue: ref mut d_linked,
                 slash_command: ref mut d_cmd,
+                issue_body_sha256: ref mut d_issue_body_sha,
                 comment_body: ref mut d_body,
                 is_bot_author: ref mut d_bot,
                 ..
@@ -1250,6 +1271,7 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
                 *d_is_pr = is_pr_comment;
                 *d_linked = linked_issue;
                 *d_cmd = slash_command;
+                *d_issue_body_sha = issue_body.map(compute_issue_body_sha256);
                 *d_body = Some(comment_body.to_string());
                 *d_bot = is_bot_author;
             }
@@ -1261,6 +1283,30 @@ pub fn decode_and_route_forgejo_webhook_with_bindings(
         }
         _ => Ok(decision),
     }
+}
+
+/// Deterministically select the highest-priority factory trigger label from Forgejo's
+/// `issue.labels` array when `action == "label_updated"` omits a single `label.name` delta.
+fn infer_forgejo_trigger_label(labels: &[String]) -> Option<String> {
+    if labels.iter().any(|l| l == "tsf:decompose") {
+        return Some("tsf:decompose".to_string());
+    }
+    if labels.iter().any(|l| l == "tsf:ready") {
+        return Some("tsf:ready".to_string());
+    }
+    if let Some(climb) = labels.iter().find(|l| parse_climb_label(l).is_some()) {
+        return Some(climb.clone());
+    }
+    if labels.iter().any(|l| l == "tsf:explore") {
+        return Some("tsf:explore".to_string());
+    }
+    if labels.iter().any(|l| l == "tsf:intake") {
+        return Some("tsf:intake".to_string());
+    }
+    if let Some(wf) = labels.iter().find(|l| classify_wayfinder_label(l).is_some()) {
+        return Some(wf.clone());
+    }
+    None
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -1938,5 +1984,222 @@ role = "primary"
                 delivery_id: "uuid-replay-1".into()
             }
         );
+    }
+
+    #[test]
+    fn label_updated_populates_trigger_label_and_issue_comment_hashes_issue_body_and_hybrid_decouples_provider_ids()
+    {
+        use crate::github_webhook::decode_and_route_github_webhook;
+
+        // 1. P2-3: Distinct `git_host` ("forgejo_webhook_host") and `tracker_id` ("forgejo_tickets")
+        //    on a hybrid GitHub+Forgejo project route cleanly without requiring identical IDs.
+        let projects = ProjectsConfig::from_toml_str(
+            r#"
+version = 1
+
+[[projects]]
+project_id = "hybrid-distinct"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_tickets"
+
+[[projects.repos]]
+git_host = "github"
+owner = "mikeacjones"
+name = "demo"
+role = "primary"
+"#,
+        )
+        .unwrap();
+
+        let bindings = vec![ForgejoTrackerProjectBinding {
+            tracker_id: TicketTrackerId::new("forgejo_tickets").unwrap(),
+            tracker_repository: "operator/tickets-only".into(),
+            project_id: "hybrid-distinct".into(),
+        }];
+
+        // P1-1: Forgejo `label_updated` with NO top-level `label.name` MUST populate `label: Some("tsf:ready")`.
+        let label_updated = json!({
+            "action": "label_updated",
+            "repository": {
+                "name": "tickets-only",
+                "full_name": "operator/tickets-only",
+                "owner": { "username": "operator" }
+            },
+            "sender": { "username": "operator" },
+            "issue": {
+                "number": 7,
+                "state": "open",
+                "body": "Original issue body",
+                "labels": [{ "name": "tsf:ready" }]
+            }
+        });
+        let routed = decode_and_route_forgejo_webhook_with_bindings(
+            &GitHostId::new("forgejo_webhook_host").unwrap(),
+            "http://127.0.0.1:3000",
+            "issues",
+            "deliv-label-updated-7",
+            1_766_000_000_000,
+            &label_updated,
+            &projects,
+            &bindings,
+            "operator",
+            None,
+        )
+        .unwrap();
+        match routed {
+            WebhookRouteDecision::Dispatch(d) => {
+                assert_eq!(
+                    d.workflow_id,
+                    "workitem/v2/ticket/github/forgejo_tickets/mikeacjones%2Fdemo/7"
+                );
+                assert_eq!(d.action.as_deref(), Some("labeled"));
+                assert!(matches!(
+                    d.detail,
+                    RoutedWebhookDetail::Issue {
+                        issue_number: 7,
+                        label: Some(ref lbl),
+                        has_tsf_ready_label: true,
+                        ..
+                    } if lbl == "tsf:ready"
+                ));
+            }
+            other => panic!("expected Dispatch, got {other:?}"),
+        }
+
+        // P2-4: `issue_comment` MUST pass `compute_issue_body_sha256(issue.body)`, NOT comment body!
+        let comment_payload = json!({
+            "action": "created",
+            "repository": {
+                "name": "tickets-only",
+                "full_name": "operator/tickets-only",
+                "owner": { "username": "operator" }
+            },
+            "sender": { "username": "operator" },
+            "issue": {
+                "number": 7,
+                "state": "open",
+                "body": "Original issue body",
+                "labels": [{ "name": "tsf:ready" }]
+            },
+            "comment": {
+                "id": 91,
+                "body": "Here is my clarification reply",
+                "user": { "username": "operator" }
+            }
+        });
+        let comment_routed = decode_and_route_forgejo_webhook_with_bindings(
+            &GitHostId::new("forgejo_webhook_host").unwrap(),
+            "http://127.0.0.1:3000",
+            "issue_comment",
+            "deliv-comment-7",
+            1_766_000_000_100,
+            &comment_payload,
+            &projects,
+            &bindings,
+            "operator",
+            None,
+        )
+        .unwrap();
+        match comment_routed {
+            WebhookRouteDecision::Dispatch(d) => match d.detail {
+                RoutedWebhookDetail::IssueComment {
+                    issue_body_sha256,
+                    comment_body,
+                    ..
+                } => {
+                    assert_eq!(
+                        issue_body_sha256.as_deref(),
+                        Some(compute_issue_body_sha256("Original issue body").as_str())
+                    );
+                    assert_ne!(
+                        issue_body_sha256.as_deref(),
+                        Some(compute_issue_body_sha256("Here is my clarification reply").as_str())
+                    );
+                    assert_eq!(comment_body.as_deref(), Some("Here is my clarification reply"));
+                }
+                other => panic!("expected IssueComment, got {other:?}"),
+            },
+            other => panic!("expected Dispatch, got {other:?}"),
+        }
+
+        // P1-3: GitHub `issues.closed` on the hybrid project MUST be dropped so GitHub issue #7
+        //       can NEVER collide with or terminate Forgejo ticket #7!
+        let gh_issue_closed = json!({
+            "action": "closed",
+            "repository": {
+                "name": "demo",
+                "owner": { "login": "mikeacjones" }
+            },
+            "sender": { "login": "mikeacjones" },
+            "issue": {
+                "number": 7,
+                "state": "closed",
+                "state_reason": "completed",
+                "body": "Unrelated GitHub issue #7",
+                "labels": []
+            }
+        });
+        let gh_dropped = decode_and_route_github_webhook(
+            "issues",
+            "gh-deliv-7",
+            1_766_000_000_200,
+            &gh_issue_closed,
+            &projects,
+            "mikeacjones",
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                gh_dropped,
+                WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction { ref action, .. }
+                } if action.contains("non_authoritative_ticket_tracker:forgejo_tickets")
+            ),
+            "GitHub issues.closed must be dropped on hybrid Forgejo tracker project, got {gh_dropped:?}"
+        );
+
+        // Linked GitHub PR on the same hybrid project STILL routes to the Forgejo ticket workflow!
+        let gh_pr = json!({
+            "action": "opened",
+            "repository": {
+                "name": "demo",
+                "owner": { "login": "mikeacjones" }
+            },
+            "sender": { "login": "mikeacjones" },
+            "pull_request": {
+                "number": 42,
+                "draft": false,
+                "body": "Closes #7",
+                "head": { "ref": "tsf/issue-7-fix", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                "base": { "ref": "main", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+            }
+        });
+        let gh_pr_routed = decode_and_route_github_webhook(
+            "pull_request",
+            "gh-deliv-pr-42",
+            1_766_000_000_300,
+            &gh_pr,
+            &projects,
+            "mikeacjones",
+            None,
+        )
+        .unwrap();
+        match gh_pr_routed {
+            WebhookRouteDecision::Dispatch(d) => {
+                assert_eq!(
+                    d.workflow_id,
+                    "workitem/v2/ticket/github/forgejo_tickets/mikeacjones%2Fdemo/7"
+                );
+            }
+            other => panic!("linked GitHub PR must still route on hybrid project, got {other:?}"),
+        }
     }
 }

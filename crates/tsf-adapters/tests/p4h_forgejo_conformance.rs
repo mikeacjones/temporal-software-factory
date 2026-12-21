@@ -2991,11 +2991,22 @@ role = "primary"
     assert!(
         live_bps
             .iter()
-            .any(|bp| bp.branch_name == "main" && !bp.enable_push)
+            .any(|bp| bp.branch_name == "main" && !bp.enable_push && bp.required_approvals == 1)
     );
 
-    let eval_auto_unacked =
-        evaluate_protection_floor(&intent_auto, &report, AutonomyMode::AutonomousSquash, false);
+    // P1-4 invariant: Reconciling an `autonomous_squash` intent (`required_approving_review_count = 0`)
+    // against a protected Forgejo branch MUST fail `evaluate_protection_floor` AND MUST NEVER
+    // weaken the existing human `required_approvals = 1` branch protection on Forgejo!
+    let auto_report = git_host
+        .reconcile_protections(&repo_ref, &intent_auto, AuthorityContext::Operator)
+        .await
+        .expect("forgejo reconcile_protections under autonomous intent");
+    let eval_auto_unacked = evaluate_protection_floor(
+        &intent_auto,
+        &auto_report,
+        AutonomyMode::AutonomousSquash,
+        false,
+    );
     assert!(!eval_auto_unacked.eligible);
     assert!(
         eval_auto_unacked
@@ -3010,11 +3021,26 @@ role = "primary"
             .any(|d| d.capability == ProtectionCapability::ImmutableReleases)
     );
 
-    let eval_auto_acked =
-        evaluate_protection_floor(&intent_auto, &report, AutonomyMode::AutonomousSquash, true);
+    let eval_auto_acked = evaluate_protection_floor(
+        &intent_auto,
+        &auto_report,
+        AutonomyMode::AutonomousSquash,
+        true,
+    );
     assert!(
         !eval_auto_acked.eligible,
         "Forgejo MUST ALWAYS refuse autonomous_squash even when operator_acknowledged_limitations=true!"
+    );
+
+    let live_bps_after_auto = client
+        .list_branch_protections(&forgejo.operator_user, repo_name, AuthorityContext::Operator)
+        .await
+        .expect("list branch protections after autonomous reconcile");
+    assert!(
+        live_bps_after_auto
+            .iter()
+            .any(|bp| bp.branch_name == "main" && !bp.enable_push && bp.required_approvals == 1),
+        "failed autonomous_squash reconciliation MUST preserve existing required_approvals=1 on Forgejo: {live_bps_after_auto:?}"
     );
 
     let eval_human_unacked =

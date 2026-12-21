@@ -2,6 +2,7 @@
 //! Temporal `signal_with_start` dispatching, and `GET /app/hook/deliveries`
 //! missed-delivery replay pipeline (Spec §1.2, §1.6, §2.1, ADR-0004).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -396,6 +397,15 @@ pub struct IncomingWebhookDelivery {
     pub received_at_ms: i64,
 }
 
+/// Configured Forgejo webhook ingress endpoint registered on [`WebhookProcessor`] (`P4H`, ADR-0020).
+#[derive(Clone)]
+pub struct ForgejoWebhookEndpoint {
+    pub git_host: GitHostId,
+    pub web_base_url: String,
+    pub webhook_secret: Vec<u8>,
+    pub tracker_bindings: Vec<ForgejoTrackerProjectBinding>,
+}
+
 /// Verified Forgejo webhook delivery ready for routing, deduplication, and Temporal dispatch
 /// (`P4H`, ADR-0020).
 #[derive(Debug, Clone)]
@@ -582,9 +592,7 @@ impl BlockerDependencyResolver for ForgejoBlockerDependencyResolver {
                     })?;
                 let remaining_open_blockers = blockers
                     .iter()
-                    .filter(|b| {
-                        b.state.eq_ignore_ascii_case("open") && b.number != blocker_issue_number
-                    })
+                    .filter(|b| b.state.eq_ignore_ascii_case("open"))
                     .count() as u32;
                 out.push(ResolvedBlockedDependent {
                     issue_number: dep.number,
@@ -616,6 +624,8 @@ pub struct WebhookProcessor {
     projects: Arc<dyn ProjectsProvider>,
     trigger_client: Arc<dyn WebhookTriggerClient>,
     dependency_resolver: Option<Arc<dyn BlockerDependencyResolver>>,
+    provider_dependency_resolvers: BTreeMap<String, Arc<dyn BlockerDependencyResolver>>,
+    forgejo_endpoints: BTreeMap<String, ForgejoWebhookEndpoint>,
     schedule_reconciler: Option<Arc<dyn ProjectScheduleReconciler>>,
     github: Option<Arc<dyn HumanSurface>>,
     operator_login: String,
@@ -634,6 +644,8 @@ impl WebhookProcessor {
             projects,
             trigger_client,
             dependency_resolver: None,
+            provider_dependency_resolvers: BTreeMap::new(),
+            forgejo_endpoints: BTreeMap::new(),
             schedule_reconciler: None,
             github: None,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
@@ -674,6 +686,35 @@ impl WebhookProcessor {
     ) -> Self {
         self.dependency_resolver = Some(resolver);
         self
+    }
+
+    /// Attach a provider-scoped reverse-dependency resolver (e.g. for a specific Forgejo
+    /// `git_host` / `ticket_tracker` ID) so a single production [`WebhookProcessor`] serves
+    /// GitHub and Forgejo blocker wakeups concurrently (`P4H`, ADR-0020).
+    pub fn with_provider_dependency_resolver(
+        mut self,
+        provider_id: impl Into<String>,
+        resolver: Arc<dyn BlockerDependencyResolver>,
+    ) -> Self {
+        self.provider_dependency_resolvers
+            .insert(provider_id.into(), resolver);
+        self
+    }
+
+    /// Register a configured Forgejo webhook endpoint for `:7335` `POST /webhooks/forgejo/{id}`
+    /// (`P4H`, ADR-0020).
+    pub fn with_forgejo_webhook_endpoint(
+        mut self,
+        endpoint: ForgejoWebhookEndpoint,
+    ) -> Self {
+        self.forgejo_endpoints
+            .insert(endpoint.git_host.as_str().to_string(), endpoint);
+        self
+    }
+
+    /// Look up a configured Forgejo webhook endpoint by provider ID.
+    pub fn forgejo_webhook_endpoint(&self, provider_id: &str) -> Option<&ForgejoWebhookEndpoint> {
+        self.forgejo_endpoints.get(provider_id)
     }
 
     /// Attach the host state directory so `WorkItemWorkflowInput` auto-detects `default_pool`
@@ -746,7 +787,7 @@ impl WebhookProcessor {
             base_branch_override.as_deref(),
         )?;
 
-        self.process_routed_delivery(delivery, projects, decision)
+        self.process_routed_delivery(delivery, projects, decision, true, None)
             .await
     }
 
@@ -821,15 +862,18 @@ impl WebhookProcessor {
             base_branch_override.as_deref(),
         )?;
 
+        let provider_id = delivery.git_host.as_str().to_string();
         let shared_delivery = IncomingWebhookDelivery {
-            delivery_guid: format!("{}:{}", delivery.git_host.as_str(), delivery.delivery_id),
-            owner_app: delivery.git_host.as_str().to_string(),
+            delivery_guid: format!("{provider_id}:{}", delivery.delivery_id),
+            owner_app: provider_id.clone(),
             event_type: delivery.event_type,
             payload: delivery.payload,
             received_at_ms: delivery.received_at_ms,
         };
 
-        self.process_routed_delivery(shared_delivery, projects, decision)
+        // Do NOT run GitHub-only UI echo deduplication against Forgejo deliveries (prevents
+        // cross-provider suppression when repositories/numbers overlap across providers).
+        self.process_routed_delivery(shared_delivery, projects, decision, false, Some(&provider_id))
             .await
     }
 
@@ -838,6 +882,8 @@ impl WebhookProcessor {
         delivery: IncomingWebhookDelivery,
         projects: ProjectsConfig,
         decision: WebhookRouteDecision,
+        apply_github_ui_echo: bool,
+        provider_resolver_id: Option<&str>,
     ) -> Result<WebhookProcessOutcome, WebhookProcessError> {
 
         let (repo_label, dispatched_workflow_id) = match &decision {
@@ -850,8 +896,8 @@ impl WebhookProcessor {
         };
 
         // Atomically claim the delivery GUID, reconcile against `:7334` `tsf ui` write-through
-        // echo keys (`#44`, Spec §1.6), and prune rows older than the 7d TTL.
-        let ui_echo_key = if matches!(decision, WebhookRouteDecision::Dispatch(_)) {
+        // echo keys (`#44`, Spec §1.6) for GitHub deliveries only, and prune rows older than the 7d TTL.
+        let ui_echo_key = if apply_github_ui_echo && matches!(decision, WebhookRouteDecision::Dispatch(_)) {
             extract_ui_echo_key_from_webhook(&delivery.event_type, &delivery.payload)
         } else {
             None
@@ -1716,8 +1762,11 @@ impl WebhookProcessor {
                 // open `tsf:ready` dependents whose remaining open blockers reach `0` when `B`
                 // closed as `completed`, and escalating `needs-human` when `B` closed as
                 // `not_planned` or `duplicate`.
+                let active_dep_resolver = provider_resolver_id
+                    .and_then(|id| self.provider_dependency_resolvers.get(id))
+                    .or(self.dependency_resolver.as_ref());
                 if is_issue_closed
-                    && let Some(resolver) = &self.dependency_resolver
+                    && let Some(resolver) = active_dep_resolver
                     && let Some(blocker_num) = issue_number
                 {
                     let reason = close_reason_opt.unwrap_or(BlockerCloseReason::Completed);

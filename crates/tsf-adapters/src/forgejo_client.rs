@@ -159,6 +159,17 @@ impl ForgejoUser {
     }
 }
 
+/// Repository identity nested inside a pull request head/base branch (`head.repo`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgejoPrBranchRepo {
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub owner: Option<ForgejoUser>,
+}
+
 /// Branch ref summary nested in [`ForgejoPullRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgejoPrBranchInfo {
@@ -166,6 +177,30 @@ pub struct ForgejoPrBranchInfo {
     pub git_ref: String,
     #[serde(default)]
     pub sha: String,
+    #[serde(default)]
+    pub repo: Option<ForgejoPrBranchRepo>,
+}
+
+impl ForgejoPrBranchInfo {
+    /// Returns `true` strictly when `head.repo` is present and matches `{owner}/{repo}`
+    /// case-insensitively (failing closed on forks or omitted head repositories).
+    pub fn is_same_repo(&self, owner: &str, repo: &str) -> bool {
+        let Some(head_repo) = &self.repo else {
+            return false;
+        };
+        let expected = format!("{owner}/{repo}");
+        if !head_repo.full_name.trim().is_empty() {
+            return head_repo.full_name.trim().eq_ignore_ascii_case(&expected);
+        }
+        if let Some(head_owner) = head_repo.owner.as_ref().map(ForgejoUser::effective_login)
+            && !head_owner.trim().is_empty()
+            && !head_repo.name.trim().is_empty()
+        {
+            return head_owner.trim().eq_ignore_ascii_case(owner)
+                && head_repo.name.trim().eq_ignore_ascii_case(repo);
+        }
+        false
+    }
 }
 
 /// Pull request object returned by Forgejo `/pulls` endpoints.

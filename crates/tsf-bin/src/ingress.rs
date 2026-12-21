@@ -22,7 +22,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -37,8 +37,9 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tsf_activities::webhook::{
-    FileProjectsProvider, GitHubWebhookReplayer, IncomingWebhookDelivery, TemporalTriggerClient,
-    WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
+    FileProjectsProvider, ForgejoBlockerDependencyResolver, ForgejoWebhookEndpoint,
+    GitHubWebhookReplayer, IncomingWebhookDelivery, TemporalTriggerClient, WebhookProcessError,
+    WebhookProcessOutcome, WebhookProcessor,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
 use tsf_adapters::console_auth::{
@@ -46,11 +47,13 @@ use tsf_adapters::console_auth::{
     ensure_console_tls_identity,
 };
 use tsf_adapters::crypto::matching_webhook_secret_owners;
+use tsf_adapters::forgejo_client::ForgejoClient;
 use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
-use tsf_policy::config::HostConfig;
+use tsf_policy::config::{GitHostAdapterKind, HostConfig, TicketTrackerAdapterKind};
+use tsf_policy::identity::GitHostId;
 use tsf_policy::webhook::{CidrAllowlist, IpPolicyError, is_trusted_webhook_proxy};
 use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 use tsf_workflows::activities::ReplayMissedWebhooksInput;
@@ -297,10 +300,13 @@ pub struct BoundIngressServers {
     pub server_task: JoinHandle<Result<(), IngressError>>,
 }
 
-/// Build the physically isolated `:7335` webhook router serving ONLY `POST /webhooks/github`.
+/// Build the physically isolated `:7335` webhook router serving `POST /webhooks/github` and
+/// configured `POST /webhooks/forgejo/{provider_id}` endpoints (404 on unconfigured providers
+/// and all other paths).
 pub fn build_webhook_router(state: Arc<WebhookListenerState>) -> Router {
     Router::new()
         .route("/webhooks/github", post(handle_github_webhook))
+        .route("/webhooks/forgejo/{provider_id}", post(handle_forgejo_webhook))
         .method_not_allowed_fallback(not_found_handler)
         .fallback(not_found_handler)
         .with_state(state)
@@ -637,6 +643,65 @@ pub async fn run_ingress_daemon(
         processor_builder = processor_builder
             .with_dependency_resolver(resolver)
             .with_github_surface(gh_surface);
+    }
+
+    // Wire configured Forgejo Git hosts and Ticket trackers from `host.toml` + Keychain
+    // into `:7335` `POST /webhooks/forgejo/{provider_id}` and per-provider reverse-dependency
+    // resolution (`P4H`, ADR-0020).
+    let mut forgejo_providers: std::collections::BTreeMap<String, (Option<String>, Option<String>)> =
+        std::collections::BTreeMap::new();
+    for (id, cfg) in &host_cfg.git_hosts {
+        if cfg.adapter == GitHostAdapterKind::Forgejo {
+            forgejo_providers.insert(
+                id.clone(),
+                (cfg.base_url.clone(), cfg.credential_account.clone()),
+            );
+        }
+    }
+    for (id, cfg) in &host_cfg.ticket_trackers {
+        if cfg.adapter == TicketTrackerAdapterKind::Forgejo {
+            forgejo_providers.entry(id.clone()).or_insert_with(|| {
+                (cfg.base_url.clone(), cfg.credential_account.clone())
+            });
+        }
+    }
+    for (provider_id, (base_url_opt, cred_acct_opt)) in forgejo_providers {
+        let Some(base_url) = base_url_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(git_host) = GitHostId::new(&provider_id) else {
+            continue;
+        };
+        let secret_acct = format!("forgejo-webhook-secret-{provider_id}");
+        if let Ok(secret) = secret_store.read_secret(&secret_acct)
+            && !secret.is_empty()
+        {
+            processor_builder =
+                processor_builder.with_forgejo_webhook_endpoint(ForgejoWebhookEndpoint {
+                    git_host,
+                    web_base_url: base_url.to_string(),
+                    webhook_secret: secret.to_vec(),
+                    tracker_bindings: Vec::new(),
+                });
+        }
+        let token_acct = cred_acct_opt
+            .clone()
+            .unwrap_or_else(|| format!("forgejo-factory-token-{provider_id}"));
+        if let Ok(token_bytes) = secret_store.read_secret(&token_acct)
+            && let Ok(token) = std::str::from_utf8(&token_bytes)
+            && !token.trim().is_empty()
+            && let Ok(client) = ForgejoClient::new(base_url)
+        {
+            let client = Arc::new(client.with_factory_token(token.trim()));
+            processor_builder = processor_builder.with_provider_dependency_resolver(
+                provider_id,
+                Arc::new(ForgejoBlockerDependencyResolver::new(client)),
+            );
+        }
     }
     let processor = Arc::new(processor_builder);
 
@@ -1025,6 +1090,137 @@ async fn handle_github_webhook(
         ),
         Err(err) => {
             tracing::error!(delivery_id = delivery_guid, error = %err, "webhook processing failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "temporal dispatch unavailable; will replay" })),
+            )
+        }
+    }
+}
+
+/// Live `:7335` handler for `POST /webhooks/forgejo/{provider_id}` (`P4H`, ADR-0020).
+///
+/// Enforces trusted proxy CIDR, returns `404` for unconfigured provider IDs, verifies
+/// constant-time `X-Forgejo-Signature` / `X-Gitea-Signature` HMAC-SHA256, deduplicates via
+/// `RunsLedger`, and dispatches through the shared [`WebhookProcessor`] pipeline.
+async fn handle_forgejo_webhook(
+    State(state): State<Arc<WebhookListenerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(provider_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !is_trusted_webhook_proxy(peer.ip(), &state.trusted_webhook_proxies) {
+        tracing::warn!(
+            peer_ip = %peer.ip(),
+            provider_id = %provider_id,
+            "rejected untrusted :7335 Forgejo webhook connection"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "untrusted webhook source" })),
+        );
+    }
+
+    let Some(endpoint) = state
+        .processor
+        .forgejo_webhook_endpoint(&provider_id)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not found" })),
+        );
+    };
+
+    let received_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    match state
+        .processor
+        .process_verified_forgejo_http_delivery(
+            &endpoint.webhook_secret,
+            &headers,
+            &body,
+            endpoint.git_host,
+            endpoint.web_base_url,
+            received_at_ms,
+            endpoint.tracker_bindings,
+        )
+        .await
+    {
+        Ok(WebhookProcessOutcome::Dispatched { workflow_id, .. }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "dispatched",
+                "workflow_id": workflow_id,
+            })),
+        ),
+        Ok(WebhookProcessOutcome::IgnoredNoRunningWorkflow { workflow_id }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "ignored_no_running_workflow",
+                "workflow_id": workflow_id,
+            })),
+        ),
+        Ok(WebhookProcessOutcome::BaseBranchSwept {
+            project_id,
+            repo,
+            stale_discoveries,
+        }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "base_branch_swept",
+                "project_id": project_id,
+                "repo": repo,
+                "stale_discoveries": stale_discoveries,
+            })),
+        ),
+        Ok(WebhookProcessOutcome::Duplicate) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "duplicate",
+                "provider_id": provider_id,
+            })),
+        ),
+        Ok(WebhookProcessOutcome::AcknowledgePing) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "status": "ping_acknowledged" })),
+        ),
+        Ok(WebhookProcessOutcome::Dropped { reason }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "dropped",
+                "reason": reason,
+            })),
+        ),
+        Err(WebhookProcessError::InvalidSignature) => {
+            tracing::warn!(
+                peer_ip = %peer.ip(),
+                provider_id = %provider_id,
+                "rejected :7335 Forgejo webhook with invalid HMAC signature"
+            );
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid webhook signature" })),
+            )
+        }
+        Err(
+            err @ (WebhookProcessError::MissingHeader { .. }
+            | WebhookProcessError::InvalidJson(_)
+            | WebhookProcessError::Route(_)),
+        ) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        ),
+        Err(err) => {
+            tracing::error!(
+                provider_id = %provider_id,
+                error = %err,
+                "Forgejo webhook processing failed"
+            );
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "temporal dispatch unavailable; will replay" })),

@@ -8,9 +8,11 @@
 //! `WorkItemWorkflow` across BOTH `Forgejo + Forgejo` and hybrid `GitHub + Forgejo` projects,
 //! with zero provider-specific branches in `tsf-policy` or `tsf-workflows`.
 
+use std::future::Future;
 use std::net::TcpListener as StdTcpListener;
+use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,25 +20,39 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use temporalio_client::{ClientOptions, WorkflowQueryOptions};
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
-use tsf_activities::OrchestratorActivitiesImpl;
+use tsf_activities::agent::AgentRunExecutor;
+use tsf_activities::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use tsf_activities::webhook::{
-    ForgejoBlockerDependencyResolver, StaticProjectsProvider, TemporalTriggerClient,
-    WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
+    BlockerDependencyResolver, ForgejoBlockerDependencyResolver, StaticProjectsProvider,
+    TemporalTriggerClient, WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
 };
+use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::forgejo_client::{ForgejoClient, ForgejoIssueDependencyRef};
 use tsf_adapters::forgejo_webhook::{
     ForgejoTrackerProjectBinding, extract_forgejo_event_type,
 };
-use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::ledger::{RunsLedger, WebhookDeliveryRow};
+use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::ProjectsConfig;
+use tsf_policy::harness::{HarnessKind, UsageStats};
 use tsf_policy::identity::{GitHostId, TicketTrackerId};
+use tsf_policy::mcp::{NeedsClarificationProposal, RunProposal};
 use tsf_policy::trigger::AuthorityContext;
 use tsf_policy::workitem::WorkItemKind;
+use tsf_workflows::activities::{
+    BrokerContextSnapshot, ExecuteAgentRunInput, ExecuteAgentRunOutput, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+};
+use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::workitem::{WorkItemWorkflow, WorkItemWorkflowSnapshot};
-use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
+use tsf_workflows::{
+    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, WorkflowTimingConfig,
+};
 
 const FORGEJO_IMAGE: &str = "codeberg.org/forgejo/forgejo:11";
 static CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -308,6 +324,21 @@ impl DisposableForgejo {
         assert!(resp.status().is_success(), "close issue failed: {}", resp.status());
     }
 
+    async fn reopen_issue(&self, repo_name: &str, index: u64) {
+        let resp = self
+            .http
+            .patch(format!(
+                "{}/api/v1/repos/{}/{repo_name}/issues/{index}",
+                self.base_url, self.operator_user
+            ))
+            .header("Authorization", format!("token {}", self.operator_token))
+            .json(&json!({ "state": "open" }))
+            .send()
+            .await
+            .expect("reopen issue");
+        assert!(resp.status().is_success(), "reopen issue failed: {}", resp.status());
+    }
+
     fn start_loopback_webhook_capture(&self) {
         let script = r#"#!/bin/sh
 f="/tmp/hook-$$-$(date +%s%N).http"
@@ -447,6 +478,118 @@ async fn query_workitem_snapshot(
         .expect("query WorkItemWorkflow::snapshot")
 }
 
+struct RecordingForgejoContextFetcher {
+    fetched: Arc<Mutex<Vec<(String, u64)>>>,
+}
+
+impl WorkItemContextFetcher for RecordingForgejoContextFetcher {
+    fn fetch_workitem_context<'a>(
+        &'a self,
+        input: FetchWorkItemContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.fetched
+                .lock()
+                .unwrap()
+                .push((input.workitem_id.clone(), input.issue_number));
+            Ok(FetchWorkItemContextOutput {
+                issue_number: input.issue_number,
+                issue_title: format!("Forgejo ticket #{}", input.issue_number),
+                issue_body_sha256: "e2e-body-sha".into(),
+                open_blockers: 0,
+                base_branch: input.base_branch,
+                base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                branch_name: format!("{}issue-{}", input.branch_prefix, input.issue_number),
+                existing_pr_number: None,
+                existing_head_sha: None,
+                prompt_packet_md: "# Forgejo E2E Ticket".into(),
+                included_discoveries: 0,
+                stripped_bot_comments: 0,
+                broker_context: BrokerContextSnapshot::default(),
+                contract_sha256: None,
+                verification_contract: None,
+            })
+        })
+    }
+}
+
+struct StubImplementPublisher;
+
+impl ImplementEffectsPublisher for StubImplementPublisher {
+    fn publish_implement_effects<'a>(
+        &'a self,
+        input: PublishImplementEffectsInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(PublishImplementEffectsOutput {
+                run_id: input.run_id,
+                published_pr: false,
+                pr_number: None,
+                pr_url: None,
+                head_sha: None,
+                base_sha: None,
+                branch_name: None,
+                pinned_comment_id: Some(1),
+                fault_code: None,
+                fault_detail: None,
+                observed_remote_head_sha: None,
+                published_repos: Vec::new(),
+                force_human_merge: false,
+            })
+        })
+    }
+}
+
+struct StubImplementAgentExecutor;
+
+impl AgentRunExecutor for StubImplementAgentExecutor {
+    fn execute_agent<'a>(
+        &'a self,
+        _ctx: ActivityContext,
+        input: ExecuteAgentRunInput,
+        _drain_deadline_expired: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Future<Output = Result<ExecuteAgentRunOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: true,
+                harness: Some(HarnessKind::Agy),
+                model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
+                proposal: Some(RunProposal::NeedsClarification(
+                    NeedsClarificationProposal {
+                        question_md: "Confirm E2E Forgejo execution".into(),
+                        options: vec!["Proceed".into()],
+                    },
+                )),
+                failure_bucket: None,
+                fault_code: None,
+                error_detail: None,
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: Vec::new(),
+                discoveries_recorded: 0,
+                num_turns: 1,
+                usage: UsageStats::default(),
+                duration_ms: 10,
+                started_at_ms: 1_700_000_000_000,
+                finished_at_ms: 1_700_000_000_010,
+            })
+        })
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_forgejo_webhooks_drive_real_workitem_workflow_and_blocker_wakeups_across_same_provider_and_hybrid()
 {
@@ -483,19 +626,43 @@ async fn live_forgejo_webhooks_drive_real_workitem_workflow_and_blocker_wakeups_
     let temporal_client = env.client().clone();
     let runtime = Runtime::from_current_tokio(Default::default()).expect("Temporal runtime");
 
+    let fetched_implement_contexts = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+    let orch_activities = OrchestratorActivitiesImpl::default()
+        .with_context_fetcher(Arc::new(RecordingForgejoContextFetcher {
+            fetched: Arc::clone(&fetched_implement_contexts),
+        }))
+        .with_implement_publisher(Arc::new(StubImplementPublisher));
+    let runner_activities =
+        RunnerActivitiesImpl::default().with_agent_executor(Arc::new(StubImplementAgentExecutor));
+
     let worker_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
         .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .expect("register CapacityCoordinatorWorkflow")
+        .register_workflow::<RunWorkflow>()
+        .expect("register RunWorkflow")
         .register_workflow::<WorkItemWorkflow>()
         .expect("register WorkItemWorkflow")
-        .register_activities(OrchestratorActivitiesImpl::default())
+        .register_activities(orch_activities)
+        .register_activities(runner_activities.clone())
         .build();
     let mut worker =
         Worker::new(&runtime, temporal_client.clone(), worker_opts).expect("build Temporal worker");
     let worker_shutdown = worker.shutdown_handle();
 
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(runner_activities)
+        .build();
+    let mut runner_worker = Worker::new(&runtime, temporal_client.clone(), runner_opts)
+        .expect("build runner worker");
+    let runner_shutdown = runner_worker.shutdown_handle();
+
     let local = LocalSet::new();
     let worker_task = local.spawn_local(async move {
         let _ = worker.run().await;
+    });
+    let runner_task = local.spawn_local(async move {
+        let _ = runner_worker.run().await;
     });
 
     let test_result = local
@@ -543,20 +710,41 @@ owner = "mikeacjones"
 name = "code-repo"
 role = "primary"
 "#;
+            // Start the real singleton CapacityCoordinatorWorkflow so `enable_implement_execution`
+            // actively transitions `WorkItemWorkflow` out of idle on Forgejo `label_updated`!
+            use temporalio_client::WorkflowStartOptions;
+            temporal_client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start CapacityCoordinatorWorkflow");
+
             let projects = ProjectsConfig::from_toml_str(projects_toml).expect("parse projects");
             let trigger_client = Arc::new(
                 TemporalTriggerClient::new(temporal_client.clone())
-                    .with_timing(WorkflowTimingConfig::fast_test()),
+                    .with_timing(WorkflowTimingConfig::fast_test())
+                    .with_coordinator(COORDINATOR_WORKFLOW_ID)
+                    .with_explore_execution(false),
             );
+            let forgejo_dep_resolver =
+                Arc::new(ForgejoBlockerDependencyResolver::new(Arc::clone(&client)));
             let processor = WebhookProcessor::new(
                 Arc::clone(&ledger),
                 Arc::new(StaticProjectsProvider::new(projects)),
                 trigger_client,
             )
             .with_operator_login("operator")
-            .with_dependency_resolver(Arc::new(ForgejoBlockerDependencyResolver::new(Arc::clone(
-                &client,
-            ))));
+            .with_provider_dependency_resolver(
+                "forgejo_local",
+                Arc::clone(&forgejo_dep_resolver) as Arc<dyn BlockerDependencyResolver>,
+            );
 
             let forgejo_host = GitHostId::new("forgejo_local").unwrap();
             let hybrid_bindings = vec![ForgejoTrackerProjectBinding {
@@ -622,7 +810,20 @@ role = "primary"
                 .expect_err("tampered signature must fail closed");
             assert!(matches!(bad_err, WebhookProcessError::InvalidSignature));
 
-            // 2. Authentic Forgejo HTTP delivery starts the real WorkItemWorkflow.
+            // 2. Seed a colliding GitHub UI echo row in `RunsLedger` (P2-1) and prove it NEVER
+            //    suppresses the authentic Forgejo delivery; also verify real `WorkItemWorkflow`
+            //    actively transitions out of idle (`phase_label != "idle"`) on Forgejo `label_updated`!
+            {
+                let guard = ledger.lock().unwrap();
+                let _ = guard.record_webhook_delivery(&WebhookDeliveryRow {
+                    delivery_guid: format!("ui-echo:label:operator/forgejo-app:issue-{blocker_num}:tsf:ready"),
+                    owner_app: "operator".into(),
+                    event_type: "issues".into(),
+                    repo: "operator/forgejo-app".into(),
+                    received_at_ms: 1_700_000_000_050,
+                    dispatched_workflow_id: None,
+                });
+            }
             let expected_blocker_wf = format!(
                 "workitem/v2/ticket/forgejo_local/forgejo_local/operator%2Fforgejo-app/{blocker_num}"
             );
@@ -645,9 +846,31 @@ role = "primary"
                     workitem_kind: WorkItemKind::Delivery,
                 }
             );
-            let snap1 = query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
+            // Poll snapshot until WorkItemWorkflow processes the `tsf:ready` label_updated signal
+            // and runs/transitions Implement (proving P1-1: Forgejo `label_updated` drives real
+            // execution transitions inside `WorkItemWorkflow`, not just signal queueing!).
+            let mut snap1 = query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
+            for _ in 0..40 {
+                if snap1.completed_implement_runs >= 1 || snap1.phase_label != "idle" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                snap1 = query_workitem_snapshot(&temporal_client, &expected_blocker_wf).await;
+            }
             assert_eq!(snap1.workitem_id, expected_blocker_wf);
             assert_eq!(snap1.received_signals, 1);
+            assert!(
+                snap1.completed_implement_runs >= 1 || snap1.awaiting_clarification,
+                "Forgejo label_updated(tsf:ready) MUST drive real WorkItemWorkflow Implement execution, got snapshot={snap1:?}"
+            );
+            assert!(
+                fetched_implement_contexts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(wf, num)| wf == &expected_blocker_wf && *num == blocker_num),
+                "FetchWorkItemContext MUST be invoked for the Forgejo ticket workflow"
+            );
 
             // 3. Replaying the exact same Forgejo HTTP delivery short-circuits as Duplicate
             //    and proves Temporal WorkItemWorkflow received ZERO duplicate signals.
@@ -886,8 +1109,26 @@ role = "primary"
                 hyb_dep_snap.last_delivery_id
             );
 
+            // P2-5: Verify reopened blocker is STILL counted as an open blocker by
+            // `ForgejoBlockerDependencyResolver` (never blindly excluded by issue number).
+            forgejo.reopen_issue("forgejo-app", blocker_num).await;
+            let reopened_deps = forgejo_dep_resolver
+                .resolve_ready_dependents("operator", "forgejo-app", blocker_num)
+                .await
+                .expect("resolve dependents after blocker reopen");
+            let reopened_dep = reopened_deps
+                .iter()
+                .find(|d| d.issue_number == dep_num)
+                .expect("dependent issue still present");
+            assert_eq!(
+                reopened_dep.remaining_open_blockers, 1,
+                "reopened blocker MUST be counted so stale close webhooks never prematurely unblock"
+            );
+
             worker_shutdown();
+            runner_shutdown();
             let _ = worker_task.await;
+            let _ = runner_task.await;
             Ok::<(), String>(())
         })
         .await;

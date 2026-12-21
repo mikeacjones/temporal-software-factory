@@ -1006,3 +1006,163 @@ async fn live_temporal_closed_and_non_enrolling_webhooks_never_spawn_zombie_work
     driver.await.expect("driver assertions passed");
     env.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn forgejo_webhook_endpoint_enforces_404_unconfigured_401_hmac_202_dispatch_and_200_duplicate()
+{
+    use tsf_activities::webhook::ForgejoWebhookEndpoint;
+    use tsf_adapters::forgejo_webhook::compute_forgejo_webhook_signature;
+    use tsf_policy::identity::GitHostId;
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let projects = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "fj-ingress"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+ticket_tracker = "forgejo_local"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+owner = "operator"
+name = "demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    struct ForgejoChannelTrigger {
+        tx: tokio::sync::mpsc::UnboundedSender<(String, WorkItemSignal)>,
+    }
+    impl WebhookTriggerClient for ForgejoChannelTrigger {
+        fn signal_with_start_workitem<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+            signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                let _ = self.tx.send((input.workitem_id, signal));
+                Ok(())
+            })
+        }
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let secret = b"p4h-ingress-forgejo-secret".to_vec();
+    let processor = Arc::new(
+        WebhookProcessor::new(
+            ledger,
+            Arc::new(StaticProjectsProvider::new(projects)),
+            Arc::new(ForgejoChannelTrigger { tx }),
+        )
+        .with_operator_login("operator")
+        .with_forgejo_webhook_endpoint(ForgejoWebhookEndpoint {
+            git_host: GitHostId::new("forgejo_local").unwrap(),
+            web_base_url: "http://127.0.0.1:3000".to_string(),
+            webhook_secret: secret.clone(),
+            tracker_bindings: Vec::new(),
+        }),
+    );
+
+    let router = build_webhook_router(Arc::new(WebhookListenerState {
+        trusted_webhook_proxies: vec!["127.0.0.1".to_string()],
+        webhook_secrets: Vec::new(),
+        processor,
+    }));
+
+    let payload = br#"{"action":"label_updated","repository":{"name":"demo","full_name":"operator/demo","owner":{"username":"operator"}},"issue":{"number":11,"state":"open","body":"Fix it","labels":[{"name":"tsf:ready"}]},"sender":{"username":"operator"}}"#;
+    let sig = compute_forgejo_webhook_signature(&secret, payload);
+
+    // 1. Unconfigured provider ID returns 404 fail-closed.
+    let resp_404 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/forgejo/unknown_host")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))))
+                .header("X-Forgejo-Signature", &sig)
+                .header("X-Forgejo-Event", "issues")
+                .header("X-Forgejo-Delivery", "fj-deliv-1")
+                .body(Body::from(payload.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_404.status(), StatusCode::NOT_FOUND);
+
+    // 2. Invalid HMAC returns 401 fail-closed.
+    let resp_401 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/forgejo/forgejo_local")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))))
+                .header(
+                    "X-Forgejo-Signature",
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                )
+                .header("X-Forgejo-Event", "issues")
+                .header("X-Forgejo-Delivery", "fj-deliv-1")
+                .body(Body::from(payload.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Valid signed Forgejo delivery returns 202 and dispatches with label="tsf:ready".
+    let resp_202 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/forgejo/forgejo_local")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))))
+                .header("X-Forgejo-Signature", &sig)
+                .header("X-Forgejo-Event", "issues")
+                .header("X-Forgejo-Delivery", "fj-deliv-1")
+                .body(Body::from(payload.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_202.status(), StatusCode::ACCEPTED);
+    let (dispatched_wf, dispatched_sig) = rx.try_recv().expect("dispatched signal");
+    assert_eq!(
+        dispatched_wf,
+        "workitem/v2/ticket/forgejo_local/forgejo_local/operator%2Fdemo/11"
+    );
+    assert_eq!(dispatched_sig.label.as_deref(), Some("tsf:ready"));
+
+    // 4. Replayed delivery returns 200 duplicate with ZERO duplicate dispatch.
+    let resp_dup = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/forgejo/forgejo_local")
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))))
+                .header("X-Forgejo-Signature", &sig)
+                .header("X-Forgejo-Event", "issues")
+                .header("X-Forgejo-Delivery", "fj-deliv-1")
+                .body(Body::from(payload.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_dup.status(), StatusCode::OK);
+    assert!(rx.try_recv().is_err(), "duplicate must not re-dispatch");
+}

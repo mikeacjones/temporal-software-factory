@@ -585,6 +585,27 @@ pub fn decode_and_route_github_webhook(
     let tracker_id = project.effective_ticket_tracker_id();
     let git_host_id = enrolled_repo.effective_git_host_id();
 
+    // Enforce authoritative Ticket tracker boundary on hybrid projects (ADR-0020):
+    // When a Project's authoritative Ticket tracker is NOT GitHub (e.g. `forgejo_local`),
+    // drop GitHub `issues` and non-PR `issue_comment` events so GitHub issue `#N` can NEVER
+    // collide with or terminate the external Ticket tracker's Work item `#N`, while preserving
+    // linked GitHub PR / PR review / PR comment routing.
+    if tracker_id != TicketTrackerId::github() {
+        let is_non_pr_issue_comment = event_type == "issue_comment"
+            && payload
+                .get("issue")
+                .and_then(|i| i.get("pull_request"))
+                .is_none();
+        if event_type == "issues" || is_non_pr_issue_comment {
+            return Ok(WebhookRouteDecision::Drop {
+                reason: WebhookDropReason::IgnoredAction {
+                    event_type: event_type.to_string(),
+                    action: format!("non_authoritative_ticket_tracker:{}", tracker_id.as_str()),
+                },
+            });
+        }
+    }
+
     // Handle GitHub tag events (`create` / `push` to `refs/tags/...`) for paired `public_release`.
     if event_type == "create"
         || (event_type == "push"
