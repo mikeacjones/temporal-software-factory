@@ -139,7 +139,7 @@ pub(crate) async fn execute_child_agent_run(
                     active_run,
                     ActiveChildRun::Review { .. } | ActiveChildRun::Adversarial { .. }
                 ) && ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
-                let companion_queues = ctx.state(|s| s.mailbox_has_companion_signals())
+                let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
                     s.process_mailbox_with_rework_opts(
@@ -1092,6 +1092,77 @@ mod round19_replay_tests {
                 .and_then(|s| s.target_git_host.as_deref()),
             Some("forgejo_local"),
             "pre-patch replay preserves single-slot overwrite"
+        );
+
+        // Round-23 P1-1: `/tsf rework` preserves `pending_companion_checks` when
+        // `companion_downstream_queues=false` (`f776baa` replay), and clears it when `true`.
+        let mut wf_rework_legacy = make_wf();
+        wf_rework_legacy.mailbox.push(WorkItemSignal {
+            delivery_id: "d-r23-comp-sync".into(),
+            event_type: "pull_request".into(),
+            action: Some("synchronize".into()),
+            sender: Some("mikeacjones".into()),
+            pr_number: Some(11),
+            issue_number: Some(52),
+            head_sha: Some("gh-lib-sha-2".into()),
+            base_sha: Some("base".into()),
+            by_human: Some(true),
+            source_owner: Some("org".into()),
+            source_repo: Some("lib".into()),
+            source_git_host: Some("github".into()),
+            ..Default::default()
+        });
+        wf_rework_legacy.mailbox.push(WorkItemSignal {
+            delivery_id: "d-r23-rework-legacy".into(),
+            event_type: "issue_comment".into(),
+            action: Some("created".into()),
+            sender: Some("mikeacjones".into()),
+            comment_body: Some("/tsf rework keep legacy companion check".into()),
+            pr_number: Some(10),
+            issue_number: Some(52),
+            by_human: Some(true),
+            ..Default::default()
+        });
+        let _ = wf_rework_legacy.process_mailbox_with_rework_opts(
+            true,
+            true,
+            true,
+            ActiveChildRun::None,
+            true,
+            false,
+        );
+        assert!(wf_rework_legacy.pending_rework.is_some());
+        assert_eq!(
+            wf_rework_legacy.pending_companion_checks.len(),
+            1,
+            "P1-1: pre-patch f776baa replay MUST preserve pending_companion_checks across /tsf rework"
+        );
+
+        // Round-23 P2-1: `is_saved_verification_superseded` discards stale SHA1 when Companion A
+        // has moved to SHA2 or already has SHA2 queued.
+        let mut wf_sup = make_wf();
+        if let Some(c) = wf_sup.companion_repos.get_mut("github:org/lib") {
+            c.active_head_sha = Some("gh-lib-sha-2".into());
+        }
+        assert!(
+            wf_sup.is_saved_verification_superseded(
+                Some("github"),
+                Some("org"),
+                Some("lib"),
+                "gh-lib-sha",
+                false,
+            ),
+            "P2-1: stale SHA1 quota-paused Review MUST be detected as superseded by SHA2"
+        );
+        assert!(
+            !wf_sup.is_saved_verification_superseded(
+                Some("github"),
+                Some("org"),
+                Some("lib"),
+                "gh-lib-sha-2",
+                false,
+            ),
+            "current SHA2 Review without duplicate queued entry is NOT superseded"
         );
     }
 }

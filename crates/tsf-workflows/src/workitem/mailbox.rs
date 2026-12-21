@@ -563,7 +563,7 @@ impl WorkItemWorkflow {
                             if cancel_non_coding(active_run) {
                                 cancel_active = true;
                             }
-                            self.clear_pending_verification_queues();
+                            self.clear_pending_verification_for_rework(companion_downstream_queues);
                             self.pending_rework = Some(PendingRework {
                                 pr_number: pr_num,
                                 issue_number: self.resolve_issue_number(sig.issue_number),
@@ -951,7 +951,9 @@ impl WorkItemWorkflow {
                                         if cancel_non_coding(active_run) {
                                             cancel_active = true;
                                         }
-                                        self.clear_pending_verification_queues();
+                                        self.clear_pending_verification_for_edit_rework(
+                                            companion_downstream_queues,
+                                        );
                                         self.pending_rework = Some(PendingRework {
                                             pr_number: pr_num,
                                             issue_number: Some(issue_num),
@@ -1011,7 +1013,7 @@ impl WorkItemWorkflow {
                                     self.paused = true;
                                     self.phase_label = "paused_by_operator".into();
                                     self.stall_deadline_ms = None;
-                                    self.clear_pending_verification_queues();
+                                    self.clear_pending_verification_for_pause();
                                     self.pending_rework = None;
                                     self.pending_pr_rework = None;
                                     self.pending_explore = None;
@@ -1089,7 +1091,9 @@ impl WorkItemWorkflow {
                                         if cancel_non_coding(active_run) {
                                             cancel_active = true;
                                         }
-                                        self.clear_pending_verification_queues();
+                                        self.clear_pending_verification_for_rework(
+                                            companion_downstream_queues,
+                                        );
                                         self.pending_rework = Some(rw);
                                     } else if let Some(issue_num) =
                                         self.resolve_issue_number(sig.issue_number)
@@ -1623,7 +1627,9 @@ impl WorkItemWorkflow {
                                     if cancel_non_coding(active_run) {
                                         cancel_active = true;
                                     }
-                                    self.clear_pending_verification_queues();
+                                    self.clear_pending_verification_for_edit_rework(
+                                        companion_downstream_queues,
+                                    );
                                     self.pending_rework = Some(PendingRework {
                                         pr_number: pr_num,
                                         issue_number: Some(issue_num),
@@ -1665,7 +1671,7 @@ impl WorkItemWorkflow {
                             self.paused = true;
                             self.phase_label = "paused_by_operator".into();
                             self.stall_deadline_ms = None;
-                            self.clear_pending_verification_queues();
+                            self.clear_pending_verification_for_pause();
                             self.pending_rework = None;
                             self.pending_pr_rework = None;
                             if cancel_non_coding(active_run) {
@@ -1709,7 +1715,9 @@ impl WorkItemWorkflow {
                                 if cancel_non_coding(active_run) {
                                     cancel_active = true;
                                 }
-                                self.clear_pending_verification_queues();
+                                self.clear_pending_verification_for_rework(
+                                    companion_downstream_queues,
+                                );
                                 self.pending_rework = Some(rw);
                             } else if let Some(sha) = self.active_head_sha.clone() {
                                 self.pending_check = Some(PendingCheck {
@@ -2002,7 +2010,7 @@ impl WorkItemWorkflow {
                             if cancel_non_coding(active_run) {
                                 cancel_active = true;
                             }
-                            self.clear_pending_verification_queues();
+                            self.clear_pending_verification_for_rework(companion_downstream_queues);
 
                             if let Some(pr_num) = self.resolve_pr_number(sig.pr_number) {
                                 let issue_num = self.resolve_issue_number(sig.issue_number);

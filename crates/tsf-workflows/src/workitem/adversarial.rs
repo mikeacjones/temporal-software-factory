@@ -163,7 +163,7 @@ async fn execute_child_adversarial_run(
                     input.enable_check_execution || input.coordinator_workflow_id.is_some();
                 let provider_qualified_cancel =
                     ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
-                let companion_queues = ctx.state(|s| s.mailbox_has_companion_signals())
+                let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
                     s.process_mailbox_with_rework_opts(

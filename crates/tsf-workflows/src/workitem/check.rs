@@ -328,7 +328,7 @@ async fn execute_child_check_run(
                 };
             }
             RaceOutcome::Second(_) => {
-                let companion_queues = ctx.state(|s| s.mailbox_has_companion_signals())
+                let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
                     s.process_mailbox_with_rework_opts(
