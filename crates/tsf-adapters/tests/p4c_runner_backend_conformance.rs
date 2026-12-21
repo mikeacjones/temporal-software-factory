@@ -880,14 +880,24 @@ async fn tart_macos_runner_backend_passes_shared_conformance_suite_and_rejects_n
         r#"{"OS":"darwin","Arch":"arm64","CPU":6,"Memory":24576,"Disk":100,"DiskFormat":"asif","State":"stopped","Running":false}"#,
     )
     .unwrap();
+    let stable_bundles_dir = tmp.path().join("stable-vm-bundles");
+    let stable_bundle = stable_bundles_dir.join(stable_vm);
+    fs::create_dir_all(&stable_bundle).unwrap();
+    fs::write(stable_bundle.join("config.json"), r#"{"os":"darwin","arch":"arm64"}"#).unwrap();
+    fs::write(stable_bundle.join("disk.img"), vec![0x55u8; 4096]).unwrap();
     let mut stable_platform = mac_platform.clone();
     stable_platform.base_image = Some(stable_vm.into());
     let stable_backend = TartMacosRunnerBackend::new(
         stable_platform,
         Some(fake_tart.clone()),
         Some(PathBuf::from(DEFAULT_SOFTNET_PATH)),
-    );
+    )
+    .with_vms_dir(&stable_bundles_dir);
     let rev_stopped = stable_backend.inspect().await.unwrap().image_revision;
+    assert!(
+        rev_stopped.starts_with("sha256:"),
+        "expected full-bundle sha256 image_revision, got '{rev_stopped}'"
+    );
     fs::write(
         &stable_json_path,
         r#"{"Running":true,"State":"running","DiskFormat":"asif","Disk":100,"Memory":24576,"CPU":6,"Arch":"arm64","OS":"darwin"}"#,
@@ -1189,15 +1199,22 @@ const { chromium } = require("playwright");
 
 #[tokio::test]
 async fn tart_disk_replacement_with_identical_json_changes_image_revision_and_triggers_stale_plan() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
     let tmp = TempDir::new().unwrap();
     let base_image = "tsf-macos-xcode-disktest";
     let fake_tart = create_fake_tart_script(tmp.path(), base_image);
 
+    // P1-7: Create a > 256 KiB disk.img (384 KiB, strictly larger than 2 × 64 KiB!) so mutating
+    // bytes ONLY in the middle (offset = 128 KiB) proves full-file streaming SHA-256 hashing!
     let vm_bundles_dir = tmp.path().join("vm-bundles");
     let base_bundle = vm_bundles_dir.join(base_image);
     fs::create_dir_all(&base_bundle).unwrap();
     fs::write(base_bundle.join("config.json"), r#"{"os":"darwin","arch":"arm64"}"#).unwrap();
-    fs::write(base_bundle.join("disk.img"), b"ORIGINAL-DISK-CONTENT-0001").unwrap();
+    let disk_path = base_bundle.join("disk.img");
+    let original_disk = vec![0x41u8; 384 * 1024];
+    fs::write(&disk_path, &original_disk).unwrap();
+    let orig_mtime = fs::metadata(&disk_path).unwrap().modified().unwrap();
     fs::write(
         base_bundle.join("tsf-capabilities.json"),
         r#"{"capabilities":["xcode","ios-simulator"]}"#,
@@ -1224,8 +1241,8 @@ async fn tart_disk_replacement_with_identical_json_changes_image_revision_and_tr
     };
 
     let backend = TartMacosRunnerBackend::new(
-        mac_platform,
-        Some(fake_tart),
+        mac_platform.clone(),
+        Some(fake_tart.clone()),
         Some(PathBuf::from(DEFAULT_SOFTNET_PATH)),
     )
     .with_vms_dir(&vm_bundles_dir);
@@ -1237,17 +1254,48 @@ async fn tart_disk_replacement_with_identical_json_changes_image_revision_and_tr
         caps_before.image_revision
     );
 
-    // Replace `disk.img` with identical length & IDENTICAL `tart get --format json` output!
-    fs::write(base_bundle.join("disk.img"), b"REPLACED-DISK-CONTENT-9999").unwrap();
+    // Mutate bytes strictly in the MIDDLE (`offset = 128 KiB`), leaving first 64 KiB, last 64 KiB,
+    // exact file length, `tart get --format json`, AND even `mtime` identical!
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(&disk_path).unwrap();
+        f.seek(SeekFrom::Start(128 * 1024)).unwrap();
+        f.write_all(b"MIDDLE-BYTE-MUTATION-P1-7").unwrap();
+        f.sync_all().unwrap();
+        let _ = f.set_times(fs::FileTimes::new().set_modified(orig_mtime));
+    }
 
-    let caps_after = backend.inspect().await.expect("inspect after disk swap");
+    let caps_after = backend.inspect().await.expect("inspect after middle-byte mutation");
     assert_ne!(
         caps_before.image_revision, caps_after.image_revision,
-        "replacing disk.img with identical tart get JSON MUST produce a different image_revision"
+        "mutating bytes strictly at offset 128 KiB of a 384 KiB disk.img MUST change image_revision"
     );
     assert_ne!(
         caps_before.platform_revision, caps_after.platform_revision,
-        "platform_revision MUST reflect updated disk-inclusive image_revision"
+        "platform_revision MUST reflect full-file disk.img SHA-256 change"
+    );
+
+    // Missing bundle directory / missing config.json / missing disk.img MUST fail closed (NO
+    // metadata-only fallback!).
+    let missing_vms_dir = tmp.path().join("missing-bundles");
+    fs::create_dir_all(&missing_vms_dir).unwrap();
+    let missing_backend = TartMacosRunnerBackend::new(
+        mac_platform,
+        Some(fake_tart),
+        Some(PathBuf::from(DEFAULT_SOFTNET_PATH)),
+    )
+    .with_vms_dir(&missing_vms_dir);
+    let missing_caps = missing_backend
+        .inspect()
+        .await
+        .expect("inspect missing bundle returns unverified caps");
+    assert!(
+        !missing_caps.verified,
+        "missing Tart VM bundle directory MUST fail closed (verified=false)"
+    );
+    assert!(
+        missing_caps.image_revision.is_empty(),
+        "missing Tart VM bundle directory MUST NOT fall back to metadata-only image_revision, got '{}'",
+        missing_caps.image_revision
     );
 
     // Admitted plan pinned to `caps_before` MUST fail closed with StaleExecutionPlan!
@@ -1885,7 +1933,7 @@ async fn interactive_turn_tart_staging_uses_tars_and_task_abort_triggers_backend
     );
     let extra_tars = tart_backend.captured_extra_tars.lock().unwrap().clone();
     assert!(
-        extra_tars.iter().any(|p| p == "/home/runner"),
+        extra_tars.iter().any(|p| p == "/Users/admin"),
         "Tart macOS interactive turn MUST stage provider home via extra_tars: {extra_tars:?}"
     );
     assert!(
@@ -1894,8 +1942,16 @@ async fn interactive_turn_tart_staging_uses_tars_and_task_abort_triggers_backend
     );
     let injected = tart_backend.captured_injected_files.lock().unwrap().clone();
     assert!(
-        injected.iter().any(|p| p.ends_with("tsf-mcp-session.json")),
-        "Tart macOS interactive turn MUST inject MCP config file: {injected:?}"
+        injected
+            .iter()
+            .any(|p| p == "/Users/admin/.tsf-run/tsf-mcp/tsf-mcp-session.json"),
+        "Tart macOS interactive turn MUST inject MCP config file under guest run dir: {injected:?}"
+    );
+    assert!(
+        injected
+            .iter()
+            .any(|p| p == "/Users/admin/.tsf-run/tsf-mcp-relay"),
+        "Tart macOS interactive turn MUST inject native tsf-mcp-relay when MCP broker is enabled: {injected:?}"
     );
     assert!(
         injected.iter().any(|p| p.ends_with("prompt.txt")),
@@ -2004,5 +2060,264 @@ async fn interactive_turn_tart_staging_uses_tars_and_task_abort_triggers_backend
             .any(|o| o.run_id == Some(abort_run_id)
                 && o.owner_workflow_id.as_deref() == Some(expected_owner_wf.as_str())),
         "reconcile ownership must identify aborted run_id and session-turn workflow: {reconciled:?}"
+    );
+}
+
+#[tokio::test]
+async fn p4c_r3_p1_6_tart_macos_interactive_turn_workspace_env_and_guest_continuation_retrieval() {
+    use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig};
+    use tsf_adapters::session_runtime::{
+        DockerSessionContainerConfig, ExecuteTurnAttemptRequest, InteractiveCliAdapterKind,
+        RunnerSessionTurnExecutor, SessionTurnExecutor, TurnCancellationToken,
+    };
+    use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile};
+
+    let host_softnet = PathBuf::from(DEFAULT_SOFTNET_PATH);
+    if check_softnet_suid(&host_softnet).status != CheckStatus::Pass {
+        eprintln!(
+            "skipping Tart interactive parity test: {} is not 04755 root:wheel",
+            host_softnet.display()
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let base_image = "tsf-macos-xcode-interactive";
+
+    // Create a local workspace checkout with a marker file that the guest CLI must observe in CWD.
+    let host_workspace = tmp.path().join("host-workspace");
+    fs::create_dir_all(&host_workspace).unwrap();
+    fs::write(host_workspace.join("WORKSPACE_MARKER.txt"), "TART_WS_OK\n").unwrap();
+
+    // Fake guest `codex` binary installed on PATH inside the fake Tart VM:
+    // 1. Verifies it runs inside `/Users/admin/workspace` (translated to fake guest root).
+    // 2. Verifies translated env (`HOME`, `CODEX_HOME`, `TSF_CONTINUATION_DIR`) are exported!
+    // 3. Writes updated continuation state into `$TSF_CONTINUATION_DIR/session-state.json`!
+    // 4. Emits valid Codex exec JSONL completion output!
+    let fake_guest_bin = tmp.path().join("guest-bin");
+    fs::create_dir_all(&fake_guest_bin).unwrap();
+    let fake_codex = fake_guest_bin.join("codex");
+    write_executable(
+        &fake_codex,
+        r#"#!/bin/sh
+set -eu
+test -f ./WORKSPACE_MARKER.txt || { echo "missing WORKSPACE_MARKER.txt in pwd=$(pwd)" >&2; exit 2; }
+case "$HOME" in
+  */Users/admin) ;;
+  *) echo "unexpected HOME=$HOME" >&2; exit 3 ;;
+esac
+case "$CODEX_HOME" in
+  */Users/admin/.codex) ;;
+  *) echo "unexpected CODEX_HOME=$CODEX_HOME" >&2; exit 4 ;;
+esac
+test -n "${TSF_CONTINUATION_DIR:-}" || { echo "missing TSF_CONTINUATION_DIR" >&2; exit 5; }
+mkdir -p "$TSF_CONTINUATION_DIR"
+printf '{"thread":"tart-guest-cont-v1","ws":"%s"}\n' "$(cat ./WORKSPACE_MARKER.txt)" > "$TSF_CONTINUATION_DIR/thread.json"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"TART_INTERACTIVE_OK"}}\n'
+"#,
+    );
+
+    // Fake `tart` binary that emulates a VM root filesystem under `$STATE/guest/<vm>` so
+    // `/Users/admin/...` maps cleanly to `$STATE/guest/<vm>/Users/admin/...` for tar staging,
+    // `sh -c` interactive execution, continuation `find`, and `read_file_from_guest`!
+    let tart_state = tmp.path().join("tart-interactive-state");
+    fs::create_dir_all(tart_state.join("vms")).unwrap();
+    fs::write(
+        tart_state.join("vms").join(format!("{base_image}.json")),
+        r#"{"OS":"darwin","Arch":"arm64","CPU":6,"Memory":24576,"Disk":100,"State":"stopped","Running":false}"#,
+    )
+    .unwrap();
+    let fake_tart = tmp.path().join("fake-tart-interactive.sh");
+    write_executable(
+        &fake_tart,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+STATE="{state}"
+VMS="$STATE/vms"
+GUESTS="$STATE/guests"
+mkdir -p "$VMS" "$GUESTS"
+CMD="${{1:-}}"
+case "$CMD" in
+  get)
+    IMG="$2"
+    cat "$VMS/$IMG.json"
+    exit 0
+    ;;
+  list)
+    echo "Source Name Disk Size State"
+    for f in "$VMS"/tsf-*; do
+      [ -e "$f" ] || continue
+      echo "local $(basename "$f") 100 10 running"
+    done
+    exit 0
+    ;;
+  clone)
+    SRC="$2"; DST="$3"
+    cp "$VMS/$SRC.json" "$VMS/$DST.json"
+    touch "$VMS/$DST"
+    mkdir -p "$GUESTS/$DST/Users/admin/workspace" "$GUESTS/$DST/Users/admin/.tsf-run"
+    exit 0
+    ;;
+  set|run|stop)
+    exit 0
+    ;;
+  delete)
+    VM="$2"
+    rm -f "$VMS/$VM" "$VMS/$VM.json"
+    rm -rf "$GUESTS/$VM"
+    exit 0
+    ;;
+  exec)
+    shift
+    if [ "${{1:-}}" = "-i" ]; then shift; fi
+    VM="$1"; shift
+    ROOT="$GUESTS/$VM"
+    mkdir -p "$ROOT/Users/admin/workspace" "$ROOT/Users/admin/.tsf-run"
+    if [ "${{1:-}}" = "true" ]; then
+      exit 0
+    fi
+    # Handle `sh -ec <script>` or `/bin/sh -c <script>` or `bash -c <script>`
+    SH_BIN="$1"; SH_FLAG="$2"; SCRIPT="$3"
+    SCRIPT_ADJ=$(printf '%s' "$SCRIPT" | sed "s|/Users/admin|$ROOT/Users/admin|g" | sed "s|exec 'codex'|exec '{guest_bin}/codex'|g")
+    export PATH="{guest_bin}:$PATH"
+    exec "$SH_BIN" "$SH_FLAG" "$SCRIPT_ADJ"
+    ;;
+  *)
+    echo "unexpected fake tart command: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+            state = tart_state.display(),
+            guest_bin = fake_guest_bin.display(),
+        ),
+    );
+
+    // Create a valid on-disk VM bundle with config.json + disk.img + sidecar capabilities.
+    let vm_bundles_dir = tmp.path().join("vm-bundles");
+    let base_bundle = vm_bundles_dir.join(base_image);
+    fs::create_dir_all(&base_bundle).unwrap();
+    fs::write(base_bundle.join("config.json"), r#"{"os":"darwin","arch":"arm64"}"#).unwrap();
+    fs::write(base_bundle.join("disk.img"), vec![0x77u8; 4096]).unwrap();
+    fs::write(
+        base_bundle.join("tsf-capabilities.json"),
+        r#"{"capabilities":["xcode","ios-simulator"]}"#,
+    )
+    .unwrap();
+
+    let platform = RunnerPlatformConfig {
+        id: PlatformId::new("studio-macos-xcode").unwrap(),
+        adapter: RunnerAdapterKind::TartMacos,
+        runtime: None,
+        image: None,
+        allow_mutable_tag: false,
+        base_image: Some(base_image.into()),
+        capacity_group: "studio-macos".into(),
+        os: RunnerOs::Macos,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from([
+            "macos".into(),
+            "arm64".into(),
+            "xcode".into(),
+            "ios-simulator".into(),
+        ]),
+    };
+
+    let tart_runner = TartRunner::new(TartRunnerConfig {
+        tart_bin: fake_tart,
+        base_image: base_image.into(),
+        softnet_bin: host_softnet,
+        exec_ready_timeout: Duration::from_secs(5),
+        exec_ready_poll_interval: Duration::from_millis(25),
+        ..TartRunnerConfig::default()
+    });
+    let mac_backend = Arc::new(
+        TartMacosRunnerBackend::with_runner(platform, tart_runner).with_vms_dir(&vm_bundles_dir),
+    );
+    let live_caps = mac_backend.inspect().await.expect("inspect mac backend");
+    assert!(
+        live_caps.verified,
+        "mac backend inspect must be verified: {:?}",
+        live_caps.diagnostics
+    );
+
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(Arc::clone(&mac_backend) as Arc<dyn RunnerBackend>);
+    let registry = Arc::new(reg);
+
+    let plan = ResolvedExecutionPlan {
+        platform_id: live_caps.platform_id.clone(),
+        platform_revision: live_caps.platform_revision.clone(),
+        image_revision: live_caps.image_revision.clone(),
+        capabilities: live_caps.capabilities.clone(),
+        allocation: ResourceTier::MacosSlot.default_allocation(),
+        capacity_group: tsf_policy::execution_plan::CapacityGroupId::new("studio-macos").unwrap(),
+        task_queue: "runner-macos".into(),
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        timeout_minutes: Some(15),
+    };
+
+    let docker_cfg = DockerSessionContainerConfig {
+        workspace_checkout_dir: Some(host_workspace),
+        scratch_root: Some(tmp.path().join("scratch")),
+        ..Default::default()
+    };
+    let executor = RunnerSessionTurnExecutor::new(DockerRunner::new(DockerRunnerConfig::default()).into())
+        .with_docker_config(docker_cfg)
+        .with_runner_backend_registry(registry);
+
+    let run_id = make_run_id(991);
+    let (line_tx, _line_rx) = tokio::sync::mpsc::unbounded_channel();
+    let out = executor
+        .execute_attempt_streaming_with_plan(
+            ExecuteTurnAttemptRequest {
+                session_id: "sess-tart-p1-6".into(),
+                turn_id: "turn-tart-p1-6".into(),
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                adapter_kind: InteractiveCliAdapterKind::CodexExecFallback,
+                prompt: "verify workspace, env, and continuation on Tart".into(),
+                model: None,
+                cli_session_ref: None,
+                restored_continuation: None,
+                container_name: run_id.runner_name(),
+                owner_workflow_id: "session-turn/sess-tart-p1-6/turn-tart-p1-6".into(),
+                resumed_from_summary: false,
+                fallback_reason: None,
+                timeout_secs: Some(30),
+                remaining_timeout: Some(Duration::from_secs(30)),
+                project_id: Some("demo".into()),
+                repo: None,
+                pinned_sha: None,
+                authorized_principal: None,
+            },
+            TurnCancellationToken::new(),
+            line_tx,
+            Some(plan),
+        )
+        .await
+        .expect("Tart interactive turn must succeed end-to-end");
+
+    assert_eq!(
+        out.exit_code,
+        Some(0),
+        "expected exit_code 0, stderr={:?}",
+        out.stderr_tail
+    );
+    assert!(
+        out.stdout_lines
+            .iter()
+            .any(|l| l.contains("TART_INTERACTIVE_OK")),
+        "expected guest CLI output line, got: {:?}",
+        out.stdout_lines
+    );
+    assert!(
+        out.extracted_continuation_files
+            .get("thread.json")
+            .is_some_and(|v| v.contains("tart-guest-cont-v1") && v.contains("TART_WS_OK")),
+        "Tart guest continuation files MUST be extracted back before VM teardown, got: {:?}",
+        out.extracted_continuation_files
     );
 }

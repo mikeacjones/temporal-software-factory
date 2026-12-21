@@ -7,11 +7,12 @@ use std::pin::pin;
 use std::time::Duration;
 
 use temporalio_workflow::{
-    ActivityOptions, ChildWorkflowCancellationType, ChildWorkflowOptions,
+    ActivityOptions, ChildWorkflowCancellationType, ChildWorkflowOptions, RetryPolicy,
     WorkflowCancellationToken, WorkflowContext, WorkflowResult,
 };
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::RunnerPool;
+use tsf_policy::execution_plan::{PlatformId, ResolvedExecutionPlan};
 use tsf_policy::fault::{
     CheckRunConclusion, FailureBucket, FaultCode, FaultContext, RetryAction, classify_fault,
 };
@@ -25,9 +26,10 @@ use tsf_policy::workitem::WorkItemKind;
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    BrokerContextSnapshot, ExecuteAgentRunOutput, ExecuteCheckRunOutput, FinalizePublicReleaseInput,
-    IngestPublicIssueInput, OrchestratorActivities, PreparePublicReleaseTreeInput,
-    PreparePublicReleaseTreeOutput, PublishPublicReleasePrInput, ReportOpsFaultInput,
+    BrokerContextSnapshot, ExecuteAgentRunOutput, ExecuteCheckRunOutput, ExecutionPlanTaskKind,
+    FinalizePublicReleaseInput, IngestPublicIssueInput, OrchestratorActivities,
+    PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput, PublishPublicReleasePrInput,
+    ReportOpsFaultInput, ResolveExecutionPlanInput, ResolvedCheckGroupPlan,
     StageAndScanPublicReleaseInput,
 };
 use crate::run::{
@@ -35,10 +37,16 @@ use crate::run::{
 };
 use crate::select::{RaceOutcome, race_biased};
 
+use super::check::aggregate_check_group_outcomes;
 use super::{
     WorkItemWorkflow, WorkItemWorkflowInput, WorkItemWorkflowSnapshot,
     allocate_deterministic_run_id, deterministic_workflow_time_ms,
 };
+
+/// Distinct Temporal patch marker enabling Phase 4C grouped execution on the public-release
+/// clean-room Check path so multi-group `.tsf.toml` v2 repos execute every Check group on its own
+/// admitted child `RunWorkflow` while preserving replay of pre-patch histories.
+pub const P4C_PUBLIC_RELEASE_CHECK_GROUPS_PATCH: &str = "p4c_public_release_check_groups_v1";
 
 fn is_public_intake_workflow_id(workitem_id: &str) -> bool {
     workitem_id.contains("/public-intake/")
@@ -224,12 +232,14 @@ async fn run_public_docs_agent_child(
     }
 }
 
-async fn run_public_clean_room_check_child(
+async fn run_single_public_clean_room_check_child(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
     prep: &PreparePublicReleaseTreeOutput,
     candidate_check_sha: &str,
-) -> WorkflowResult<ReleaseChildOutcome<ExecuteCheckRunOutput>> {
+    resolved_plan: Option<ResolvedExecutionPlan>,
+    check_group_name: Option<String>,
+) -> WorkflowResult<ReleaseChildOutcome<(ExecuteCheckRunOutput, Option<String>)>> {
     let run_id = allocate_deterministic_run_id(ctx);
     let child_wf_id = run_id.workflow_id();
     let child_token = WorkflowCancellationToken::new();
@@ -254,8 +264,8 @@ async fn run_public_clean_room_check_child(
             verification_contract: None,
             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             climb_name: None,
-            resolved_plan: None,
-            check_group_name: None,
+            resolved_plan,
+            check_group_name,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,
@@ -277,7 +287,10 @@ async fn run_public_clean_room_check_child(
     let mut result_fut = pin!(started.result());
     match race_biased(&mut result_fut, ctx.wait_condition(|s| s.closed)).await {
         RaceOutcome::First(Ok(run_out)) if !run_out.cancelled => match run_out.check_outcome {
-            Some(check_out) => Ok(ReleaseChildOutcome::Completed(Box::new(check_out))),
+            Some(check_out) => Ok(ReleaseChildOutcome::Completed(Box::new((
+                check_out,
+                run_out.executed_platform_id,
+            )))),
             None => Ok(ReleaseChildOutcome::Cancelled),
         },
         RaceOutcome::First(_) => Ok(ReleaseChildOutcome::Cancelled),
@@ -285,6 +298,153 @@ async fn run_public_clean_room_check_child(
             child_token.cancel_with_reason("public release cancelled while clean-room Check active");
             let _ = (&mut result_fut).await;
             Ok(ReleaseChildOutcome::Cancelled)
+        }
+    }
+}
+
+async fn run_public_clean_room_check_child(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    prep: &PreparePublicReleaseTreeOutput,
+    candidate_check_sha: &str,
+) -> WorkflowResult<ReleaseChildOutcome<ExecuteCheckRunOutput>> {
+    if ctx.patched(P4C_PUBLIC_RELEASE_CHECK_GROUPS_PATCH) {
+        let plan_run_id = allocate_deterministic_run_id(ctx);
+        let plan_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+            .task_queue(ORCHESTRATOR_TASK_QUEUE)
+            .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+            .build();
+        let plan_req = ResolveExecutionPlanInput {
+            run_id: plan_run_id,
+            workitem_id: Some(input.workitem_id.clone()),
+            project_id: input.project_id.clone(),
+            owner: Some(prep.public_owner.clone()),
+            repo: Some(prep.public_repo.clone()),
+            commit_sha: Some(candidate_check_sha.to_string()),
+            base_sha: None,
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: Some(format!("tsf-primary-config:{}", prep.primary_tag_sha)),
+            check_group_name: None,
+            fallback_pool: prep.primary_pool,
+            requested_timeout_minutes: Some(prep.timeout_minutes),
+            explicit_requirements: None,
+        };
+        match ctx
+            .execute_activity(
+                OrchestratorActivities::resolve_execution_plan,
+                plan_req,
+                plan_opts,
+            )
+            .await
+        {
+            Ok(plan_out) if plan_out.check_groups.len() > 1 => {
+                let mut group_outcomes: Vec<(ResolvedCheckGroupPlan, ExecuteCheckRunOutput)> =
+                    Vec::with_capacity(plan_out.check_groups.len());
+                for group in &plan_out.check_groups {
+                    match run_single_public_clean_room_check_child(
+                        ctx,
+                        input,
+                        prep,
+                        candidate_check_sha,
+                        Some(group.plan.clone()),
+                        Some(group.name.clone()),
+                    )
+                    .await?
+                    {
+                        ReleaseChildOutcome::Cancelled => return Ok(ReleaseChildOutcome::Cancelled),
+                        ReleaseChildOutcome::Completed(boxed) => {
+                            let (out, executed_platform_id) = *boxed;
+                            let hard_stop = out.forbidden_path_failure.is_some()
+                                || out.disk_floor_refused.is_some();
+                            let mut actual_group = group.clone();
+                            if let Some(actual_plat) = executed_platform_id {
+                                actual_group.plan.platform_id = PlatformId(actual_plat);
+                            }
+                            group_outcomes.push((actual_group, out));
+                            if hard_stop {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let (agg, _md) = aggregate_check_group_outcomes(&group_outcomes);
+                return Ok(ReleaseChildOutcome::Completed(Box::new(agg)));
+            }
+            Ok(plan_out) => {
+                let (resolved_plan, check_group_name) =
+                    if let Some(only) = plan_out.check_groups.first() {
+                        (Some(only.plan.clone()), Some(only.name.clone()))
+                    } else {
+                        (Some(plan_out.plan), None)
+                    };
+                return match run_single_public_clean_room_check_child(
+                    ctx,
+                    input,
+                    prep,
+                    candidate_check_sha,
+                    resolved_plan,
+                    check_group_name,
+                )
+                .await?
+                {
+                    ReleaseChildOutcome::Cancelled => Ok(ReleaseChildOutcome::Cancelled),
+                    ReleaseChildOutcome::Completed(boxed) => {
+                        Ok(ReleaseChildOutcome::Completed(Box::new(boxed.0)))
+                    }
+                };
+            }
+            Err(err) => {
+                let err_msg =
+                    format!("ResolveExecutionPlan failed for public release check: {err}");
+                return Ok(ReleaseChildOutcome::Completed(Box::new(
+                    ExecuteCheckRunOutput {
+                        run_id: plan_run_id,
+                        passed: false,
+                        check_config_sha: String::new(),
+                        flaky_reruns_allowed: 0,
+                        failing_step: Some("resolve-execution-plan".into()),
+                        exit_code: None,
+                        raw_excerpt: err_msg.clone(),
+                        preflight_failure: Some(
+                            tsf_policy::triage::PreflightFailure::InvalidTsfToml(err_msg),
+                        ),
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        duration_ms: 0,
+                        step_results: Vec::new(),
+                        archive_path: None,
+                        started_at_ms: 0,
+                        finished_at_ms: 0,
+                        adversarial_enabled: false,
+                        force_human_merge: false,
+                        policy_floor_relaxations: Vec::new(),
+                        forbidden_path_failure: None,
+                        climb_measurement: None,
+                        executed_tests: None,
+                        perf_guard_results: Vec::new(),
+                        perf_evidence: None,
+                        verified_companions: Vec::new(),
+                        check_group_name: None,
+                        failure_artifact_paths: Vec::new(),
+                    },
+                )));
+            }
+        }
+    }
+
+    match run_single_public_clean_room_check_child(
+        ctx,
+        input,
+        prep,
+        candidate_check_sha,
+        None,
+        None,
+    )
+    .await?
+    {
+        ReleaseChildOutcome::Cancelled => Ok(ReleaseChildOutcome::Cancelled),
+        ReleaseChildOutcome::Completed(boxed) => {
+            Ok(ReleaseChildOutcome::Completed(Box::new(boxed.0)))
         }
     }
 }

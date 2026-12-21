@@ -447,6 +447,26 @@ impl BareMirrorStore {
         read_blob_from_git_dir(&mirror_path, rev, file_path)
     }
 
+    /// Read `<commit_sha>:<file_path>` from a bare mirror while FIRST verifying that
+    /// `<commit_sha>^{commit}` exists as a readable commit object.
+    ///
+    /// Returns `Ok(None)` ONLY when `<commit_sha>` is a verified existing commit in the mirror
+    /// and `<file_path>` is cleanly absent from that commit's tree. Missing mirrors, missing
+    /// commit objects, or git I/O errors ALWAYS return `Err(...)` (fail-closed).
+    pub fn read_blob_at_verified_commit(
+        &self,
+        owner: &str,
+        repo: &str,
+        commit_sha: &str,
+        file_path: &str,
+    ) -> Result<Option<Vec<u8>>, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        if !mirror_path.exists() {
+            return Err(GitMirrorError::MirrorNotFound(mirror_path));
+        }
+        read_blob_at_verified_commit_from_git_dir(&mirror_path, commit_sha, file_path)
+    }
+
     /// List tracked file paths beneath `path_prefix` directly from a bare mirror at `rev`
     /// without creating any host worktree (`git ls-tree -r --name-only <rev> -- <path_prefix>`).
     pub fn list_tree_paths(
@@ -747,6 +767,83 @@ pub fn read_blob_from_git_dir(
     Err(GitMirrorError::GitCommandFailed {
         args: format!("--git-dir {} cat-file -p {spec}", git_dir.display()),
         stderr: stderr.trim().to_string(),
+    })
+}
+
+/// Read `<commit_sha>:<file_path>` from a local git directory while strictly verifying that
+/// `<commit_sha>^{commit}` exists first so missing/unreadable commit objects are NEVER
+/// confused with a legitimately absent file (`Ok(None)`).
+pub fn read_blob_at_verified_commit_from_git_dir(
+    git_dir: &Path,
+    commit_sha: &str,
+    file_path: &str,
+) -> Result<Option<Vec<u8>>, GitMirrorError> {
+    let commit_spec = format!("{commit_sha}^{{commit}}");
+    let commit_check = git_command(&GitAuth::None, false)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "-e", &commit_spec])
+        .output()?;
+    if !commit_check.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_check.stderr);
+        let detail = if stderr.trim().is_empty() {
+            format!("commit object '{commit_sha}' does not exist in mirror")
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(GitMirrorError::GitCommandFailed {
+            args: format!("--git-dir {} cat-file -e {commit_spec}", git_dir.display()),
+            stderr: detail,
+        });
+    }
+
+    let spec = format!("{commit_sha}:{file_path}");
+    let exists_check = git_command(&GitAuth::None, false)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "-e", &spec])
+        .output()?;
+    if !exists_check.status.success() {
+        // Double-check the commit's tree is readable so mirror corruption still fails closed.
+        let tree_spec = format!("{commit_sha}^{{tree}}");
+        let tree_check = git_command(&GitAuth::None, false)
+            .arg("--git-dir")
+            .arg(git_dir)
+            .args(["cat-file", "-e", &tree_spec])
+            .output()?;
+        if !tree_check.status.success() {
+            return Err(GitMirrorError::GitCommandFailed {
+                args: format!("--git-dir {} cat-file -e {tree_spec}", git_dir.display()),
+                stderr: String::from_utf8_lossy(&tree_check.stderr).trim().to_string(),
+            });
+        }
+        let stderr = String::from_utf8_lossy(&exists_check.stderr);
+        if stderr.trim().is_empty()
+            || stderr.contains("Not a valid object name")
+            || stderr.contains("does not exist")
+            || stderr.contains("exists on disk, but not in")
+            || stderr.contains("path '")
+            || stderr.contains("bad file")
+        {
+            return Ok(None);
+        }
+        return Err(GitMirrorError::GitCommandFailed {
+            args: format!("--git-dir {} cat-file -e {spec}", git_dir.display()),
+            stderr: stderr.trim().to_string(),
+        });
+    }
+
+    let output = git_command(&GitAuth::None, false)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "-p", &spec])
+        .output()?;
+    if output.status.success() {
+        return Ok(Some(output.stdout));
+    }
+    Err(GitMirrorError::GitCommandFailed {
+        args: format!("--git-dir {} cat-file -p {spec}", git_dir.display()),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
     })
 }
 

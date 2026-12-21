@@ -9,7 +9,7 @@ use std::fs;
 use std::future::Future;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -888,6 +888,10 @@ impl Runner for TartRunner {
 
     fn runner_kind(&self) -> &'static str {
         "tart"
+    }
+
+    fn cli_binary_path(&self) -> Option<&Path> {
+        Some(&self.config.tart_bin)
     }
 
     fn guest_home(&self) -> &str {

@@ -19,7 +19,7 @@ use tokio::task::LocalSet;
 use tsf_policy::capacity::{
     CapacityBudget, CapacityGroupBudget, CliSlotKind, LeasePriority, LeaseRequest,
 };
-use tsf_policy::config::{AutonomyMode, RepoRole, RunnerPool};
+use tsf_policy::config::{AutonomyMode, ClimbDirection, RepoRole, RunnerPool};
 use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, SessionTurnState};
 use tsf_policy::execution_plan::{
     CapacityGroupId, PlatformId, ResolvedExecutionPlan, ResourceAllocation, RunnerCapability,
@@ -34,13 +34,15 @@ use tsf_policy::trigger::{
 };
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    CheckStepResult, ExecuteCheckRunInput, ExecuteCheckRunOutput, ExecuteInteractiveTurnInput,
-    ExecuteInteractiveTurnOutput, LookupBaseCheckCacheInput, MarkSessionTurnFailedInput,
-    MarkSessionTurnFailedOutput, MarkSessionTurnInterruptedInput,
-    MarkSessionTurnInterruptedOutput, PersistBrakeOutcomeInput, PersistBrakeOutcomeOutput,
-    PublishBrakeInput, PublishBrakeOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    ReapOrphanRunInput, ReapOrphanRunOutput, RecordBrakePublicationExhaustedInput,
-    RecordBrakePublicationExhaustedOutput, ResolveExecutionPlanInput, ResolveExecutionPlanOutput,
+    CheckStepResult, ClimbBaseScoreSnapshot, ClimbCheckMeasurement, ExecuteCheckRunInput,
+    ExecuteCheckRunOutput, ExecuteInteractiveTurnInput, ExecuteInteractiveTurnOutput,
+    FinalizeClimbCheckOutcomeInput, FinalizeClimbCheckOutcomeOutput, LookupBaseCheckCacheInput,
+    LookupClimbBaseScoreInput, MarkSessionTurnFailedInput, MarkSessionTurnFailedOutput,
+    MarkSessionTurnInterruptedInput, MarkSessionTurnInterruptedOutput, PersistBrakeOutcomeInput,
+    PersistBrakeOutcomeOutput, PublishBrakeInput, PublishBrakeOutput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    RecordBrakePublicationExhaustedInput, RecordBrakePublicationExhaustedOutput,
+    RecordClimbBaseScoreInput, ResolveExecutionPlanInput, ResolveExecutionPlanOutput,
     ResolvedCheckGroupPlan,
 };
 use tsf_workflows::coordinator::{
@@ -157,6 +159,10 @@ struct P4cTestState {
     /// `new_plat` as its `platform_id` so we verify aggregate Brake summaries report the ACTUAL
     /// executed platform (P2 #3)!
     readmit_playwright_platform_id: Option<String>,
+    /// Recorded `record_climb_base_score` calls.
+    recorded_climb_base_scores: Vec<RecordClimbBaseScoreInput>,
+    /// Recorded `finalize_climb_check_outcome` calls.
+    finalized_climbs: Vec<FinalizeClimbCheckOutcomeInput>,
 }
 
 #[derive(Clone)]
@@ -317,6 +323,22 @@ impl P4cTestActivities {
             });
         }
 
+        // Emit a deterministic climb measurement when `climb_name` is set so climb baseline
+        // multi-group workflow tests exercise real base measurement aggregation.
+        let climb_measurement = input.climb_name.as_ref().map(|cname| ClimbCheckMeasurement {
+            climb_name: cname.clone(),
+            direction: ClimbDirection::Maximize,
+            min_delta: 0.01,
+            target_score: None,
+            samples: if input.is_base_check {
+                vec![100.0, 101.0, 102.0]
+            } else {
+                vec![110.0, 111.0, 112.0]
+            },
+            median_score: if input.is_base_check { 101.0 } else { 111.0 },
+            unit: "ops/s".into(),
+        });
+
         Ok(ExecuteCheckRunOutput {
             run_id: input.run_id,
             passed: true,
@@ -344,7 +366,7 @@ impl P4cTestActivities {
             force_human_merge: false,
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
-            climb_measurement: None,
+            climb_measurement,
             executed_tests: Some(10),
             perf_guard_results: Vec::new(),
             perf_evidence: None,
@@ -379,6 +401,46 @@ impl P4cTestActivities {
             return Ok(None);
         }
         Ok(Some(BaseCheckResult::Passed))
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupClimbBaseScore)]
+    async fn lookup_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: LookupClimbBaseScoreInput,
+    ) -> Result<Option<ClimbBaseScoreSnapshot>, ActivityError> {
+        Ok(None)
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordClimbBaseScore)]
+    async fn record_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RecordClimbBaseScoreInput,
+    ) -> Result<bool, ActivityError> {
+        self.state.lock().unwrap().recorded_climb_base_scores.push(input);
+        Ok(true)
+    }
+
+    #[activity(definition = tsf_workflows::activities::FinalizeClimbCheckOutcome)]
+    async fn finalize_climb_check_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FinalizeClimbCheckOutcomeInput,
+    ) -> Result<FinalizeClimbCheckOutcomeOutput, ActivityError> {
+        self.state.lock().unwrap().finalized_climbs.push(input);
+        Ok(FinalizeClimbCheckOutcomeOutput {
+            accepted: true,
+            discarded: false,
+            dead_end_recorded: false,
+            climb_result_event_id: Some(1),
+            check_run_id: Some(1),
+            improvement: Some(10.0),
+            base_score: Some(101.0),
+            candidate_score: Some(111.0),
+            unit: Some("ops/s".into()),
+            summary: "climb baseline multi-group passed".into(),
+        })
     }
 
     #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
@@ -1213,6 +1275,7 @@ async fn interactive_turn_workflow_resolves_plan_and_readmits_on_drift() {
         .await;
 }
 
+
 /// Deliverable 3(d): Unified 128 GiB `CapacityCoordinatorWorkflow` admits `studio-linux` +
 /// `studio-linux-vm` (`12288 MiB`, `max_concurrent_runs = 1`) + `studio-macos` +
 /// `trusted_macos_release` strictly within the `96 GiB` active ceiling and preserves
@@ -1498,6 +1561,7 @@ async fn unified_128gib_coordinator_enforces_96gib_ceiling_and_resource_groups()
         })
         .await;
 }
+
 
 /// P1 #6: An already-running `CapacityCoordinatorWorkflow` started WITHOUT `studio-linux-vm`
 /// keeps a Run targeting `studio-linux-vm` queued, and immediately admits it as soon as
@@ -2436,3 +2500,219 @@ async fn coordinator_enqueue_lease_respects_priority_queue_without_external_work
         })
         .await;
 }
+
+#[tokio::test]
+async fn p4c_r3_p1_3_multi_group_v2_climb_baseline_cache_miss_executes_each_group_independently() {
+    let env = start_env().await;
+    let client = env.client().clone();
+
+    let state = Arc::new(Mutex::new(P4cTestState {
+        multi_group_v2: true,
+        ..Default::default()
+    }));
+    let activities = P4cTestActivities {
+        state: Arc::clone(&state),
+    };
+
+    let rt = Runtime::from_current_tokio(Default::default()).expect("runtime");
+    let mut orch_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<RunWorkflow>()
+            .unwrap()
+            .register_workflow::<WorkItemWorkflow>()
+            .unwrap()
+            .register_activities(activities.clone())
+            .build(),
+    )
+    .expect("orch worker");
+
+    let mut runner_worker = Worker::new(
+        &rt,
+        client.clone(),
+        WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+            .register_activities(activities)
+            .build(),
+    )
+    .expect("runner worker");
+
+    let orch_handle = orch_worker.shutdown_handle();
+    let runner_handle = runner_worker.shutdown_handle();
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let w1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let w2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: unified_128gib_budget(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .expect("start coordinator");
+
+            let wi_id = workitem_pr_workflow_id("mikeacjones", "climb-v2", 77);
+            let wi_handle = client
+                .start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wi_id.clone(),
+                        project_id: "climb-v2".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "climb-v2".into(),
+                        kind: WorkItemKind::PrReview,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        enable_rework_execution: false,
+                        operator_login: "mikeacjones".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                        inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &wi_id).build(),
+                )
+                .await
+                .expect("start workitem");
+
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "del-climb-v2-1".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "head_climb_v2_sha".into(),
+                        pr_number: Some(77),
+                        head_sha: Some("head_climb_v2_sha".into()),
+                        base_sha: Some("base_climb_v2_sha".into()),
+                        head_branch: Some("tsf/climb/throughput-1".into()),
+                        climb_name: Some("throughput".into()),
+                        is_draft: Some(false),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("signal climb PR opened");
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if !state.lock().unwrap().finalized_climbs.is_empty() {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for multi-group climb baseline & finalization; check_inputs={:?}",
+                    state.lock().unwrap().check_inputs
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            {
+                let st = state.lock().unwrap();
+                let head_checks: Vec<&ExecuteCheckRunInput> = st
+                    .check_inputs
+                    .iter()
+                    .filter(|c| !c.is_base_check)
+                    .collect();
+                let base_checks: Vec<&ExecuteCheckRunInput> = st
+                    .check_inputs
+                    .iter()
+                    .filter(|c| c.is_base_check)
+                    .collect();
+
+                assert_eq!(
+                    head_checks.len(),
+                    2,
+                    "expected 2 candidate check group runs, got: {head_checks:?}"
+                );
+                assert_eq!(
+                    base_checks.len(),
+                    2,
+                    "multi-group v2 climb baseline cache miss MUST run EACH group independently on its own child RunWorkflow, got: {base_checks:?}"
+                );
+                let base_group_names: Vec<Option<&str>> = base_checks
+                    .iter()
+                    .map(|c| c.check_group_name.as_deref())
+                    .collect();
+                assert_eq!(
+                    base_group_names,
+                    vec![Some("rust-and-web"), Some("playwright-e2e")],
+                    "climb baseline MUST pass explicit check_group_name for every v2 group (NEVER unnamed None!)"
+                );
+                assert!(
+                    base_checks.iter().all(|c| c.resolved_plan.is_some()),
+                    "every climb baseline group run MUST carry an admitted ResolvedExecutionPlan"
+                );
+                assert!(
+                    base_checks
+                        .iter()
+                        .all(|c| c.climb_name.as_deref() == Some("throughput")),
+                    "every climb baseline group run MUST carry climb_name"
+                );
+                assert_eq!(
+                    st.recorded_climb_base_scores.len(),
+                    1,
+                    "aggregated climb baseline measurement must be recorded once"
+                );
+                assert_eq!(st.finalized_climbs.len(), 1);
+                assert!(st.finalized_climbs[0].base_score_snapshot.is_some());
+            }
+
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "del-climb-v2-close".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("closed".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "closed".into(),
+                        pr_number: Some(77),
+                        ..Default::default()
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("close workitem");
+            let _ = wi_handle.get_result(Default::default()).await;
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("shutdown coordinator");
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_handle();
+            runner_handle();
+            let _ = w1.await;
+            let _ = w2.await;
+        })
+        .await;
+}
+

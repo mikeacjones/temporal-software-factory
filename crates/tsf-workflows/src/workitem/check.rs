@@ -54,6 +54,11 @@ pub const P4C_CHECK_GROUPS_PATCH: &str = "p4c_check_groups_v1";
 /// Gate-5 grouped execution replays deterministically.
 pub const P4C_GATE5_BASE_CHECK_GROUPS_PATCH: &str = "p4c_gate5_base_check_groups_v1";
 
+/// Distinct Temporal patch marker enabling Phase 4C grouped execution on the climb baseline
+/// clean-room check cache-miss path so multi-group `.tsf.toml` v2 repos execute each group on its
+/// own admitted child `RunWorkflow` while preserving replay of pre-patch histories.
+pub const P4C_CLIMB_BASE_CHECK_GROUPS_PATCH: &str = "p4c_climb_base_check_groups_v1";
+
 pub(crate) fn publish_brake_retry_policy(timing: WorkflowTimingConfig) -> RetryPolicy {
     if timing.stall_deadline_secs < 60 {
         RetryPolicy::builder()
@@ -1872,131 +1877,274 @@ async fn finalize_climb_check_flow(
         && base_score_snapshot.is_none()
         && let Some(ref base_sha) = pending.base_sha
     {
-        match execute_child_check_run(
-            ctx,
-            input,
-            ChildCheckRequest {
-                owner: eff_owner,
-                repo: eff_repo,
-                target_sha: base_sha,
-                base_sha: None,
-                pr_number: pending.pr_number,
-                is_base_check: true,
-                watch_head_sha: &pending.head_sha,
-                climb_name: Some(climb_name.to_string()),
-                resolved_plan: None,
-                check_group_name: None,
-            },
-        )
-        .await?
-        {
-            ChildCheckResult::Cancelled => return Ok(()),
-            ChildCheckResult::Completed {
-                output: base_out, ..
-            } => {
-                if !base_out.passed || base_out.climb_measurement.is_none() {
-                    let reason = if let Some(ref f) = base_out.forbidden_path_failure {
-                        f.clone()
-                    } else if !base_out.passed {
-                        format!(
-                            "Base branch `{}` failed deterministic checks during climb baseline (`{}`).",
-                            short_sha(base_sha),
-                            base_out.failing_step.as_deref().unwrap_or("check"),
-                        )
-                    } else {
-                        format!(
-                            "Base branch `{}` did not produce metric_cmd samples for climb `{climb_name}`.",
-                            short_sha(base_sha),
-                        )
-                    };
-                    publish_check_effects(
-                        ctx,
-                        input.timing,
-                        true,
-                        PublishCheckEffectsInput {
-                            run_id: base_out.run_id,
-                            workitem_id: input.workitem_id.clone(),
-                            project_id: input.project_id.clone(),
-                            owner: eff_owner.to_string(),
-                            repo: eff_repo.to_string(),
-                            pr_number: pending.pr_number,
-                            issue_number: pending.issue_number,
-                            head_sha: base_sha.clone(),
-                            base_sha: Some(base_sha.clone()),
-                            epoch_id,
-                            pool: input.default_pool,
-                            check_config_sha: if base_out.check_config_sha.is_empty() {
-                                check_out.check_config_sha.clone()
-                            } else {
-                                base_out.check_config_sha.clone()
-                            },
-                            is_base_check: true,
-                            publish_github_check: true,
-                            conclusion: CheckRunConclusion::ActionRequired,
-                            ci_health_kind: CiHealthKind::Fail,
-                            fault_code: Some(FaultCode::BaseBranchBroken),
-                            failing_step: base_out.failing_step.clone(),
-                            failure_sig_hash: None,
-                            title: format!("tsf/check halted (BaseBranchBroken) for climb `{climb_name}`"),
-                            summary: reason.clone(),
-                            excerpt: base_out.raw_excerpt.clone(),
-                            duration_ms: base_out.duration_ms,
-                            started_at_ms: base_out.started_at_ms,
-                            finished_at_ms: base_out.finished_at_ms,
-                            pinned_status_message: Some(format!(
-                                "`tsf/check` halted on `{}` (`BaseBranchBroken`): {reason}",
-                                short_sha(&pending.head_sha)
-                            )),
-                            loud_escalation_message: Some(format!(
-                                "@{DEFAULT_OPERATOR_LOGIN} `tsf/check` halted (`BaseBranchBroken`): {reason}\n\n`0` rework strikes consumed."
-                            )),
-                            add_labels: vec!["needs-human".into(), "tsf:fault".into()],
-                            trigger_global_ops: false,
-                            step_results: base_out.step_results.clone(),
-                            verified_companions: Vec::new(),
-                        },
+        let base_climb_out: Option<ExecuteCheckRunOutput> =
+            if ctx.patched(P4C_CLIMB_BASE_CHECK_GROUPS_PATCH) {
+                let base_plan_run_id = allocate_deterministic_run_id(ctx);
+                let plan_opts =
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                        .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+                        .build();
+                let base_plan_req = ResolveExecutionPlanInput {
+                    run_id: base_plan_run_id,
+                    workitem_id: Some(input.workitem_id.clone()),
+                    project_id: input.project_id.clone(),
+                    owner: Some(eff_owner.to_string()),
+                    repo: Some(eff_repo.to_string()),
+                    commit_sha: Some(base_sha.clone()),
+                    base_sha: None,
+                    task_kind: ExecutionPlanTaskKind::Check,
+                    task_name: None,
+                    check_group_name: None,
+                    fallback_pool: input.default_pool,
+                    requested_timeout_minutes: None,
+                    explicit_requirements: None,
+                };
+                match ctx
+                    .execute_activity(
+                        OrchestratorActivities::resolve_execution_plan,
+                        base_plan_req,
+                        plan_opts,
                     )
-                    .await?;
-
-                    ctx.state_mut(|s| {
-                        s.halted = true;
-                        s.phase_label = "halted".into();
-                        s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
-                        s.last_fault_code = Some(FaultCode::BaseBranchBroken);
-                        s.completed_check_runs = s.completed_check_runs.saturating_add(1);
-                    });
-                    return Ok(());
+                    .await
+                {
+                    Ok(plan_out) if plan_out.check_groups.len() > 1 => {
+                        let mut base_group_outcomes: Vec<(
+                            ResolvedCheckGroupPlan,
+                            ExecuteCheckRunOutput,
+                        )> = Vec::with_capacity(plan_out.check_groups.len());
+                        for group in &plan_out.check_groups {
+                            match execute_child_check_run(
+                                ctx,
+                                input,
+                                ChildCheckRequest {
+                                    owner: eff_owner,
+                                    repo: eff_repo,
+                                    target_sha: base_sha,
+                                    base_sha: None,
+                                    pr_number: pending.pr_number,
+                                    is_base_check: true,
+                                    watch_head_sha: &pending.head_sha,
+                                    climb_name: Some(climb_name.to_string()),
+                                    resolved_plan: Some(group.plan.clone()),
+                                    check_group_name: Some(group.name.clone()),
+                                },
+                            )
+                            .await?
+                            {
+                                ChildCheckResult::Cancelled => return Ok(()),
+                                ChildCheckResult::Completed {
+                                    output: out,
+                                    executed_platform_id,
+                                } => {
+                                    let hard_stop = out.forbidden_path_failure.is_some()
+                                        || out.disk_floor_refused.is_some();
+                                    let mut actual_group = group.clone();
+                                    if let Some(actual_plat) = executed_platform_id {
+                                        actual_group.plan.platform_id = PlatformId(actual_plat);
+                                    }
+                                    base_group_outcomes.push((actual_group, *out));
+                                    if hard_stop {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let (agg, _md) = aggregate_check_group_outcomes(&base_group_outcomes);
+                        Some(agg)
+                    }
+                    Ok(plan_out) => {
+                        let (resolved_plan, check_group_name) =
+                            if let Some(only) = plan_out.check_groups.first() {
+                                (Some(only.plan.clone()), Some(only.name.clone()))
+                            } else {
+                                (Some(plan_out.plan), None)
+                            };
+                        match execute_child_check_run(
+                            ctx,
+                            input,
+                            ChildCheckRequest {
+                                owner: eff_owner,
+                                repo: eff_repo,
+                                target_sha: base_sha,
+                                base_sha: None,
+                                pr_number: pending.pr_number,
+                                is_base_check: true,
+                                watch_head_sha: &pending.head_sha,
+                                climb_name: Some(climb_name.to_string()),
+                                resolved_plan,
+                                check_group_name,
+                            },
+                        )
+                        .await?
+                        {
+                            ChildCheckResult::Cancelled => None,
+                            ChildCheckResult::Completed { output: out, .. } => Some(*out),
+                        }
+                    }
+                    Err(err) => {
+                        let err_msg =
+                            format!("ResolveExecutionPlan failed for climb base_sha: {err}");
+                        Some(ExecuteCheckRunOutput {
+                            run_id: base_plan_run_id,
+                            passed: false,
+                            check_config_sha: check_out.check_config_sha.clone(),
+                            flaky_reruns_allowed: 0,
+                            failing_step: Some("resolve-execution-plan".into()),
+                            exit_code: None,
+                            raw_excerpt: err_msg.clone(),
+                            preflight_failure: Some(
+                                tsf_policy::triage::PreflightFailure::InvalidTsfToml(err_msg),
+                            ),
+                            runner_failure: None,
+                            disk_floor_refused: None,
+                            duration_ms: 0,
+                            step_results: Vec::new(),
+                            archive_path: None,
+                            started_at_ms: 0,
+                            finished_at_ms: 0,
+                            adversarial_enabled: false,
+                            force_human_merge: false,
+                            policy_floor_relaxations: Vec::new(),
+                            forbidden_path_failure: None,
+                            climb_measurement: None,
+                            executed_tests: None,
+                            perf_guard_results: Vec::new(),
+                            perf_evidence: None,
+                            verified_companions: Vec::new(),
+                            check_group_name: None,
+                            failure_artifact_paths: Vec::new(),
+                        })
+                    }
                 }
+            } else {
+                match execute_child_check_run(
+                    ctx,
+                    input,
+                    ChildCheckRequest {
+                        owner: eff_owner,
+                        repo: eff_repo,
+                        target_sha: base_sha,
+                        base_sha: None,
+                        pr_number: pending.pr_number,
+                        is_base_check: true,
+                        watch_head_sha: &pending.head_sha,
+                        climb_name: Some(climb_name.to_string()),
+                        resolved_plan: None,
+                        check_group_name: None,
+                    },
+                )
+                .await?
+                {
+                    ChildCheckResult::Cancelled => None,
+                    ChildCheckResult::Completed { output: out, .. } => Some(*out),
+                }
+            };
 
-                if let Some(ref measurement) = base_out.climb_measurement {
-                    let config_sha = if base_out.check_config_sha.is_empty() {
+        let Some(base_out) = base_climb_out else {
+            return Ok(());
+        };
+        if !base_out.passed || base_out.climb_measurement.is_none() {
+            let reason = if let Some(ref f) = base_out.forbidden_path_failure {
+                f.clone()
+            } else if !base_out.passed {
+                format!(
+                    "Base branch `{}` failed deterministic checks during climb baseline (`{}`).",
+                    short_sha(base_sha),
+                    base_out.failing_step.as_deref().unwrap_or("check"),
+                )
+            } else {
+                format!(
+                    "Base branch `{}` did not produce metric_cmd samples for climb `{climb_name}`.",
+                    short_sha(base_sha),
+                )
+            };
+            publish_check_effects(
+                ctx,
+                input.timing,
+                true,
+                PublishCheckEffectsInput {
+                    run_id: base_out.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: eff_owner.to_string(),
+                    repo: eff_repo.to_string(),
+                    pr_number: pending.pr_number,
+                    issue_number: pending.issue_number,
+                    head_sha: base_sha.clone(),
+                    base_sha: Some(base_sha.clone()),
+                    epoch_id,
+                    pool: input.default_pool,
+                    check_config_sha: if base_out.check_config_sha.is_empty() {
                         check_out.check_config_sha.clone()
                     } else {
                         base_out.check_config_sha.clone()
-                    };
-                    let now_ms = deterministic_workflow_time_ms(ctx) as i64;
-                    ctx.execute_activity(
-                        OrchestratorActivities::record_climb_base_score,
-                        RecordClimbBaseScoreInput {
-                            run_id: base_out.run_id,
-                            project_id: input.project_id.clone(),
-                            repo: repo_slug.to_string(),
-                            base_sha: base_sha.clone(),
-                            climb_name: climb_name.to_string(),
-                            check_config_sha: config_sha,
-                            measurement: measurement.clone(),
-                            now_ms,
-                        },
-                        orch_short.clone(),
-                    )
-                    .await?;
-                    base_score_snapshot = Some(ClimbBaseScoreSnapshot {
-                        median_score: measurement.median_score,
-                        unit: measurement.unit.clone(),
-                        samples: measurement.samples.clone(),
-                    });
-                }
-            }
+                    },
+                    is_base_check: true,
+                    publish_github_check: true,
+                    conclusion: CheckRunConclusion::ActionRequired,
+                    ci_health_kind: CiHealthKind::Fail,
+                    fault_code: Some(FaultCode::BaseBranchBroken),
+                    failing_step: base_out.failing_step.clone(),
+                    failure_sig_hash: None,
+                    title: format!("tsf/check halted (BaseBranchBroken) for climb `{climb_name}`"),
+                    summary: reason.clone(),
+                    excerpt: base_out.raw_excerpt.clone(),
+                    duration_ms: base_out.duration_ms,
+                    started_at_ms: base_out.started_at_ms,
+                    finished_at_ms: base_out.finished_at_ms,
+                    pinned_status_message: Some(format!(
+                        "`tsf/check` halted on `{}` (`BaseBranchBroken`): {reason}",
+                        short_sha(&pending.head_sha)
+                    )),
+                    loud_escalation_message: Some(format!(
+                        "@{DEFAULT_OPERATOR_LOGIN} `tsf/check` halted (`BaseBranchBroken`): {reason}\n\n`0` rework strikes consumed."
+                    )),
+                    add_labels: vec!["needs-human".into(), "tsf:fault".into()],
+                    trigger_global_ops: false,
+                    step_results: base_out.step_results.clone(),
+                    verified_companions: Vec::new(),
+                },
+            )
+            .await?;
+
+            ctx.state_mut(|s| {
+                s.halted = true;
+                s.phase_label = "halted".into();
+                s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
+                s.last_fault_code = Some(FaultCode::BaseBranchBroken);
+                s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+            });
+            return Ok(());
+        }
+
+        if let Some(ref measurement) = base_out.climb_measurement {
+            let config_sha = if base_out.check_config_sha.is_empty() {
+                check_out.check_config_sha.clone()
+            } else {
+                base_out.check_config_sha.clone()
+            };
+            let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+            ctx.execute_activity(
+                OrchestratorActivities::record_climb_base_score,
+                RecordClimbBaseScoreInput {
+                    run_id: base_out.run_id,
+                    project_id: input.project_id.clone(),
+                    repo: repo_slug.to_string(),
+                    base_sha: base_sha.clone(),
+                    climb_name: climb_name.to_string(),
+                    check_config_sha: config_sha,
+                    measurement: measurement.clone(),
+                    now_ms,
+                },
+                orch_short.clone(),
+            )
+            .await?;
+            base_score_snapshot = Some(ClimbBaseScoreSnapshot {
+                median_score: measurement.median_score,
+                unit: measurement.unit.clone(),
+                samples: measurement.samples.clone(),
+            });
         }
     }
 

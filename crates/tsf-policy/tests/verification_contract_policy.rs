@@ -1175,6 +1175,83 @@ artifacts_on_failure = ["playwright-report/**", "test-results/**"]
     assert_eq!(add_eval.effective_check_groups[0].artifacts_on_failure.len(), 3);
 }
 
+#[test]
+fn base_anchored_policy_floor_materializes_inherited_head_runner_capabilities_and_arch() {
+    // Codex R3 P1-4 exact scenario:
+    // Base group `unit` explicitly lists `requires = ["rust"]`.
+    // Head moves `requires = ["rust", "node22"]` and `arch = "arm64"` into `[runner]`
+    // and leaves `[[check_groups]]` `requires` empty so `unit` inherits them from `[runner]`.
+    // The merged effective check group MUST materialize BOTH `"rust"` AND `"node22"` (plus
+    // `"arm64"`) so base group's explicit `requires` NEVER masks head's inherited capabilities!
+    let base_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+timeout_minutes = 20
+
+[[check_groups]]
+name = "unit"
+requires = ["rust"]
+checks = [
+  { name = "cargo-test", tier = "hermetic", cmd = "cargo test" },
+]
+"#;
+    let head_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+arch = "arm64"
+resources = "heavy"
+requires = ["rust", "node22"]
+timeout_minutes = 20
+
+[[check_groups]]
+name = "unit"
+checks = [
+  { name = "cargo-test", tier = "hermetic", cmd = "cargo test" },
+]
+"#;
+
+    let base_cfg = RepoConfig::from_toml_str(base_toml).unwrap();
+    let head_cfg = RepoConfig::from_toml_str(head_toml).unwrap();
+    let eval = evaluate_base_anchored_repo_config(
+        Some(&base_cfg),
+        &head_cfg,
+        AutonomyMode::AutonomousSquash,
+    );
+
+    assert!(
+        eval.relaxations.is_empty(),
+        "moving + extending capabilities into [runner] is NOT a relaxation: {:?}",
+        eval.relaxations
+    );
+    assert_eq!(eval.rejected_fault, None);
+    assert!(!eval.force_human_merge);
+    assert_eq!(eval.effective_check_groups.len(), 1);
+
+    let merged = &eval.effective_check_groups[0];
+    let effective = merged.effective_requirements(&head_cfg.runner);
+    let cap_names: std::collections::BTreeSet<&str> =
+        effective.requires.iter().map(|c| c.as_str()).collect();
+    assert!(
+        cap_names.contains("rust") && cap_names.contains("node22"),
+        "merged group MUST require BOTH 'rust' AND inherited 'node22', got: {cap_names:?}"
+    );
+    assert_eq!(
+        effective.arch.as_deref(),
+        Some("arm64"),
+        "merged group MUST materialize inherited head [runner].arch"
+    );
+    assert_eq!(
+        effective.resources,
+        tsf_policy::execution_plan::ResourceTier::Heavy,
+        "merged group MUST materialize upgraded inherited head [runner].resources"
+    );
+}
+
 
 
 

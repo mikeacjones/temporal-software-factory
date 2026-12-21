@@ -129,6 +129,7 @@ impl LiveExecutionPlanResolver {
         owner: Option<&str>,
         repo: Option<&str>,
         commit_sha: Option<&str>,
+        fail_closed_on_unreadable: bool,
     ) -> Result<Option<RepoConfig>, ActivityError> {
         let (Some(owner), Some(repo), Some(commit_sha)) = (
             owner.map(str::trim).filter(|s| !s.is_empty()),
@@ -139,9 +140,9 @@ impl LiveExecutionPlanResolver {
         };
 
         let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-        let mut blob = mirrors.read_blob(owner, repo, commit_sha, ".tsf.toml");
-        if matches!(blob, Err(_) | Ok(None)) && self.sync_mirror_if_missing {
-            let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
+        let mut blob = mirrors.read_blob_at_verified_commit(owner, repo, commit_sha, ".tsf.toml");
+        if blob.is_err() && self.sync_mirror_if_missing {
+            let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
                 state_dir: &self.state_dir,
                 github_client: self.github_client.as_ref(),
                 git_remote_base_url: self.git_remote_base_url.as_deref(),
@@ -151,7 +152,14 @@ impl LiveExecutionPlanResolver {
                 extra_refspecs: &[],
             })
             .await?;
-            blob = mirrors.read_blob(owner, repo, commit_sha, ".tsf.toml");
+            if let Err(sync_err) = sync_res {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "failed to sync bare mirror for {owner}/{repo}@{commit_sha}: {sync_err}"
+                    )),
+                )));
+            }
+            blob = mirrors.read_blob_at_verified_commit(owner, repo, commit_sha, ".tsf.toml");
         }
 
         match blob {
@@ -168,8 +176,30 @@ impl LiveExecutionPlanResolver {
                 })?;
                 Ok(Some(parsed))
             }
-            Ok(None) | Err(_) => Ok(None),
+            Ok(None) => Ok(None),
+            Err(err) if fail_closed_on_unreadable => Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "cannot read pinned repository config {owner}/{repo}@{commit_sha}: {err}"
+                )),
+            ))),
+            Err(_) => Ok(None),
         }
+    }
+
+    fn resolve_primary_repo_coordinates(&self, project_id: &str) -> Option<(String, String)> {
+        let raw = std::fs::read_to_string(&self.projects_path).ok()?;
+        let cfg = ProjectsConfig::from_toml_str(&raw).ok()?;
+        let proj = cfg.projects.iter().find(|p| p.project_id == project_id)?;
+        let primary = proj.primary_repo()?;
+        if !primary.owner.trim().is_empty() && !primary.name.trim().is_empty() {
+            return Some((primary.owner.trim().to_string(), primary.name.trim().to_string()));
+        }
+        primary
+            .repository
+            .as_deref()
+            .and_then(|slug| slug.trim().split_once('/'))
+            .filter(|(o, r)| !o.trim().is_empty() && !r.trim().is_empty())
+            .map(|(o, r)| (o.trim().to_string(), r.trim().to_string()))
     }
 
     fn resolve_interactive_repo_coordinates(
@@ -286,13 +316,34 @@ impl LiveExecutionPlanResolver {
                     input.commit_sha.clone(),
                 )
             };
-        let repo_cfg = self
+        let mut repo_cfg = self
             .read_pinned_repo_config(
                 eff_owner.as_deref(),
                 eff_repo.as_deref(),
                 eff_commit_sha.as_deref(),
+                false,
             )
             .await?;
+        if repo_cfg.is_none()
+            && input.task_kind == ExecutionPlanTaskKind::Check
+            && let Some(primary_rev) = input
+                .task_name
+                .as_deref()
+                .and_then(|t| t.strip_prefix("tsf-primary-config:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some((primary_owner, primary_repo)) =
+                self.resolve_primary_repo_coordinates(&input.project_id)
+        {
+            repo_cfg = self
+                .read_pinned_repo_config(
+                    Some(primary_owner.as_str()),
+                    Some(primary_repo.as_str()),
+                    Some(primary_rev),
+                    true,
+                )
+                .await?;
+        }
         let descriptors = self.registry.inspect_descriptors().await;
 
         if let Some(ref explicit_req) = input.explicit_requirements {
@@ -321,6 +372,7 @@ impl LiveExecutionPlanResolver {
                         eff_owner.as_deref(),
                         eff_repo.as_deref(),
                         input.base_sha.as_deref(),
+                        true,
                     )
                     .await?
                 } else {

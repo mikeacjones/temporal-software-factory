@@ -574,13 +574,11 @@ pub fn evaluate_base_anchored_repo_config(
                     .and_then(|a| a.parse::<RunnerArch>().ok())
                     .or(base_group.arch);
                 restored_group.resources = Some(base_req.resources);
-                if restored_group.requires.is_empty() {
-                    restored_group.requires = base_req
-                        .requires
-                        .iter()
-                        .map(|c| c.as_str().to_string())
-                        .collect();
-                }
+                restored_group.requires = base_req
+                    .requires
+                    .iter()
+                    .map(|c| c.as_str().to_string())
+                    .collect();
                 effective_check_groups.push(restored_group);
             }
             Some(head_group) => {
@@ -588,50 +586,46 @@ pub fn evaluate_base_anchored_repo_config(
                 let mut merged_group = base_group.clone();
 
                 // a. Base-anchored floor on `os`, `arch`, `resources`, and `requires`.
+                // Materialize ALL effective requirements directly onto `merged_group` so
+                // inherited `[runner]` capabilities/arch/resources in either base or head are
+                // never masked by explicit group-level fields.
                 if head_req.os != base_req.os {
                     relaxations.push(format!(
                         "[[check_groups]] '{}' os was altered from '{}' to '{}'",
                         base_group.name, base_req.os, head_req.os
                     ));
-                    merged_group.os = base_req.os.parse::<RunnerOs>().ok().or(base_group.os);
-                } else if merged_group.os.is_none() && head_group.os.is_some() {
-                    merged_group.os = head_group.os;
                 }
+                merged_group.os = base_req.os.parse::<RunnerOs>().ok().or(base_group.os);
 
                 if base_req.arch.is_some() && head_req.arch != base_req.arch {
                     relaxations.push(format!(
                         "[[check_groups]] '{}' arch was altered from '{:?}' to '{:?}'",
                         base_group.name, base_req.arch, head_req.arch
                     ));
-                    merged_group.arch = base_req
-                        .arch
-                        .as_deref()
-                        .and_then(|a| a.parse::<RunnerArch>().ok())
-                        .or(base_group.arch);
-                } else if base_req.arch.is_none() && head_req.arch.is_some() {
-                    merged_group.arch = head_group.arch;
                 }
+                merged_group.arch = base_req
+                    .arch
+                    .as_deref()
+                    .or(head_req.arch.as_deref())
+                    .and_then(|a| a.parse::<RunnerArch>().ok())
+                    .or(base_group.arch)
+                    .or(head_group.arch);
 
-                if resource_tier_rank(head_req.resources) < resource_tier_rank(base_req.resources) {
+                let merged_resources = if resource_tier_rank(head_req.resources)
+                    < resource_tier_rank(base_req.resources)
+                {
                     relaxations.push(format!(
                         "[[check_groups]] '{}' resources was downgraded from {:?} to {:?}",
                         base_group.name, base_req.resources, head_req.resources
                     ));
-                    merged_group.resources = Some(base_req.resources);
-                } else if resource_tier_rank(head_req.resources)
-                    > resource_tier_rank(base_req.resources)
-                {
-                    merged_group.resources = Some(head_req.resources);
-                } else if merged_group.resources.is_none()
-                    && head_cfg.runner.resources != base.runner.resources
-                {
-                    merged_group.resources = Some(base_req.resources);
-                }
+                    base_req.resources
+                } else {
+                    head_req.resources
+                };
+                merged_group.resources = Some(merged_resources);
 
-                let mut removed_any_cap = false;
                 for base_cap in &base_req.requires {
                     if !head_req.requires.contains(base_cap) {
-                        removed_any_cap = true;
                         relaxations.push(format!(
                             "[[check_groups]] '{}' removed required capability '{}'",
                             base_group.name,
@@ -639,42 +633,14 @@ pub fn evaluate_base_anchored_repo_config(
                         ));
                     }
                 }
-                if removed_any_cap
-                    || (!merged_group.requires.is_empty() && !head_group.requires.is_empty())
-                {
-                    if merged_group.requires.is_empty() {
-                        merged_group.requires = base_req
-                            .requires
-                            .iter()
-                            .map(|c| c.as_str().to_string())
-                            .collect();
+                let mut merged_caps: Vec<String> = Vec::new();
+                let mut seen_caps: BTreeSet<String> = BTreeSet::new();
+                for cap in base_req.requires.iter().chain(head_req.requires.iter()) {
+                    if seen_caps.insert(cap.as_str().to_string()) {
+                        merged_caps.push(cap.as_str().to_string());
                     }
-                    let mut seen_caps: BTreeSet<String> =
-                        merged_group.requires.iter().cloned().collect();
-                    for base_cap in &base_req.requires {
-                        if seen_caps.insert(base_cap.as_str().to_string()) {
-                            merged_group.requires.push(base_cap.as_str().to_string());
-                        }
-                    }
-                    for head_cap in &head_group.requires {
-                        if seen_caps.insert(head_cap.clone()) {
-                            merged_group.requires.push(head_cap.clone());
-                        }
-                    }
-                } else if !head_group.requires.is_empty() {
-                    let mut merged_caps: Vec<String> = base_req
-                        .requires
-                        .iter()
-                        .map(|c| c.as_str().to_string())
-                        .collect();
-                    let mut seen_caps: BTreeSet<String> = merged_caps.iter().cloned().collect();
-                    for head_cap in &head_group.requires {
-                        if seen_caps.insert(head_cap.clone()) {
-                            merged_caps.push(head_cap.clone());
-                        }
-                    }
-                    merged_group.requires = merged_caps;
                 }
+                merged_group.requires = merged_caps;
 
                 // b. Base-anchored floor on `prep_commands`.
                 if !base_group.prep_commands.is_empty() {

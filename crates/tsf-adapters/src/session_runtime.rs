@@ -96,7 +96,7 @@ use crate::runner_backend::{
     InteractiveTurnWorkload, ResourceOwnership, RunnerBackend, RunnerBackendRegistry,
     RunnerExecutionHook, RunnerWorkload, WorkloadExecutionOptions,
 };
-use crate::tart_runner::TART_GUEST_HOME;
+use crate::tart_runner::{TART_GUEST_HOME, TART_GUEST_RUN_DIR};
 use crate::time::current_unix_ms;
 
 /// Environment variable overriding the digest-pinned Linux bootstrap container image.
@@ -11256,7 +11256,24 @@ impl RunnerSessionTurnExecutor {
             stage_restored_continuation_dir(&staging.continuation_dir, bundle)?;
         }
 
+        let is_tart_vm = plan.isolation == RunnerIsolationProfile::DisposableVmSoftnet
+            || backend.platform_config().os == RunnerOs::Macos;
+        let guest_mcp_dir = if is_tart_vm {
+            format!("{TART_GUEST_RUN_DIR}/tsf-mcp")
+        } else {
+            CONTAINER_MCP_CONFIG_DIR.to_string()
+        };
+        let guest_mcp_config_path = format!("{guest_mcp_dir}/tsf-mcp-session.json");
+        let guest_mcp_broker_sock = format!("{guest_mcp_dir}/broker.sock");
+        let tart_relay_guest_path = format!("{TART_GUEST_RUN_DIR}/tsf-mcp-relay");
+        let guest_tsf_bin_path = if is_tart_vm && cfg.tsf_bin_host_mount.is_some() {
+            format!("{TART_GUEST_RUN_DIR}/tsf")
+        } else {
+            cfg.tsf_bin_container_path.clone()
+        };
+
         let mut broker_guard: Option<McpSessionHostBroker> = None;
+        let mut tart_relay_bin_bytes: Option<Vec<u8>> = None;
         if let (Some(state_dir), Some(ledger)) = (cfg.state_dir.as_deref(), cfg.ledger.as_ref()) {
             let principal = req
                 .authorized_principal
@@ -11286,14 +11303,32 @@ impl RunnerSessionTurnExecutor {
                     "failed to bind per-turn MCP session host broker: {e}"
                 ))
             })?;
+            if is_tart_vm {
+                // Tart macOS VMs cannot bind-mount host Unix sockets across the VM boundary;
+                // prepare the native `aarch64-apple-darwin` `tsf-mcp-relay` binary to bridge
+                // the host `McpSessionHostBroker` over zero-port `tart exec -i` vsock (fail closed!).
+                let relay_path =
+                    crate::mcp_broker::locate_or_build_native_relay_binary().map_err(|e| {
+                        SessionRuntimeError::Executor(format!(
+                            "Tart interactive turn requires native tsf-mcp-relay for guest MCP bridge: {e}"
+                        ))
+                    })?;
+                let bytes = fs::read(&relay_path).map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "failed reading native tsf-mcp-relay binary '{}': {e}",
+                        relay_path.display()
+                    ))
+                })?;
+                tart_relay_bin_bytes = Some(bytes);
+            }
             broker_guard = Some(broker);
         }
 
         let broker_sock_container = broker_guard
             .as_ref()
-            .map(|_| CONTAINER_MCP_BROKER_SOCKET_PATH);
+            .map(|_| guest_mcp_broker_sock.as_str());
         let mcp_json = render_mcp_session_config_json(
-            &cfg.tsf_bin_container_path,
+            &guest_tsf_bin_path,
             req.profile,
             &req.session_id,
             &req.turn_id,
@@ -11307,7 +11342,7 @@ impl RunnerSessionTurnExecutor {
         )?;
         if req.adapter_kind == InteractiveCliAdapterKind::AgyStreamJson {
             let agy_mcp_json = render_agy_mcp_session_config_json(
-                &cfg.tsf_bin_container_path,
+                &guest_tsf_bin_path,
                 req.profile,
                 &req.session_id,
                 &req.turn_id,
@@ -11402,8 +11437,8 @@ impl RunnerSessionTurnExecutor {
             req.adapter_kind,
             &req.prompt,
             req.cli_session_ref.as_deref(),
-            Some(CONTAINER_MCP_CONFIG_PATH),
-            &cfg.tsf_bin_container_path,
+            Some(guest_mcp_config_path.as_str()),
+            &guest_tsf_bin_path,
             broker_sock_container,
             req.profile,
             &req.session_id,
@@ -11434,11 +11469,20 @@ impl RunnerSessionTurnExecutor {
 
         // 2. Construct admitted staging + env matching `DisposableRunner` invariants.
         //    For Tart macOS VMs (`DisposableVmSoftnet` / `os == "macos"`), stage workspace,
-        //    provider home, continuation dir, and MCP/prompt files via tar/vsock payloads
-        //    (`workspace_tar`, `extra_tars`, `injected_files`) instead of Docker host bind mounts!
-        let is_tart_vm = plan.isolation == RunnerIsolationProfile::DisposableVmSoftnet
-            || backend.platform_config().os == RunnerOs::Macos;
+        //    provider home, continuation dir, MCP/prompt files, and vsock `tsf-mcp-relay` via
+        //    tar/vsock payloads (`workspace_tar`, `extra_tars`, `injected_files`) instead of
+        //    Docker host bind mounts!
         let vendor_cont_dir = vendor_continuation_container_dir(req.adapter_kind);
+        let guest_home = if is_tart_vm {
+            TART_GUEST_HOME
+        } else {
+            CONTAINER_RUNNER_HOME
+        };
+        let guest_cont_dir = if is_tart_vm {
+            vendor_cont_dir.replacen(CONTAINER_RUNNER_HOME, TART_GUEST_HOME, 1)
+        } else {
+            vendor_cont_dir.to_string()
+        };
         let mut extra_mounts = Vec::new();
         let mut workspace_tar: Option<Vec<u8>> = None;
         let mut extra_tars: Vec<GuestTarInjection> = Vec::new();
@@ -11449,32 +11493,40 @@ impl RunnerSessionTurnExecutor {
                 workspace_tar = Some(tar_directory_to_bytes(ws)?);
             }
             extra_tars.push(GuestTarInjection {
-                guest_path: CONTAINER_RUNNER_HOME.to_string(),
+                guest_path: guest_home.to_string(),
                 tar_bytes: tar_directory_to_bytes(&staging.home_dir)?,
                 owner: None,
             });
             extra_tars.push(GuestTarInjection {
-                guest_path: vendor_cont_dir.to_string(),
+                guest_path: guest_cont_dir.clone(),
                 tar_bytes: tar_directory_to_bytes(&staging.continuation_dir)?,
                 owner: None,
             });
             injected_files.extend(collect_injected_files_from_dir(
                 &staging.mcp_dir,
-                CONTAINER_MCP_CONFIG_DIR,
+                &guest_mcp_dir,
                 "0600",
             )?);
             injected_files.push(GuestFileInjection {
-                guest_path: format!("{CONTAINER_MCP_CONFIG_DIR}/prompt.txt"),
+                guest_path: format!("{guest_mcp_dir}/prompt.txt"),
                 bytes: req.prompt.as_bytes().to_vec(),
                 mode: "0600".to_string(),
                 owner: None,
             });
+            if let Some(relay_bytes) = tart_relay_bin_bytes {
+                injected_files.push(GuestFileInjection {
+                    guest_path: tart_relay_guest_path.clone(),
+                    bytes: relay_bytes,
+                    mode: "0755".to_string(),
+                    owner: None,
+                });
+            }
             if let Some(ref host_tsf_bin) = cfg.tsf_bin_host_mount
                 && host_tsf_bin.is_file()
                 && let Ok(bin_bytes) = fs::read(host_tsf_bin)
             {
                 injected_files.push(GuestFileInjection {
-                    guest_path: cfg.tsf_bin_container_path.clone(),
+                    guest_path: guest_tsf_bin_path.clone(),
                     bytes: bin_bytes,
                     mode: "0755".to_string(),
                     owner: None,
@@ -11519,20 +11571,9 @@ impl RunnerSessionTurnExecutor {
             }
         }
 
-        let guest_home = if is_tart_vm {
-            TART_GUEST_HOME
-        } else {
-            CONTAINER_RUNNER_HOME
-        };
-        let guest_cont_dir = if is_tart_vm {
-            vendor_cont_dir.replacen(CONTAINER_RUNNER_HOME, TART_GUEST_HOME, 1)
-        } else {
-            vendor_cont_dir.to_string()
-        };
-
         let mut env = vec![
             ("HOME".to_string(), guest_home.to_string()),
-            ("TSF_CONTINUATION_DIR".to_string(), guest_cont_dir),
+            ("TSF_CONTINUATION_DIR".to_string(), guest_cont_dir.clone()),
             ("TSF_SESSION_ID".to_string(), req.session_id.clone()),
             ("TSF_TURN_ID".to_string(), req.turn_id.clone()),
             (
@@ -11590,18 +11631,29 @@ impl RunnerSessionTurnExecutor {
         let hook_docker_bin = cfg.docker_bin.clone();
         let hook_has_workspace = staged_workspace.is_some();
         let hook_invocation = invocation.clone();
+        let hook_env = env.clone();
         let hook_adapter_kind = req.adapter_kind;
         let hook_prompt = req.prompt.clone();
         let hook_cli_session_ref = req.cli_session_ref.clone();
         let hook_line_tx = line_tx.clone();
         let hook_cancel_ext = cancel.clone();
         let hook_yield = yield_signal.clone();
+        let hook_host_broker_sock = broker_guard
+            .as_ref()
+            .map(|b| b.socket_path().to_path_buf());
+        let hook_guest_mcp_sock = guest_mcp_broker_sock.clone();
+        let hook_tart_relay_path = tart_relay_guest_path.clone();
+        let hook_guest_cont_dir = guest_cont_dir.clone();
+        let hook_host_cont_dir = staging.continuation_dir.clone();
 
         let hook = RunnerExecutionHook::new(move |hook_ctx, hook_cancel| {
             let docker_bin = hook_docker_bin.clone();
             let container_name = hook_ctx.container_name.clone();
+            let workspace_root = hook_ctx.workspace_root.clone();
+            let runner = Arc::clone(&hook_ctx.runner);
             let runner_kind = hook_ctx.runner.runner_kind();
             let inv = hook_invocation.clone();
+            let env_vars = hook_env.clone();
             let adapter_kind = hook_adapter_kind;
             let prompt = hook_prompt.clone();
             let cli_session_ref = hook_cli_session_ref.clone();
@@ -11609,11 +11661,69 @@ impl RunnerSessionTurnExecutor {
             let cancel_ext = hook_cancel_ext.clone();
             let yield_sig = hook_yield.clone();
             let slot = Arc::clone(&hook_result_slot_inner);
+            let host_broker_sock = hook_host_broker_sock.clone();
+            let guest_mcp_sock = hook_guest_mcp_sock.clone();
+            let tart_relay_path = hook_tart_relay_path.clone();
+            let guest_cont_dir_c = hook_guest_cont_dir.clone();
+            let host_cont_dir_c = hook_host_cont_dir.clone();
 
             Box::pin(async move {
+                // On Tart macOS VMs, bridge host `McpSessionHostBroker` into the guest over
+                // zero-port `tart exec -i <vm> tsf-mcp-relay serve <guest_sock>` BEFORE spawning
+                // the interactive CLI (fail closed if the relay fails handshake!).
+                let mut tart_mcp_relay: Option<TartSessionMcpRelay> = None;
                 let mut cmd = if runner_kind == "tart" {
-                    let mut c = TokioCommand::new("tart");
-                    c.args(["exec", "-i", &container_name]);
+                    let tart_bin = runner
+                        .cli_binary_path()
+                        .unwrap_or_else(|| Path::new("tart"));
+                    if let Some(ref host_sock) = host_broker_sock {
+                        match TartSessionMcpRelay::spawn(
+                            tart_bin,
+                            &container_name,
+                            &tart_relay_path,
+                            &guest_mcp_sock,
+                            host_sock,
+                        )
+                        .await
+                        {
+                            Ok(relay) => {
+                                tart_mcp_relay = Some(relay);
+                            }
+                            Err(err) => {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(Err(err));
+                                }
+                                return Ok(HookExecutionResult {
+                                    passed: false,
+                                    exit_code: Some(-1),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                    let tart_workdir = hook_has_workspace.then_some(workspace_root.as_str());
+                    let wrapped_script = match build_tart_guest_exec_script(
+                        &env_vars,
+                        &inv,
+                        tart_workdir,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            if let Some(relay) = tart_mcp_relay.take() {
+                                relay.shutdown().await;
+                            }
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(Err(err));
+                            }
+                            return Ok(HookExecutionResult {
+                                passed: false,
+                                exit_code: Some(-1),
+                                ..Default::default()
+                            });
+                        }
+                    };
+                    let mut c = TokioCommand::new(tart_bin);
+                    c.args(["exec", "-i", &container_name, "/bin/sh", "-c", &wrapped_script]);
                     c
                 } else {
                     let mut c = TokioCommand::new(&docker_bin);
@@ -11622,16 +11732,16 @@ impl RunnerSessionTurnExecutor {
                         c.args(["-w", "/workspace"]);
                     }
                     c.arg(&container_name);
+                    if !inv.env_unset.is_empty() {
+                        c.arg("env");
+                        for var in &inv.env_unset {
+                            c.arg("-u").arg(var);
+                        }
+                    }
+                    c.arg(&inv.program);
+                    c.args(&inv.args);
                     c
                 };
-                if !inv.env_unset.is_empty() {
-                    cmd.arg("env");
-                    for var in &inv.env_unset {
-                        cmd.arg("-u").arg(var);
-                    }
-                }
-                cmd.arg(&inv.program);
-                cmd.args(&inv.args);
                 cmd.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -11952,6 +12062,32 @@ impl RunnerSessionTurnExecutor {
                 };
 
                 let exit_code = status_opt.and_then(|s| s.code());
+                if let Some(relay) = tart_mcp_relay.take() {
+                    relay.shutdown().await;
+                }
+
+                // On Tart macOS VMs, continuation state lives inside the guest VM (not a host bind
+                // mount). Extract updated continuation files back into `staging.continuation_dir`
+                // BEFORE returning so `TartMacosRunnerBackend` teardown does not discard them.
+                if runner_kind == "tart"
+                    && stream_err.is_none()
+                    && (exit_code == Some(0) || yielded_reason.is_some())
+                    && let Err(err) = retrieve_tart_guest_continuation_dir(
+                        runner.as_ref(),
+                        &container_name,
+                        &guest_cont_dir_c,
+                        &host_cont_dir_c,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        vm = %container_name,
+                        guest_dir = %guest_cont_dir_c,
+                        error = %err,
+                        "failed retrieving Tart guest continuation files before VM teardown"
+                    );
+                }
+
                 let passed = stream_err.is_none()
                     && !interrupted
                     && yielded_reason.is_none()
@@ -12387,6 +12523,334 @@ fn tar_directory_to_bytes(dir: &Path) -> Result<Vec<u8>, SessionRuntimeError> {
         )));
     }
     Ok(out.stdout)
+}
+
+/// Build a POSIX `sh -c` wrapper for Tart macOS `tart exec -i` interactive turns that unsets
+/// `inv.env_unset`, exports translated guest environment variables (`HOME=/Users/admin`,
+/// `XDG_CONFIG_HOME`, `CODEX_HOME`, `AGY_HOME`, `CLAUDE_CONFIG_DIR`, `TSF_CONTINUATION_DIR`, etc.),
+/// `cd`s into the guest workspace (`/Users/admin/workspace`) when present, and `exec`s the CLI.
+fn build_tart_guest_exec_script(
+    env_vars: &[(String, String)],
+    inv: &InteractiveCliInvocation,
+    workdir: Option<&str>,
+) -> Result<String, SessionRuntimeError> {
+    let mut parts: Vec<String> = Vec::new();
+    for var in &inv.env_unset {
+        if var
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !var.is_empty()
+        {
+            parts.push(format!("unset {var}"));
+        }
+    }
+    parts.push(
+        "export PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin':\"$PATH\""
+            .to_string(),
+    );
+    for (k, v) in env_vars {
+        if !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !k.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            let qv = shell_single_quote(v).map_err(SessionRuntimeError::Executor)?;
+            parts.push(format!("export {k}={qv}"));
+        }
+    }
+    if let Some(wd) = workdir.map(str::trim).filter(|s| !s.is_empty()) {
+        let qwd = shell_single_quote(wd).map_err(SessionRuntimeError::Executor)?;
+        parts.push(format!("cd {qwd}"));
+    }
+    let mut exec_argv = Vec::with_capacity(inv.args.len() + 2);
+    exec_argv.push("exec".to_string());
+    exec_argv.push(shell_single_quote(&inv.program).map_err(SessionRuntimeError::Executor)?);
+    for arg in &inv.args {
+        exec_argv.push(shell_single_quote(arg).map_err(SessionRuntimeError::Executor)?);
+    }
+    parts.push(exec_argv.join(" "));
+    Ok(parts.join(" && "))
+}
+
+/// Extract updated continuation files from a still-running Tart macOS guest VM back into the
+/// host `staging.continuation_dir` before VM teardown so `capture_continuation_dir` captures
+/// guest-persisted session state identically to Docker bind-mounted continuations.
+async fn retrieve_tart_guest_continuation_dir(
+    runner: &dyn Runner,
+    vm_name: &str,
+    guest_cont_dir: &str,
+    host_cont_dir: &Path,
+) -> Result<(), SessionRuntimeError> {
+    let quoted_dir = shell_single_quote(guest_cont_dir).map_err(SessionRuntimeError::Executor)?;
+    let list_script = format!(
+        "if [ -d {quoted_dir} ]; then (cd {quoted_dir} && find . -maxdepth 5 -type f | sort); fi"
+    );
+    let list_out = runner
+        .exec_shell(vm_name, None, &list_script)
+        .await
+        .map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed listing Tart guest continuation dir '{guest_cont_dir}': {e}"
+            ))
+        })?;
+    if list_out.exit_code != Some(0) {
+        return Err(SessionRuntimeError::Executor(format!(
+            "listing Tart guest continuation dir '{guest_cont_dir}' exited {:?}",
+            list_out.exit_code
+        )));
+    }
+
+    let mut rel_paths: Vec<String> = Vec::new();
+    for raw_line in list_out.combined_output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains('\0')
+            || Path::new(rel)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            continue;
+        }
+        rel_paths.push(rel.to_string());
+    }
+
+    // Clear host staging continuation dir before writing fresh guest state so deleted guest
+    // files are not spuriously re-captured.
+    if host_cont_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(host_cont_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    // Cap each extracted file slightly above `MAX_CONTINUATION_BUNDLE_BYTES` so host
+    // `capture_continuation_dir` still detects oversized continuation bundles accurately.
+    let per_file_cap = MAX_CONTINUATION_BUNDLE_BYTES.saturating_add(1024);
+    const MAX_GUEST_CONTINUATION_FILES: usize = 64;
+    for rel in rel_paths.into_iter().take(MAX_GUEST_CONTINUATION_FILES) {
+        let guest_file = format!("{guest_cont_dir}/{rel}");
+        if let Ok(bytes) = runner
+            .read_file_from_guest(vm_name, &guest_file, per_file_cap)
+            .await
+        {
+            write_confined_file(host_cont_dir, Path::new(&rel), &bytes, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+/// Zero-port `tart exec -i` vsock bridge connecting a guest `tsf-mcp-relay serve <guest_sock>`
+/// process inside a Tart macOS VM directly to the host [`McpSessionHostBroker`] Unix domain
+/// socket using the `TSFMCP01` 9-byte big-endian multiplexed frame protocol (`[id:u32][kind:u8][len:u32]`).
+struct TartSessionMcpRelay {
+    child: tokio::process::Child,
+    demux_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
+}
+
+impl TartSessionMcpRelay {
+    async fn spawn(
+        tart_bin: &Path,
+        vm_name: &str,
+        relay_guest_path: &str,
+        guest_sock_path: &str,
+        host_broker_sock: &Path,
+    ) -> Result<Self, SessionRuntimeError> {
+        const READY_MAGIC: &[u8; 8] = b"TSFMCP01";
+        const FRAME_OPEN: u8 = 1;
+        const FRAME_DATA: u8 = 2;
+        const FRAME_CLOSE: u8 = 3;
+        const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
+
+        let mut cmd = TokioCommand::new(tart_bin);
+        cmd.args([
+            "exec",
+            "-i",
+            vm_name,
+            relay_guest_path,
+            "serve",
+            guest_sock_path,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed spawning Tart MCP vsock relay ({}) for VM '{vm_name}': {e}",
+                tart_bin.display()
+            ))
+        })?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            SessionRuntimeError::Executor("Tart MCP vsock relay stdin unavailable".into())
+        })?;
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            SessionRuntimeError::Executor("Tart MCP vsock relay stdout unavailable".into())
+        })?;
+
+        let mut magic = [0u8; 8];
+        match tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut magic)).await {
+            Ok(Ok(_)) if &magic == READY_MAGIC => {}
+            Ok(Ok(_)) => {
+                let _ = child.kill().await;
+                return Err(SessionRuntimeError::Executor(format!(
+                    "Tart MCP vsock relay returned invalid readiness magic: {magic:?}"
+                )));
+            }
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                return Err(SessionRuntimeError::Executor(format!(
+                    "Tart MCP vsock relay closed before TSFMCP01 handshake: {err}"
+                )));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(SessionRuntimeError::Executor(
+                    "Tart MCP vsock relay timed out waiting for TSFMCP01 handshake".into(),
+                ));
+            }
+        }
+
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(u32, u8, Vec<u8>)>();
+        let writer_task = tokio::spawn(async move {
+            while let Some((stream_id, kind, payload)) = frame_rx.recv().await {
+                let Ok(len) = u32::try_from(payload.len()) else {
+                    continue;
+                };
+                let mut hdr = [0u8; 9];
+                hdr[0..4].copy_from_slice(&stream_id.to_be_bytes());
+                hdr[4] = kind;
+                hdr[5..9].copy_from_slice(&len.to_be_bytes());
+                if stdin.write_all(&hdr).await.is_err() {
+                    break;
+                }
+                if !payload.is_empty() && stdin.write_all(&payload).await.is_err() {
+                    break;
+                }
+                if stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let host_sock = host_broker_sock.to_path_buf();
+        let demux_task = tokio::spawn(async move {
+            let streams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let mut hdr = [0u8; 9];
+            while stdout.read_exact(&mut hdr).await.is_ok() {
+                let stream_id = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let kind = hdr[4];
+                let len = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as usize;
+                if len > MAX_FRAME_LEN {
+                    break;
+                }
+                let mut payload = vec![0u8; len];
+                if len > 0 && stdout.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                match kind {
+                    FRAME_OPEN => {
+                        let sock_path = host_sock.clone();
+                        let tx_frames = frame_tx.clone();
+                        let streams_map = Arc::clone(&streams);
+                        let (to_host_tx, mut to_host_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                        if let Ok(mut guard) = streams_map.lock() {
+                            guard.insert(stream_id, to_host_tx);
+                        }
+                        tokio::spawn(async move {
+                            let Ok(unix_stream) = tokio::net::UnixStream::connect(&sock_path).await
+                            else {
+                                if let Ok(mut guard) = streams_map.lock() {
+                                    guard.remove(&stream_id);
+                                }
+                                let _ = tx_frames.send((stream_id, FRAME_CLOSE, Vec::new()));
+                                return;
+                            };
+                            let (mut r_half, mut w_half) = unix_stream.into_split();
+                            let w_task = tokio::spawn(async move {
+                                while let Some(chunk) = to_host_rx.recv().await {
+                                    if w_half.write_all(&chunk).await.is_err() {
+                                        break;
+                                    }
+                                    if w_half.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = w_half.shutdown().await;
+                            });
+                            let mut buf = [0u8; 16 * 1024];
+                            loop {
+                                match r_half.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if tx_frames
+                                            .send((stream_id, FRAME_DATA, buf[..n].to_vec()))
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            w_task.abort();
+                            if let Ok(mut guard) = streams_map.lock() {
+                                guard.remove(&stream_id);
+                            }
+                            let _ = tx_frames.send((stream_id, FRAME_CLOSE, Vec::new()));
+                        });
+                    }
+                    FRAME_DATA => {
+                        let target = streams
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&stream_id).cloned());
+                        if let Some(tx) = target {
+                            let _ = tx.send(payload);
+                        }
+                    }
+                    FRAME_CLOSE => {
+                        if let Ok(mut guard) = streams.lock() {
+                            guard.remove(&stream_id);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            demux_task,
+            writer_task,
+        })
+    }
+
+    async fn shutdown(mut self) {
+        self.demux_task.abort();
+        self.writer_task.abort();
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for TartSessionMcpRelay {
+    fn drop(&mut self) {
+        self.demux_task.abort();
+        self.writer_task.abort();
+        let _ = self.child.start_kill();
+    }
 }
 
 fn collect_injected_files_from_dir(

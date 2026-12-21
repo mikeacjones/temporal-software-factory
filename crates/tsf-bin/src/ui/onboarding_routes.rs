@@ -2910,6 +2910,16 @@ impl OnboardingCapacityAdmitter for TemporalOnboardingCapacityAdmitter {
                 enqueue_req.workitem_id = Some(request.owner_workflow_id.clone());
             }
 
+            // Arm cancel guard BEFORE signaling `enqueue_lease` so even an abort/cancellation
+            // before server acknowledgement sends `release_lease(run_id)` to clear any queued
+            // reservation cleanly.
+            let mut cancel_guard = PendingEnqueueCancelGuard {
+                client: self.client.clone(),
+                coordinator_workflow_id: self.coordinator_workflow_id.clone(),
+                run_id,
+                armed: true,
+            };
+
             // Route strictly through `CapacityCoordinatorWorkflow::enqueue_lease` so onboarding
             // dry-runs (`LeasePriority::P2`) enter the coordinator's real P1–P4 priority queue
             // and NEVER jump ahead of queued higher-priority P1 requests.
@@ -2926,13 +2936,6 @@ impl OnboardingCapacityAdmitter for TemporalOnboardingCapacityAdmitter {
                         self.coordinator_workflow_id
                     ))
                 })?;
-
-            let mut cancel_guard = PendingEnqueueCancelGuard {
-                client: self.client.clone(),
-                coordinator_workflow_id: self.coordinator_workflow_id.clone(),
-                run_id,
-                armed: true,
-            };
 
             loop {
                 let status = match coord
@@ -3218,13 +3221,14 @@ impl Drop for RunnerBackendReconcileDropGuard {
         let run_id = self.run_id;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let reconcile_outcome = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    backend.reconcile(&ownership),
+                )
+                .await;
                 let reconcile_ok = matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
-                        backend.reconcile(&ownership),
-                    )
-                    .await,
-                    Ok(Ok(_))
+                    &reconcile_outcome,
+                    Ok(Ok(outcome)) if outcome.errors.is_empty()
                 );
                 if reconcile_ok {
                     if let Some(state_dir) = heartbeat_state_dir {
@@ -3241,9 +3245,18 @@ impl Drop for RunnerBackendReconcileDropGuard {
                         .await;
                     }
                 } else {
+                    let detail = match reconcile_outcome {
+                        Ok(Ok(outcome)) => format!(
+                            "cleanup reported errors: {}",
+                            outcome.errors.join("; ")
+                        ),
+                        Ok(Err(err)) => format!("reconcile returned error: {err}"),
+                        Err(_) => "reconcile timed out after 10s".to_string(),
+                    };
                     tracing::error!(
                         run_id = %run_id,
-                        "onboarding dry-run drop guard reconcile failed or timed out; retaining capacity lease for OrphanReaper"
+                        detail = %detail,
+                        "onboarding dry-run drop guard reconcile failed or reported cleanup errors; retaining capacity lease for OrphanReaper"
                     );
                 }
             });
@@ -3283,15 +3296,47 @@ async fn execute_admitted_with_deadline_and_reconcile(
     // Create/refresh `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` immediately BEFORE
     // launching `RunnerBackend::execute` and refresh periodically so `OrphanReaper` preserves
     // live long-running onboarding dry-runs beyond the 2m grace window.
-    if let Some(ref state_dir) = heartbeat_state_dir
-        && let Err(err) = touch_onboarding_heartbeat(state_dir, run_id)
-    {
-        tracing::warn!(
-            run_id = %run_id,
-            state_dir = %state_dir.display(),
-            error = %err,
-            "failed to create initial onboarding dry-run heartbeat marker"
-        );
+    // Fail closed BEFORE launching any Runner if initial heartbeat creation fails.
+    if let Some(ref state_dir) = heartbeat_state_dir {
+        let init_dir = state_dir.clone();
+        let touch_res = tokio::task::spawn_blocking(move || {
+            touch_onboarding_heartbeat(&init_dir, run_id)
+        })
+        .await;
+        match touch_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    admitter.release_lease(granted_lease),
+                )
+                .await;
+                return (
+                    Err(RunnerError::VerificationFailed {
+                        reason: format!(
+                            "failed to create initial onboarding dry-run heartbeat marker in '{}': {err}",
+                            state_dir.display()
+                        ),
+                    }),
+                    false,
+                );
+            }
+            Err(join_err) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    admitter.release_lease(granted_lease),
+                )
+                .await;
+                return (
+                    Err(RunnerError::VerificationFailed {
+                        reason: format!(
+                            "initial onboarding dry-run heartbeat task panicked: {join_err}"
+                        ),
+                    }),
+                    false,
+                );
+            }
+        }
     }
     let heartbeat_task = heartbeat_state_dir.as_ref().map(|state_dir| {
         let dir = state_dir.clone();
@@ -3374,7 +3419,14 @@ async fn execute_admitted_with_deadline_and_reconcile(
 
     let cleanup_result: Result<(), RunnerError> = if needs_reconcile {
         match tokio::time::timeout(Duration::from_secs(10), backend.reconcile(&ownership)).await {
-            Ok(Ok(_outcome)) => Ok(()),
+            Ok(Ok(outcome)) if outcome.errors.is_empty() => Ok(()),
+            Ok(Ok(outcome)) => Err(RunnerError::CleanupFailed {
+                runner_name: run_id.runner_name(),
+                reason: format!(
+                    "reconcile reported cleanup errors (retaining capacity lease for OrphanReaper): {}",
+                    outcome.errors.join("; ")
+                ),
+            }),
             Ok(Err(reconcile_err)) => Err(RunnerError::CleanupFailed {
                 runner_name: run_id.runner_name(),
                 reason: format!(

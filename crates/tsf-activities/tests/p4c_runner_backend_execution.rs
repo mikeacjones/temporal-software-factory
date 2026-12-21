@@ -2603,3 +2603,201 @@ artifacts_on_failure = ["reports/**"]
         cg.artifacts_on_failure
     );
 }
+
+#[tokio::test]
+async fn p4c_r3_p1_5_unreadable_pinned_base_sha_fails_closed_in_resolver_and_check_run() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let v2_head_toml = r#"
+version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 20
+
+[[check_groups]]
+name = "core"
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+checks = [
+  { name = "unit", tier = "hermetic", cmd = "echo ok" },
+]
+"#;
+    // Seed a real repo where commit 1 has NO `.tsf.toml`, and commit 2 adds v2 `.tsf.toml`.
+    let work = tmp.path().join("work-p1-5");
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    fs::write(work.join("README.md"), "# no tsf toml yet\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "-m", "initial without tsf toml"]);
+    let valid_absent_base_sha = git(&work, &["rev-parse", "HEAD"]);
+
+    fs::write(work.join(".tsf.toml"), v2_head_toml).unwrap();
+    git(&work, &["add", ".tsf.toml"]);
+    git(&work, &["commit", "-m", "add v2 tsf toml"]);
+    let head_sha = git(&work, &["rev-parse", "HEAD"]);
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "base-fail-closed".into(),
+            remote_url: work.display().to_string(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: Some(head_sha.clone()),
+        })
+        .expect("sync bare mirror");
+
+    let base_backend = Arc::new(MockRunnerBackend::new(
+        sample_platform_cfg(
+            "studio-linux-base",
+            "tsf-linux-base@sha256:base-p1-5",
+            &["linux", "arm64", "rust"],
+        ),
+        "sha256:plat-p1-5",
+        "sha256:base-p1-5",
+    ));
+    let mut registry = RunnerBackendRegistry::new();
+    registry.register(Arc::clone(&base_backend) as Arc<dyn RunnerBackend>);
+    let registry = Arc::new(registry);
+
+    let resolver = LiveExecutionPlanResolver::with_capacity_groups(
+        state_dir.clone(),
+        Arc::clone(&registry),
+        default_linux_groups(),
+    );
+
+    let missing_base_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+
+    // 1. LiveExecutionPlanResolver MUST FAIL CLOSED when `base_sha` commit does not exist!
+    let resolver_err = resolver
+        .resolve_direct(ResolveExecutionPlanInput {
+            run_id: RunId::from_parts(1_766_500_000_951, 951),
+            workitem_id: Some("workitem/p1-5/1".into()),
+            project_id: "p1-5".into(),
+            owner: Some("mikeacjones".into()),
+            repo: Some("base-fail-closed".into()),
+            commit_sha: Some(head_sha.clone()),
+            base_sha: Some(missing_base_sha.clone()),
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: None,
+            check_group_name: None,
+            fallback_pool: RunnerPool::LinuxStandard,
+            requested_timeout_minutes: None,
+            explicit_requirements: None,
+        })
+        .await
+        .expect_err("unreadable/missing base_sha MUST fail closed in LiveExecutionPlanResolver");
+    assert!(
+        format!("{resolver_err:?}").contains(&missing_base_sha)
+            || format!("{resolver_err:?}").contains("cannot read pinned"),
+        "expected fail-closed pinned base error, got: {resolver_err:?}"
+    );
+
+    // 2. Existing `base_sha` commit with genuinely absent `.tsf.toml` MUST succeed cleanly!
+    let valid_plan = resolver
+        .resolve_direct(ResolveExecutionPlanInput {
+            run_id: RunId::from_parts(1_766_500_000_952, 952),
+            workitem_id: Some("workitem/p1-5/2".into()),
+            project_id: "p1-5".into(),
+            owner: Some("mikeacjones".into()),
+            repo: Some("base-fail-closed".into()),
+            commit_sha: Some(head_sha.clone()),
+            base_sha: Some(valid_absent_base_sha.clone()),
+            task_kind: ExecutionPlanTaskKind::Check,
+            task_name: None,
+            check_group_name: None,
+            fallback_pool: RunnerPool::LinuxStandard,
+            requested_timeout_minutes: None,
+            explicit_requirements: None,
+        })
+        .await
+        .expect("verified existing base_sha without .tsf.toml must resolve cleanly");
+
+    // 3. ExecuteCheckRun MUST FAIL CLOSED when `base_sha` commit is unreadable/missing!
+    let dummy_runner = Arc::new(CountingDummyRunner::default());
+    let mut check_cfg = RunnerCheckRunConfig::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        Arc::clone(&dummy_runner) as Arc<dyn Runner>,
+    )
+    .with_runner_backend_registry(Arc::clone(&registry));
+    check_cfg.free_ssd_floor_gib = 0;
+    check_cfg.sync_mirror_before_checkout = false;
+    let executor = RunnerCheckRunExecutor::new(check_cfg);
+
+    let check_err = executor
+        .run_without_temporal_ctx(
+            ExecuteCheckRunInput {
+                run_id: RunId::from_parts(1_766_500_000_953, 953),
+                workitem_id: Some("workitem/p1-5/3".into()),
+                project_id: "p1-5".into(),
+                owner: "mikeacjones".into(),
+                repo: "base-fail-closed".into(),
+                head_sha: head_sha.clone(),
+                base_sha: Some(missing_base_sha.clone()),
+                pr_number: Some(1),
+                is_base_check: false,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(20),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: None,
+                autonomy_mode: AutonomyMode::AutonomousSquash,
+                climb_name: None,
+                resolved_plan: Some(valid_plan.plan.clone()),
+                check_group_name: Some("core".into()),
+            },
+            None,
+        )
+        .await
+        .expect_err("unreadable/missing base_sha MUST fail closed in ExecuteCheckRun");
+    assert!(
+        format!("{check_err:?}").contains(&missing_base_sha)
+            || format!("{check_err:?}").contains("base_sha"),
+        "expected fail-closed base_sha error in ExecuteCheckRun, got: {check_err:?}"
+    );
+    assert_eq!(
+        base_backend.execute_calls.load(Ordering::SeqCst),
+        0,
+        "ExecuteCheckRun MUST NOT launch a Runner when base_sha is unreadable!"
+    );
+
+    // 4. Verified existing `base_sha` with genuinely absent `.tsf.toml` executes normally!
+    let ok_out = executor
+        .run_without_temporal_ctx(
+            ExecuteCheckRunInput {
+                run_id: RunId::from_parts(1_766_500_000_954, 954),
+                workitem_id: Some("workitem/p1-5/4".into()),
+                project_id: "p1-5".into(),
+                owner: "mikeacjones".into(),
+                repo: "base-fail-closed".into(),
+                head_sha,
+                base_sha: Some(valid_absent_base_sha),
+                pr_number: Some(1),
+                is_base_check: false,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(20),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: None,
+                autonomy_mode: AutonomyMode::AutonomousSquash,
+                climb_name: None,
+                resolved_plan: Some(valid_plan.plan),
+                check_group_name: Some("core".into()),
+            },
+            None,
+        )
+        .await
+        .expect("verified existing base_sha without .tsf.toml should execute cleanly");
+    assert!(ok_out.passed);
+    assert_eq!(base_backend.execute_calls.load(Ordering::SeqCst), 1);
+}

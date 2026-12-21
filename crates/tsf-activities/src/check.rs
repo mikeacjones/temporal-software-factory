@@ -453,14 +453,77 @@ impl RunnerCheckRunExecutor {
         }
 
         let base_repo_cfg = if !input.is_base_check && public_release_ctx.is_none() {
-            input.base_sha.as_deref().and_then(|bsha| {
-                mirrors
-                    .read_blob(&input.owner, &input.repo, bsha, ".tsf.toml")
-                    .ok()
-                    .flatten()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .and_then(|s| RepoConfig::from_toml_str(&s).ok())
-            })
+            if let Some(bsha) = input
+                .base_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut base_blob = mirrors.read_blob_at_verified_commit(
+                    &input.owner,
+                    &input.repo,
+                    bsha,
+                    ".tsf.toml",
+                );
+                if base_blob.is_err() && self.cfg.sync_mirror_before_checkout && !skip_sync {
+                    let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                        state_dir: &self.cfg.state_dir,
+                        github_client: self.cfg.github_client.as_ref(),
+                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                        owner: &input.owner,
+                        repo: &input.repo,
+                        target_sha: bsha,
+                        extra_refspecs: &[],
+                    })
+                    .await?;
+                    if let Err(err) = sync_res {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "bare mirror sync failed for pinned base_sha '{bsha}' of {}/{}: {err}",
+                                input.owner, input.repo
+                            )),
+                        )));
+                    }
+                    base_blob = mirrors.read_blob_at_verified_commit(
+                        &input.owner,
+                        &input.repo,
+                        bsha,
+                        ".tsf.toml",
+                    );
+                }
+                match base_blob {
+                    Ok(Some(bytes)) => {
+                        let text = String::from_utf8(bytes).map_err(|err| {
+                            ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "base_sha .tsf.toml at {}/{}@{bsha} is not valid UTF-8: {err}",
+                                    input.owner, input.repo
+                                )),
+                            ))
+                        })?;
+                        let parsed = RepoConfig::from_toml_str(&text).map_err(|err| {
+                            ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "invalid base_sha .tsf.toml at {}/{}@{bsha}: {err}",
+                                    input.owner, input.repo
+                                )),
+                            ))
+                        })?;
+                        Some(parsed)
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "failed reading pinned base_sha '{bsha}' in {}/{} for base-anchored policy floor: {err}",
+                                input.owner, input.repo
+                            )),
+                        )));
+                    }
+                }
+            } else {
+                None
+            }
         } else {
             None
         };

@@ -373,6 +373,11 @@ pub trait Runner: Send + Sync {
         "docker"
     }
 
+    /// Optional configured CLI binary path (`docker_bin` or `tart_bin`) backing this Runner.
+    fn cli_binary_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Writable guest `$HOME` path (`"/home/runner"` on Linux Docker, `"/Users/admin"` on macOS Tart).
     fn guest_home(&self) -> &str {
         "/home/runner"
@@ -976,6 +981,10 @@ impl From<DockerRunner> for Arc<dyn Runner> {
 impl Runner for DockerRunner {
     fn image(&self) -> &str {
         &self.config.image
+    }
+
+    fn cli_binary_path(&self) -> Option<&Path> {
+        Some(&self.config.docker_bin)
     }
 
     fn reconcile_egress_guard<'a>(

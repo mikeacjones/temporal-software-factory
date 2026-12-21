@@ -2390,7 +2390,8 @@ checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
         .unwrap()
         .as_millis() as u64;
     assert!(
-        is_onboarding_heartbeat_fresh(&state_dir, run_id, now_ms, ONBOARDING_HEARTBEAT_TTL_MS),
+        is_onboarding_heartbeat_fresh(&state_dir, run_id, now_ms, ONBOARDING_HEARTBEAT_TTL_MS)
+            .expect("heartbeat metadata lookup must succeed"),
         "live dry-run heartbeat marker must be fresh"
     );
 
@@ -2804,5 +2805,433 @@ checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
         drop_admitter.inner.active_lease_count(),
         1,
         "drop guard MUST retain capacity lease when reconcile fails!"
+    );
+}
+
+#[tokio::test]
+async fn p4c_r3_p1_1_and_p1_2_reconcile_outcome_errors_reaper_removal_failure_and_heartbeat_fail_closed()
+{
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tsf_adapters::reaper::{
+        ActiveRunDirEntry, CoordinatorLeaseEntry, FenceError, InceptionReservationEntry,
+        ManagedContainer, ONBOARDING_HEARTBEAT_TTL_MS, ONBOARDING_WORKFLOW_ID_PREFIX,
+        OrphanReaper, OrphanResourceBackend, RunWorkflowFenceStatus, StagingRefEntry,
+        WorkflowStatusFence, is_onboarding_heartbeat_fresh, onboarding_heartbeat_path,
+    };
+    use tsf_adapters::runner_backend::CleanupOutcome;
+    use tsf_bin::ui::onboarding_routes::{
+        OnboardingDryRunExecutionInput, OnboardingDryRunExecutor,
+    };
+    use tsf_policy::capacity::CapacityBudget;
+    use tsf_policy::config::{RepoConfig, RunnerPool};
+    use tsf_policy::id::RunId;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (bare_repo, base_sha) = create_bare_repo_with_commit(tmp.path());
+
+    let v2_toml = r#"version = 2
+
+[runner]
+os = "linux"
+resources = "standard"
+requires = ["rust"]
+timeout_minutes = 15
+
+[[check_groups]]
+name = "unit"
+checks = [{ name = "test", tier = "hermetic", cmd = "true" }]
+"#;
+    let repo_cfg = RepoConfig::from_toml_str(v2_toml).unwrap();
+    let groups = BTreeMap::from([(
+        "studio-linux".to_string(),
+        CapacityGroupBudget {
+            memory_mib: 48 * 1024,
+            max_concurrent_runs: 6,
+            is_macos_guest: false,
+        },
+    )]);
+    let budget = CapacityBudget {
+        capacity_groups: groups.clone(),
+        ..CapacityBudget::default()
+    };
+
+    // --- P1-1a: `reconcile` returning `Ok(CleanupOutcome { errors: vec!["rm failed"], .. })`
+    //     MUST be treated as FAILED and MUST NOT release the onboarding capacity lease! ---
+    struct ReconcileOutcomeErrorsBackend {
+        platform: RunnerPlatformConfig,
+        events: Arc<Mutex<Vec<String>>>,
+        launch_count: Arc<AtomicUsize>,
+    }
+
+    impl RunnerBackend for ReconcileOutcomeErrorsBackend {
+        fn platform_id(&self) -> &PlatformId {
+            &self.platform.id
+        }
+        fn platform_config(&self) -> &RunnerPlatformConfig {
+            &self.platform
+        }
+        fn inspect(&self) -> BoxRunnerBackendFuture<'_, RunnerCapabilities> {
+            let platform = self.platform.clone();
+            Box::pin(async move {
+                Ok(RunnerCapabilities {
+                    platform_id: platform.id,
+                    platform_revision: "rev-outcome-err".into(),
+                    image_revision: "sha256:outcome-err".into(),
+                    os: "linux".into(),
+                    arch: "arm64".into(),
+                    isolation: platform.isolation,
+                    capabilities: BTreeSet::from([
+                        RunnerCapability::new("linux").unwrap(),
+                        RunnerCapability::new("arm64").unwrap(),
+                        RunnerCapability::new("rust").unwrap(),
+                    ]),
+                    verified: true,
+                    diagnostics: Vec::new(),
+                })
+            })
+        }
+        fn execute(
+            &self,
+            plan: &AdmittedExecutionPlan,
+            _workload: RunnerWorkload,
+            _cancel: CancellationToken,
+        ) -> BoxRunnerBackendFuture<'_, ExecutionOutcome> {
+            self.launch_count.fetch_add(1, Ordering::SeqCst);
+            self.events
+                .lock()
+                .unwrap()
+                .push("execute_cleanup_failed".into());
+            let runner_name = plan.run_id.runner_name();
+            Box::pin(async move {
+                Err(RunnerError::CleanupFailed {
+                    runner_name,
+                    reason: "docker rm exited 1".into(),
+                })
+            })
+        }
+        fn reconcile(
+            &self,
+            ownership: &ResourceOwnership,
+        ) -> BoxRunnerBackendFuture<'_, CleanupOutcome> {
+            self.events
+                .lock()
+                .unwrap()
+                .push("reconcile_ok_with_errors".into());
+            let runner_name = ownership
+                .run_id
+                .map(|r| r.runner_name())
+                .unwrap_or_else(|| "tsf-run-unknown".into());
+            Box::pin(async move {
+                Ok(CleanupOutcome {
+                    removed_resources: Vec::new(),
+                    skipped_active_resources: Vec::new(),
+                    errors: vec![format!("{runner_name}: rm failed (device busy)")],
+                })
+            })
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let admitter = Arc::new(RecordingCapacityAdmitter::new(
+        budget.clone(),
+        Arc::clone(&events),
+    ));
+    let launch_count = Arc::new(AtomicUsize::new(0));
+    let mut reg = RunnerBackendRegistry::new();
+    reg.register(Arc::new(ReconcileOutcomeErrorsBackend {
+        platform: mock_linux_platform(),
+        events: Arc::clone(&events),
+        launch_count: Arc::clone(&launch_count),
+    }));
+    let exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(reg)),
+        capacity_groups_override: Some(groups.clone()),
+        capacity_admitter: Some(admitter.clone()),
+        ..Default::default()
+    };
+
+    let err = exec
+        .execute_dry_run(OnboardingDryRunExecutionInput {
+            owner: "mikeacjones".into(),
+            repo: "reconcile-outcome-err".into(),
+            base_sha: base_sha.clone(),
+            tsf_toml: v2_toml.into(),
+            repo_cfg: repo_cfg.clone(),
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+            state_dir: state_dir.clone(),
+        })
+        .await
+        .expect_err("Ok(CleanupOutcome { errors: non-empty }) MUST fail closed");
+    assert!(
+        err.contains("cleanup errors") || err.contains("rm failed"),
+        "expected cleanup error detail, got: {err}"
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "acquire",
+            "execute_cleanup_failed",
+            "reconcile_ok_with_errors"
+        ],
+        "release_lease MUST NOT be called when CleanupOutcome.errors is non-empty!"
+    );
+    assert_eq!(
+        admitter.inner.active_lease_count(),
+        1,
+        "capacity lease MUST stay held when reconcile returns CleanupOutcome with errors!"
+    );
+
+    // --- P1-2b: Initial heartbeat creation failure MUST fail closed BEFORE launching Runner
+    //     and MUST release the unused capacity lease! ---
+    let bad_state_dir = tmp.path().join("bad-state");
+    fs::create_dir_all(&bad_state_dir).unwrap();
+    // Create a regular file at `<bad_state_dir>/active-runs` so `touch_onboarding_heartbeat` fails!
+    fs::write(bad_state_dir.join("active-runs"), b"not-a-directory").unwrap();
+    let hb_fail_events = Arc::new(Mutex::new(Vec::new()));
+    let hb_fail_admitter = Arc::new(RecordingCapacityAdmitter::new(
+        budget,
+        Arc::clone(&hb_fail_events),
+    ));
+    let hb_fail_launches = Arc::new(AtomicUsize::new(0));
+    let mut hb_reg = RunnerBackendRegistry::new();
+    hb_reg.register(Arc::new(ReconcileOutcomeErrorsBackend {
+        platform: mock_linux_platform(),
+        events: Arc::clone(&hb_fail_events),
+        launch_count: Arc::clone(&hb_fail_launches),
+    }));
+    let hb_exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_repo.display().to_string()),
+        registry_override: Some(Arc::new(hb_reg)),
+        capacity_groups_override: Some(groups),
+        capacity_admitter: Some(hb_fail_admitter.clone()),
+        ..Default::default()
+    };
+    let hb_err = hb_exec
+        .execute_dry_run(OnboardingDryRunExecutionInput {
+            owner: "mikeacjones".into(),
+            repo: "hb-create-fail".into(),
+            base_sha,
+            tsf_toml: v2_toml.into(),
+            repo_cfg,
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+            state_dir: bad_state_dir,
+        })
+        .await
+        .expect_err("initial heartbeat write failure MUST fail closed");
+    assert!(
+        hb_err.contains("heartbeat"),
+        "expected heartbeat error detail, got: {hb_err}"
+    );
+    assert_eq!(
+        hb_fail_launches.load(Ordering::SeqCst),
+        0,
+        "RunnerBackend::execute MUST NOT launch when initial heartbeat creation fails!"
+    );
+    assert_eq!(
+        hb_fail_admitter.inner.active_lease_count(),
+        0,
+        "unused capacity lease MUST be released when initial heartbeat creation fails!"
+    );
+
+    // --- P1-1b & P1-2a: OrphanReaper MUST NOT release coordinator lease when container/VM removal
+    //     fails AND MUST treat non-NotFound heartbeat filesystem errors fail-closed as ALIVE! ---
+    struct AlwaysNotFoundFence;
+    impl WorkflowStatusFence for AlwaysNotFoundFence {
+        fn describe_run_workflow<'a>(
+            &'a self,
+            _workflow_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<RunWorkflowFenceStatus, FenceError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(RunWorkflowFenceStatus::NotFound) })
+        }
+    }
+
+    struct FailingRemovalReaperBackend {
+        containers: Vec<ManagedContainer>,
+        tart_vms: Vec<String>,
+        leases: Vec<CoordinatorLeaseEntry>,
+        fail_docker_name: String,
+        fail_tart_name: String,
+    }
+
+    impl OrphanResourceBackend for FailingRemovalReaperBackend {
+        fn current_boot_session_uuid(&self) -> Result<String, String> {
+            Ok("BOOT-TEST".into())
+        }
+        fn process_start_time_secs(&self, _pid: i32) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn kill_process_group(&self, _pgid: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_managed_docker_containers<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ManagedContainer>, String>> + Send + 'a>>
+        {
+            let c = self.containers.clone();
+            Box::pin(async move { Ok(c) })
+        }
+        fn remove_docker_container<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let should_fail = name == self.fail_docker_name;
+            Box::pin(async move {
+                if should_fail {
+                    Err("docker rm failed: busy".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn list_tart_vms<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+            let vms = self.tart_vms.clone();
+            Box::pin(async move { Ok(vms) })
+        }
+        fn remove_tart_vm<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let should_fail = name == self.fail_tart_name;
+            Box::pin(async move {
+                if should_fail {
+                    Err("tart delete failed: locked".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn list_staging_refs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<StagingRefEntry>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn delete_staging_ref<'a>(
+            &'a self,
+            _entry: &'a StagingRefEntry,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_active_run_dirs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ActiveRunDirEntry>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_active_run_dir<'a>(
+            &'a self,
+            _path: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_coordinator_leases<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>>
+        {
+            let l = self.leases.clone();
+            Box::pin(async move { Ok(l) })
+        }
+        fn release_coordinator_lease<'a>(
+            &'a self,
+            _run_id: RunId,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_inception_reservations<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<InceptionReservationEntry>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let old_ts = now_ms.saturating_sub(10 * 60 * 1000);
+    let docker_fail_run = RunId::from_parts(old_ts, 401);
+    let tart_fail_run = RunId::from_parts(old_ts, 402);
+    let hb_io_err_run = RunId::from_parts(old_ts, 403);
+    let ok_reap_run = RunId::from_parts(old_ts, 404);
+
+    // Create a directory at `hb_io_err_run`'s heartbeat path -> non-NotFound filesystem error!
+    let corrupt_hb_path = onboarding_heartbeat_path(&state_dir, hb_io_err_run);
+    fs::create_dir_all(&corrupt_hb_path).unwrap();
+    assert!(
+        is_onboarding_heartbeat_fresh(&state_dir, hb_io_err_run, now_ms, ONBOARDING_HEARTBEAT_TTL_MS)
+            .is_err(),
+        "non-regular-file heartbeat path MUST return Err from is_onboarding_heartbeat_fresh"
+    );
+    assert!(
+        !is_onboarding_heartbeat_fresh(&state_dir, ok_reap_run, now_ms, ONBOARDING_HEARTBEAT_TTL_MS)
+            .unwrap(),
+        "genuinely missing heartbeat (NotFound) MUST return Ok(false)"
+    );
+
+    let hb_err_owner = format!("{ONBOARDING_WORKFLOW_ID_PREFIX}{hb_io_err_run}");
+    let reaper_backend = Arc::new(FailingRemovalReaperBackend {
+        containers: vec![
+            ManagedContainer {
+                name: docker_fail_run.runner_name(),
+                run_id: docker_fail_run,
+                owner_workflow_id: None,
+                run_kind: None,
+            },
+            ManagedContainer {
+                name: hb_io_err_run.runner_name(),
+                run_id: hb_io_err_run,
+                owner_workflow_id: Some(hb_err_owner.clone()),
+                run_kind: None,
+            },
+            ManagedContainer {
+                name: ok_reap_run.runner_name(),
+                run_id: ok_reap_run,
+                owner_workflow_id: None,
+                run_kind: None,
+            },
+        ],
+        tart_vms: vec![tart_fail_run.runner_name()],
+        leases: vec![
+            CoordinatorLeaseEntry::new(docker_fail_run, None),
+            CoordinatorLeaseEntry::new(tart_fail_run, None),
+            CoordinatorLeaseEntry::new(hb_io_err_run, Some(hb_err_owner)),
+            CoordinatorLeaseEntry::new(ok_reap_run, None),
+        ],
+        fail_docker_name: docker_fail_run.runner_name(),
+        fail_tart_name: tart_fail_run.runner_name(),
+    });
+
+    let reaper = OrphanReaper::new(Arc::new(AlwaysNotFoundFence), reaper_backend)
+        .with_state_dir_onboarding_fence(&state_dir);
+    let report = reaper.reconcile_at(now_ms).await.unwrap();
+
+    assert_eq!(
+        report.reaped_containers,
+        vec![ok_reap_run.runner_name()],
+        "only clean orphan container should be reaped; hb_io_err_run must fail closed as alive"
+    );
+    assert!(
+        report.reaped_tart_vms.is_empty(),
+        "failed Tart VM removal must not appear in reaped_tart_vms"
+    );
+    assert_eq!(
+        report.released_leases,
+        vec![ok_reap_run],
+        "coordinator leases for failed Docker/Tart removals and heartbeat I/O errors MUST NOT be released!"
+    );
+    assert!(
+        report.skipped_running >= 1,
+        "non-NotFound heartbeat I/O error MUST be treated fail-closed as alive (skipped_running)"
     );
 }

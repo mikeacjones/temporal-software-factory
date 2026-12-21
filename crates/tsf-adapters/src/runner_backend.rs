@@ -8,13 +8,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
@@ -1288,12 +1291,16 @@ impl TartMacosRunnerBackend {
             }
         };
 
-        let bundle_inspection = self
-            .resolve_vm_bundle_dir()
-            .map(|dir| inspect_tart_vm_bundle(&dir));
+        let bundle_inspection = match self.resolve_vm_bundle_dir() {
+            Some(dir) => Ok(inspect_tart_vm_bundle(&dir)),
+            None => Err(format!(
+                "Tart VM bundle directory for '{}' not found on disk (checked vms_dir / $TART_HOME/vms / $HOME/.tart/vms)",
+                self.runner.config().base_image
+            )),
+        };
 
-        let image_revision = match (metadata.as_ref(), bundle_inspection.as_ref()) {
-            (Some(meta), Some(Ok(bundle))) => {
+        let image_revision = match (metadata.as_ref(), &bundle_inspection) {
+            (Some(meta), Ok(Ok(bundle))) => {
                 if let Some(ref bundle_fp) = bundle.bundle_fingerprint {
                     format!(
                         "sha256:{}",
@@ -1307,23 +1314,32 @@ impl TartMacosRunnerBackend {
                         )
                     )
                 } else {
-                    meta.image_revision.clone()
+                    verified = false;
+                    diagnostics.push(format!(
+                        "Tart VM bundle for '{}' produced no content fingerprint",
+                        self.runner.config().base_image
+                    ));
+                    String::new()
                 }
             }
-            (Some(meta), Some(Err(err))) => {
+            (Some(_meta), Ok(Err(err))) => {
                 verified = false;
                 diagnostics.push(format!(
                     "failed inspecting Tart VM bundle for '{}': {err}",
                     self.runner.config().base_image
                 ));
-                meta.image_revision.clone()
+                String::new()
             }
-            (Some(meta), None) => meta.image_revision.clone(),
+            (Some(_meta), Err(err)) => {
+                verified = false;
+                diagnostics.push(err.clone());
+                String::new()
+            }
             (None, _) => String::new(),
         };
 
         let mut sidecar_caps: Option<BTreeSet<String>> = None;
-        if let Some(Ok(bundle)) = bundle_inspection.as_ref() {
+        if let Ok(Ok(bundle)) = bundle_inspection.as_ref() {
             match &bundle.sidecar_capabilities {
                 Some(Ok(caps)) => {
                     sidecar_caps = Some(caps.clone());
@@ -2342,66 +2358,118 @@ struct TartVmBundleInspection {
     sidecar_capabilities: Option<Result<BTreeSet<String>, String>>,
 }
 
-/// Inspect on-disk Tart VM bundle files (`config.json`, `disk.img`, `nvram.bin`,
-/// `manifest.json`, and optional `tsf-capabilities.json`) into a deterministic SHA-256
-/// fingerprint so replacing a VM disk with identical `tart get` JSON always changes
-/// `image_revision` and triggers `StaleExecutionPlan`.
-fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspection, String> {
-    const DISK_SAMPLE_BYTES: usize = 64 * 1024;
+type TartDiskHashCacheKey = (PathBuf, u64, u128, u128, u64);
 
+static TART_DISK_SHA256_CACHE: OnceLock<Mutex<BTreeMap<TartDiskHashCacheKey, String>>> =
+    OnceLock::new();
+
+/// Compute the FULL streaming SHA-256 of a Tart VM `disk.img` (1 MiB chunks, zero sampling),
+/// cached process-wide by `(canonical_path, len, mtime_nanos, ctime_nanos, inode)` so unchanged
+/// repeated inspections are instantaneous while ANY byte modification anywhere in `disk.img`
+/// (including middle-of-file edits or preserved-mtime rewrites) recomputes cleanly.
+fn hash_tart_disk_image_cached(disk_path: &Path) -> Result<(u64, String), String> {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    const MAX_CACHE_ENTRIES: usize = 64;
+
+    let canonical = fs::canonicalize(disk_path).unwrap_or_else(|_| disk_path.to_path_buf());
+    let meta = fs::metadata(&canonical)
+        .map_err(|e| format!("failed statting {}: {e}", canonical.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Tart VM disk image '{}' is not a regular file",
+            canonical.display()
+        ));
+    }
+    let len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or_else(|| {
+            let secs = meta.mtime().max(0) as u128;
+            let nsecs = meta.mtime_nsec().max(0) as u128;
+            secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
+        });
+    let ctime_nanos = {
+        let secs = meta.ctime().max(0) as u128;
+        let nsecs = meta.ctime_nsec().max(0) as u128;
+        secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
+    };
+    let inode = meta.ino();
+    let key: TartDiskHashCacheKey = (canonical.clone(), len, mtime_nanos, ctime_nanos, inode);
+
+    let cache = TART_DISK_SHA256_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return Ok((len, cached.clone()));
+    }
+
+    let mut f = fs::File::open(&canonical)
+        .map_err(|e| format!("failed opening {}: {e}", canonical.display()))?;
+    let mut ctx = DigestContext::new(&SHA256);
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading {}: {e}", canonical.display()))?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, hex.clone());
+    }
+
+    Ok((len, hex))
+}
+
+/// Inspect on-disk Tart VM bundle files (`config.json`, `disk.img`, `nvram.bin`,
+/// `manifest.json`, and optional `tsf-capabilities.json`) into a deterministic full-content
+/// SHA-256 fingerprint so ANY modification anywhere in `disk.img` or `config.json` with
+/// identical `tart get` JSON always changes `image_revision` and triggers `StaleExecutionPlan`.
+///
+/// Fails closed if either `config.json` or `disk.img` is missing from `vm_dir`.
+fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspection, String> {
     let mut hash_parts: Vec<String> = Vec::new();
     let mut sidecar_capabilities: Option<Result<BTreeSet<String>, String>> = None;
 
     let config_path = vm_dir.join("config.json");
-    if config_path.is_file() {
-        let raw = fs::read(&config_path)
-            .map_err(|e| format!("failed reading {}: {e}", config_path.display()))?;
-        let canonical = serde_json::from_slice::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|v| serde_json::to_vec(&canonicalize_json_value(&v)).ok())
-            .unwrap_or(raw);
-        hash_parts.push(format!("config.json:{}", sha256_hex(&canonical)));
-    }
-
-    let disk_path = vm_dir.join("disk.img");
-    if disk_path.is_file() {
-        let meta = fs::metadata(&disk_path)
-            .map_err(|e| format!("failed statting {}: {e}", disk_path.display()))?;
-        let len = meta.len();
-        let (mtime_secs, mtime_nanos) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs(), d.subsec_nanos()))
-            .unwrap_or((0, 0));
-
-        let mut f = fs::File::open(&disk_path)
-            .map_err(|e| format!("failed opening {}: {e}", disk_path.display()))?;
-        let head_len = (len as usize).min(DISK_SAMPLE_BYTES);
-        let mut head_buf = vec![0u8; head_len];
-        if head_len > 0 {
-            f.read_exact(&mut head_buf)
-                .map_err(|e| format!("failed reading head of {}: {e}", disk_path.display()))?;
-        }
-        let head_hash = sha256_hex(&head_buf);
-
-        let tail_hash = if len > DISK_SAMPLE_BYTES as u64 {
-            let tail_len = (len as usize).min(DISK_SAMPLE_BYTES);
-            let offset = len.saturating_sub(tail_len as u64);
-            f.seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("failed seeking tail of {}: {e}", disk_path.display()))?;
-            let mut tail_buf = vec![0u8; tail_len];
-            f.read_exact(&mut tail_buf)
-                .map_err(|e| format!("failed reading tail of {}: {e}", disk_path.display()))?;
-            sha256_hex(&tail_buf)
-        } else {
-            head_hash.clone()
-        };
-
-        hash_parts.push(format!(
-            "disk.img:len={len}:mtime={mtime_secs}.{mtime_nanos}:head={head_hash}:tail={tail_hash}"
+    if !config_path.is_file() {
+        return Err(format!(
+            "missing required Tart VM bundle file '{}'",
+            config_path.display()
         ));
     }
+    let raw_cfg = fs::read(&config_path)
+        .map_err(|e| format!("failed reading {}: {e}", config_path.display()))?;
+    let canonical_cfg = serde_json::from_slice::<serde_json::Value>(&raw_cfg)
+        .ok()
+        .and_then(|v| serde_json::to_vec(&canonicalize_json_value(&v)).ok())
+        .unwrap_or(raw_cfg);
+    hash_parts.push(format!("config.json:{}", sha256_hex(&canonical_cfg)));
+
+    let disk_path = vm_dir.join("disk.img");
+    if !disk_path.is_file() {
+        return Err(format!(
+            "missing required Tart VM bundle file '{}'",
+            disk_path.display()
+        ));
+    }
+    let (len, disk_sha256) = hash_tart_disk_image_cached(&disk_path)?;
+    hash_parts.push(format!("disk.img:len={len}:sha256={disk_sha256}"));
 
     for extra_file in ["nvram.bin", "manifest.json"] {
         let path = vm_dir.join(extra_file);

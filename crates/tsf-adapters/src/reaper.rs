@@ -465,12 +465,18 @@ impl OnboardingLeaseFence for StateDirOnboardingFence {
         } else {
             self.heartbeat_ttl_ms
         };
-        Ok(is_onboarding_heartbeat_fresh(
-            &self.state_dir,
-            run_id,
-            now_ms,
-            effective_ttl,
-        ))
+        match is_onboarding_heartbeat_fresh(&self.state_dir, run_id, now_ms, effective_ttl) {
+            Ok(fresh) => Ok(fresh),
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    state_dir = %self.state_dir.display(),
+                    error = %err,
+                    "failed inspecting onboarding heartbeat marker; failing closed as alive (do not reap)"
+                );
+                Ok(true)
+            }
+        }
     }
 
     fn remove_stale_onboarding_heartbeat(&self, run_id: RunId) {
@@ -805,19 +811,41 @@ impl OrphanReaper {
             }
         }
 
+        let mut failed_removal_run_ids: std::collections::BTreeSet<RunId> =
+            std::collections::BTreeSet::new();
+
         for (c, owner_opt) in containers.into_iter().zip(container_owners.iter()) {
-            if is_owner_reapable(owner_opt)
-                && self.backend.remove_docker_container(&c.name).await.is_ok()
-            {
-                report.reaped_containers.push(c.name);
+            if is_owner_reapable(owner_opt) {
+                match self.backend.remove_docker_container(&c.name).await {
+                    Ok(()) => report.reaped_containers.push(c.name),
+                    Err(err) => {
+                        tracing::warn!(
+                            container = %c.name,
+                            run_id = %c.run_id,
+                            error = %err,
+                            "failed to remove orphaned Docker container; retaining coordinator lease"
+                        );
+                        failed_removal_run_ids.insert(c.run_id);
+                    }
+                }
             }
         }
 
         for (vm, owner_opt) in tart_vms.into_iter().zip(tart_owners.iter()) {
-            if is_owner_reapable(owner_opt)
-                && self.backend.remove_tart_vm(&vm).await.is_ok()
-            {
-                report.reaped_tart_vms.push(vm);
+            if is_owner_reapable(owner_opt) {
+                match self.backend.remove_tart_vm(&vm).await {
+                    Ok(()) => report.reaped_tart_vms.push(vm),
+                    Err(err) => {
+                        tracing::warn!(
+                            vm = %vm,
+                            error = %err,
+                            "failed to remove orphaned Tart VM; retaining coordinator lease"
+                        );
+                        if let Some(run_id) = parse_tsf_runner_name(&vm) {
+                            failed_removal_run_ids.insert(run_id);
+                        }
+                    }
+                }
             }
         }
 
@@ -830,14 +858,22 @@ impl OrphanReaper {
         }
 
         for (lease, owner_opt) in coord_leases.into_iter().zip(lease_owners.iter()) {
-            if is_owner_reapable(owner_opt)
-                && self
+            if is_owner_reapable(owner_opt) {
+                if failed_removal_run_ids.contains(&lease.run_id) {
+                    tracing::warn!(
+                        run_id = %lease.run_id,
+                        "skipping coordinator lease release because container/VM removal failed"
+                    );
+                    continue;
+                }
+                if self
                     .backend
                     .release_coordinator_lease(lease.run_id)
                     .await
                     .is_ok()
-            {
-                report.released_leases.push(lease.run_id);
+                {
+                    report.released_leases.push(lease.run_id);
+                }
             }
         }
 
@@ -1140,30 +1176,41 @@ pub fn remove_onboarding_heartbeat(state_dir: &Path, run_id: RunId) -> Result<()
     }
 }
 
-/// Return `true` iff `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` exists and its
+/// Return `Ok(true)` iff `<state_dir>/active-runs/<run_id>.onboarding-heartbeat` exists and its
 /// filesystem modification time is strictly fresher than `ttl_ms` relative to `now_ms`.
+///
+/// Returns `Ok(false)` ONLY when the marker is genuinely absent (`ErrorKind::NotFound`) or stale.
+/// Any other filesystem, metadata, non-regular-file, or mtime error returns `Err(err)` so
+/// [`OrphanReaper`] can fail closed and preserve a potentially live dry-run.
 pub fn is_onboarding_heartbeat_fresh(
     state_dir: &Path,
     run_id: RunId,
     now_ms: u64,
     ttl_ms: u64,
-) -> bool {
+) -> Result<bool, std::io::Error> {
     let path = onboarding_heartbeat_path(state_dir, run_id);
-    let Ok(meta) = fs::metadata(&path) else {
-        return false;
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
     };
     if !meta.is_file() {
-        return false;
+        return Err(std::io::Error::other(format!(
+            "onboarding heartbeat path '{}' is not a regular file",
+            path.display()
+        )));
     }
-    let Some(mtime_ms) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-    else {
-        return false;
-    };
-    now_ms.saturating_sub(mtime_ms) < ttl_ms
+    let modified = meta.modified()?;
+    let mtime_ms = modified
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| {
+            std::io::Error::other(format!(
+                "onboarding heartbeat '{}' has pre-epoch mtime: {err}",
+                path.display()
+            ))
+        })?
+        .as_millis() as u64;
+    Ok(now_ms.saturating_sub(mtime_ms) < ttl_ms)
 }
 
 /// Scan `<mirrors_dir>/*.git` for bare-mirror staging refs `refs/tsf-staging/<ulid>`.
