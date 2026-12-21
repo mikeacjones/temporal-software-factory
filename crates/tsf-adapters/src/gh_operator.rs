@@ -112,17 +112,17 @@ pub struct OperatorLabelPromotionReceipt {
     pub actor: String,
 }
 
-/// PR review decision submitted by the operator via `tsf ui`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperatorPrReviewDecision {
-    Approve,
-    RequestChanges,
-    Comment,
+pub use tsf_policy::console_contracts_v2::{OperatorPrMergeMethod, OperatorPrReviewDecision};
+
+/// GitHub-specific CLI / webhook conversions for [`OperatorPrReviewDecision`] (kept strictly
+/// inside `tsf-adapters` so `tsf-policy` remains provider-neutral, Standards P2).
+pub trait OperatorPrReviewDecisionGitHubExt {
+    fn github_event(self) -> &'static str;
+    fn webhook_state(self) -> &'static str;
 }
 
-impl OperatorPrReviewDecision {
-    pub const fn github_event(self) -> &'static str {
+impl OperatorPrReviewDecisionGitHubExt for OperatorPrReviewDecision {
+    fn github_event(self) -> &'static str {
         match self {
             Self::Approve => "APPROVE",
             Self::RequestChanges => "REQUEST_CHANGES",
@@ -130,11 +130,26 @@ impl OperatorPrReviewDecision {
         }
     }
 
-    pub const fn webhook_state(self) -> &'static str {
+    fn webhook_state(self) -> &'static str {
         match self {
             Self::Approve => "approved",
             Self::RequestChanges => "changes_requested",
             Self::Comment => "commented",
+        }
+    }
+}
+
+/// CLI flag string conversion for [`OperatorPrMergeMethod`].
+pub trait OperatorPrMergeMethodExt {
+    fn as_str(&self) -> &'static str;
+}
+
+impl OperatorPrMergeMethodExt for OperatorPrMergeMethod {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Squash => "squash",
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
         }
     }
 }
@@ -159,26 +174,6 @@ pub struct OperatorPrReviewReceipt {
     pub state: String,
     pub html_url: String,
     pub author: String,
-}
-
-/// Merge method used by `POST /ui/api/actions/pr/merge`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperatorPrMergeMethod {
-    #[default]
-    Squash,
-    Merge,
-    Rebase,
-}
-
-impl OperatorPrMergeMethod {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Squash => "squash",
-            Self::Merge => "merge",
-            Self::Rebase => "rebase",
-        }
-    }
 }
 
 /// Request to merge a Pull Request as `mikeacjones` via host `gh` CLI.
@@ -258,12 +253,22 @@ pub trait OperatorGitHubClient: Send + Sync {
         &self,
         req: &OperatorPrMergeRequest,
     ) -> Result<OperatorPrMergeReceipt, GhOperatorError>;
+
+    /// Return a handle pinned to a specific GitHub hostname (e.g. `"github.com"`) when
+    /// supported by the underlying CLI client so ambient `GH_HOST` cannot redirect requests.
+    fn pinned_to_hostname(
+        &self,
+        _hostname: &str,
+    ) -> Option<std::sync::Arc<dyn OperatorGitHubClient>> {
+        None
+    }
 }
 
 /// Production host `gh` CLI wrapper authenticated strictly as `mikeacjones`.
 pub struct GhCliOperatorClient {
     gh_bin: PathBuf,
     expected_operator_login: String,
+    hostname: Option<String>,
 }
 
 impl GhCliOperatorClient {
@@ -272,7 +277,29 @@ impl GhCliOperatorClient {
         Self {
             gh_bin: gh_bin.into(),
             expected_operator_login: expected_operator_login.into(),
+            hostname: None,
         }
+    }
+
+    /// Pin all `gh` CLI invocations to an explicit GitHub hostname (passes `--hostname <host>`
+    /// to `gh api` / `gh auth` and sets `GH_HOST=<host>` to override any ambient `GH_HOST`).
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        let host = hostname.into();
+        let trimmed = host.trim();
+        self.hostname = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self
+    }
+
+    /// Construct a client pinned strictly to `github.com`.
+    pub fn for_github_com(
+        gh_bin: impl Into<PathBuf>,
+        expected_operator_login: impl Into<String>,
+    ) -> Self {
+        Self::new(gh_bin, expected_operator_login).with_hostname("github.com")
     }
 
     /// Resolve `/opt/homebrew/bin/gh` (falling back to `gh`) for `DEFAULT_OPERATOR_LOGIN` (`mikeacjones`).
@@ -286,6 +313,11 @@ impl GhCliOperatorClient {
         Self::new(bin, DEFAULT_OPERATOR_LOGIN)
     }
 
+    /// Resolve the default host `gh` CLI binary pinned strictly to `github.com`.
+    pub fn resolve_default_for_github_com() -> Self {
+        Self::resolve_default().with_hostname("github.com")
+    }
+
     pub fn gh_bin(&self) -> &Path {
         &self.gh_bin
     }
@@ -294,14 +326,57 @@ impl GhCliOperatorClient {
         &self.expected_operator_login
     }
 
+    pub fn hostname(&self) -> Option<&str> {
+        self.hostname.as_deref()
+    }
+
+    fn apply_operator_env(&self, cmd: &mut Command) {
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        // Strip ambient bot token env vars so host `gh` strictly uses the operator's `~/.config/gh` session.
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
+        if let Some(host) = self.hostname.as_deref() {
+            cmd.env("GH_HOST", host);
+        }
+    }
+
+    fn build_gh_auth_command(&self, subcommand: &str) -> Command {
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.args(["auth", subcommand]);
+        if let Some(host) = self.hostname.as_deref() {
+            cmd.args(["--hostname", host]);
+        }
+        self.apply_operator_env(&mut cmd);
+        cmd
+    }
+
+    fn build_gh_api_command(
+        &self,
+        method: &str,
+        endpoint: &str,
+        has_json_body: bool,
+    ) -> Command {
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.arg("api");
+        if let Some(host) = self.hostname.as_deref() {
+            cmd.args(["--hostname", host]);
+        }
+        cmd.args(["--method", method, endpoint]);
+        self.apply_operator_env(&mut cmd);
+        if has_json_body {
+            cmd.args(["--input", "-"]);
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    }
+
     /// Probe `gh auth status` to verify the host operator CLI session is authenticated
     /// (replaces scattered `host_checks.rs` `gh auth status` invocations).
     pub fn probe_auth_status(&self) -> Result<(bool, String), GhOperatorError> {
-        let mut cmd = Command::new(&self.gh_bin);
-        cmd.args(["auth", "status"]);
-        cmd.env("GH_PROMPT_DISABLED", "1");
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GH_TOKEN");
+        let mut cmd = self.build_gh_auth_command("status");
         let output = cmd.output().map_err(|source| GhOperatorError::Spawn {
             bin: self.gh_bin.clone(),
             source,
@@ -320,11 +395,7 @@ impl GhCliOperatorClient {
     /// ambient bot env vars and verifying expected operator identity before returning any token
     /// so operator credentials are never confused with factory App tokens or an unintended account).
     pub fn operator_auth_token(&self) -> Result<Option<String>, GhOperatorError> {
-        let mut cmd = Command::new(&self.gh_bin);
-        cmd.args(["auth", "token"]);
-        cmd.env("GH_PROMPT_DISABLED", "1");
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GH_TOKEN");
+        let mut cmd = self.build_gh_auth_command("token");
         let output = cmd.output().map_err(|source| GhOperatorError::Spawn {
             bin: self.gh_bin.clone(),
             source,
@@ -356,9 +427,7 @@ impl GhCliOperatorClient {
         let full_repo = format!("{owner}/{repo}");
         let mut cmd = Command::new(&self.gh_bin);
         cmd.args(["repo", "create", &full_repo, visibility_flag]);
-        cmd.env("GH_PROMPT_DISABLED", "1");
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GH_TOKEN");
+        self.apply_operator_env(&mut cmd);
         let output = cmd.output().map_err(|source| GhOperatorError::Spawn {
             bin: self.gh_bin.clone(),
             source,
@@ -402,9 +471,7 @@ impl GhCliOperatorClient {
             "--json",
             "number,url",
         ]);
-        list_cmd.env("GH_PROMPT_DISABLED", "1");
-        list_cmd.env_remove("GITHUB_TOKEN");
-        list_cmd.env_remove("GH_TOKEN");
+        self.apply_operator_env(&mut list_cmd);
         if let Ok(list_out) = list_cmd.output()
             && list_out.status.success()
             && let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&list_out.stdout)
@@ -439,9 +506,7 @@ impl GhCliOperatorClient {
         let _ = self.ensure_verified_operator()?;
         let mut create_cmd = Command::new(&self.gh_bin);
         create_cmd.args(&args);
-        create_cmd.env("GH_PROMPT_DISABLED", "1");
-        create_cmd.env_remove("GITHUB_TOKEN");
-        create_cmd.env_remove("GH_TOKEN");
+        self.apply_operator_env(&mut create_cmd);
         let create_out = create_cmd.output().map_err(|source| GhOperatorError::Spawn {
             bin: self.gh_bin.clone(),
             source,
@@ -485,9 +550,7 @@ impl GhCliOperatorClient {
         let full_repo = format!("{owner}/{repo}");
         let mut view_cmd = Command::new(&self.gh_bin);
         view_cmd.args(["release", "view", tag, "--repo", &full_repo, "--json", "url"]);
-        view_cmd.env("GH_PROMPT_DISABLED", "1");
-        view_cmd.env_remove("GITHUB_TOKEN");
-        view_cmd.env_remove("GH_TOKEN");
+        self.apply_operator_env(&mut view_cmd);
         if let Ok(view_out) = view_cmd.output()
             && view_out.status.success()
         {
@@ -513,9 +576,7 @@ impl GhCliOperatorClient {
             "--notes",
             notes,
         ]);
-        create_cmd.env("GH_PROMPT_DISABLED", "1");
-        create_cmd.env_remove("GITHUB_TOKEN");
-        create_cmd.env_remove("GH_TOKEN");
+        self.apply_operator_env(&mut create_cmd);
         let create_out = create_cmd.output().map_err(|source| GhOperatorError::Spawn {
             bin: self.gh_bin.clone(),
             source,
@@ -967,10 +1028,15 @@ impl GhCliOperatorClient {
         endpoint: &str,
     ) -> Result<String, GhOperatorError> {
         let mut cmd = Command::new(&self.gh_bin);
-        cmd.args(args);
-        cmd.env("GH_PROMPT_DISABLED", "1");
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GH_TOKEN");
+        if let Some(host) = self.hostname.as_deref()
+            && args.first().copied() == Some("api")
+        {
+            cmd.args(["api", "--hostname", host]);
+            cmd.args(&args[1..]);
+        } else {
+            cmd.args(args);
+        }
+        self.apply_operator_env(&mut cmd);
         let out = cmd.output().map_err(|source| GhOperatorError::Spawn {
             bin: self.gh_bin.clone(),
             source,
@@ -1018,20 +1084,7 @@ impl GhCliOperatorClient {
         endpoint: &str,
         json_body: Option<&str>,
     ) -> Result<String, GhOperatorError> {
-        let mut cmd = Command::new(&self.gh_bin);
-        cmd.args(["api", "--method", method, endpoint]);
-        cmd.env("GH_PROMPT_DISABLED", "1");
-        // Strip ambient bot token env vars so host `gh` strictly uses the operator's `~/.config/gh` session.
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GH_TOKEN");
-
-        if json_body.is_some() {
-            cmd.args(["--input", "-"]);
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut cmd = self.build_gh_api_command(method, endpoint, json_body.is_some());
 
         let mut child = cmd.spawn().map_err(|source| GhOperatorError::Spawn {
             bin: self.gh_bin.clone(),
@@ -1448,6 +1501,16 @@ impl OperatorGitHubClient for GhCliOperatorClient {
             actor,
         })
     }
+
+    fn pinned_to_hostname(
+        &self,
+        hostname: &str,
+    ) -> Option<std::sync::Arc<dyn OperatorGitHubClient>> {
+        Some(std::sync::Arc::new(
+            GhCliOperatorClient::new(&self.gh_bin, &self.expected_operator_login)
+                .with_hostname(hostname),
+        ))
+    }
 }
 
 fn parse_operator_issue_summary(
@@ -1505,4 +1568,63 @@ fn percent_encode_label_segment(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod hostname_pinning_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn gh_operator_for_github_com_pins_hostname_arg_and_env_override() {
+        let pinned = GhCliOperatorClient::for_github_com("/usr/bin/gh", "mikeacjones");
+        assert_eq!(pinned.hostname(), Some("github.com"));
+
+        // Verify `gh api` (used by `ensure_verified_operator`, reads, and mutations) pins
+        // BOTH `--hostname github.com` AND `GH_HOST=github.com` (overriding any ambient `GH_HOST`).
+        let api_cmd = pinned.build_gh_api_command("GET", "user", false);
+        let api_args: Vec<&str> = api_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(
+            api_args,
+            vec!["api", "--hostname", "github.com", "--method", "GET", "user"]
+        );
+        let api_envs: Vec<(&OsStr, Option<&OsStr>)> = api_cmd.get_envs().collect();
+        assert!(
+            api_envs.contains(&(OsStr::new("GH_HOST"), Some(OsStr::new("github.com")))),
+            "gh api command must set GH_HOST=github.com to override ambient GH_HOST"
+        );
+        assert!(
+            api_envs.contains(&(OsStr::new("GH_TOKEN"), None))
+                && api_envs.contains(&(OsStr::new("GITHUB_TOKEN"), None)),
+            "gh api command must strip ambient GH_TOKEN / GITHUB_TOKEN"
+        );
+
+        // Verify `gh auth` commands also pin `--hostname github.com` and `GH_HOST=github.com`.
+        let auth_cmd = pinned.build_gh_auth_command("status");
+        let auth_args: Vec<&str> = auth_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(auth_args, vec!["auth", "status", "--hostname", "github.com"]);
+        assert!(
+            auth_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("GH_HOST") && v == Some(OsStr::new("github.com")))
+        );
+
+        // Verify unpinned default (`GhCliOperatorClient::new`) leaves frozen v1 args untouched,
+        // and `pinned_to_hostname("github.com")` upgrades cleanly.
+        let unpinned = GhCliOperatorClient::new("/usr/bin/gh", "mikeacjones");
+        assert_eq!(unpinned.hostname(), None);
+        let unpinned_cmd = unpinned.build_gh_api_command("GET", "user", false);
+        let unpinned_args: Vec<&str> = unpinned_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(unpinned_args, vec!["api", "--method", "GET", "user"]);
+        assert!(unpinned.pinned_to_hostname("github.com").is_some());
+    }
 }

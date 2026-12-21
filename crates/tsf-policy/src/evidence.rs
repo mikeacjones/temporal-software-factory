@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::implement::{MAX_DISCOVERIES_BYTES, MAX_DISCOVERIES_COUNT, PromptDiscoveryInput};
@@ -174,7 +175,7 @@ pub fn is_discovery_staled_by_push(
 }
 
 /// Aggregated rolling `30d` `<project>/ci-health` counts for one `(repo, step_name)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CiHealthStepSummary {
     pub repo: String,
     pub step_name: String,

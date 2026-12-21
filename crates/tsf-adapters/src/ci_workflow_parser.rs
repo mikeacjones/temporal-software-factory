@@ -28,9 +28,9 @@ use thiserror::Error;
 use tsf_policy::capacity::{CapacityBudget, CapacityGroupBudget};
 use tsf_policy::ci_migration::{
     CheckoutRefSpec, CiArtifactUploadCondition, CiArtifactUploadInspection, CiJobInspection,
-    CiMigrationOperatorAcknowledgments, CiMigrationPlan, CiMigrationPlanError,
-    CiMigrationPlanInput, CiStepInspection, CiWorkflowProviderKind, ParsedCiWorkflow,
-    PullRequestActivityScope, PushBranchFilterInspection, TriggerSelector, WorkflowInventoryEntry,
+    CiMigrationPlan, CiMigrationPlanError, CiMigrationPlanInput, CiStepInspection,
+    CiWorkflowProviderKind, ParsedCiWorkflow, PullRequestActivityScope,
+    PushBranchFilterInspection, TriggerSelector, WorkflowInventoryEntry,
     inspect_shell_script_capabilities_and_release_with_env_and_preceding_browsers,
     is_effective_unconditional_step, plan_ci_migration,
     resolve_checkout_ref_spec_for_base_branch,
@@ -1183,27 +1183,10 @@ pub fn inspect_ci_workflows_from_git_commit_for_base_branch(
 /// P1-3: Both `Default::default()` and JSON deserialization of `{}` yield
 /// `publish_base_checks = None` (resolving to `false` unless explicitly enabled or derived
 /// from a reviewed `ProjectEntry` with `[projects.ci] publish_base_checks = true`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedOnboardingCiPlanOptions {
-    #[serde(default = "default_pr_verification_target")]
-    pub pr_verification_target: VerificationTarget,
-    /// Optional explicit override for `[projects.ci] publish_base_checks`. When `None`, defaults
-    /// to `false` (or the reviewed `ProjectEntry`'s `ci.publish_base_checks` when reconciled via
-    /// [`resolve_effective_publish_base_checks`]).
-    #[serde(default)]
-    pub publish_base_checks: Option<bool>,
-    #[serde(default)]
-    pub acknowledgments: CiMigrationOperatorAcknowledgments,
-    #[serde(default = "default_true_opt")]
-    pub include_proposed_edits: bool,
-    /// Optional observed hosted CI duration (minutes/run) per workflow path (P2-6).
-    #[serde(default)]
-    pub observed_release_minutes: BTreeMap<String, u32>,
-    /// Independently inspected repository default branch used to evaluate release cost advisories
-    /// regardless of candidate `[git] base_branch` (Round-16 Standards P2-1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_default_branch: Option<String>,
-}
+/// Shared onboarding CI migration planning options used across MCP, wizard, and Console v2
+/// (single canonical wire type in `tsf_policy::console_contracts_v2::OnboardingCiPlanOptionsV2`).
+pub type SharedOnboardingCiPlanOptions =
+    tsf_policy::console_contracts_v2::OnboardingCiPlanOptionsV2;
 
 /// Live PR verification target executed by `tsf-workflows/src/workitem/check.rs` (P1-1).
 pub const LIVE_PR_VERIFICATION_TARGET: VerificationTarget = VerificationTarget::PullRequestHead;
@@ -1221,29 +1204,6 @@ pub fn validate_live_pr_verification_target(
         ));
     }
     Ok(LIVE_PR_VERIFICATION_TARGET)
-}
-
-/// Default PR verification target aligned with live TSF PR Brakes execution
-/// (`tsf-workflows/src/workitem/check.rs` checks out `PullRequestHead`) (P1-6).
-fn default_pr_verification_target() -> VerificationTarget {
-    LIVE_PR_VERIFICATION_TARGET
-}
-
-fn default_true_opt() -> bool {
-    true
-}
-
-impl Default for SharedOnboardingCiPlanOptions {
-    fn default() -> Self {
-        Self {
-            pr_verification_target: VerificationTarget::PullRequestHead,
-            publish_base_checks: None,
-            acknowledgments: CiMigrationOperatorAcknowledgments::default(),
-            include_proposed_edits: true,
-            observed_release_minutes: BTreeMap::new(),
-            repo_default_branch: None,
-        }
-    }
 }
 
 /// Reconcile effective `publish_base_checks` against the reviewed host-owned `ProjectEntry` (P1-3, P2-5).

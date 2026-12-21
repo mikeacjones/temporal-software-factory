@@ -23,14 +23,13 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use temporalio_client::Client;
 use temporalio_client::schedules::ScheduleOverlapPolicy;
 use tsf_adapters::archive_inspect::{
     ArchiveInspectError, CheckLogSliceQuery, DEFAULT_CHECK_LOG_MAX_LINES, DEFAULT_TRANSCRIPT_LIMIT,
-    RunArchiveSummary, inspect_check_log_zst, inspect_run_archive_summary, inspect_transcript_zst,
-    validate_run_ulid,
+    inspect_check_log_zst, inspect_run_archive_summary, inspect_transcript_zst, validate_run_ulid,
 };
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::gh_rulesets::ReconcileRepoProtectionsRequest;
@@ -39,19 +38,14 @@ use tsf_adapters::github::GitHubError;
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::host_checks::HostConfigFlockGuard;
 use tsf_adapters::github_review::ReviewPullRequestDetail;
-use tsf_adapters::ledger::{
-    LedgerError, ProjectRollupRow, RunDetail, RunListFilter, RunRecord, RunSearchFilter,
-    RunSearchHit,
-};
+use tsf_adapters::ledger::{LedgerError, RunListFilter, RunRecord, RunSearchFilter};
 use tsf_adapters::pr_inspect::{
     BoxGitHubFuture, LoadedArtifactImage, PrCheckRunSummary, PrDiffFileEntry, PrInspectError,
     PrInspectionGitHubSource, PrReviewCommentSummary, PrReviewSummary, inspect_pull_request,
     load_pr_artifact_image, load_run_artifact_image, validate_artifact_filename,
 };
 use tsf_policy::config::{AutonomyMode, ProjectEntry, ProjectsConfig};
-use tsf_policy::readiness::{
-    ProjectReadinessReport, apply_autonomy_demotion_to_project, parse_project_schedule_id,
-};
+use tsf_policy::readiness::{apply_autonomy_demotion_to_project, parse_project_schedule_id};
 
 use crate::project_readiness::{
     evaluate_project_readiness_with_flags, inspect_project_repo_readiness_flags,
@@ -354,78 +348,11 @@ impl UiScheduleClient for TemporalUiScheduleClient {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct RunsListQuery {
-    pub project: Option<String>,
-    pub task: Option<String>,
-    pub workitem_id: Option<String>,
-    pub failure_bucket: Option<String>,
-    pub fault_code: Option<String>,
-    pub q: Option<String>,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct RunLogQuery {
-    pub regex: Option<String>,
-    pub pattern: Option<String>,
-    pub start_line: Option<usize>,
-    pub max_lines: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct RunTranscriptQuery {
-    pub offset: Option<usize>,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct SchedulesListQuery {
-    pub project: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct DemoteAutonomyRequest {
-    #[serde(default)]
-    pub target_mode: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-/// Enrolled **Project** status entry returned by `GET /api/v1/projects`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiProjectStatusEntry {
-    pub project: ProjectEntry,
-    pub readiness: ProjectReadinessReport,
-    pub rollup: Option<ProjectRollupRow>,
-}
-
-/// Response envelope returned by `GET /api/v1/projects`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiProjectsListResponse {
-    pub projects: Vec<UiProjectStatusEntry>,
-}
-
-/// Response envelope returned by `GET /api/v1/runs`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiRunsListResponse {
-    pub query: Option<String>,
-    pub runs: Vec<RunRecord>,
-    pub hits: Vec<RunSearchHit>,
-}
-
-/// Response envelope returned by `GET /api/v1/runs/{ulid}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiRunDetailResponse {
-    pub run: Option<RunDetail>,
-    pub archive: Option<RunArchiveSummary>,
-}
-
-/// Response envelope returned by `GET /api/v1/schedules`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiSchedulesListResponse {
-    pub schedules: Vec<ListedScheduleEntry>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    DemoteAutonomyRequest, ReassessScheduleRequest, RunLogQuery, RunTranscriptQuery,
+    RunsListQuery, SchedulesListQuery, UiProjectStatusEntry, UiProjectsListResponse,
+    UiRunDetailResponse, UiRunsListResponse, UiSchedulesListResponse,
+};
 
 /// `GET /api/v1/runs` (`?project=<id>&task=<task>&q=<fts5>&limit=<n>`).
 pub async fn handle_list_runs(
@@ -1020,6 +947,31 @@ pub async fn handle_demote_project_autonomy(
     AxumPath(project_id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    handle_demote_project_autonomy_impl(state, project_id, body, false).await
+}
+
+/// Console API v2 provider-aware emergency autonomy demotion:
+/// - Acquires `HostConfigFlockGuard` FIRST and reloads live `host.toml` UNDER THE LOCK before
+///   validating effective `github.com` bindings (eliminating pre-lock TOCTOU windows).
+/// - Skips GitHub Rulesets reconciliation for non-GitHub (e.g. Forgejo) repos so a Forgejo
+///   `owner/repo` is NEVER sent to GitHub.
+/// - For GitHub-bound repos, enforces effective `github.com` host binding under the lock
+///   and dispatches via the `github.com`-pinned `RulesetProtectionReconciler` using canonical
+///   `effective_owner_and_name()`.
+pub(crate) async fn handle_demote_project_autonomy_v2_provider_aware(
+    state: Arc<UiConsoleState>,
+    project_id: String,
+    body: Bytes,
+) -> Response {
+    handle_demote_project_autonomy_impl(state, project_id, body, true).await
+}
+
+async fn handle_demote_project_autonomy_impl(
+    state: Arc<UiConsoleState>,
+    project_id: String,
+    body: Bytes,
+    v2_provider_aware: bool,
+) -> Response {
     let req: DemoteAutonomyRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         DemoteAutonomyRequest::default()
     } else {
@@ -1049,12 +1001,13 @@ pub async fn handle_demote_project_autonomy(
     let Some(state_dir) = state.state_dir.clone() else {
         return state_dir_unconfigured_response();
     };
-    let Some(reconciler) = state.ruleset_reconciler.clone() else {
+    let reconciler_opt = state.ruleset_reconciler.clone();
+    if !v2_provider_aware && reconciler_opt.is_none() {
         return json_no_store(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({ "error": "ruleset protection reconciler not configured on Operator console" }),
         );
-    };
+    }
 
     let project_id = project_id.trim().to_string();
     if project_id.is_empty() {
@@ -1065,11 +1018,13 @@ pub async fn handle_demote_project_autonomy(
     }
 
     let cached_app_ids_by_owner = state.app_ids_by_owner.clone();
+    let state_for_lock = Arc::clone(&state);
     let project_id_cl = project_id.clone();
     let reason = trim_non_empty(req.reason);
-    // Strict global lock order (P1 #1, P1 #6, P2 #10):
-    // 1. Acquire `HostConfigFlockGuard` FIRST and reload authoritative `app_ids_by_owner` from
-    //    live `host.toml` (falling back to cached only when `host.toml` is absent).
+    // Strict global lock order (P1 #1, P1 #6, P2 #10, Round 14 P1-4):
+    // 1. Acquire `HostConfigFlockGuard` FIRST and reload authoritative `app_ids_by_owner` AND
+    //    effective `github.com` host bindings from live `host.toml` UNDER THE LOCK (falling back
+    //    to startup `state.host_config` only when `host.toml` is absent).
     // 2. Acquire `RegistryFlockGuard` SECOND, capture the initial raw bytes + SHA-256 digest of
     //    `projects.toml`, and hold BOTH locks continuously across GitHub Rulesets reconciliation
     //    and final `projects.toml` commit.
@@ -1081,6 +1036,15 @@ pub async fn handle_demote_project_autonomy(
             let _host_lock = HostConfigFlockGuard::acquire(&state_dir).map_err(|e| {
                 json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
             })?;
+            let locked_github_binding_check = if v2_provider_aware {
+                crate::ui::console_v2_routes::ensure_github_com_host_binding_locked(
+                    &state_for_lock,
+                    false,
+                    &_host_lock,
+                )
+            } else {
+                Ok(())
+            };
             let app_ids_by_owner =
                 resolve_live_app_ids_by_owner(Some(&state_dir), &cached_app_ids_by_owner).map_err(
                     |e| json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
@@ -1126,14 +1090,41 @@ pub async fn handle_demote_project_autonomy(
             };
             let repos_snapshot = cfg.projects[proj_idx].repos.clone();
             let mut reconciled = 0usize;
+            let mut binding_check_opt = Some(locked_github_binding_check);
             for repo_entry in &repos_snapshot {
+                if v2_provider_aware
+                    && repo_entry.effective_git_host_id()
+                        != tsf_policy::identity::GitHostId::github()
+                {
+                    // Never send a non-GitHub (e.g. Forgejo) repository to GitHub rulesets!
+                    continue;
+                }
+                if v2_provider_aware
+                    && let Some(res) = binding_check_opt.take()
+                {
+                    res?;
+                }
+                let Some(reconciler) = reconciler_opt.as_ref() else {
+                    return Err(json_no_store(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({ "error": "ruleset protection reconciler not configured on Operator console" }),
+                    ));
+                };
+                let (owner, repo) = if v2_provider_aware {
+                    repo_entry
+                        .effective_owner_and_name()
+                        .map(|(o, r)| (o.to_string(), r.to_string()))
+                        .unwrap_or_else(|| (repo_entry.owner.clone(), repo_entry.name.clone()))
+                } else {
+                    (repo_entry.owner.clone(), repo_entry.name.clone())
+                };
                 let app_integration_id = app_ids_by_owner
-                    .get(&repo_entry.owner.to_ascii_lowercase())
+                    .get(&owner.to_ascii_lowercase())
                     .copied();
                 reconciler
                     .reconcile_protections(&ReconcileRepoProtectionsRequest {
-                        owner: repo_entry.owner.clone(),
-                        repo: repo_entry.name.clone(),
+                        owner,
+                        repo,
                         role: repo_entry.role,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         app_integration_id,
@@ -1333,12 +1324,6 @@ pub async fn handle_resume_schedule(
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct ReassessScheduleRequest {
-    #[serde(default)]
-    pub version: Option<String>,
-}
-
 /// `POST /api/v1/schedules/{project_id}/{name}/reassess` (Spec §3.4) — mirrors
 /// `tsf ctl schedule reassess` while strictly enforcing Rung-1 readiness and backoff policy.
 pub async fn handle_reassess_schedule(
@@ -1439,11 +1424,16 @@ fn ensure_enrolled_repo(
         )
     })?;
     let enrolled = cfg.projects.iter().find_map(|project| {
-        project
-            .repos
-            .iter()
-            .find(|r| r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo))
-            .map(|r| (r.owner.clone(), r.name.clone()))
+        project.repos.iter().find_map(|r| {
+            // Standards P2-1: Legacy GitHub PR inspection/artifact lookup must ONLY match
+            // GitHub repository bindings, never a Forgejo-only canonical repository entry.
+            if r.effective_git_host_id() != tsf_policy::identity::GitHostId::github() {
+                return None;
+            }
+            let (eo, er) = r.effective_owner_and_name()?;
+            (eo.eq_ignore_ascii_case(owner) && er.eq_ignore_ascii_case(repo))
+                .then(|| (eo.to_string(), er.to_string()))
+        })
     });
     let Some(canonical) = enrolled else {
         return Err(json_no_store(

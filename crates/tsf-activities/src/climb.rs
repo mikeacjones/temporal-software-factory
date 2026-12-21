@@ -1768,6 +1768,11 @@ impl ClimbExecutor for LiveClimbExecutor {
                 summary_title: check_title.clone(),
                 summary_markdown: summary.clone(),
                 created_at_ms: input.now_ms,
+                pr_number: input.pr_number,
+                verification_target: Some(
+                    tsf_policy::identity::VerificationTarget::PullRequestHead,
+                ),
+                context_name: Some("tsf/check".to_string()),
             };
 
             // 1. Persist RunRecord, CI health, and BrakePublicationIntent atomically in `RunsLedger`

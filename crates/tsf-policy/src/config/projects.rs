@@ -33,7 +33,7 @@ pub struct ProjectsConfig {
 }
 
 /// One enrolled Project spanning `1..N` repositories on the Git host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectEntry {
     pub project_id: String,
@@ -73,7 +73,7 @@ const fn is_false(v: &bool) -> bool {
 }
 
 /// Host-owned `[projects.ci]` settings in `projects.toml` (Spec §2.3, §2.6).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectCiConfig {
     /// When `true`, publish post-merge default-branch `tsf/check` Brakes to the Git host.
@@ -116,7 +116,7 @@ pub enum RepoRole {
 }
 
 /// One repository attached to an enrolled Project.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectRepoEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -134,7 +134,7 @@ pub struct ProjectRepoEntry {
 }
 
 /// One declarative Layer-1 asset copy entry executed during `Public Release` extraction (Spec §4.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PublicAssetCopy {
     pub src: String,
@@ -144,7 +144,7 @@ pub struct PublicAssetCopy {
 }
 
 /// Four-layer zero-leak sanitization rules required when a `public_release` repo is attached.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PublicSanitizationConfig {
     pub include_paths: Vec<String>,
@@ -158,7 +158,7 @@ pub struct PublicSanitizationConfig {
 }
 
 /// Only explicit operator-triggered release staging is permitted (ADR-0015, Spec §5.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseStagingTrigger {
     #[default]
@@ -166,7 +166,7 @@ pub enum ReleaseStagingTrigger {
 }
 
 /// Distribution signing mode for trusted host-side iOS archiving (ADR-0015).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AppleSigningMode {
     #[default]
@@ -174,7 +174,7 @@ pub enum AppleSigningMode {
 }
 
 /// Host-owned `[projects.testflight]` release-staging settings in `projects.toml` (ADR-0015, Spec §5.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectTestFlightConfig {
     #[serde(default)]

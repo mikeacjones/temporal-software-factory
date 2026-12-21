@@ -4,7 +4,6 @@
 //!
 //! Never blocks on `tsf worker` and never holds `Mutex<RunsLedger>` across `.await`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,16 +11,12 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use tokio::time::Instant;
 use tsf_adapters::ledger::LedgerError;
-use tsf_adapters::ledger_ui::{
-    UiAttentionItem, UiConsoleSnapshot, UiEventBlock, UiLedgerVersion, UiProjectBlackboardView,
-    UiQuotaGauge, UiWorkItemSnapshot,
-};
+use tsf_adapters::ledger_ui::{UiConsoleSnapshot, UiEventBlock, UiLedgerVersion};
 use tsf_policy::config::ProjectsConfig;
-use tsf_policy::ui::UiCompactedChannelTree;
 
 use crate::ui::UiConsoleState;
 use crate::ui::auth::current_unix_ms;
@@ -33,42 +28,9 @@ pub const DEFAULT_EVENTS_POLL_LIMIT: usize = 100;
 /// Maximum batch size for `GET /api/v1/events`.
 pub const MAX_EVENTS_POLL_LIMIT: usize = 500;
 
-#[derive(Debug, Default, Deserialize)]
-pub struct EventsPollQuery {
-    pub after: Option<i64>,
-    pub timeout_ms: Option<u64>,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChannelEventsQuery {
-    pub path: String,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ThreadEventsQuery {
-    pub id: String,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct BlackboardQuery {
-    pub project: String,
-}
-
-/// Response returned by `GET /api/v1/events?after=<cursor>`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiEventsPollResponse {
-    pub cursor: i64,
-    pub server_time_ms: i64,
-    pub events: Vec<UiEventBlock>,
-    pub channel_tree: UiCompactedChannelTree,
-    pub attention_inbox: Vec<UiAttentionItem>,
-    pub workitems: Vec<UiWorkItemSnapshot>,
-    pub quota_gauges: Vec<UiQuotaGauge>,
-    pub blackboards: BTreeMap<String, UiProjectBlackboardView>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    BlackboardQuery, ChannelEventsQuery, EventsPollQuery, ThreadEventsQuery, UiEventsPollResponse,
+};
 
 /// `GET /api/v1/snapshot` — returns the complete initial read-only Operator console snapshot.
 pub async fn handle_get_snapshot(State(state): State<Arc<UiConsoleState>>) -> Response {

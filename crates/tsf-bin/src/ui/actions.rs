@@ -22,26 +22,23 @@ use axum::Json;
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use tsf_activities::webhook::IncomingWebhookDelivery;
 use tsf_adapters::gh_operator::{
-    GhOperatorError, OperatorGitHubClient, OperatorPrMergeMethod, OperatorPrMergeRequest,
-    OperatorPrReviewDecision, OperatorPrReviewRequest,
+    GhOperatorError, OperatorGitHubClient, OperatorPrMergeMethodExt, OperatorPrMergeRequest,
+    OperatorPrReviewDecisionGitHubExt, OperatorPrReviewRequest,
 };
 use tsf_adapters::ledger::LedgerError;
 use tsf_adapters::ledger_ui::DEFAULT_UI_INBOX_LIMIT;
-use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoRole, RunnerPool};
+use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoRole};
 use tsf_policy::console_contracts::{
     CallerAuthority, ConsoleOperation, check_operation_authority,
 };
 use tsf_policy::id::RunId;
 use tsf_policy::implement::clarification_marker;
-use tsf_policy::inception::{
-    InceptionOwner, InceptionVisibility, resolve_inception_slug_choice,
-    workitem_inception_workflow_id,
-};
+use tsf_policy::inception::{resolve_inception_slug_choice, workitem_inception_workflow_id};
 use tsf_policy::mcp::SlugOption;
 use tsf_policy::ui::{
     INCEPTION_OPTIONS_BLOCK_SCHEMA, PromptConcurrencyToken, normalize_ui_slash_command,
@@ -612,160 +609,11 @@ impl UiOrchestratorClient for LazyTemporalUiOrchestratorClient {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct InboxListQuery {
-    pub include_all: Option<bool>,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum UiInboxTriageRequest {
-    MarkRead {
-        thread_id: String,
-        #[serde(default)]
-        cursor_id: Option<i64>,
-    },
-    MarkUnread {
-        thread_id: String,
-        #[serde(default)]
-        unread_from_cursor: Option<i64>,
-    },
-    Snooze {
-        thread_id: String,
-        #[serde(default)]
-        snoozed_until_ms: Option<i64>,
-        #[serde(default)]
-        duration_ms: Option<i64>,
-        #[serde(default)]
-        cursor_id: Option<i64>,
-    },
-    Unsnooze {
-        thread_id: String,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ClarificationReplyRequest {
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub owner: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    pub issue_number: u64,
-    pub answer: String,
-    pub concurrency: PromptConcurrencyToken,
-    #[serde(default)]
-    pub thread_id: Option<String>,
-    #[serde(default)]
-    pub cursor_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PromoteIntakeRequest {
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub owner: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    pub issue_number: u64,
-    #[serde(default)]
-    pub concurrency: Option<PromptConcurrencyToken>,
-    #[serde(default)]
-    pub thread_id: Option<String>,
-    #[serde(default)]
-    pub cursor_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SlashCommandActionRequest {
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub owner: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    pub target_number: u64,
-    #[serde(default)]
-    pub is_pr: bool,
-    pub command: String,
-    #[serde(default)]
-    pub concurrency: Option<PromptConcurrencyToken>,
-    #[serde(default)]
-    pub thread_id: Option<String>,
-    #[serde(default)]
-    pub cursor_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PrReviewActionRequest {
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub owner: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    pub pr_number: u64,
-    pub decision: OperatorPrReviewDecision,
-    #[serde(default)]
-    pub body: Option<String>,
-    #[serde(default)]
-    pub expected_head_sha: Option<String>,
-    #[serde(default)]
-    pub thread_id: Option<String>,
-    #[serde(default)]
-    pub cursor_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PrMergeActionRequest {
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub owner: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    pub pr_number: u64,
-    #[serde(default)]
-    pub merge_method: OperatorPrMergeMethod,
-    #[serde(default)]
-    pub expected_head_sha: Option<String>,
-    #[serde(default)]
-    pub commit_title: Option<String>,
-    #[serde(default)]
-    pub commit_message: Option<String>,
-    #[serde(default)]
-    pub thread_id: Option<String>,
-    #[serde(default)]
-    pub cursor_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct NewProjectComposerRequest {
-    pub idea: String,
-    #[serde(default)]
-    pub owner: InceptionOwner,
-    #[serde(default)]
-    pub visibility: InceptionVisibility,
-    #[serde(default)]
-    pub auto_accept_first: bool,
-    #[serde(default)]
-    pub pool: RunnerPool,
-    #[serde(default)]
-    pub inception_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PickInceptionSlugActionRequest {
-    pub workflow_id: String,
-    pub choice: String,
-    #[serde(default)]
-    pub thread_id: Option<String>,
-    #[serde(default)]
-    pub cursor_id: Option<i64>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    ClarificationReplyRequest, InboxListQuery, NewProjectComposerRequest,
+    PickInceptionSlugActionRequest, PrMergeActionRequest, PrReviewActionRequest,
+    PromoteIntakeRequest, SlashCommandActionRequest, UiInboxTriageRequest,
+};
 
 /// `GET /api/v1/inbox[?include_all=true&limit=<n>]` — fetches Attention Inbox items.
 pub async fn handle_get_inbox(
@@ -883,8 +731,6 @@ pub async fn handle_answer_clarification(
     State(state): State<Arc<UiConsoleState>>,
     Json(req): Json<ClarificationReplyRequest>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-
     let answer = req.answer.trim().to_string();
     if answer.is_empty() {
         return bad_request("clarification answer must not be empty");
@@ -902,6 +748,26 @@ pub async fn handle_answer_clarification(
             Ok(t) => t,
             Err(resp) => return resp,
         };
+
+    execute_answer_clarification_with_resolved_target(state, gh, owner, repo, req).await
+}
+
+pub(crate) async fn execute_answer_clarification_with_resolved_target(
+    state: Arc<UiConsoleState>,
+    gh: Arc<dyn OperatorGitHubClient>,
+    owner: String,
+    repo: String,
+    req: ClarificationReplyRequest,
+) -> Response {
+    let now_ms = current_unix_ms();
+
+    let answer = req.answer.trim().to_string();
+    if answer.is_empty() {
+        return bad_request("clarification answer must not be empty");
+    }
+    if req.concurrency.prompt_rev < 0 {
+        return bad_request("prompt_rev must be non-negative");
+    }
 
     let workitem_id = workitem_issue_workflow_id(&owner, &repo, req.issue_number);
     let thread_id = req
@@ -994,8 +860,6 @@ pub async fn handle_promote_intake(
     State(state): State<Arc<UiConsoleState>>,
     Json(req): Json<PromoteIntakeRequest>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-
     let gh = match require_gh_operator(&state) {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -1005,6 +869,18 @@ pub async fn handle_promote_intake(
             Ok(t) => t,
             Err(resp) => return resp,
         };
+
+    execute_promote_intake_with_resolved_target(state, gh, owner, repo, req).await
+}
+
+pub(crate) async fn execute_promote_intake_with_resolved_target(
+    state: Arc<UiConsoleState>,
+    gh: Arc<dyn OperatorGitHubClient>,
+    owner: String,
+    repo: String,
+    req: PromoteIntakeRequest,
+) -> Response {
+    let now_ms = current_unix_ms();
 
     let workitem_id = workitem_issue_workflow_id(&owner, &repo, req.issue_number);
     let thread_id = req
@@ -1089,12 +965,9 @@ pub async fn handle_post_slash_command(
     State(state): State<Arc<UiConsoleState>>,
     Json(req): Json<SlashCommandActionRequest>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-
-    let (_parsed_cmd, rendered_cmd) = match normalize_ui_slash_command(&req.command) {
-        Ok(pair) => pair,
-        Err(err) => return bad_request(format!("invalid /tsf command: {err}")),
-    };
+    if let Err(err) = normalize_ui_slash_command(&req.command) {
+        return bad_request(format!("invalid /tsf command: {err}"));
+    }
 
     let gh = match require_gh_operator(&state) {
         Ok(g) => g,
@@ -1105,6 +978,23 @@ pub async fn handle_post_slash_command(
             Ok(t) => t,
             Err(resp) => return resp,
         };
+
+    execute_post_slash_command_with_resolved_target(state, gh, owner, repo, req).await
+}
+
+pub(crate) async fn execute_post_slash_command_with_resolved_target(
+    state: Arc<UiConsoleState>,
+    gh: Arc<dyn OperatorGitHubClient>,
+    owner: String,
+    repo: String,
+    req: SlashCommandActionRequest,
+) -> Response {
+    let now_ms = current_unix_ms();
+
+    let (_parsed_cmd, rendered_cmd) = match normalize_ui_slash_command(&req.command) {
+        Ok(pair) => pair,
+        Err(err) => return bad_request(format!("invalid /tsf command: {err}")),
+    };
 
     let (workitem_id, issue_json_obj) = if req.is_pr {
         let owner_cl = owner.clone();
@@ -1225,8 +1115,6 @@ pub async fn handle_submit_pr_review(
     State(state): State<Arc<UiConsoleState>>,
     Json(req): Json<PrReviewActionRequest>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-
     let gh = match require_gh_operator(&state) {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -1236,6 +1124,18 @@ pub async fn handle_submit_pr_review(
             Ok(t) => t,
             Err(resp) => return resp,
         };
+
+    execute_submit_pr_review_with_resolved_target(state, gh, owner, repo, req).await
+}
+
+pub(crate) async fn execute_submit_pr_review_with_resolved_target(
+    state: Arc<UiConsoleState>,
+    gh: Arc<dyn OperatorGitHubClient>,
+    owner: String,
+    repo: String,
+    req: PrReviewActionRequest,
+) -> Response {
+    let now_ms = current_unix_ms();
 
     let owner_cl = owner.clone();
     let repo_cl = repo.clone();
@@ -1343,8 +1243,6 @@ pub async fn handle_merge_pr(
     State(state): State<Arc<UiConsoleState>>,
     Json(req): Json<PrMergeActionRequest>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-
     let gh = match require_gh_operator(&state) {
         Ok(g) => g,
         Err(resp) => return resp,
@@ -1354,6 +1252,18 @@ pub async fn handle_merge_pr(
             Ok(t) => t,
             Err(resp) => return resp,
         };
+
+    execute_merge_pr_with_resolved_target(state, gh, owner, repo, req).await
+}
+
+pub(crate) async fn execute_merge_pr_with_resolved_target(
+    state: Arc<UiConsoleState>,
+    gh: Arc<dyn OperatorGitHubClient>,
+    owner: String,
+    repo: String,
+    req: PrMergeActionRequest,
+) -> Response {
+    let now_ms = current_unix_ms();
 
     let owner_cl = owner.clone();
     let repo_cl = repo.clone();
@@ -1462,6 +1372,16 @@ pub async fn handle_start_inception(
     caller: Option<Extension<AuthenticatedCaller>>,
     Json(req): Json<NewProjectComposerRequest>,
 ) -> Response {
+    let gh = state.gh_operator.clone();
+    execute_start_inception_with_gh(state, caller, req, gh).await
+}
+
+pub(crate) async fn execute_start_inception_with_gh(
+    state: Arc<UiConsoleState>,
+    caller: Option<Extension<AuthenticatedCaller>>,
+    req: NewProjectComposerRequest,
+    gh_override: Option<Arc<dyn OperatorGitHubClient>>,
+) -> Response {
     let now_ms = current_unix_ms();
 
     // Spec §3.1: remote paired clients may propose/inspect inception, but `auto_accept_first`
@@ -1487,7 +1407,7 @@ pub async fn handle_start_inception(
         return bad_request("project idea must not be empty");
     }
 
-    let actor = match verify_operator_actor(&state).await {
+    let actor = match verify_operator_actor_with_gh(gh_override).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1577,6 +1497,16 @@ pub async fn handle_pick_inception_slug(
     caller: Option<Extension<AuthenticatedCaller>>,
     Json(req): Json<PickInceptionSlugActionRequest>,
 ) -> Response {
+    let gh = state.gh_operator.clone();
+    execute_pick_inception_slug_with_gh(state, caller, req, gh).await
+}
+
+pub(crate) async fn execute_pick_inception_slug_with_gh(
+    state: Arc<UiConsoleState>,
+    caller: Option<Extension<AuthenticatedCaller>>,
+    req: PickInceptionSlugActionRequest,
+    gh_override: Option<Arc<dyn OperatorGitHubClient>>,
+) -> Response {
     let now_ms = current_unix_ms();
 
     // Spec §3.1: `inception/pick` triggers `projects.toml` enrollment and requires Local Mac UDS
@@ -1602,7 +1532,7 @@ pub async fn handle_pick_inception_slug(
         return bad_request("workflow_id and choice must not be empty");
     }
 
-    let actor = match verify_operator_actor(&state).await {
+    let actor = match verify_operator_actor_with_gh(gh_override).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1704,10 +1634,11 @@ fn require_gh_operator(
     })
 }
 
-async fn verify_operator_actor(state: &UiConsoleState) -> Result<String, Response> {
-    if let Some(gh) = &state.gh_operator {
-        let gh_cl = Arc::clone(gh);
-        match tokio::task::spawn_blocking(move || gh_cl.verify_operator_identity()).await {
+async fn verify_operator_actor_with_gh(
+    gh_override: Option<Arc<dyn OperatorGitHubClient>>,
+) -> Result<String, Response> {
+    if let Some(gh) = gh_override {
+        match tokio::task::spawn_blocking(move || gh.verify_operator_identity()).await {
             Ok(Ok(login)) => Ok(login),
             Ok(Err(err)) => Err(gh_operator_err_response(err)),
             Err(join_err) => Err(internal_error(format!("gh task join error: {join_err}"))),

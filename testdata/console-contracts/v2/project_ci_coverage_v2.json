@@ -1,0 +1,423 @@
+{
+  "advisories": [
+    {
+      "build_targets": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "downstream_references": [
+        "nas-management"
+      ],
+      "estimated_minutes_per_run": 86,
+      "is_observed_cost": true,
+      "recommendation": "Advisory only: consider restricting multi-arch GHCR publish to v* tags and workflow_dispatch via a separate operator PR.",
+      "trigger_summary": "push:main, v* tags, workflow_dispatch",
+      "workflow_path": ".github/workflows/release.yml"
+    }
+  ],
+  "brake_publications": [
+    {
+      "attempt_count": 1,
+      "conclusion": "success",
+      "context_name": "tsf/check",
+      "policy": "base_branch",
+      "published_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+      "receipt": {
+        "context_name": "tsf/check",
+        "external_check_id": "9042002",
+        "external_id": "tsf/shelfarr/workitem/mikeacjones/shelfarr/base/main/01JCONTRACTV20000000000002",
+        "published_at_ms": 1797695012000,
+        "published_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+      },
+      "repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "state": "published",
+      "target": "base_branch"
+    },
+    {
+      "attempt_count": 1,
+      "conclusion": "success",
+      "context_name": "tsf/check",
+      "policy": "pull_request",
+      "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+      "receipt": {
+        "context_name": "tsf/check",
+        "external_check_id": "9042001",
+        "external_id": "tsf/shelfarr/workitem/mikeacjones/shelfarr/pr/42/01JCONTRACTV20000000000001",
+        "published_at_ms": 1797695000000,
+        "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3"
+      },
+      "repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "state": "published",
+      "target": "pull_request_head"
+    }
+  ],
+  "coverage": [
+    {
+      "architecture_parity": {
+        "execution_mode": "native",
+        "operator_acknowledged": false,
+        "source_arch": "x86_64",
+        "target_arch": "arm64"
+      },
+      "artifact_parity_notes": [],
+      "blocking_reason": "Awaiting verified disposable Tart Linux VM dry-run receipt for docker-build + container-verify",
+      "covered_artifacts": [],
+      "covered_triggers": [],
+      "disposition": "blocked",
+      "job_id": "container",
+      "target_check_group": "container-verify",
+      "trigger_parity_notes": [
+        "Retained until container-verify dry-run passes on studio-linux-container-vm"
+      ],
+      "verification_target": "pull_request_head",
+      "verification_target_operator_acknowledged": true,
+      "workflow_path": ".github/workflows/ci.yml"
+    },
+    {
+      "architecture_parity": {
+        "execution_mode": "native",
+        "operator_acknowledged": true,
+        "source_arch": "x86_64",
+        "target_arch": "arm64"
+      },
+      "artifact_parity_notes": [
+        "Failure traces staged via artifacts_on_failure"
+      ],
+      "covered_artifacts": [
+        "web/playwright-report/**"
+      ],
+      "covered_triggers": [
+        {
+          "branches": [
+            "main"
+          ],
+          "kind": "pull_request"
+        },
+        {
+          "branches": [
+            "main"
+          ],
+          "kind": "push",
+          "tags": []
+        }
+      ],
+      "disposition": "migrated",
+      "job_id": "playwright-e2e",
+      "target_check_group": "playwright-e2e",
+      "target_image_revision": "tsf-linux-web-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "target_platform_id": "studio-linux-web",
+      "trigger_parity_notes": [
+        "PR and post-merge main Brakes verified"
+      ],
+      "verification_target": "pull_request_head",
+      "verification_target_operator_acknowledged": true,
+      "workflow_path": ".github/workflows/ci.yml"
+    },
+    {
+      "architecture_parity": {
+        "execution_mode": "native",
+        "operator_acknowledged": true,
+        "source_arch": "x86_64",
+        "target_arch": "arm64"
+      },
+      "artifact_parity_notes": [],
+      "covered_artifacts": [],
+      "covered_triggers": [
+        {
+          "branches": [
+            "main"
+          ],
+          "kind": "pull_request"
+        },
+        {
+          "branches": [
+            "main"
+          ],
+          "kind": "push",
+          "tags": []
+        }
+      ],
+      "disposition": "migrated",
+      "job_id": "rust-and-openapi",
+      "target_check_group": "rust-and-web",
+      "target_image_revision": "tsf-linux-web-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "target_platform_id": "studio-linux-web",
+      "trigger_parity_notes": [
+        "PR and post-merge main Brakes verified"
+      ],
+      "verification_target": "pull_request_head",
+      "verification_target_operator_acknowledged": true,
+      "workflow_path": ".github/workflows/ci.yml"
+    },
+    {
+      "architecture_parity": {
+        "execution_mode": "native",
+        "operator_acknowledged": true,
+        "source_arch": "x86_64",
+        "target_arch": "x86_64"
+      },
+      "artifact_parity_notes": [],
+      "covered_artifacts": [],
+      "covered_triggers": [],
+      "disposition": "retained",
+      "job_id": "docker-release",
+      "trigger_parity_notes": [
+        "Release workflow explicitly retained externally"
+      ],
+      "verification_target": "base_branch",
+      "verification_target_operator_acknowledged": true,
+      "workflow_path": ".github/workflows/release.yml"
+    }
+  ],
+  "latest_plan": {
+    "advisories": [
+      {
+        "build_targets": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "downstream_references": [
+          "nas-management"
+        ],
+        "estimated_minutes_per_run": 86,
+        "is_observed_cost": true,
+        "recommendation": "Advisory only: consider restricting multi-arch GHCR publish to v* tags and workflow_dispatch via a separate operator PR.",
+        "trigger_summary": "push:main, v* tags, workflow_dispatch",
+        "workflow_path": ".github/workflows/release.yml"
+      }
+    ],
+    "coverage_entries": [
+      {
+        "architecture_parity": {
+          "execution_mode": "native",
+          "operator_acknowledged": false,
+          "source_arch": "x86_64",
+          "target_arch": "arm64"
+        },
+        "artifact_parity_notes": [],
+        "blocking_reason": "Awaiting verified disposable Tart Linux VM dry-run receipt for docker-build + container-verify",
+        "covered_artifacts": [],
+        "covered_triggers": [],
+        "disposition": "blocked",
+        "job_id": "container",
+        "target_check_group": "container-verify",
+        "trigger_parity_notes": [
+          "Retained until container-verify dry-run passes on studio-linux-container-vm"
+        ],
+        "verification_target": "pull_request_head",
+        "verification_target_operator_acknowledged": true,
+        "workflow_path": ".github/workflows/ci.yml"
+      },
+      {
+        "architecture_parity": {
+          "execution_mode": "native",
+          "operator_acknowledged": true,
+          "source_arch": "x86_64",
+          "target_arch": "arm64"
+        },
+        "artifact_parity_notes": [
+          "Failure traces staged via artifacts_on_failure"
+        ],
+        "covered_artifacts": [
+          "web/playwright-report/**"
+        ],
+        "covered_triggers": [
+          {
+            "branches": [
+              "main"
+            ],
+            "kind": "pull_request"
+          },
+          {
+            "branches": [
+              "main"
+            ],
+            "kind": "push",
+            "tags": []
+          }
+        ],
+        "disposition": "migrated",
+        "job_id": "playwright-e2e",
+        "target_check_group": "playwright-e2e",
+        "target_image_revision": "tsf-linux-web-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "target_platform_id": "studio-linux-web",
+        "trigger_parity_notes": [
+          "PR and post-merge main Brakes verified"
+        ],
+        "verification_target": "pull_request_head",
+        "verification_target_operator_acknowledged": true,
+        "workflow_path": ".github/workflows/ci.yml"
+      },
+      {
+        "architecture_parity": {
+          "execution_mode": "native",
+          "operator_acknowledged": true,
+          "source_arch": "x86_64",
+          "target_arch": "arm64"
+        },
+        "artifact_parity_notes": [],
+        "covered_artifacts": [],
+        "covered_triggers": [
+          {
+            "branches": [
+              "main"
+            ],
+            "kind": "pull_request"
+          },
+          {
+            "branches": [
+              "main"
+            ],
+            "kind": "push",
+            "tags": []
+          }
+        ],
+        "disposition": "migrated",
+        "job_id": "rust-and-openapi",
+        "target_check_group": "rust-and-web",
+        "target_image_revision": "tsf-linux-web-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "target_platform_id": "studio-linux-web",
+        "trigger_parity_notes": [
+          "PR and post-merge main Brakes verified"
+        ],
+        "verification_target": "pull_request_head",
+        "verification_target_operator_acknowledged": true,
+        "workflow_path": ".github/workflows/ci.yml"
+      },
+      {
+        "architecture_parity": {
+          "execution_mode": "native",
+          "operator_acknowledged": true,
+          "source_arch": "x86_64",
+          "target_arch": "x86_64"
+        },
+        "artifact_parity_notes": [],
+        "covered_artifacts": [],
+        "covered_triggers": [],
+        "disposition": "retained",
+        "job_id": "docker-release",
+        "trigger_parity_notes": [
+          "Release workflow explicitly retained externally"
+        ],
+        "verification_target": "base_branch",
+        "verification_target_operator_acknowledged": true,
+        "workflow_path": ".github/workflows/release.yml"
+      }
+    ],
+    "coverage_matrix_sha256": "89fc1f2d6895a8019aa3b006852fa568cc5f0c16cc0c7a54ed3e98d50bfaede2",
+    "inventory": [
+      {
+        "artifact_steps": {
+          "playwright-e2e": [
+            "web/playwright-report/**"
+          ]
+        },
+        "blob_sha256": "23620b16ca4cf214e96a4d4f554fe69806c8cbd05a87f13feacae8195b9b1489",
+        "checkout_target": {
+          "container": "pull_request_head",
+          "playwright-e2e": "pull_request_head",
+          "rust-and-openapi": "pull_request_head"
+        },
+        "is_release_workflow": false,
+        "jobs": [
+          "container",
+          "playwright-e2e",
+          "rust-and-openapi"
+        ],
+        "needs_edges": {},
+        "path": ".github/workflows/ci.yml",
+        "permissions": [
+          "contents:read"
+        ],
+        "runs_on_arch": {
+          "container": "x86_64",
+          "playwright-e2e": "x86_64",
+          "rust-and-openapi": "x86_64"
+        },
+        "secrets_referenced": [],
+        "triggers": [
+          {
+            "branches": [
+              "main"
+            ],
+            "kind": "pull_request"
+          },
+          {
+            "branches": [
+              "main"
+            ],
+            "kind": "push",
+            "tags": []
+          }
+        ],
+        "workflow_name": "CI"
+      },
+      {
+        "artifact_steps": {},
+        "blob_sha256": "3bab5917ed54067c0d1af4584c855f48cf351b485cf15eb26a53de4192ae646a",
+        "checkout_target": {
+          "docker-release": "base_branch"
+        },
+        "is_release_workflow": true,
+        "jobs": [
+          "docker-release"
+        ],
+        "needs_edges": {},
+        "path": ".github/workflows/release.yml",
+        "permissions": [
+          "packages:write"
+        ],
+        "runs_on_arch": {
+          "docker-release": "x86_64"
+        },
+        "secrets_referenced": [
+          "GITHUB_TOKEN"
+        ],
+        "triggers": [
+          {
+            "branches": [
+              "main"
+            ],
+            "kind": "push",
+            "tags": [
+              "v*"
+            ]
+          },
+          {
+            "kind": "workflow_dispatch"
+          }
+        ],
+        "workflow_name": "Release"
+      }
+    ],
+    "proposed_edits": [
+      {
+        "edit": "retire_job",
+        "expected_blob_sha256": "23620b16ca4cf214e96a4d4f554fe69806c8cbd05a87f13feacae8195b9b1489",
+        "job_id": "rust-and-openapi",
+        "path": ".github/workflows/ci.yml"
+      },
+      {
+        "edit": "retire_job",
+        "expected_blob_sha256": "23620b16ca4cf214e96a4d4f554fe69806c8cbd05a87f13feacae8195b9b1489",
+        "job_id": "playwright-e2e",
+        "path": ".github/workflows/ci.yml"
+      }
+    ]
+  },
+  "project_id": "shelfarr",
+  "publish_base_checks": true,
+  "repository": {
+    "git_host": "github",
+    "repository": "mikeacjones/shelfarr",
+    "web_url": "https://github.com/mikeacjones/shelfarr"
+  }
+}

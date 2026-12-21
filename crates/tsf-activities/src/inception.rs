@@ -121,9 +121,14 @@ impl LiveProvisionRepositoryExecutor {
 
     fn ruleset_client(&self) -> GhCliRulesetClient {
         match &self.cfg.gh_bin {
-            Some(bin) => GhCliRulesetClient::new(bin.clone()),
-            None => GhCliRulesetClient::resolve_default(),
+            Some(bin) => GhCliRulesetClient::for_github_com(bin.clone()),
+            None => GhCliRulesetClient::resolve_default().with_hostname("github.com"),
         }
+    }
+
+    fn operator_client(&self) -> GhCliOperatorClient {
+        let gh_bin = self.ruleset_client().gh_bin().to_path_buf();
+        GhCliOperatorClient::for_github_com(gh_bin, DEFAULT_OPERATOR_LOGIN)
     }
 
     fn load_signer(&self) -> Result<SshCommitSigner, ActivityError> {
@@ -238,13 +243,12 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
             let repo_created = if already_exists {
                 false
             } else {
-                let gh_bin = self.ruleset_client().gh_bin().to_path_buf();
+                let operator = self.operator_client();
                 let owner_owned = owner_str.to_string();
                 let slug_owned = input.slug.clone();
                 let vis_flag = input.visibility.gh_create_flag().to_string();
                 let create_res = match tokio::task::spawn_blocking(move || {
-                    GhCliOperatorClient::new(gh_bin, DEFAULT_OPERATOR_LOGIN)
-                        .create_repository(&owner_owned, &slug_owned, &vis_flag)
+                    operator.create_repository(&owner_owned, &slug_owned, &vis_flag)
                 })
                 .await
                 {
@@ -625,5 +629,18 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                 issue_created,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod hostname_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn inception_provisioning_clients_pin_github_com() {
+        let op = GhCliOperatorClient::for_github_com("/usr/bin/gh", DEFAULT_OPERATOR_LOGIN);
+        assert_eq!(op.hostname(), Some("github.com"));
+        let rs = GhCliRulesetClient::for_github_com("/usr/bin/gh");
+        assert_eq!(rs.hostname(), Some("github.com"));
     }
 }

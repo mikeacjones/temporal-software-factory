@@ -2111,7 +2111,7 @@ async fn p3f_finding3_tsf_toml_forbidden_in_extra_files_at_proposal_and_executio
                 title: Some("tamper".into()),
                 body: Some("tamper".into()),
                 extra_files: BTreeMap::from([((*bad_key).to_string(), "tampered".into())]),
-            };
+                };
             let (_, apr) = guard
                 .create_proposal_with_approval(&CreateProposalAndApprovalParams {
                     session_id: sess.session_id.clone(),

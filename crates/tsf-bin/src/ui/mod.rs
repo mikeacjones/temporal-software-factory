@@ -7,6 +7,7 @@ pub mod auth;
 pub mod bootstrap_ops;
 pub mod cli;
 pub mod console_routes;
+pub mod console_v2_routes;
 pub mod contract_fixtures;
 pub mod helper_uds;
 pub mod ingress_control;
@@ -30,10 +31,15 @@ use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_activities::webhook::{ProjectsProvider, WebhookProcessor};
 use tsf_adapters::console_auth::PairingChallengeStore;
 use tsf_adapters::gh_operator::OperatorGitHubClient;
+use tsf_adapters::git_host::GitHost;
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::pr_inspect::PrInspectionGitHubSource;
+use tsf_adapters::runner_backend::RunnerBackendRegistry;
+use tsf_adapters::ticket_tracker::TicketTracker;
+use tsf_policy::config::HostConfig;
 use tsf_policy::harness::QuotaReserves;
+use tsf_policy::identity::{GitHostId, TicketTrackerId};
 use tsf_policy::webhook::CidrAllowlist;
 
 use crate::ctl_release::{
@@ -77,6 +83,10 @@ pub use onboarding_routes::{
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 
 type BoxUiFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type PlatformSummaryCacheEntry = (
+    std::time::Instant,
+    Vec<tsf_policy::console_contracts_v2::RunnerPlatformSummary>,
+);
 
 /// Dispatcher for pre-tag release staging/restaging and post-tag public release publication.
 pub trait UiReleaseClient: Send + Sync {
@@ -266,6 +276,22 @@ pub struct UiConsoleState {
     pub session_dispatcher: Option<Arc<dyn SessionTurnDispatcher>>,
     /// Injectable backend for Clean-Host Bootstrap (B0–B5) and the 12 typed host/release operations.
     pub bootstrap_backend: Arc<dyn bootstrap_ops::BootstrapHostOpBackend>,
+    /// Optional parsed `host.toml` used by Console API v2 (`/api/v2/*`, `/local/v2/*`) to surface
+    /// configured Git hosts, Ticket trackers, and Execution platforms without re-reading disk.
+    pub host_config: Option<HostConfig>,
+    /// Optional live [`RunnerBackendRegistry`] inspected by Console API v2 `/meta` and `/platforms`.
+    pub runner_registry: Option<Arc<RunnerBackendRegistry>>,
+    /// Optional configured [`GitHost`] adapters keyed by [`GitHostId`] for provider-generated `web_url`s.
+    pub git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    /// Optional configured [`TicketTracker`] adapters keyed by [`TicketTrackerId`] for provider-generated `web_url`s.
+    pub ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    /// Short-lived cache of inspected Console v2 [`RunnerPlatformSummary`] snapshots so
+    /// `GET /api/v2/meta` negotiation never stalls on cold synchronous Tart disk hashing.
+    pub platform_summary_cache: Arc<Mutex<Option<PlatformSummaryCacheEntry>>>,
+    /// When `true` (set strictly on Console API v2 pinned-client handles), live enrollment,
+    /// approval claim/execution, and provider-aware demotion revalidate the effective `github.com`
+    /// host binding under `HostConfigFlockGuard` and stamp `execution_github_hostname = "github.com"`.
+    pub enforce_github_com_binding: bool,
 }
 
 impl UiConsoleState {
@@ -307,6 +333,12 @@ impl UiConsoleState {
             lan_host_override: None,
             session_dispatcher: None,
             bootstrap_backend: Arc::new(bootstrap_ops::LiveHostOpBackend),
+            host_config: None,
+            runner_registry: None,
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
+            platform_summary_cache: Arc::new(Mutex::new(None)),
+            enforce_github_com_binding: false,
         }
     }
 
@@ -460,6 +492,7 @@ impl UiConsoleState {
                         manifest: &rec.manifest,
                         canonical_payload: &canonical_payload,
                         state_dir: self.state_dir.as_deref(),
+                        execution_github_hostname: rec.execution_github_hostname.as_deref(),
                     })
                     .await;
                 self.apply_reconciliation_outcome(
@@ -560,12 +593,15 @@ impl UiConsoleState {
             };
 
             if let Some((rec, op_id, canonical_payload)) = prepared {
-                let outcome = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking(
-                    &op_id,
-                    &rec.manifest,
-                    &canonical_payload,
-                    self.state_dir.as_deref(),
-                );
+                let outcome =
+                    DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin_and_host(
+                        &op_id,
+                        &rec.manifest,
+                        &canonical_payload,
+                        self.state_dir.as_deref(),
+                        None,
+                        rec.execution_github_hostname.as_deref(),
+                    );
                 self.apply_reconciliation_outcome(
                     &rec.manifest.approval_id,
                     &op_id,
@@ -856,6 +892,101 @@ impl UiConsoleState {
         self.bootstrap_backend = bootstrap_backend;
         self
     }
+
+    /// Attach a parsed `host.toml` [`HostConfig`] for Console API v2 provider & platform views.
+    pub fn with_host_config(mut self, host_config: HostConfig) -> Self {
+        self.host_config = Some(host_config);
+        self
+    }
+
+    /// Attach a [`RunnerBackendRegistry`] for Console API v2 live platform inspection.
+    pub fn with_runner_registry(mut self, runner_registry: Arc<RunnerBackendRegistry>) -> Self {
+        self.runner_registry = Some(runner_registry);
+        self
+    }
+
+    /// Attach a [`GitHost`] adapter for provider-generated repository/PR `web_url` resolution.
+    pub fn with_git_host(mut self, host_id: GitHostId, adapter: Arc<dyn GitHost>) -> Self {
+        self.git_hosts.insert(host_id, adapter);
+        self
+    }
+
+    /// Attach a [`TicketTracker`] adapter for provider-generated ticket `web_url` resolution.
+    pub fn with_ticket_tracker(
+        mut self,
+        tracker_id: TicketTrackerId,
+        adapter: Arc<dyn TicketTracker>,
+    ) -> Self {
+        self.ticket_trackers.insert(tracker_id, adapter);
+        self
+    }
+
+    /// Return a shallow [`Arc<UiConsoleState>`] sharing all live ledger/store/cache handles while
+    /// pinning every GitHub CLI client (`gh_operator`, `ruleset_reconciler`, `repo_head_verifier`,
+    /// `onboarding_pr_opener`, `onboarding_pr_status_checker`) strictly to `github.com`.
+    pub fn with_github_com_pinned_clients(&self) -> Arc<Self> {
+        Arc::new(Self {
+            ledger: Arc::clone(&self.ledger),
+            projects: Arc::clone(&self.projects),
+            secret_store: Arc::clone(&self.secret_store),
+            ui_allowed_cidrs: self.ui_allowed_cidrs.clone(),
+            quota_reserves: self.quota_reserves,
+            poll_interval_ms: self.poll_interval_ms,
+            default_long_poll_timeout_ms: self.default_long_poll_timeout_ms,
+            gh_operator: self
+                .gh_operator
+                .as_ref()
+                .map(|gh| gh.pinned_to_hostname("github.com").unwrap_or_else(|| Arc::clone(gh))),
+            webhook_processor: self.webhook_processor.clone(),
+            orchestrator: self.orchestrator.clone(),
+            state_dir: self.state_dir.clone(),
+            pr_github: self.pr_github.clone(),
+            ruleset_reconciler: self.ruleset_reconciler.as_ref().map(|r| {
+                r.pinned_to_hostname("github.com")
+                    .unwrap_or_else(|| Arc::clone(r))
+            }),
+            app_ids_by_owner: self.app_ids_by_owner.clone(),
+            schedules: self.schedules.clone(),
+            release_client: self.release_client.clone(),
+            schedule_reconciler: self.schedule_reconciler.clone(),
+            approval_executor: Arc::clone(&self.approval_executor),
+            repo_head_verifier: self
+                .repo_head_verifier
+                .pinned_to_hostname("github.com")
+                .unwrap_or_else(|| Arc::clone(&self.repo_head_verifier)),
+            dry_run_check_verifier: Arc::clone(&self.dry_run_check_verifier),
+            onboarding_inspector: self
+                .onboarding_inspector
+                .pinned_to_hostname("github.com")
+                .unwrap_or_else(|| Arc::clone(&self.onboarding_inspector)),
+            onboarding_dry_run_executor: self
+                .onboarding_dry_run_executor
+                .pinned_to_hostname("github.com")
+                .unwrap_or_else(|| Arc::clone(&self.onboarding_dry_run_executor)),
+            onboarding_capacity_admitter: self.onboarding_capacity_admitter.clone(),
+            onboarding_pr_opener: self
+                .onboarding_pr_opener
+                .pinned_to_hostname("github.com")
+                .unwrap_or_else(|| Arc::clone(&self.onboarding_pr_opener)),
+            onboarding_pr_status_checker: self
+                .onboarding_pr_status_checker
+                .pinned_to_hostname("github.com")
+                .unwrap_or_else(|| Arc::clone(&self.onboarding_pr_status_checker)),
+            pairing_challenges: Arc::clone(&self.pairing_challenges),
+            stream_registry: Arc::clone(&self.stream_registry),
+            tls_spki_pin: self.tls_spki_pin.clone(),
+            ingress_control_socket: self.ingress_control_socket.clone(),
+            lan_host_override: self.lan_host_override.clone(),
+            session_dispatcher: self.session_dispatcher.clone(),
+            bootstrap_backend: Arc::clone(&self.bootstrap_backend),
+            host_config: self.host_config.clone(),
+            runner_registry: self.runner_registry.clone(),
+            git_hosts: self.git_hosts.clone(),
+            ticket_trackers: self.ticket_trackers.clone(),
+            platform_summary_cache: Arc::clone(&self.platform_summary_cache),
+            enforce_github_com_binding: true,
+        })
+    }
 }
 
 async fn api_not_found() -> StatusCode {
@@ -1080,8 +1211,11 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
             Arc::clone(&state),
             auth::enforce_console_api_auth,
         ))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
     let api_v1 = pairing_exchange_routes.merge(authed_v1);
-    Router::new().nest("/api/v1", api_v1)
+    let api_v2 = console_v2_routes::build_console_v2_api_router(state);
+    Router::new()
+        .nest("/api/v1", api_v1)
+        .nest("/api/v2", api_v2)
 }

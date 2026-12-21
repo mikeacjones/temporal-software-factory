@@ -97,11 +97,10 @@ use tsf_policy::execution_plan::{
 };
 use tsf_policy::id::RunId;
 use tsf_policy::console_contracts::{
-    ApprovalDecisionRequest, ApprovalManifest, ApprovalStatus, AttachmentMode,
-    ConflictErrorResponse, ConsoleOperation, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
-    ERROR_CODE_LOCAL_UDS_REQUIRED, ForbiddenErrorResponse, ProposalKind, ProposalOrigin,
-    RequiredAuthority, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionState,
-    check_operation_authority,
+    ApprovalDecisionRequest, ApprovalStatus, AttachmentMode, ConflictErrorResponse,
+    ConsoleOperation, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY, ERROR_CODE_LOCAL_UDS_REQUIRED,
+    ForbiddenErrorResponse, ProposalKind, ProposalOrigin, RequiredAuthority,
+    SessionExecutionMode, SessionProfile, SessionState, check_operation_authority,
 };
 
 use tsf_policy::macos::verify_zero_codesign_identities;
@@ -109,7 +108,6 @@ use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 use tsf_workflows::coordinator::CapacityCoordinatorWorkflow;
 
-use crate::project::resolve_onboard_git_auth;
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::console_routes::{
@@ -939,12 +937,28 @@ pub fn resolve_operator_push_git_auth(
     remote_url: &str,
     gh_bin: Option<&Path>,
 ) -> Result<GitAuth, String> {
+    resolve_operator_push_git_auth_for_host(remote_url, gh_bin, None)
+}
+
+pub(crate) fn resolve_operator_push_git_auth_for_host(
+    remote_url: &str,
+    gh_bin: Option<&Path>,
+    hostname: Option<&str>,
+) -> Result<GitAuth, String> {
     let trimmed = remote_url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Ok(GitAuth::None);
     }
 
+    let pin = |client: GhCliOperatorClient| -> GhCliOperatorClient {
+        match hostname {
+            Some(host) => client.with_hostname(host),
+            None => client,
+        }
+    };
+
     let query_client = |client: GhCliOperatorClient| -> Result<GitAuth, (bool, String)> {
+        let client = pin(client);
         let bin_display = client.gh_bin().display().to_string();
         match client.operator_auth_token() {
             Ok(Some(token)) => Ok(GitAuth::https_bearer_token(token)),
@@ -1532,6 +1546,12 @@ pub trait OnboardingInspector: Send + Sync {
             })
         })
     }
+
+    /// Return a handle pinned to a specific GitHub hostname (e.g. `"github.com"`) when supported
+    /// by the underlying inspector so ambient `GH_HOST` cannot redirect HTTPS fetch auth.
+    fn pinned_to_hostname(&self, _hostname: &str) -> Option<Arc<dyn OnboardingInspector>> {
+        None
+    }
 }
 
 /// Production [`OnboardingInspector`] performing a read-only `git clone --depth 1` into an
@@ -1540,6 +1560,7 @@ pub trait OnboardingInspector: Send + Sync {
 pub struct LiveOnboardingInspector {
     gh_bin: Option<PathBuf>,
     remote_url_override: Option<String>,
+    hostname: Option<String>,
 }
 
 impl LiveOnboardingInspector {
@@ -1547,11 +1568,23 @@ impl LiveOnboardingInspector {
         Self {
             gh_bin,
             remote_url_override: None,
+            hostname: None,
         }
     }
 
     pub fn with_remote_url_override(mut self, remote_url: impl Into<String>) -> Self {
         self.remote_url_override = Some(remote_url.into());
+        self
+    }
+
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        let host = hostname.into();
+        let trimmed = host.trim();
+        self.hostname = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
         self
     }
 }
@@ -1768,6 +1801,7 @@ impl OnboardingInspector for LiveOnboardingInspector {
         let repo_owned = repo.to_string();
         let gh_bin = self.gh_bin.clone();
         let remote_override = self.remote_url_override.clone();
+        let hostname = self.hostname.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<InspectedRepoSnapshot, String> {
                 let scratch = ScratchTempDir::new("onboard-inspect")?;
@@ -1784,12 +1818,13 @@ impl OnboardingInspector for LiveOnboardingInspector {
                 let auth_state_dir = state_dir_owned
                     .as_deref()
                     .unwrap_or_else(|| scratch.path());
-                let auth = resolve_onboard_git_auth(
+                let auth = crate::project::resolve_onboard_git_auth_for_host(
                     auth_state_dir,
                     &remote_url,
                     &owner_owned,
                     &repo_owned,
                     gh_bin.as_deref(),
+                    hostname.as_deref(),
                 );
 
                 let clone_out = build_safe_git_command_with_bin(
@@ -1910,6 +1945,7 @@ impl OnboardingInspector for LiveOnboardingInspector {
         let rel_paths_owned = rel_paths.to_vec();
         let gh_bin = self.gh_bin.clone();
         let remote_override = self.remote_url_override.clone();
+        let hostname = self.hostname.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<PinnedRepoFilesSnapshot, String> {
                 if !is_valid_40_hex_sha(&base_sha_owned) {
@@ -1934,12 +1970,13 @@ impl OnboardingInspector for LiveOnboardingInspector {
                 let auth_state_dir = state_dir_owned
                     .as_deref()
                     .unwrap_or_else(|| scratch.path());
-                let auth = resolve_onboard_git_auth(
+                let auth = crate::project::resolve_onboard_git_auth_for_host(
                     auth_state_dir,
                     &remote_url,
                     &owner_owned,
                     &repo_owned,
                     gh_bin.as_deref(),
+                    hostname.as_deref(),
                 );
 
                 let run_git = |args: &[&str], with_auth: bool| -> Result<String, String> {
@@ -2011,24 +2048,18 @@ impl OnboardingInspector for LiveOnboardingInspector {
             .map_err(|e| format!("pinned file read task join failed: {e}"))?
         })
     }
+
+    fn pinned_to_hostname(&self, hostname: &str) -> Option<Arc<dyn OnboardingInspector>> {
+        Some(Arc::new(self.clone().with_hostname(hostname)))
+    }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct OnboardingInspectRequest {
-    pub repo: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OnboardingInspectResponse {
-    pub repo: String,
-    pub default_branch: String,
-    pub pinned_sha: String,
-    pub existing_tsf_toml: Option<String>,
-    pub draft_tsf_toml: String,
-    pub draft_project_entry: ProjectEntry,
-    pub detected_stacks: Vec<String>,
-    pub already_enrolled: bool,
-}
+pub use tsf_policy::console_contracts_v2::{
+    OnboardingDryRunCheckResult, OnboardingDryRunRequest, OnboardingDryRunResponse,
+    OnboardingEnrollRequest, OnboardingInspectRequest, OnboardingInspectResponse,
+    OnboardingOpenConfigPrRequest, OnboardingPrStatusRequest, OnboardingPrStatusResult,
+    OnboardingProposalResponse,
+};
 
 /// `POST /local/v1/onboarding/inspect` — Step 1 (Local Mac UDS only, Spec §6.2).
 /// Performs a read-only inspection at `default_branch` `HEAD` (`pinned_sha`) with zero host mutations.
@@ -2140,6 +2171,7 @@ pub async fn handle_onboarding_inspect(
             let _ = fs::write(
                 &meta_path,
                 serde_json::to_vec(&json!({
+                    "git_host": "github",
                     "repo": full_slug,
                     "default_branch": snapshot.default_branch,
                     "pinned_sha": pinned_sha,
@@ -2876,17 +2908,6 @@ fn is_repo_already_enrolled(state: &UiConsoleState, full_slug: &str, repo_name: 
 // ---------------------------------------------------------------------------
 
 /// Result of one `[preflight]` or `[[checks]]` command executed inside a disposable Runner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnboardingDryRunCheckResult {
-    pub name: String,
-    /// `"preflight"` or `"check"`.
-    pub kind: String,
-    pub passed: bool,
-    pub exit_code: i32,
-    pub duration_ms: u64,
-    pub output: String,
-}
-
 /// Inputs passed to an [`OnboardingDryRunExecutor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnboardingDryRunExecutionInput {
@@ -2968,6 +2989,12 @@ pub trait OnboardingDryRunExecutor: Send + Sync {
                 .await?;
             Ok((out, OnboardingDryRunV2Evidence::default()))
         })
+    }
+
+    /// Return a handle pinned to a specific GitHub hostname (e.g. `"github.com"`) when supported
+    /// by the underlying executor so ambient `GH_HOST` cannot redirect HTTPS fetch auth.
+    fn pinned_to_hostname(&self, _hostname: &str) -> Option<Arc<dyn OnboardingDryRunExecutor>> {
+        None
     }
 }
 
@@ -4081,6 +4108,7 @@ fn prepare_pinned_scratch_checkout(
     extra_files: &BTreeMap<String, String>,
     gh_bin: Option<&Path>,
     remote_url_override: Option<&str>,
+    hostname: Option<&str>,
 ) -> Result<(ScratchTempDir, PathBuf, Result<String, String>), String> {
     let scratch = ScratchTempDir::new("onboard-dry-run")?;
     let workspace = scratch.path().join("workspace");
@@ -4095,7 +4123,14 @@ fn prepare_pinned_scratch_checkout(
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| crate::project::github_clone_url(owner, repo));
-    let auth = resolve_onboard_git_auth(state_dir, &remote_url, owner, repo, gh_bin);
+    let auth = crate::project::resolve_onboard_git_auth_for_host(
+        state_dir,
+        &remote_url,
+        owner,
+        repo,
+        gh_bin,
+        hostname,
+    );
 
     let init_out = build_safe_git_command(&GitAuth::None)
         .arg("-C")
@@ -4718,6 +4753,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
         input: OnboardingDryRunExecutionInput,
         admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
         extra_files: BTreeMap<String, String>,
+        hostname: Option<String>,
     ) -> Result<OnboardingDryRunEvidenceResult, String> {
         let gh_bin = self.gh_bin.clone();
         let remote_url_override = self.remote_url_override.clone();
@@ -4747,6 +4783,7 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 &extra_files,
                 gh_bin.as_deref(),
                 remote_url_override.as_deref(),
+                hostname.as_deref(),
             )?;
             // Round-6 P2-2: Inspect CI workflows directly from committed Git blob bytes at
             // `base_sha_for_git` (bypassing `.gitattributes` EOL transforms) so `blob_sha256`
@@ -5157,6 +5194,69 @@ impl LiveDisposableOnboardingDryRunExecutor {
     }
 }
 
+struct HostnamePinnedDryRunExecutor {
+    inner: LiveDisposableOnboardingDryRunExecutor,
+    hostname: String,
+}
+
+impl OnboardingDryRunExecutor for HostnamePinnedDryRunExecutor {
+    fn execute_dry_run<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+    ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
+        let executor = self.inner.clone();
+        let hostname = Some(self.hostname.clone());
+        Box::pin(async move {
+            let (out, _) = executor
+                .execute_dry_run_via_runner_backend(input, None, BTreeMap::new(), hostname)
+                .await?;
+            Ok(out)
+        })
+    }
+
+    fn execute_dry_run_with_admitter<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+        admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+    ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>> {
+        let executor = self.inner.clone();
+        let hostname = Some(self.hostname.clone());
+        Box::pin(async move {
+            let (out, _) = executor
+                .execute_dry_run_via_runner_backend(
+                    input,
+                    admitter_override,
+                    BTreeMap::new(),
+                    hostname,
+                )
+                .await?;
+            Ok(out)
+        })
+    }
+
+    fn execute_dry_run_with_admitter_and_evidence<'a>(
+        &'a self,
+        input: OnboardingDryRunExecutionInput,
+        admitter_override: Option<Arc<dyn OnboardingCapacityAdmitter>>,
+        extra_files: BTreeMap<String, String>,
+    ) -> BoxOnboardingDryRunEvidenceFuture<'a> {
+        let executor = self.inner.clone();
+        let hostname = Some(self.hostname.clone());
+        Box::pin(async move {
+            executor
+                .execute_dry_run_via_runner_backend(input, admitter_override, extra_files, hostname)
+                .await
+        })
+    }
+
+    fn pinned_to_hostname(&self, hostname: &str) -> Option<Arc<dyn OnboardingDryRunExecutor>> {
+        Some(Arc::new(HostnamePinnedDryRunExecutor {
+            inner: self.inner.clone(),
+            hostname: hostname.to_string(),
+        }))
+    }
+}
+
 impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
     fn execute_dry_run<'a>(
         &'a self,
@@ -5165,7 +5265,7 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
         let executor = self.clone();
         Box::pin(async move {
             let (out, _) = executor
-                .execute_dry_run_via_runner_backend(input, None, BTreeMap::new())
+                .execute_dry_run_via_runner_backend(input, None, BTreeMap::new(), None)
                 .await?;
             Ok(out)
         })
@@ -5179,7 +5279,12 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
         let executor = self.clone();
         Box::pin(async move {
             let (out, _) = executor
-                .execute_dry_run_via_runner_backend(input, admitter_override, BTreeMap::new())
+                .execute_dry_run_via_runner_backend(
+                    input,
+                    admitter_override,
+                    BTreeMap::new(),
+                    None,
+                )
                 .await?;
             Ok(out)
         })
@@ -5194,9 +5299,16 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
         let executor = self.clone();
         Box::pin(async move {
             executor
-                .execute_dry_run_via_runner_backend(input, admitter_override, extra_files)
+                .execute_dry_run_via_runner_backend(input, admitter_override, extra_files, None)
                 .await
         })
+    }
+
+    fn pinned_to_hostname(&self, hostname: &str) -> Option<Arc<dyn OnboardingDryRunExecutor>> {
+        Some(Arc::new(HostnamePinnedDryRunExecutor {
+            inner: self.clone(),
+            hostname: hostname.to_string(),
+        }))
     }
 }
 
@@ -5209,43 +5321,6 @@ fn all_declared_dry_run_checks_passed(
         passed_check_names,
     )
     .is_ok()
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct OnboardingDryRunRequest {
-    pub repo: String,
-    pub base_sha: String,
-    pub tsf_toml: String,
-    #[serde(default)]
-    pub pool: Option<String>,
-    /// Optional extra config-PR files (`AGENTS.md`, `.tsf/watches/*`) reviewed alongside `.tsf.toml`
-    /// so dry-run checks execute on the exact proposed tree and `OnboardingDryRunCheckReceiptV2`
-    /// binds to the actual reviewed `extra_files_sha256` (P1-1, P2-4).
-    #[serde(default)]
-    pub extra_files: BTreeMap<String, String>,
-    /// Optional reviewed host-owned `ProjectEntry` used to derive & reconcile `[projects.ci]
-    /// publish_base_checks` consistently across planning and dry-run evidence (P1-3).
-    #[serde(default)]
-    pub project_entry: Option<ProjectEntry>,
-    /// Optional CI migration planner options (operator acknowledgments, PR verification target,
-    /// `publish_base_checks`, `include_proposed_edits`) reviewed by the operator so the receipt's
-    /// `coverage_matrix_sha256` and persisted plan artifact match the actual reviewed plan (P2-4).
-    #[serde(default)]
-    pub ci_plan_options: Option<SharedOnboardingCiPlanOptions>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OnboardingDryRunResponse {
-    pub passed: bool,
-    pub repo: String,
-    pub base_sha: String,
-    pub pool: String,
-    pub tsf_toml_sha256: String,
-    pub dry_run_checks_sha256: Option<String>,
-    pub preflight_passed: bool,
-    pub checks_passed: bool,
-    pub check_results: Vec<OnboardingDryRunCheckResult>,
-    pub receipt_written: bool,
 }
 
 /// `POST /local/v1/onboarding/dry-run` — Step 3 (Local Mac UDS only, Spec §6.2).
@@ -5977,6 +6052,12 @@ pub trait OnboardingPrOpener: Send + Sync {
         &'a self,
         req: OpenConfigPrExecutionRequest,
     ) -> Pin<Box<dyn Future<Output = Result<OpenedConfigPrResult, OpenConfigPrError>> + Send + 'a>>;
+
+    /// Return a handle pinned to a specific GitHub hostname (e.g. `"github.com"`) when supported
+    /// by the underlying CLI implementation so ambient `GH_HOST` cannot redirect PR creation.
+    fn pinned_to_hostname(&self, _hostname: &str) -> Option<Arc<dyn OnboardingPrOpener>> {
+        None
+    }
 }
 
 /// Production [`OnboardingPrOpener`] creating a server-generated branch
@@ -5989,6 +6070,7 @@ pub struct LiveGhOnboardingPrOpener {
     gh_bin: PathBuf,
     git_bin: PathBuf,
     remote_url_override: Option<String>,
+    hostname: Option<String>,
 }
 
 impl Default for LiveGhOnboardingPrOpener {
@@ -5997,6 +6079,7 @@ impl Default for LiveGhOnboardingPrOpener {
             gh_bin: default_gh_bin(),
             git_bin: PathBuf::from("git"),
             remote_url_override: None,
+            hostname: None,
         }
     }
 }
@@ -6007,6 +6090,7 @@ impl LiveGhOnboardingPrOpener {
             gh_bin: gh_bin.into(),
             git_bin: PathBuf::from("git"),
             remote_url_override: None,
+            hostname: None,
         }
     }
 
@@ -6018,6 +6102,21 @@ impl LiveGhOnboardingPrOpener {
     pub fn with_remote_url_override(mut self, remote_url: impl Into<String>) -> Self {
         self.remote_url_override = Some(remote_url.into());
         self
+    }
+
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        let host = hostname.into();
+        let trimmed = host.trim();
+        self.hostname = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self
+    }
+
+    pub fn for_github_com(gh_bin: impl Into<PathBuf>) -> Self {
+        Self::new(gh_bin).with_hostname("github.com")
     }
 }
 
@@ -6131,36 +6230,39 @@ fn verify_pr_head_repository(item: &serde_json::Value, owner: &str, repo: &str) 
     }
 }
 
-fn run_gh_api_json(bin: &Path, endpoint: &str) -> Result<serde_json::Value, String> {
-    GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+fn run_gh_api_json(
+    operator: &GhCliOperatorClient,
+    endpoint: &str,
+) -> Result<serde_json::Value, String> {
+    operator
         .api_get_json(endpoint)
         .map_err(|e| truncate_and_scrub(&e.to_string(), 512))
 }
 
 fn run_gh_api_raw_at_ref(
-    bin: &Path,
+    operator: &GhCliOperatorClient,
     owner: &str,
     repo: &str,
     encoded_path: &str,
     git_ref: &str,
 ) -> Result<String, String> {
-    GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+    operator
         .fetch_file_raw_at_ref(owner, repo, encoded_path, git_ref)
         .map_err(|e| truncate_and_scrub(&e.to_string(), 512))
 }
 
 fn run_gh_api_paginated_json_array(
-    bin: &Path,
+    operator: &GhCliOperatorClient,
     endpoint: &str,
     context: &str,
 ) -> Result<Vec<serde_json::Value>, String> {
-    GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+    operator
         .api_get_paginated_json_array(endpoint)
         .map_err(|e| format!("{context}: {}", truncate_and_scrub(&e.to_string(), 512)))
 }
 
 fn verify_candidate_pr_commit_and_diff(
-    bin: &Path,
+    operator: &GhCliOperatorClient,
     probe: &ConfigPrReconciliationProbe<'_>,
     pr_number: u64,
     head_sha: &str,
@@ -6180,7 +6282,7 @@ fn verify_candidate_pr_commit_and_diff(
         probe.owner, probe.repo
     );
     let commits = run_gh_api_paginated_json_array(
-        bin,
+        operator,
         &commits_endpoint,
         &format!("PR #{pr_number} commits"),
     )?;
@@ -6257,7 +6359,7 @@ fn verify_candidate_pr_commit_and_diff(
         probe.owner, probe.repo
     );
     let all_files = run_gh_api_paginated_json_array(
-        bin,
+        operator,
         &files_endpoint,
         &format!("PR #{pr_number} files"),
     )?;
@@ -6313,7 +6415,7 @@ fn verify_candidate_pr_commit_and_diff(
         "repos/{}/{}/git/trees/{head_sha}?recursive=1",
         probe.owner, probe.repo
     );
-    let tree_val = run_gh_api_json(bin, &tree_endpoint)?;
+    let tree_val = run_gh_api_json(operator, &tree_endpoint)?;
     match tree_val.get("truncated").and_then(serde_json::Value::as_bool) {
         Some(false) => {}
         Some(true) => {
@@ -6381,7 +6483,7 @@ fn verify_candidate_pr_commit_and_diff(
     for (rel_path, approved_content) in &expected_targets {
         let encoded_path = percent_encode_github_path(rel_path);
         let actual_head_content =
-            run_gh_api_raw_at_ref(bin, probe.owner, probe.repo, &encoded_path, head_sha)?;
+            run_gh_api_raw_at_ref(operator, probe.owner, probe.repo, &encoded_path, head_sha)?;
         if actual_head_content != *approved_content {
             return Err(format!(
                 "PR #{pr_number} head content for '{rel_path}' at '{head_sha}' does not match approved manifest content"
@@ -6392,7 +6494,7 @@ fn verify_candidate_pr_commit_and_diff(
             existing_files.insert(rel_path.clone(), None);
         } else {
             let actual_base_content = run_gh_api_raw_at_ref(
-                bin,
+                operator,
                 probe.owner,
                 probe.repo,
                 &encoded_path,
@@ -6441,6 +6543,13 @@ fn verify_candidate_pr_commit_and_diff(
 pub fn probe_config_pr_for_reconciliation(
     probe: &ConfigPrReconciliationProbe<'_>,
 ) -> Result<Option<ApprovedConfigPrEvidence>, String> {
+    probe_config_pr_for_reconciliation_for_host(probe, None)
+}
+
+pub(crate) fn probe_config_pr_for_reconciliation_for_host(
+    probe: &ConfigPrReconciliationProbe<'_>,
+    hostname: Option<&str>,
+) -> Result<Option<ApprovedConfigPrEvidence>, String> {
     if !is_server_generated_config_pr_branch(probe.expected_branch)
         || !is_safe_git_branch_name(probe.expected_default_branch)
         || !is_valid_40_hex_sha(probe.expected_base_sha)
@@ -6452,8 +6561,12 @@ pub fn probe_config_pr_for_reconciliation(
         .gh_bin
         .map(Path::to_path_buf)
         .unwrap_or_else(default_gh_bin);
+    let mut operator = GhCliOperatorClient::new(&bin, DEFAULT_OPERATOR_LOGIN);
+    if let Some(host) = hostname {
+        operator = operator.with_hostname(host);
+    }
     let full_repo = format!("{}/{}", probe.owner, probe.repo);
-    let items = GhCliOperatorClient::new(&bin, DEFAULT_OPERATOR_LOGIN)
+    let items = operator
         .list_pull_requests_json(
             probe.owner,
             probe.repo,
@@ -6560,7 +6673,7 @@ pub fn probe_config_pr_for_reconciliation(
             continue;
         };
         if let Err(err) = verify_candidate_pr_commit_and_diff(
-            &bin,
+            &operator,
             probe,
             pr_number,
             &head_sha,
@@ -6599,7 +6712,6 @@ pub fn probe_config_pr_for_reconciliation(
     // on the remote without any PR. Probe GitHub's git ref API and surface an explicit actionable
     // diagnostic instead of silently returning `Ok(None)`!
     let ref_endpoint = github_git_ref_head_endpoint(probe.owner, probe.repo, probe.expected_branch);
-    let operator = GhCliOperatorClient::new(&bin, DEFAULT_OPERATOR_LOGIN);
     if let Ok(ref_val) = operator.fetch_git_ref_head_json(probe.owner, probe.repo, &ref_endpoint)
     {
         let expected_full_ref = format!("refs/heads/{}", probe.expected_branch);
@@ -6624,7 +6736,7 @@ pub fn probe_config_pr_for_reconciliation(
             //   4. Non-truncated Git tree where every approved target is a `100644` blob
             //   5. Exact file contents & recomputed canonical diff matching `manifest.diff_sha256`
             let verified_diff_sha = head_sha.and_then(|sha| {
-                verify_branch_only_remote_commit_and_diff(&bin, probe, sha, &marker).ok()
+                verify_branch_only_remote_commit_and_diff(&operator, probe, sha, &marker).ok()
             });
             let sha_note = head_sha
                 .map(|s| format!(" (head {s})"))
@@ -6683,13 +6795,13 @@ fn commit_message_has_exact_trailing_trailer(commit_msg: &str, expected_trailer:
 /// non-directory entries (`path -> (type, mode, sha)`). Fails closed on truncation, duplicates,
 /// or missing blob/object SHAs (P2 #7).
 fn fetch_complete_git_tree_entries(
-    bin: &Path,
+    operator: &GhCliOperatorClient,
     owner: &str,
     repo: &str,
     commit_sha: &str,
 ) -> Result<BTreeMap<String, (String, String, String)>, String> {
     let tree_endpoint = format!("repos/{owner}/{repo}/git/trees/{commit_sha}?recursive=1");
-    let tree_val = run_gh_api_json(bin, &tree_endpoint)?;
+    let tree_val = run_gh_api_json(operator, &tree_endpoint)?;
     if tree_val.get("truncated").and_then(serde_json::Value::as_bool) != Some(false) {
         return Err(format!(
             "git tree for '{commit_sha}' truncated or missing truncated=false"
@@ -6750,7 +6862,7 @@ fn fetch_complete_git_tree_entries(
 /// changed-file tree diff (`base_sha` vs `head_sha`), Git tree regular blob modes (`100644`),
 /// exact file contents, and `manifest.diff_sha256` (P2 #7 & P2 #8).
 fn verify_branch_only_remote_commit_and_diff(
-    bin: &Path,
+    operator: &GhCliOperatorClient,
     probe: &ConfigPrReconciliationProbe<'_>,
     head_sha: &str,
     marker: &str,
@@ -6783,7 +6895,7 @@ fn verify_branch_only_remote_commit_and_diff(
     }
 
     let commit_endpoint = format!("repos/{}/{}/commits/{head_sha}", probe.owner, probe.repo);
-    let commit_val = run_gh_api_json(bin, &commit_endpoint)?;
+    let commit_val = run_gh_api_json(operator, &commit_endpoint)?;
     let commit_sha = commit_val
         .get("sha")
         .and_then(serde_json::Value::as_str)
@@ -6854,9 +6966,9 @@ fn verify_branch_only_remote_commit_and_diff(
     // (`base_sha` and `head_sha`) so no file hidden by commit-API pagination or truncation can
     // escape approval verification, and every approved target path is a regular `100644` blob.
     let head_tree_entries =
-        fetch_complete_git_tree_entries(bin, probe.owner, probe.repo, head_sha)?;
+        fetch_complete_git_tree_entries(operator, probe.owner, probe.repo, head_sha)?;
     let base_tree_entries =
-        fetch_complete_git_tree_entries(bin, probe.owner, probe.repo, probe.expected_base_sha)?;
+        fetch_complete_git_tree_entries(operator, probe.owner, probe.repo, probe.expected_base_sha)?;
 
     let mut tree_changed_statuses: BTreeMap<String, &'static str> = BTreeMap::new();
     for (path, head_meta) in &head_tree_entries {
@@ -6909,7 +7021,7 @@ fn verify_branch_only_remote_commit_and_diff(
     for (rel_path, approved_content) in &expected_targets {
         let encoded_path = percent_encode_github_path(rel_path);
         let actual_head_content =
-            run_gh_api_raw_at_ref(bin, probe.owner, probe.repo, &encoded_path, head_sha)?;
+            run_gh_api_raw_at_ref(operator, probe.owner, probe.repo, &encoded_path, head_sha)?;
         if actual_head_content != *approved_content {
             return Err(format!("head content mismatch for '{rel_path}'"));
         }
@@ -6918,7 +7030,7 @@ fn verify_branch_only_remote_commit_and_diff(
             existing_files.insert(rel_path.clone(), None);
         } else {
             let actual_base_content = run_gh_api_raw_at_ref(
-                bin,
+                operator,
                 probe.owner,
                 probe.repo,
                 &encoded_path,
@@ -6951,6 +7063,7 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
         let gh_bin = self.gh_bin.clone();
         let git_bin = self.git_bin.clone();
         let remote_override = self.remote_url_override.clone();
+        let hostname = self.hostname.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<OpenedConfigPrResult, OpenConfigPrError> {
                 if !is_valid_40_hex_sha(&req.base_sha) {
@@ -7002,17 +7115,22 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         crate::project::github_clone_url(&req.owner, &req.repo)
                     });
                 let auth_dir = req.state_dir.as_deref().unwrap_or_else(|| scratch.path());
-                let fetch_auth = resolve_onboard_git_auth(
+                let fetch_auth = crate::project::resolve_onboard_git_auth_for_host(
                     auth_dir,
                     &remote_url,
                     &req.owner,
                     &req.repo,
                     Some(&gh_bin),
+                    hostname.as_deref(),
                 );
                 // P1 #4: Resolve operator push credentials strictly from `gh auth token` (or local
                 // file remote override) — NEVER from a `contents: read` GitHub App installation token.
-                let push_auth = resolve_operator_push_git_auth(&remote_url, Some(&gh_bin))
-                    .map_err(OpenConfigPrError::PreMutation)?;
+                let push_auth = resolve_operator_push_git_auth_for_host(
+                    &remote_url,
+                    Some(&gh_bin),
+                    hostname.as_deref(),
+                )
+                .map_err(OpenConfigPrError::PreMutation)?;
 
                 let run_git_raw_bytes = |args: &[&str], auth: &GitAuth| -> Result<Vec<u8>, String> {
                     let mut cmd =
@@ -7362,15 +7480,18 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                     .map_err(OpenConfigPrError::PostMutationUncertain)?;
 
                 let pr_body = ensure_operation_id_in_pr_body(&req.body, &req.operation_id);
-                let pr_create_res = GhCliOperatorClient::new(&gh_bin, DEFAULT_OPERATOR_LOGIN)
-                    .create_pull_request_url(
-                        &req.owner,
-                        &req.repo,
-                        &verified_default_branch,
-                        &req.branch_name,
-                        &req.title,
-                        &pr_body,
-                    );
+                let mut pr_operator = GhCliOperatorClient::new(&gh_bin, DEFAULT_OPERATOR_LOGIN);
+                if let Some(host) = hostname.as_deref() {
+                    pr_operator = pr_operator.with_hostname(host);
+                }
+                let pr_create_res = pr_operator.create_pull_request_url(
+                    &req.owner,
+                    &req.repo,
+                    &verified_default_branch,
+                    &req.branch_name,
+                    &req.title,
+                    &pr_body,
+                );
 
                 let pr_url = match pr_create_res {
                     Ok(url) => url,
@@ -7396,7 +7517,7 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         operation_id: &req.operation_id,
                         gh_bin: Some(&gh_bin),
                     };
-                    match probe_config_pr_for_reconciliation(&probe) {
+                    match probe_config_pr_for_reconciliation_for_host(&probe, hostname.as_deref()) {
                         Ok(Some(found)) => {
                             let _ = &create_err;
                             return Ok(OpenedConfigPrResult {
@@ -7466,40 +7587,10 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
             })?
         })
     }
-}
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct OnboardingOpenConfigPrRequest {
-    pub repo: String,
-    pub default_branch: String,
-    pub base_sha: String,
-    pub tsf_toml: String,
-    pub project_entry: ProjectEntry,
-    /// Optional client hint — NEVER trusted to compute the preview diff; if supplied and
-    /// inconsistent with the actual `.tsf.toml` at `base_sha`, the request is rejected `409` (P1 #5).
-    #[serde(default)]
-    pub existing_tsf_toml: Option<String>,
-    /// Optional additional allowlisted files (`.tsf/*`, `AGENTS.md`); `.tsf.toml` is strictly
-    /// forbidden here (P1 #3).
-    #[serde(default)]
-    pub extra_files: BTreeMap<String, String>,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub turn_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OnboardingProposalResponse {
-    pub session_id: String,
-    pub writer_revision: i64,
-    pub proposal: SessionProposalDto,
-    pub approval: ApprovalManifest,
-    pub diff_sha256: String,
-    pub validation_evidence_sha256: String,
-    pub policy_revision: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub registry_revision: Option<String>,
+    fn pinned_to_hostname(&self, hostname: &str) -> Option<Arc<dyn OnboardingPrOpener>> {
+        Some(Arc::new(self.clone().with_hostname(hostname)))
+    }
 }
 
 /// `POST /local/v1/onboarding/open-config-pr` — Step 4 (Local Mac UDS only, Spec §6.2).
@@ -8013,8 +8104,9 @@ pub async fn handle_onboarding_open_config_pr(
     };
 
     let created = {
+        let exec_host = state.enforce_github_com_binding.then_some("github.com");
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.create_proposal_with_approval(&params)
+        guard.create_proposal_with_approval_and_hostname(&params, exec_host)
     };
     match created {
         Ok((proposal, approval)) => {
@@ -8051,30 +8143,6 @@ pub async fn handle_onboarding_open_config_pr(
 // Step 5 — Track PR Merge & Capture Post-Merge HEAD (`POST /local/v1/onboarding/pr-status`)
 // ---------------------------------------------------------------------------
 
-/// Live PR merge status and post-merge default-branch `HEAD` SHA returned by [`OnboardingPrStatusChecker`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnboardingPrStatusResult {
-    pub repo: String,
-    pub pr_number: u64,
-    pub pr_url: String,
-    pub state: String,
-    pub merged: bool,
-    /// Actual live remote default branch reported by GitHub (NEVER a client override).
-    pub default_branch: String,
-    /// PR target base branch (`pr.base.ref`) verified against `default_branch`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_branch: Option<String>,
-    /// PR head branch (`pr.head.ref`) verified against the approved config PR branch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head_branch: Option<String>,
-    /// PR head commit SHA (`pr.head.sha`) verified against the approved config PR `head_sha`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head_sha: Option<String>,
-    pub merge_commit_sha: Option<String>,
-    /// Exact post-merge default-branch `HEAD` SHA (strict 40-hex) when `merged == true`.
-    pub enrolled_base_sha: Option<String>,
-}
-
 /// Injectable GitHub PR merge-state & post-merge `HEAD` checker for Step 5.
 pub trait OnboardingPrStatusChecker: Send + Sync {
     fn check_pr_status<'a>(
@@ -8084,18 +8152,26 @@ pub trait OnboardingPrStatusChecker: Send + Sync {
         pr_number: u64,
         default_branch: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingPrStatusResult, String>> + Send + 'a>>;
+
+    /// Return a handle pinned to a specific GitHub hostname (e.g. `"github.com"`) when supported
+    /// by the underlying CLI implementation so ambient `GH_HOST` cannot redirect PR status checks.
+    fn pinned_to_hostname(&self, _hostname: &str) -> Option<Arc<dyn OnboardingPrStatusChecker>> {
+        None
+    }
 }
 
 /// Production [`OnboardingPrStatusChecker`] querying GitHub via operator `gh api`.
 #[derive(Debug, Clone)]
 pub struct LiveGhOnboardingPrStatusChecker {
     gh_bin: PathBuf,
+    hostname: Option<String>,
 }
 
 impl Default for LiveGhOnboardingPrStatusChecker {
     fn default() -> Self {
         Self {
             gh_bin: default_gh_bin(),
+            hostname: None,
         }
     }
 }
@@ -8104,11 +8180,31 @@ impl LiveGhOnboardingPrStatusChecker {
     pub fn new(gh_bin: impl Into<PathBuf>) -> Self {
         Self {
             gh_bin: gh_bin.into(),
+            hostname: None,
         }
     }
 
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        let host = hostname.into();
+        let trimmed = host.trim();
+        self.hostname = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self
+    }
+
+    pub fn for_github_com(gh_bin: impl Into<PathBuf>) -> Self {
+        Self::new(gh_bin).with_hostname("github.com")
+    }
+
     fn operator_client(&self) -> GhCliOperatorClient {
-        GhCliOperatorClient::new(&self.gh_bin, DEFAULT_OPERATOR_LOGIN)
+        let client = GhCliOperatorClient::new(&self.gh_bin, DEFAULT_OPERATOR_LOGIN);
+        match self.hostname.as_deref() {
+            Some(host) => client.with_hostname(host),
+            None => client,
+        }
     }
 
     fn run_gh_json(&self, endpoint: &str) -> Result<serde_json::Value, String> {
@@ -8228,21 +8324,10 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
             .map_err(|e| format!("pr-status task join failed: {e}"))?
         })
     }
-}
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct OnboardingPrStatusRequest {
-    pub repo: String,
-    #[serde(default)]
-    pub pr_number: Option<u64>,
-    #[serde(default)]
-    pub approval_id: Option<String>,
-    #[serde(default)]
-    pub operation_id: Option<String>,
-    /// Optional client hint — validated against the approved config PR's verified default branch
-    /// and NEVER trusted as an override (P2 #16).
-    #[serde(default)]
-    pub default_branch: Option<String>,
+    fn pinned_to_hostname(&self, hostname: &str) -> Option<Arc<dyn OnboardingPrStatusChecker>> {
+        Some(Arc::new(self.clone().with_hostname(hostname)))
+    }
 }
 
 fn is_config_pr_operation(operation: &str) -> bool {
@@ -8608,17 +8693,6 @@ pub async fn handle_onboarding_pr_status(
 //          + Deterministic Onboarding Approval Resolution (`POST /local/v1/onboarding/approvals/{id}`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct OnboardingEnrollRequest {
-    pub repo: String,
-    pub enrolled_base_sha: String,
-    pub project_entry: ProjectEntry,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub turn_id: Option<String>,
-}
-
 /// `POST /local/v1/onboarding/enroll` — Step 6 (Local Mac UDS only, Spec §6.2).
 /// Enforces `autonomy_mode == human_merge`, verifies live `HEAD == enrolled_base_sha`, pinned
 /// `.tsf.toml`, disposable Runner dry-run receipt at `enrolled_base_sha`, live `dry_run: true`
@@ -8845,8 +8919,9 @@ pub async fn handle_onboarding_enroll(
     let registry_revision = params.registry_revision.clone();
 
     let created = {
+        let exec_host = state.enforce_github_com_binding.then_some("github.com");
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.create_proposal_with_approval(&params)
+        guard.create_proposal_with_approval_and_hostname(&params, exec_host)
     };
     match created {
         Ok((proposal, approval)) => {
@@ -9054,8 +9129,9 @@ pub fn compute_wizard_onboarding_ci_migration_plan_with_state(
 ///   NEVER fall through to inspecting an arbitrary unpinned directory — resolve the SHA-specific
 ///   pinned workspace from `(state_dir, repo_slug, sha)` via `resolve_console_pinned_workspace`
 ///   and fail closed if absent!
-fn resolve_wizard_pinned_workspace_for_commit(
+fn resolve_wizard_pinned_workspace_for_commit_with_host(
     state_dir: Option<&Path>,
+    git_host: &GitHostId,
     repo_slug: Option<&str>,
     workspace_root: &Path,
     pinned_commit: Option<&str>,
@@ -9069,20 +9145,14 @@ fn resolve_wizard_pinned_workspace_for_commit(
             "pinned_commit must be a full 40-hex Git commit SHA (refusing mutable/ambiguous ref '{raw_sha}')"
         ));
     }
-    // Round-36 Standards P2-1 & Round-38 Standards P2-1: Resolve strictly via the single shared
-    // pinned-workspace resolver (`resolve_shared_pinned_onboarding_workspace`) so MCP, Console,
-    // and Wizard follow 100% identical precedence:
-    //   1. `workspace_root` (if Git checkout / bare mirror containing `sha`)
-    //   2. Host `BareMirrorStore` containing `sha`
-    //   3. `<state_dir>/onboarding-workspaces/.../<sha>`
-    //   4. `<state_dir>/onboarding-dry-run-workflows/.../<sha>`
     if let Some((sd, slug)) = state_dir.zip(repo_slug) {
         let Some((owner, name)) = slug.split_once('/') else {
             return Err(format!("invalid repo_slug '{slug}' for commit-pinned wizard planning"));
         };
-        return tsf_adapters::mcp_session::resolve_shared_pinned_onboarding_workspace(
+        return tsf_adapters::mcp_session::resolve_shared_pinned_onboarding_workspace_for_host(
             Some(workspace_root),
             Some(sd),
+            git_host,
             owner,
             name,
             sha,
@@ -9090,7 +9160,8 @@ fn resolve_wizard_pinned_workspace_for_commit(
         )
         .ok_or_else(|| {
             format!(
-                "no authoritative pinned workspace snapshot or bare mirror found for '{owner}/{name}@{sha}' (refusing unpinned or missing-commit workspace '{}')",
+                "no authoritative pinned workspace snapshot or bare mirror found for '{}:{owner}/{name}@{sha}' (refusing unpinned or missing-commit workspace '{}')",
+                git_host.as_str(),
                 workspace_root.display()
             )
         });
@@ -9106,6 +9177,21 @@ fn resolve_wizard_pinned_workspace_for_commit(
     ))
 }
 
+fn resolve_wizard_pinned_workspace_for_commit(
+    state_dir: Option<&Path>,
+    repo_slug: Option<&str>,
+    workspace_root: &Path,
+    pinned_commit: Option<&str>,
+) -> Result<PathBuf, String> {
+    resolve_wizard_pinned_workspace_for_commit_with_host(
+        state_dir,
+        &tsf_policy::identity::GitHostId::github(),
+        repo_slug,
+        workspace_root,
+        pinned_commit,
+    )
+}
+
 /// Commit-pinned, state-aware wizard onboarding CI migration planner (Round-9 P2-1, Round-35
 /// Standards P2-2). Threads an explicit `pinned_commit` SHA into the shared planner so Git-backed
 /// workspaces read committed Git workflow blobs identically to MCP and non-Git callers never fall
@@ -9119,39 +9205,70 @@ pub fn compute_wizard_onboarding_ci_migration_plan_with_commit(
     host_context: &InspectedHostPlatformContext,
     options: &SharedOnboardingCiPlanOptions,
 ) -> Result<CiMigrationPlan, String> {
+    compute_wizard_onboarding_ci_migration_plan_with_host_and_commit(
+        state_dir,
+        &tsf_policy::identity::GitHostId::github(),
+        repo_slug,
+        workspace_root,
+        pinned_commit,
+        repo_toml,
+        host_context,
+        options,
+    )
+}
+
+/// Provider-qualified variant of [`compute_wizard_onboarding_ci_migration_plan_with_commit`]
+/// that threads the selected `git_host` into fail-closed registered-project lookup, pinned
+/// workspace resolution, and default-branch resolution, returning the exact reconciled
+/// `(plan, effective_publish_base_checks, effective_default_branch)` tuple so preview callers
+/// can enforce enrollment-equivalent receipt validation (Standards P1-3, Spec P1-1, Spec P1-2).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wizard_onboarding_ci_migration_plan_with_context(
+    state_dir: Option<&Path>,
+    git_host: &GitHostId,
+    repo_slug: Option<&str>,
+    workspace_root: &Path,
+    pinned_commit: Option<&str>,
+    repo_toml: &str,
+    host_context: &InspectedHostPlatformContext,
+    options: &SharedOnboardingCiPlanOptions,
+) -> Result<(CiMigrationPlan, bool, Option<String>), String> {
     let repo_cfg = RepoConfig::from_toml_str(repo_toml)
         .map_err(|e| format!("invalid candidate .tsf.toml: {e}"))?;
     let registered_project = match state_dir.zip(repo_slug) {
-        Some((sd, slug)) => {
-            lookup_registered_project_fail_closed(sd, &tsf_policy::identity::GitHostId::github(), slug)?
-        }
+        Some((sd, slug)) => lookup_registered_project_fail_closed(sd, git_host, slug)?,
         None => None,
     };
-    let effective_workspace = resolve_wizard_pinned_workspace_for_commit(
+    let effective_workspace = resolve_wizard_pinned_workspace_for_commit_with_host(
         state_dir,
+        git_host,
         repo_slug,
         workspace_root,
         pinned_commit,
     )?;
     let mut effective_options = options.clone();
-    let inspected_default_branch = repo_slug
-        .zip(pinned_commit)
-        .and_then(|(slug, sha)| {
-            let (owner, name) = slug.split_once('/')?;
-            tsf_adapters::mcp_session::resolve_authoritative_default_branch(
-                state_dir,
-                Some(&effective_workspace),
-                owner,
-                name,
-                sha,
-            )
-        });
+    let inspected_default_branch = repo_slug.zip(pinned_commit).and_then(|(slug, sha)| {
+        let (owner, name) = slug.split_once('/')?;
+        tsf_adapters::mcp_session::resolve_authoritative_default_branch_for_host(
+            state_dir,
+            Some(&effective_workspace),
+            git_host,
+            owner,
+            name,
+            sha,
+        )
+    });
     effective_options.repo_default_branch =
         tsf_adapters::ci_workflow_parser::reconcile_authoritative_repo_default_branch(
             inspected_default_branch.as_deref(),
             effective_options.repo_default_branch.as_deref(),
         )?;
-    plan_onboarding_ci_migration_for_workspace_with_project_and_commit(
+    let effective_publish_base_checks = resolve_effective_publish_base_checks(
+        effective_options.publish_base_checks,
+        registered_project.as_ref(),
+    )?;
+    let effective_default_branch = effective_options.repo_default_branch.clone();
+    let plan = plan_onboarding_ci_migration_for_workspace_with_project_and_commit(
         &effective_workspace,
         pinned_commit,
         &repo_cfg,
@@ -9159,7 +9276,32 @@ pub fn compute_wizard_onboarding_ci_migration_plan_with_commit(
         &effective_options,
         registered_project.as_ref(),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok((plan, effective_publish_base_checks, effective_default_branch))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wizard_onboarding_ci_migration_plan_with_host_and_commit(
+    state_dir: Option<&Path>,
+    git_host: &GitHostId,
+    repo_slug: Option<&str>,
+    workspace_root: &Path,
+    pinned_commit: Option<&str>,
+    repo_toml: &str,
+    host_context: &InspectedHostPlatformContext,
+    options: &SharedOnboardingCiPlanOptions,
+) -> Result<CiMigrationPlan, String> {
+    compute_wizard_onboarding_ci_migration_plan_with_context(
+        state_dir,
+        git_host,
+        repo_slug,
+        workspace_root,
+        pinned_commit,
+        repo_toml,
+        host_context,
+        options,
+    )
+    .map(|(plan, _, _)| plan)
 }
 
 /// Fail-closed v2 onboarding enrollment verification combining the shared CI migration planner

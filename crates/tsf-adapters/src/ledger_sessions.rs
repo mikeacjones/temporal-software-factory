@@ -209,6 +209,10 @@ pub struct ApprovalRecord {
     pub execution_result: Option<String>,
     pub created_at_ms: i64,
     pub resolved_at_ms: Option<i64>,
+    /// Server-controlled GitHub hostname pinned at approval claim time (e.g. `Some("github.com")`
+    /// for Console API v2 approvals) so live execution and startup crash recovery ALWAYS target
+    /// the identical host without mutating `canonical_payload` / `payload_sha256`.
+    pub execution_github_hostname: Option<String>,
 }
 
 /// Result of Phase-1 approval claim.
@@ -1777,6 +1781,18 @@ impl RunsLedger {
         &self,
         p: &CreateProposalAndApprovalParams,
     ) -> Result<(SessionProposalDto, ApprovalManifest), SessionLedgerError> {
+        self.create_proposal_with_approval_and_hostname(p, None)
+    }
+
+    /// Variant of [`Self::create_proposal_with_approval`] also recording the server-controlled
+    /// `execution_github_hostname` column on `interactive_approvals` (e.g. `Some("github.com")`
+    /// for Console API v2 approvals) so live execution (even via v1) and startup crash recovery
+    /// share a single durable server-controlled host binding.
+    pub fn create_proposal_with_approval_and_hostname(
+        &self,
+        p: &CreateProposalAndApprovalParams,
+        execution_github_hostname: Option<&str>,
+    ) -> Result<(SessionProposalDto, ApprovalManifest), SessionLedgerError> {
         match p.origin {
             ProposalOrigin::AgentTurn if p.turn_id.is_none() => {
                 return Err(SessionLedgerError::InvalidInput(
@@ -1892,19 +1908,24 @@ impl RunsLedger {
             ],
         )?;
 
+        let clean_exec_host = execution_github_hostname
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         self.conn.execute(
             "INSERT INTO interactive_approvals (
                 approval_id, nonce, authorized_principal, session_id, proposal_id,
                 operation, target, base_sha, diff_sha256, payload_sha256,
                 validation_evidence_sha256, registry_revision, policy_revision,
                 required_authority, operation_id, status, decided_by_device,
-                decision_idemp_key, execution_result, expires_at_ms, created_at_ms, resolved_at_ms
+                decision_idemp_key, execution_result, expires_at_ms, created_at_ms, resolved_at_ms,
+                execution_github_hostname
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13,
                 ?14, NULL, 'pending', NULL,
-                NULL, NULL, ?15, ?16, NULL
+                NULL, NULL, ?15, ?16, NULL,
+                ?17
              )",
             params![
                 approval_id,
@@ -1923,6 +1944,7 @@ impl RunsLedger {
                 p.required_authority.as_db_str(),
                 expires_at_ms,
                 p.now_ms,
+                clean_exec_host,
             ],
         )?;
 
@@ -2010,7 +2032,7 @@ impl RunsLedger {
         &self,
         req: &ClaimApprovalParams,
     ) -> Result<ClaimedApproval, SessionLedgerError> {
-        self.claim_approval_for_execution_inner(req, false)
+        self.claim_approval_for_execution_inner(req, false, None, false)
     }
 
     /// Production Phase-1 approval claim that samples the live wall clock **AFTER** acquiring
@@ -2020,13 +2042,39 @@ impl RunsLedger {
         &self,
         req: &ClaimApprovalParams,
     ) -> Result<ClaimedApproval, SessionLedgerError> {
-        self.claim_approval_for_execution_inner(req, true)
+        self.claim_approval_for_execution_inner(req, true, None, false)
+    }
+
+    /// Variant of [`Self::claim_approval_for_execution_live`] that atomically persists a
+    /// server-controlled `execution_github_hostname` (e.g. `Some("github.com")`) inside the same
+    /// `BEGIN IMMEDIATE` transaction that transitions `pending -> approved_executing`.
+    pub fn claim_approval_for_execution_live_with_hostname(
+        &self,
+        req: &ClaimApprovalParams,
+        execution_github_hostname: Option<&str>,
+    ) -> Result<ClaimedApproval, SessionLedgerError> {
+        self.claim_approval_for_execution_inner(req, true, execution_github_hostname, false)
+    }
+
+    /// Variant of [`Self::claim_approval_for_execution_live`] that, when
+    /// `pin_github_com_for_github_ops` is `true`, inspects the authoritative approval record
+    /// loaded inside `BEGIN IMMEDIATE` and atomically stamps
+    /// `execution_github_hostname = COALESCE(execution_github_hostname, "github.com")` for all
+    /// GitHub config PR and enrollment operations (zero separate pre-lookup, zero silent fallback).
+    pub fn claim_approval_for_execution_live_pinning_github_ops(
+        &self,
+        req: &ClaimApprovalParams,
+        pin_github_com_for_github_ops: bool,
+    ) -> Result<ClaimedApproval, SessionLedgerError> {
+        self.claim_approval_for_execution_inner(req, true, None, pin_github_com_for_github_ops)
     }
 
     fn claim_approval_for_execution_inner(
         &self,
         req: &ClaimApprovalParams,
         sample_live_clock_after_begin: bool,
+        execution_github_hostname: Option<&str>,
+        pin_github_com_for_github_ops: bool,
     ) -> Result<ClaimedApproval, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
         let effective_now_ms = if sample_live_clock_after_begin {
@@ -2179,12 +2227,26 @@ impl RunsLedger {
             }
             ApprovalDecision::Approve => {
                 let operation_id = mint_prefixed_id("op")?;
+                let is_github_op = matches!(
+                    record.manifest.operation.as_str(),
+                    "onboarding.open_config_pr"
+                        | "projects.open_config_pr"
+                        | "config.open_pr"
+                        | "pipeline.open_pr"
+                        | "onboarding.enroll"
+                        | "projects.enroll"
+                );
+                let host_clean = execution_github_hostname
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (pin_github_com_for_github_ops && is_github_op).then_some("github.com"));
                 let updated = self.conn.execute(
                     "UPDATE interactive_approvals
                      SET status = 'approved_executing',
                          operation_id = ?2,
                          decided_by_device = ?3,
-                         decision_idemp_key = ?4
+                         decision_idemp_key = ?4,
+                         execution_github_hostname = COALESCE(execution_github_hostname, ?6)
                      WHERE approval_id = ?1 AND status = 'pending' AND expires_at_ms > ?5",
                     params![
                         req.approval_id,
@@ -2192,6 +2254,7 @@ impl RunsLedger {
                         req.caller_device_id,
                         req.decision_idemp_key,
                         effective_now_ms,
+                        host_clean,
                     ],
                 )?;
                 if updated == 0 {
@@ -2203,6 +2266,9 @@ impl RunsLedger {
                 record.operation_id = Some(operation_id.clone());
                 record.decided_by_device = Some(req.caller_device_id.clone());
                 record.decision_idemp_key = Some(req.decision_idemp_key.clone());
+                if record.execution_github_hostname.is_none() {
+                    record.execution_github_hostname = host_clean.map(str::to_string);
+                }
                 tx.commit()?;
                 Ok(ClaimedApproval::Executing {
                     record,
@@ -6706,7 +6772,8 @@ fn load_approval_record_conn(
                 operation, target, base_sha, diff_sha256, payload_sha256,
                 validation_evidence_sha256, registry_revision, policy_revision,
                 required_authority, operation_id, status, decided_by_device,
-                decision_idemp_key, execution_result, expires_at_ms, created_at_ms, resolved_at_ms
+                decision_idemp_key, execution_result, expires_at_ms, created_at_ms, resolved_at_ms,
+                execution_github_hostname
          FROM interactive_approvals
          WHERE approval_id = ?1",
         params![approval_id],
@@ -6740,6 +6807,7 @@ fn load_approval_record_conn(
                 execution_result: r.get(18)?,
                 created_at_ms: r.get(20)?,
                 resolved_at_ms: r.get(21)?,
+                execution_github_hostname: r.get(22)?,
             })
         },
     )

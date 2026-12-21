@@ -1,0 +1,115 @@
+{
+  "projects": [
+    {
+      "autonomy_mode": "human_merge",
+      "ci_coverage_summary": {
+        "advisories": 1,
+        "blocked": 1,
+        "migrated": 2,
+        "retained": 1
+      },
+      "enabled": true,
+      "latest_brake_publications": [
+        {
+          "attempt_count": 1,
+          "conclusion": "success",
+          "context_name": "tsf/check",
+          "policy": "base_branch",
+          "published_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+          "receipt": {
+            "context_name": "tsf/check",
+            "external_check_id": "9042002",
+            "external_id": "tsf/shelfarr/workitem/mikeacjones/shelfarr/base/main/01JCONTRACTV20000000000002",
+            "published_at_ms": 1797695012000,
+            "published_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+          },
+          "repository": {
+            "git_host": "github",
+            "repository": "mikeacjones/shelfarr",
+            "web_url": "https://github.com/mikeacjones/shelfarr"
+          },
+          "state": "published",
+          "target": "base_branch"
+        },
+        {
+          "attempt_count": 1,
+          "conclusion": "success",
+          "context_name": "tsf/check",
+          "policy": "pull_request",
+          "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+          "receipt": {
+            "context_name": "tsf/check",
+            "external_check_id": "9042001",
+            "external_id": "tsf/shelfarr/workitem/mikeacjones/shelfarr/pr/42/01JCONTRACTV20000000000001",
+            "published_at_ms": 1797695000000,
+            "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3"
+          },
+          "repository": {
+            "git_host": "github",
+            "repository": "mikeacjones/shelfarr",
+            "web_url": "https://github.com/mikeacjones/shelfarr"
+          },
+          "state": "published",
+          "target": "pull_request_head"
+        }
+      ],
+      "primary_repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "project_id": "shelfarr",
+      "publish_base_checks": true,
+      "repositories": [
+        {
+          "git_host": "github",
+          "repository": "mikeacjones/shelfarr",
+          "web_url": "https://github.com/mikeacjones/shelfarr"
+        }
+      ],
+      "ticket_tracker_id": "github"
+    },
+    {
+      "autonomy_mode": "human_merge",
+      "enabled": true,
+      "latest_brake_publications": [
+        {
+          "attempt_count": 1,
+          "conclusion": "success",
+          "context_name": "tsf/check",
+          "policy": "pull_request",
+          "published_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "receipt": {
+            "context_name": "tsf/check",
+            "external_check_id": "status-701",
+            "external_id": "tsf/demo-app/workitem/v2/pr/forgejo-local/operator%2Fdemo-app/7/01JCONTRACTV20000000000003",
+            "published_at_ms": 1797695020000,
+            "published_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "repository": {
+            "git_host": "forgejo-local",
+            "repository": "operator/demo-app",
+            "web_url": "https://forgejo.local/operator/demo-app"
+          },
+          "state": "published",
+          "target": "pull_request_head"
+        }
+      ],
+      "primary_repository": {
+        "git_host": "forgejo-local",
+        "repository": "operator/demo-app",
+        "web_url": "https://forgejo.local/operator/demo-app"
+      },
+      "project_id": "demo-app",
+      "publish_base_checks": false,
+      "repositories": [
+        {
+          "git_host": "forgejo-local",
+          "repository": "operator/demo-app",
+          "web_url": "https://forgejo.local/operator/demo-app"
+        }
+      ],
+      "ticket_tracker_id": "forgejo-local"
+    }
+  ]
+}

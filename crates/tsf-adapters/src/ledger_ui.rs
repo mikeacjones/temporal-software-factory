@@ -10,20 +10,16 @@ use std::sync::atomic::Ordering;
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tsf_policy::config::ProjectsConfig;
-use tsf_policy::evidence::{CI_HEALTH_ROLLING_WINDOW_MS, CiHealthStepSummary};
+use tsf_policy::evidence::CI_HEALTH_ROLLING_WINDOW_MS;
 use tsf_policy::harness::{QuotaPool, QuotaReserves};
 use tsf_policy::ui::{
-    PromptConcurrencyToken, UiBlockSchema, UiChannelMetric, UiCompactedChannelTree,
-    build_compacted_channel_tree, canonical_ui_channel_path,
+    PromptConcurrencyToken, UiChannelMetric, build_compacted_channel_tree,
+    canonical_ui_channel_path,
 };
 
-use crate::ledger::{
-    CiHealthRow, DiscoveryRow, EventRow, LedgerError, QuotaSnapshotRow, RunsLedger,
-    UiInboxStateRow, row_to_event_row,
-};
+use crate::ledger::{LedgerError, QuotaSnapshotRow, RunsLedger, UiInboxStateRow, row_to_event_row};
 
 /// Default cap on recent events included in `/ui/api/snapshot`.
 pub const DEFAULT_UI_SNAPSHOT_EVENTS_LIMIT: usize = 100;
@@ -44,130 +40,10 @@ pub struct UiLedgerVersion {
     pub sqlite_data_version: i64,
 }
 
-/// Pre-parsed event block DTO served to `tsf ui`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiEventBlock {
-    pub cursor_id: i64,
-    pub project_id: String,
-    pub channel_path: String,
-    pub canonical_channel: String,
-    pub thread_id: String,
-    pub workitem_id: Option<String>,
-    pub run_ulid: Option<String>,
-    pub block_schema: String,
-    pub schema_title: String,
-    pub actionable: bool,
-    pub prompt_rev: Option<i64>,
-    pub issue_body_sha256: Option<String>,
-    pub payload: Value,
-    pub created_at_ms: i64,
-}
-
-impl From<EventRow> for UiEventBlock {
-    fn from(row: EventRow) -> Self {
-        let parsed_schema = UiBlockSchema::parse(&row.block_schema);
-        let schema_title = parsed_schema.display_title().to_string();
-        let canonical_channel = canonical_ui_channel_path(&row.channel_path);
-        let payload = serde_json::from_str::<Value>(&row.payload_json)
-            .unwrap_or_else(|_| json!({ "raw": row.payload_json }));
-        Self {
-            cursor_id: row.cursor_id,
-            project_id: row.project_id,
-            channel_path: row.channel_path,
-            canonical_channel,
-            thread_id: row.thread_id,
-            workitem_id: row.workitem_id,
-            run_ulid: row.run_ulid,
-            block_schema: row.block_schema,
-            schema_title,
-            actionable: row.actionable,
-            prompt_rev: row.prompt_rev,
-            issue_body_sha256: row.issue_body_sha256,
-            payload,
-            created_at_ms: row.created_at_ms,
-        }
-    }
-}
-
-/// One actionable thread item in the `tsf ui` Attention Inbox (`Spec §1.6`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiAttentionItem {
-    pub thread_id: String,
-    pub project_id: String,
-    pub channel_path: String,
-    pub workitem_id: Option<String>,
-    pub actionable_event_count: u64,
-    pub is_unread: bool,
-    pub unread_from_cursor: i64,
-    pub snoozed_until_ms: Option<i64>,
-    #[serde(default)]
-    pub is_snoozed: bool,
-    pub early_woken_from_snooze: bool,
-    #[serde(default)]
-    pub last_reply_cursor: Option<i64>,
-    pub latest_event: UiEventBlock,
-}
-
-/// Live ledger-derived status snapshot for one tracked **Work item**.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiWorkItemSnapshot {
-    pub workitem_id: String,
-    pub project_id: String,
-    pub repo: String,
-    pub status: String,
-    pub latest_run_ulid: Option<String>,
-    pub latest_task: Option<String>,
-    pub runner_pool: Option<String>,
-    pub harness: Option<String>,
-    pub model: Option<String>,
-    pub epoch_id: Option<i64>,
-    pub head_sha: Option<String>,
-    pub failure_bucket: Option<String>,
-    pub fault_code: Option<String>,
-    pub total_runs: u64,
-    pub latest_cursor_id: Option<i64>,
-    pub latest_block_schema: Option<String>,
-    pub actionable: bool,
-    pub prompt_rev: Option<i64>,
-    pub issue_body_sha256: Option<String>,
-    pub updated_at_ms: i64,
-}
-
-/// Subscription CLI quota gauge displayed in the `tsf ui` top header.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiQuotaGauge {
-    pub pool: String,
-    pub label: String,
-    pub remaining_fraction: Option<f64>,
-    pub reserve_fraction: f64,
-    pub available_above_reserve: Option<bool>,
-    pub resets_at_ms: Option<i64>,
-    pub captured_at_ms: Option<i64>,
-    pub source_run_ulid: Option<String>,
-}
-
-/// Two-stream **Evidence blackboard** view for one **Project** (`<project>/discoveries` + `<project>/ci-health`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiProjectBlackboardView {
-    pub project_id: String,
-    pub active_discoveries: Vec<DiscoveryRow>,
-    pub stale_discoveries: Vec<DiscoveryRow>,
-    pub ci_health_rollups: Vec<CiHealthStepSummary>,
-    pub recent_ci_sightings: Vec<CiHealthRow>,
-}
-
-/// Full read-only `tsf ui` snapshot returned by `GET /ui/api/snapshot`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiConsoleSnapshot {
-    pub cursor: i64,
-    pub server_time_ms: i64,
-    pub channel_tree: UiCompactedChannelTree,
-    pub attention_inbox: Vec<UiAttentionItem>,
-    pub recent_events: Vec<UiEventBlock>,
-    pub workitems: Vec<UiWorkItemSnapshot>,
-    pub quota_gauges: Vec<UiQuotaGauge>,
-    pub blackboards: BTreeMap<String, UiProjectBlackboardView>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    UiAttentionItem, UiConsoleSnapshot, UiEventBlock, UiProjectBlackboardView, UiQuotaGauge,
+    UiWorkItemSnapshot,
+};
 
 impl RunsLedger {
     pub(crate) fn bump_ui_change(&self) {
@@ -735,12 +611,15 @@ impl RunsLedger {
                 .query_row(
                     "SELECT project_id, repo, run_ulid, task, runner_pool, harness, model,
                             epoch_id, head_sha, failure_bucket, fault_code, finished_at_ms,
-                            (SELECT COUNT(*) FROM runs WHERE workitem_id = ?1) AS total_runs
+                            (SELECT COUNT(*) FROM runs
+                             WHERE workitem_id = ?1
+                               AND (?2 IS NULL OR project_id = ?2)) AS total_runs
                      FROM runs
                      WHERE workitem_id = ?1
+                       AND (?2 IS NULL OR project_id = ?2)
                      ORDER BY started_at_ms DESC, run_ulid DESC
                      LIMIT 1",
-                    params![workitem_id],
+                    params![workitem_id, project_filter],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -767,9 +646,10 @@ impl RunsLedger {
                     "SELECT cursor_id, project_id, block_schema
                      FROM events
                      WHERE workitem_id = ?1
+                       AND (?2 IS NULL OR project_id = ?2)
                      ORDER BY cursor_id DESC
                      LIMIT 1",
-                    params![workitem_id],
+                    params![workitem_id, project_filter],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -787,10 +667,12 @@ impl RunsLedger {
                             s.unread_from_cursor, s.is_unread, s.last_reply_cursor
                      FROM events e
                      LEFT JOIN ui_inbox_state s ON s.thread_id = e.thread_id
-                     WHERE e.workitem_id = ?1 AND e.actionable = 1
+                     WHERE e.workitem_id = ?1
+                       AND (?2 IS NULL OR e.project_id = ?2)
+                       AND e.actionable = 1
                      ORDER BY e.cursor_id DESC
                      LIMIT 1",
-                    params![workitem_id],
+                    params![workitem_id, project_filter],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,

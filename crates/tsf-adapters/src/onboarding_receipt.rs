@@ -8,8 +8,8 @@
 //! - `tsf-bin::ui::onboarding_routes` (deterministic Operator console onboarding wizard & dry-run)
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -19,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use tsf_policy::capacity::CapacityGroupBudget;
 use tsf_policy::ci_migration::{
     CiDisposition, CiMigrationPlan, OnboardingDryRunCheckReceiptV2, TriggerSelector,
-    validate_ci_migration_plan,
+    compute_plan_coverage_matrix_sha256, validate_ci_migration_plan,
 };
-use tsf_policy::config::{ProjectEntry, ProjectsConfig, RepoConfig, RepoRole};
+use tsf_policy::config::{
+    GitHostAdapterKind, HostConfig, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole,
+};
 use tsf_policy::execution_plan::{RunnerPlatformDescriptor, resolve_execution_plan};
 use tsf_policy::identity::GitHostId;
 
@@ -206,6 +208,54 @@ pub fn validate_project_repos_github_only(entry: &ProjectEntry) -> Result<(), St
     Ok(())
 }
 
+/// Validate both that every repository in `entry.repos` targets [`GitHostId::github()`] AND,
+/// when `host_cfg` is provided, that the host actually has an effective `github` binding resolving
+/// strictly to standard `https://github.com` (rejecting Forgejo-only hosts and custom GitHub
+/// Enterprise endpoints under `[git_hosts.github]`).
+pub fn validate_project_repos_github_com_configured(
+    entry: &ProjectEntry,
+    host_cfg: Option<&HostConfig>,
+) -> Result<(), String> {
+    validate_project_repos_github_only(entry)?;
+    let Some(cfg) = host_cfg else {
+        return Ok(());
+    };
+    let effective = cfg.effective_git_hosts();
+    let Some(gh_cfg) = effective.get(&GitHostId::github()) else {
+        return Err(
+            "git_host 'github' is not configured in host.toml (refusing legacy github.com onboarding verification)"
+                .to_string(),
+        );
+    };
+    if gh_cfg.adapter != GitHostAdapterKind::Github {
+        return Err(format!(
+            "git_host 'github' uses non-GitHub adapter {:?} (cannot route through legacy github.com verification)",
+            gh_cfg.adapter
+        ));
+    }
+    if let Some(raw) = gh_cfg.base_url.as_deref() {
+        let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| {
+            format!("git_host 'github' has invalid base_url '{raw}': {e}")
+        })?;
+        let is_standard = parsed.scheme() == "https"
+            && parsed
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+            && parsed.port().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && (parsed.path().is_empty() || parsed.path() == "/")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none();
+        if !is_standard {
+            return Err(format!(
+                "git_host 'github' has custom non-github.com base_url '{raw}' (cannot route through legacy github.com verification)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Returns `true` when verifying `(owner/repo@expected_base_sha, repo_cfg)` requires Phase 4 v2
 /// receipt evidence (`.tsf.toml version >= 2`, existing `.v2.json` / `.v2.plan.json` sidecar,
 /// explicit `expected_plan`, non-empty `expected_extra_files_sha256` overlay, or
@@ -354,7 +404,7 @@ fn onboarding_dry_run_slot_generation_path(
     Ok(dir.join(format!(".{stem}.slot.gen")))
 }
 
-fn onboarding_dry_run_generation_path(
+pub fn onboarding_dry_run_generation_path(
     state_dir: &Path,
     owner: &str,
     repo: &str,
@@ -1181,6 +1231,272 @@ pub fn read_onboarding_dry_run_plan_v2(
             path.display()
         )),
     }
+}
+
+fn read_regular_file_no_follow(path: &Path) -> Result<Option<String>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!("failed to stat {}: {err}", path.display()));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular or symlink file at {}",
+            path.display()
+        ));
+    }
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!("failed to open {}: {err}", path.display()));
+        }
+    };
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    Ok(Some(raw))
+}
+
+/// Read and validate the complete atomic onboarding dry-run publication bundle under ONE shared
+/// [`DryRunReceiptFlockGuard`]:
+/// - `<sha>.json` ([`OnboardingDryRunCheckReceipt`], v1 receipt),
+/// - `<sha>.slot.gen` (current per-SHA slot generation),
+/// - `<sha>.<toml>.gen` (current per-config generation),
+/// - `<sha>.v2.json` ([`OnboardingDryRunCheckReceiptV2`]), and
+/// - `<sha>.v2.plan.json` ([`PersistedOnboardingCiPlanArtifact`]).
+///
+/// Enforces the exact same v1/v2 consistency, generation, provider binding, `validate_for_enrollment`,
+/// and `coverage_matrix_sha256` gates as [`verify_onboarding_dry_run_receipt_shared`], rejecting any
+/// interrupted, unverified, superseded, or provider-mismatched bundle (Standards P1-2, Spec P1-2).
+pub fn read_verified_onboarding_receipt_and_plan_v2(
+    state_dir: &Path,
+    expected_git_host: &GitHostId,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> Result<Option<(PersistedOnboardingCiPlanArtifact, OnboardingDryRunCheckReceiptV2)>, String> {
+    let v1_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
+    let receipt_path = onboarding_dry_run_receipt_v2_path(state_dir, owner, repo, base_sha)?;
+    let plan_path = onboarding_dry_run_plan_v2_path(state_dir, owner, repo, base_sha)?;
+    let slot_gen_path = onboarding_dry_run_slot_generation_path(state_dir, owner, repo, base_sha)?;
+    if !state_dir.join("onboarding-dry-run").exists() {
+        return Ok(None);
+    }
+
+    let _lock = DryRunReceiptFlockGuard::acquire_shared(state_dir, owner, repo, base_sha)?;
+    let (Some(v1_raw), Some(slot_gen_raw), Some(receipt_raw), Some(plan_raw)) = (
+        read_regular_file_no_follow(&v1_path)?,
+        read_regular_file_no_follow(&slot_gen_path)?,
+        read_regular_file_no_follow(&receipt_path)?,
+        read_regular_file_no_follow(&plan_path)?,
+    ) else {
+        return Ok(None);
+    };
+    let Ok(current_slot_gen) = slot_gen_raw.trim().parse::<u64>() else {
+        return Ok(None);
+    };
+    if current_slot_gen == 0 {
+        return Ok(None);
+    }
+
+    let receipt_v1: OnboardingDryRunCheckReceipt = serde_json::from_str(&v1_raw)
+        .map_err(|e| format!("corrupt v1 receipt at {}: {e}", v1_path.display()))?;
+    let receipt: OnboardingDryRunCheckReceiptV2 = serde_json::from_str(&receipt_raw)
+        .map_err(|e| format!("corrupt v2 receipt at {}: {e}", receipt_path.display()))?;
+    let plan_artifact: PersistedOnboardingCiPlanArtifact = serde_json::from_str(&plan_raw)
+        .map_err(|e| format!("corrupt v2 CI plan at {}: {e}", plan_path.display()))?;
+
+    let toml_gen_path = onboarding_dry_run_generation_path(
+        state_dir,
+        owner,
+        repo,
+        base_sha,
+        &receipt.tsf_toml_sha256,
+    )?;
+    let Some(toml_gen_raw) = read_regular_file_no_follow(&toml_gen_path)? else {
+        return Ok(None);
+    };
+    let Ok(current_toml_gen) = toml_gen_raw.trim().parse::<u64>() else {
+        return Ok(None);
+    };
+    if current_toml_gen == 0 {
+        return Ok(None);
+    }
+
+    let expected_repo_slug = format!(
+        "{}/{}",
+        owner.trim().to_ascii_lowercase(),
+        repo.trim().to_ascii_lowercase()
+    );
+    let normalized_sha = base_sha.trim().to_ascii_lowercase();
+
+    if receipt.attempt_generation == 0
+        || receipt_v1.attempt_generation != current_slot_gen
+        || receipt_v1.attempt_generation != current_toml_gen
+        || receipt.attempt_generation != receipt_v1.attempt_generation
+        || plan_artifact.attempt_generation != receipt_v1.attempt_generation
+        || !receipt_v1.preflight_passed
+        || !receipt_v1.checks_passed
+        || receipt_v1.runner_isolation != "disposable_runner"
+        || !receipt_v1.repo.eq_ignore_ascii_case(&expected_repo_slug)
+        || !receipt_v1.base_sha.eq_ignore_ascii_case(&normalized_sha)
+        || !receipt_v1
+            .repo_toml_sha256
+            .eq_ignore_ascii_case(&receipt.tsf_toml_sha256)
+        || !receipt.preflight_passed
+        || !receipt.checks_passed
+        || !receipt.base_sha.eq_ignore_ascii_case(&normalized_sha)
+        || !plan_artifact.base_sha.eq_ignore_ascii_case(&normalized_sha)
+        || !receipt
+            .tsf_toml_sha256
+            .eq_ignore_ascii_case(&plan_artifact.tsf_toml_sha256)
+        || receipt.repository.git_host != *expected_git_host
+        || !receipt
+            .repository
+            .repository
+            .eq_ignore_ascii_case(&expected_repo_slug)
+    {
+        return Ok(None);
+    }
+
+    let Ok(v1_digest) = receipt_v1.canonical_sha256() else {
+        return Ok(None);
+    };
+    if !receipt.dry_run_checks_sha256.eq_ignore_ascii_case(&v1_digest) {
+        return Ok(None);
+    }
+
+    let v1_check_set: std::collections::BTreeSet<String> = receipt_v1
+        .passed_checks
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let v2_check_set: std::collections::BTreeSet<String> = receipt
+        .passed_checks
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if v1_check_set != v2_check_set {
+        return Ok(None);
+    }
+
+    if validate_ci_migration_plan(&plan_artifact.plan).is_err() {
+        return Ok(None);
+    }
+    if receipt.validate_for_enrollment(&plan_artifact.plan).is_err() {
+        return Ok(None);
+    }
+    let recomputed_digest = compute_plan_coverage_matrix_sha256(
+        &plan_artifact.plan.inventory,
+        &plan_artifact.plan.coverage_entries,
+    )
+    .map_err(|e| format!("failed to compute plan coverage digest: {e}"))?;
+    if !recomputed_digest.eq_ignore_ascii_case(&receipt.coverage_matrix_sha256)
+        || !recomputed_digest.eq_ignore_ascii_case(&plan_artifact.plan.coverage_matrix_sha256)
+    {
+        return Ok(None);
+    }
+
+    Ok(Some((plan_artifact, receipt)))
+}
+
+/// Verified `(plan_artifact, receipt)` pair loaded atomically under one shared lock.
+pub type VerifiedOnboardingPlanAndReceiptV2 =
+    (PersistedOnboardingCiPlanArtifact, OnboardingDryRunCheckReceiptV2);
+
+/// Scan `<state_dir>/onboarding-dry-run/` for the most recent **verified**
+/// `(PersistedOnboardingCiPlanArtifact, OnboardingDryRunCheckReceiptV2)` pair matching
+/// `(expected_git_host, owner, repo)`.
+///
+/// Reads both plan and receipt under ONE shared [`DryRunReceiptFlockGuard`] per candidate SHA,
+/// rejects any unverified or provider-mismatched artifact, and ranks verified candidates
+/// deterministically by `(receipt.attempt_generation, receipt.verified_at_ms, sha)` with ZERO
+/// filesystem mtime fallback (Standards P1-3, Spec P1-5).
+pub fn read_latest_verified_onboarding_ci_plan_v2(
+    state_dir: &Path,
+    expected_git_host: &GitHostId,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<VerifiedOnboardingPlanAndReceiptV2>, String> {
+    let o = owner.trim().to_ascii_lowercase();
+    let r = repo.trim().to_ascii_lowercase();
+    if o.is_empty()
+        || r.is_empty()
+        || o.contains('/')
+        || o.contains('\\')
+        || o.contains("..")
+        || r.contains('/')
+        || r.contains('\\')
+        || r.contains("..")
+    {
+        return Err(format!("unsafe repository key '{owner}/{repo}'"));
+    }
+    let dir = state_dir.join("onboarding-dry-run");
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "failed to scan onboarding-dry-run directory {}: {err}",
+                dir.display()
+            ));
+        }
+    };
+
+    let prefix = format!("{o}__{r}__");
+    let suffix = ".v2.plan.json";
+    let mut best: Option<((i64, u64, String), VerifiedOnboardingPlanAndReceiptV2)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(rest) = fname.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(sha) = rest.strip_suffix(suffix) else {
+            continue;
+        };
+        if !is_valid_40_hex_sha(sha) {
+            continue;
+        }
+        let Ok(Some((plan_artifact, receipt))) =
+            read_verified_onboarding_receipt_and_plan_v2(state_dir, expected_git_host, &o, &r, sha)
+        else {
+            continue;
+        };
+        // Rank across SHAs by verification timestamp FIRST so a newer commit with attempt 1
+        // always outranks an older commit with attempt 2 (Spec P1-2).
+        let rank = (
+            receipt.verified_at_ms,
+            receipt.attempt_generation,
+            sha.to_string(),
+        );
+        if best
+            .as_ref()
+            .is_none_or(|(best_rank, _)| rank > *best_rank)
+        {
+            best = Some((rank, (plan_artifact, receipt)));
+        }
+    }
+
+    Ok(best.map(|(_, pair)| pair))
 }
 
 /// SINGLE SHARED FAIL-CLOSED DRY-RUN RECEIPT VERIFIER (P1-7 & P2-1).

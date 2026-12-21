@@ -4627,6 +4627,11 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             );
             let repository =
                 self.build_repository_ref(&effects.owner, &effects.repo, &binding.git_host);
+            let verification_target = if effects.is_base_check || input.is_base_comparison {
+                tsf_policy::identity::VerificationTarget::BaseBranch
+            } else {
+                tsf_policy::identity::VerificationTarget::PullRequestHead
+            };
             let intent = BrakePublicationIntent {
                 external_id: external_id.clone(),
                 project_id: effects.project_id.clone(),
@@ -4639,6 +4644,13 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 summary_title: effects.title.clone(),
                 summary_markdown: effects.summary.clone(),
                 created_at_ms: now_ms,
+                pr_number: if effects.is_base_check || input.is_base_comparison {
+                    None
+                } else {
+                    effects.pr_number
+                },
+                verification_target: Some(verification_target),
+                context_name: Some("tsf/check".to_string()),
             };
 
             let mut companion_intents = Vec::new();
@@ -4704,6 +4716,11 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         summary_title: effects.title.clone(),
                         summary_markdown: effects.summary.clone(),
                         created_at_ms: now_ms,
+                        pr_number: None,
+                        verification_target: Some(
+                            tsf_policy::identity::VerificationTarget::PullRequestHead,
+                        ),
+                        context_name: Some("tsf/check".to_string()),
                     });
                 }
             }

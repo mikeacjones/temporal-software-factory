@@ -350,7 +350,9 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
     ));
     if let Some(host_cfg) = parsed_host_cfg {
-        state_builder = state_builder.with_app_ids_by_owner(host_cfg.github.app_ids_by_owner());
+        state_builder = state_builder
+            .with_app_ids_by_owner(host_cfg.github.app_ids_by_owner())
+            .with_host_config(host_cfg);
     }
 
     // Best-effort connect live Temporal client so `/local/v1/schedules/reconcile`,

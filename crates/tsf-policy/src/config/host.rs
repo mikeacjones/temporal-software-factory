@@ -413,13 +413,9 @@ impl HostConfig {
         groups
     }
 
-    /// Return effective host-owned Runner Execution platforms, synthesizing backward-compatible
-    /// `"studio-linux-base"` and `"studio-macos-xcode"` entries when `[[runner_platforms]]` is
-    /// omitted from a legacy Phase 1–3 `host.toml` (Spec §3.1, ADR-0021).
-    pub fn effective_runner_platforms(&self) -> Vec<RunnerPlatformConfig> {
-        if !self.runner_platforms.is_empty() {
-            return self.runner_platforms.clone();
-        }
+    /// Default host-owned Runner Execution platforms synthesized when neither `host.toml` nor
+    /// explicit `[[runner_platforms]]` entries exist yet (Spec §3.1, §5, ADR-0021).
+    pub fn default_runner_platforms(tart_base_image: Option<&str>) -> Vec<RunnerPlatformConfig> {
         let mut platforms = vec![RunnerPlatformConfig {
             id: PlatformId("studio-linux-base".to_string()),
             adapter: RunnerAdapterKind::Docker,
@@ -439,14 +435,14 @@ impl HostConfig {
                 "zig".to_string(),
             ]),
         }];
-        if self.capacity.macos_slots > 0 {
+        if let Some(base_img) = tart_base_image {
             platforms.push(RunnerPlatformConfig {
                 id: PlatformId("studio-macos-xcode".to_string()),
                 adapter: RunnerAdapterKind::TartMacos,
                 runtime: None,
                 image: None,
                 allow_mutable_tag: false,
-                base_image: Some(self.capacity.tart_base_image.clone()),
+                base_image: Some(base_img.to_string()),
                 capacity_group: "studio-macos".to_string(),
                 os: RunnerOs::Macos,
                 arch: RunnerArch::Arm64,
@@ -460,6 +456,18 @@ impl HostConfig {
             });
         }
         platforms
+    }
+
+    /// Return effective host-owned Runner Execution platforms, synthesizing backward-compatible
+    /// `"studio-linux-base"` and `"studio-macos-xcode"` entries when `[[runner_platforms]]` is
+    /// omitted from a legacy Phase 1–3 `host.toml` (Spec §3.1, ADR-0021).
+    pub fn effective_runner_platforms(&self) -> Vec<RunnerPlatformConfig> {
+        if !self.runner_platforms.is_empty() {
+            return self.runner_platforms.clone();
+        }
+        Self::default_runner_platforms(
+            (self.capacity.macos_slots > 0).then_some(self.capacity.tart_base_image.as_str()),
+        )
     }
 }
 

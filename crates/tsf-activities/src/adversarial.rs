@@ -2182,6 +2182,9 @@ impl LiveAdversarialEffectsPublisher {
             summary_title: title.to_string(),
             summary_markdown: summary.to_string(),
             created_at_ms: now_ms,
+            pr_number: Some(input.pr_number),
+            verification_target: Some(tsf_policy::identity::VerificationTarget::PullRequestHead),
+            context_name: Some(ADVERSARIAL_VERIFY_CHECK_NAME.to_string()),
         });
         let companion_ext_ids: Vec<String> = verified_companions
             .iter()
@@ -2207,6 +2210,11 @@ impl LiveAdversarialEffectsPublisher {
                     summary_title: title.to_string(),
                     summary_markdown: summary.to_string(),
                     created_at_ms: now_ms,
+                    pr_number: None,
+                    verification_target: Some(
+                        tsf_policy::identity::VerificationTarget::PullRequestHead,
+                    ),
+                    context_name: Some(ADVERSARIAL_VERIFY_CHECK_NAME.to_string()),
                 });
                 comp_ext_id
             })

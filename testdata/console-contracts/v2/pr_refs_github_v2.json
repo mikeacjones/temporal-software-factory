@@ -1,0 +1,49 @@
+{
+  "brake_publications": [
+    {
+      "attempt_count": 1,
+      "conclusion": "success",
+      "context_name": "tsf/check",
+      "policy": "pull_request",
+      "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+      "receipt": {
+        "context_name": "tsf/check",
+        "external_check_id": "9042001",
+        "external_id": "tsf/shelfarr/workitem/mikeacjones/shelfarr/pr/42/01JCONTRACTV20000000000001",
+        "published_at_ms": 1797695000000,
+        "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3"
+      },
+      "repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "state": "published",
+      "target": "pull_request_head"
+    }
+  ],
+  "linked_tickets": [
+    {
+      "display_key": "#17",
+      "ticket_id": "17",
+      "tracker": "github",
+      "web_url": "https://github.com/mikeacjones/shelfarr/issues/17"
+    }
+  ],
+  "project_id": "shelfarr",
+  "pull_request": {
+    "display_key": "#42",
+    "pull_request_id": "42",
+    "repository": {
+      "git_host": "github",
+      "repository": "mikeacjones/shelfarr",
+      "web_url": "https://github.com/mikeacjones/shelfarr"
+    },
+    "web_url": "https://github.com/mikeacjones/shelfarr/pull/42"
+  },
+  "repository": {
+    "git_host": "github",
+    "repository": "mikeacjones/shelfarr",
+    "web_url": "https://github.com/mikeacjones/shelfarr"
+  }
+}

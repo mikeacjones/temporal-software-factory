@@ -1642,7 +1642,12 @@ impl TartMacosRunnerBackend {
         };
 
         let bundle_inspection = match self.resolve_vm_bundle_dir() {
-            Some(dir) => Ok(inspect_tart_vm_bundle(&dir)),
+            Some(dir) => match tokio::task::spawn_blocking(move || inspect_tart_vm_bundle(&dir))
+                .await
+            {
+                Ok(res) => Ok(res),
+                Err(err) => Err(format!("Tart VM bundle inspection task failed: {err}")),
+            },
             None => Err(format!(
                 "Tart VM bundle directory for '{}' not found on disk (checked vms_dir / $TART_HOME/vms / $HOME/.tart/vms)",
                 self.runner.config().base_image
@@ -2165,17 +2170,17 @@ impl RunnerBackendRegistry {
         Self::from_host_config_with_ledger(host, docker_bin, tart_bin, softnet_bin, None)
     }
 
-    /// Construct a [`RunnerBackendRegistry`] from a validated [`HostConfig`]'s effective platforms,
-    /// optionally wiring `RunsLedger` for durable disposable VM ownership registration (Spec §3.4).
-    pub fn from_host_config_with_ledger(
-        host: &HostConfig,
+    /// Construct a [`RunnerBackendRegistry`] from an explicit slice of [`RunnerPlatformConfig`]
+    /// entries, optionally wiring `RunsLedger` for durable disposable VM ownership registration.
+    pub fn from_platform_configs(
+        platforms: Vec<RunnerPlatformConfig>,
         docker_bin: Option<PathBuf>,
         tart_bin: Option<PathBuf>,
         softnet_bin: Option<PathBuf>,
         ledger: Option<Arc<Mutex<RunsLedger>>>,
     ) -> Self {
         let mut reg = Self::new();
-        for platform in host.effective_runner_platforms() {
+        for platform in platforms {
             match platform.adapter {
                 RunnerAdapterKind::Docker => {
                     reg.register(Arc::new(DockerRunnerBackend::new(
@@ -2204,6 +2209,24 @@ impl RunnerBackendRegistry {
             }
         }
         reg
+    }
+
+    /// Construct a [`RunnerBackendRegistry`] from a validated [`HostConfig`]'s effective platforms,
+    /// optionally wiring `RunsLedger` for durable disposable VM ownership registration (Spec §3.4).
+    pub fn from_host_config_with_ledger(
+        host: &HostConfig,
+        docker_bin: Option<PathBuf>,
+        tart_bin: Option<PathBuf>,
+        softnet_bin: Option<PathBuf>,
+        ledger: Option<Arc<Mutex<RunsLedger>>>,
+    ) -> Self {
+        Self::from_platform_configs(
+            host.effective_runner_platforms(),
+            docker_bin,
+            tart_bin,
+            softnet_bin,
+            ledger,
+        )
     }
 
     pub fn register(

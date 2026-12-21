@@ -80,7 +80,6 @@ use tsf_policy::execution_plan::RunnerPlatformDescriptor;
 use tsf_policy::identity::GitHostId;
 use tsf_policy::config::{
     AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
-    ScheduledTicketPolicy,
 };
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ApprovalDecisionRequest, ApprovalDecisionResponse,
@@ -529,11 +528,9 @@ pub async fn handle_probe_cli(
 // GET /api/v1/watches
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize)]
-pub struct ProjectFilterQuery {
-    pub project: Option<String>,
-    pub limit: Option<usize>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    ListSessionsQuery, ProjectFilterQuery, ReleasesQuery, SessionEventsQuery,
+};
 
 pub async fn handle_get_watches(
     State(state): State<Arc<UiConsoleState>>,
@@ -596,13 +593,6 @@ pub async fn handle_get_watches(
 // ---------------------------------------------------------------------------
 // GET /api/v1/releases, POST /{p}/stage, POST /{p}/{v}/restage
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Default, Deserialize)]
-pub struct ReleasesQuery {
-    pub project: Option<String>,
-    pub version: Option<String>,
-    pub limit: Option<usize>,
-}
 
 pub async fn handle_get_releases(
     State(state): State<Arc<UiConsoleState>>,
@@ -814,6 +804,7 @@ async fn resolve_primary_default_branch(
     state: &UiConsoleState,
     owner: &str,
     repo: &str,
+    pin_github_com: bool,
 ) -> String {
     if !owner.is_empty()
         && !repo.is_empty()
@@ -850,9 +841,12 @@ async fn resolve_primary_default_branch(
         let owner_cl = owner.to_string();
         let repo_cl = repo.to_string();
         if let Ok(Some(branch)) = tokio::task::spawn_blocking(move || {
-            let meta = GhCliOperatorClient::resolve_default()
-                .fetch_repo_metadata_json(&owner_cl, &repo_cl)
-                .ok()?;
+            let cli = if pin_github_com {
+                GhCliOperatorClient::resolve_default_for_github_com()
+            } else {
+                GhCliOperatorClient::resolve_default()
+            };
+            let meta = cli.fetch_repo_metadata_json(&owner_cl, &repo_cl).ok()?;
             let branch = meta
                 .get("default_branch")
                 .and_then(serde_json::Value::as_str)?
@@ -876,12 +870,24 @@ async fn create_github_feature_parent_issue(
     feature_id: String,
     workitem_id: String,
     request_body: String,
+    pin_github_com: bool,
 ) -> Result<u64, String> {
     tokio::task::spawn_blocking(move || -> Result<u64, String> {
-        gh_operator
+        let gh_to_verify = if pin_github_com {
+            gh_operator
+                .pinned_to_hostname("github.com")
+                .unwrap_or(gh_operator)
+        } else {
+            gh_operator
+        };
+        gh_to_verify
             .verify_operator_identity()
             .map_err(|e| format!("operator GitHub identity verification failed: {e}"))?;
-        let operator_cli = GhCliOperatorClient::resolve_default();
+        let operator_cli = if pin_github_com {
+            GhCliOperatorClient::resolve_default_for_github_com()
+        } else {
+            GhCliOperatorClient::resolve_default()
+        };
         let id_marker = format!("<!-- tsf-feature-request: id={feature_id} ");
         // Paginated scan of all `tsf:feature` issues (open + closed) before creating so retries
         // never produce duplicate parent issues; fail closed if lookup fails (#2).
@@ -939,6 +945,16 @@ pub async fn handle_create_feature(
     Extension(caller): Extension<AuthenticatedCaller>,
     headers: HeaderMap,
     Json(req): Json<CreateFeatureRequestBody>,
+) -> Response {
+    execute_create_feature_with_options(state, caller, headers, req, false).await
+}
+
+pub(crate) async fn execute_create_feature_with_options(
+    state: Arc<UiConsoleState>,
+    caller: AuthenticatedCaller,
+    headers: HeaderMap,
+    req: CreateFeatureRequestBody,
+    pin_github_com: bool,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::FeatureRequestManage) {
         return resp;
@@ -1074,6 +1090,7 @@ pub async fn handle_create_feature(
             summary.feature_id.clone(),
             summary.workitem_id.clone(),
             request_body.clone(),
+            pin_github_com,
         )
         .await
         {
@@ -1123,7 +1140,8 @@ pub async fn handle_create_feature(
 
     if let Some(orch) = &state.orchestrator {
         let base_branch =
-            resolve_primary_default_branch(&state, &primary_owner, &primary_repo).await;
+            resolve_primary_default_branch(&state, &primary_owner, &primary_repo, pin_github_com)
+                .await;
         let policy_limits = FeaturePlanningLimits {
             default_involvement: console_to_policy_involvement(summary.limits.default_involvement),
             max_involvement: console_to_policy_involvement(summary.limits.max_involvement),
@@ -1273,13 +1291,10 @@ pub async fn handle_get_feature(
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ApproveFeatureStageRequest {
-    pub stage: String,
-    pub planning_revision: u64,
-    #[serde(default)]
-    pub note: Option<String>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    ApproveFeatureStageRequest, AuthorizeInceptionEnrollRequest, PatchProjectSettingsRequest,
+    PublishPublicRequest, ReconcileSchedulesRequest,
+};
 
 /// `POST /api/v1/features/{id}/approve-stage`: operator approval for `hands_on` planning stages
 /// (`wayfinder` or `spec`), signaling `WorkItemWorkflow::approve_feature_stage`.
@@ -3906,18 +3921,6 @@ pub async fn handle_onboarding_validate(
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct AuthorizeInceptionEnrollRequest {
-    /// Selected repository slug or 1-based choice (`"1"`, `"2"`, `"3"`, or exact slug).
-    pub choice: Option<String>,
-    /// Optional alias for `choice`.
-    pub slug: Option<String>,
-    /// Optional inbox thread ID (defaults to the path `inception_id`).
-    pub thread_id: Option<String>,
-    /// Optional cursor ID to record in `ui_inbox_state`.
-    pub cursor_id: Option<i64>,
-}
-
 fn canonical_inception_workflow_id(raw_id: &str) -> String {
     let trimmed = raw_id.trim();
     if trimmed.starts_with("workitem/inception/") {
@@ -4053,19 +4056,6 @@ pub async fn handle_authorize_inception_enroll(
             "authorized_by": caller.principal(),
         }),
     )
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct PatchProjectSettingsRequest {
-    pub autonomy_mode: Option<String>,
-    pub schedules_enabled: Option<bool>,
-    pub max_timeout_minutes: Option<u32>,
-    pub max_concurrent_workitems: Option<u32>,
-    pub explore_auto_ready: Option<bool>,
-    pub max_scheduled_runs_per_day: Option<u32>,
-    pub scheduled_ticket_policy: Option<ScheduledTicketPolicy>,
-    pub feature_planning: Option<FeaturePlanningLimits>,
-    pub expected_registry_revision: Option<String>,
 }
 
 /// Render a deterministic, line-based canonical unified diff between `before_toml` and `after_toml`.
@@ -4229,18 +4219,25 @@ pub trait OnboardingRepoHeadVerifier: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
         self.verify_live_head_and_tsf_toml(owner, repo, "")
     }
+    /// Return a handle pinned to a specific GitHub hostname (e.g. `"github.com"`) when supported
+    /// by the underlying CLI client so ambient `GH_HOST` cannot redirect repo HEAD verification.
+    fn pinned_to_hostname(&self, _hostname: &str) -> Option<Arc<dyn OnboardingRepoHeadVerifier>> {
+        None
+    }
 }
 
 /// Production [`OnboardingRepoHeadVerifier`] backed by the authenticated host `gh` CLI.
 #[derive(Debug, Clone)]
 pub struct LiveGhOnboardingRepoHeadVerifier {
     gh_bin: PathBuf,
+    hostname: Option<String>,
 }
 
 impl Default for LiveGhOnboardingRepoHeadVerifier {
     fn default() -> Self {
         Self {
             gh_bin: GhCliOperatorClient::resolve_default().gh_bin().to_path_buf(),
+            hostname: None,
         }
     }
 }
@@ -4249,7 +4246,19 @@ impl LiveGhOnboardingRepoHeadVerifier {
     pub fn new(gh_bin: impl Into<PathBuf>) -> Self {
         Self {
             gh_bin: gh_bin.into(),
+            hostname: None,
         }
+    }
+
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        let host = hostname.into();
+        let trimmed = host.trim();
+        self.hostname = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self
     }
 
     fn verify_repo_head_blocking(
@@ -4258,7 +4267,10 @@ impl LiveGhOnboardingRepoHeadVerifier {
         repo: &str,
         expected_base_sha: Option<&str>,
     ) -> Result<VerifiedRepoHead, String> {
-        let operator = GhCliOperatorClient::new(&self.gh_bin, DEFAULT_OPERATOR_LOGIN);
+        let mut operator = GhCliOperatorClient::new(&self.gh_bin, DEFAULT_OPERATOR_LOGIN);
+        if let Some(host) = self.hostname.as_deref() {
+            operator = operator.with_hostname(host);
+        }
         let repo_json = operator
             .fetch_repo_metadata_json(owner, repo)
             .map_err(|e| format!("failed GitHub repo lookup for '{owner}/{repo}': {e}"))?;
@@ -4331,6 +4343,10 @@ impl OnboardingRepoHeadVerifier for LiveGhOnboardingRepoHeadVerifier {
             .await
             .map_err(|e| format!("live companion repo verification task failed: {e}"))?
         })
+    }
+
+    fn pinned_to_hostname(&self, hostname: &str) -> Option<Arc<dyn OnboardingRepoHeadVerifier>> {
+        Some(Arc::new(self.clone().with_hostname(hostname)))
     }
 }
 
@@ -4866,12 +4882,6 @@ pub async fn handle_patch_project_settings(
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct PublishPublicRequest {
-    /// Strict SemVer tag (`vMAJOR.MINOR.PATCH`) to publish to the paired `public_release` repo.
-    pub tag: Option<String>,
-}
-
 /// `POST /local/v1/projects/{id}/publish-public` — Local Mac UDS only (Spec §3.1, §3.4).
 /// Dispatches `workitem/<owner>/<primary>/release/<vX.Y.Z>` via `UiReleaseClient::publish_public`.
 pub async fn handle_publish_public(
@@ -4972,6 +4982,7 @@ pub struct ApprovalReconciliationContext<'a> {
     pub manifest: &'a ApprovalManifest,
     pub canonical_payload: &'a str,
     pub state_dir: Option<&'a Path>,
+    pub execution_github_hostname: Option<&'a str>,
 }
 
 /// Outcome of probing durable evidence / live host state for an `uncertain_reconciling` approval.
@@ -5197,6 +5208,27 @@ impl DefaultApprovalOperationExecutor {
         state_dir: Option<&Path>,
         gh_bin_override: Option<&Path>,
     ) -> ApprovalReconciliationOutcome {
+        Self::reconcile_uncertain_blocking_with_gh_bin_and_host(
+            operation_id,
+            manifest,
+            canonical_payload,
+            state_dir,
+            gh_bin_override,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::reconcile_uncertain_blocking_with_gh_bin`] also accepting the
+    /// server-controlled `execution_github_hostname` persisted on `interactive_approvals`
+    /// (Round 14 P1-2) so crash recovery always targets the exact execution host.
+    pub fn reconcile_uncertain_blocking_with_gh_bin_and_host(
+        operation_id: &str,
+        manifest: &ApprovalManifest,
+        canonical_payload: &str,
+        state_dir: Option<&Path>,
+        gh_bin_override: Option<&Path>,
+        execution_github_hostname: Option<&str>,
+    ) -> ApprovalReconciliationOutcome {
         let is_bootstrap_host_op =
             crate::ui::bootstrap_ops::BootstrapHostOpKind::parse(manifest.operation.as_str())
                 .is_some();
@@ -5378,7 +5410,16 @@ impl DefaultApprovalOperationExecutor {
                 operation_id,
                 gh_bin: gh_bin_override,
             };
-            match crate::ui::onboarding_routes::probe_config_pr_for_reconciliation(&probe) {
+            // Round 15 P1-3: Server-controlled `interactive_approvals.execution_github_hostname`
+            // is the SOLE source of truth for crash-recovery host pinning (never reading routing
+            // hostname from untrusted `canonical_payload` JSON!).
+            let effective_hostname = execution_github_hostname
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match crate::ui::onboarding_routes::probe_config_pr_for_reconciliation_for_host(
+                &probe,
+                effective_hostname,
+            ) {
                 Ok(Some(found_pr)) => {
                     let now_ms = current_unix_ms();
                     let pr_ev = ConfigPrApprovalEvidence {
@@ -5509,6 +5550,32 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     ),
                 };
             }
+
+            // Round 15 P1-1 & P1-2: Server-controlled `interactive_approvals.execution_github_hostname`
+            // is the SOLE source of truth for execution host pinning & binding enforcement.
+            // Upgrade the ENTIRE `UiConsoleState` via `with_github_com_pinned_clients()` BEFORE
+            // validation preview, inspector/pr-opener/head-verifier/ruleset-reconciler calls, and
+            // `HostConfigFlockGuard` locked binding revalidation — even when resolved via v1!
+            let persisted_exec_hostname = ctx
+                .state
+                .ledger
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get_approval(&ctx.manifest.approval_id).ok().flatten())
+                .and_then(|r| r.execution_github_hostname);
+            let upgraded_state = if persisted_exec_hostname
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+                && !ctx.state.enforce_github_com_binding
+            {
+                Some(ctx.state.with_github_com_pinned_clients())
+            } else {
+                None
+            };
+            let ctx = ApprovalExecutionContext {
+                state: upgraded_state.as_deref().unwrap_or(ctx.state),
+                ..ctx
+            };
 
             match ctx.manifest.operation.as_str() {
                 "projects.settings.patch" | "project.settings.patch" => {
@@ -5788,6 +5855,54 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     let repo_head_verifier = Arc::clone(&ctx.state.repo_head_verifier);
                     let dry_run_check_verifier = Arc::clone(&ctx.state.dry_run_check_verifier);
                     let cached_app_ids_by_owner = ctx.state.app_ids_by_owner.clone();
+                    let enforce_github_com_binding = ctx.state.enforce_github_com_binding;
+                    let state_for_binding = Arc::new(UiConsoleState {
+                        ledger: Arc::clone(&ctx.state.ledger),
+                        projects: Arc::clone(&ctx.state.projects),
+                        secret_store: Arc::clone(&ctx.state.secret_store),
+                        ui_allowed_cidrs: ctx.state.ui_allowed_cidrs.clone(),
+                        quota_reserves: ctx.state.quota_reserves,
+                        poll_interval_ms: ctx.state.poll_interval_ms,
+                        default_long_poll_timeout_ms: ctx.state.default_long_poll_timeout_ms,
+                        gh_operator: ctx.state.gh_operator.clone(),
+                        webhook_processor: ctx.state.webhook_processor.clone(),
+                        orchestrator: ctx.state.orchestrator.clone(),
+                        state_dir: ctx.state.state_dir.clone(),
+                        pr_github: ctx.state.pr_github.clone(),
+                        ruleset_reconciler: ctx.state.ruleset_reconciler.clone(),
+                        app_ids_by_owner: ctx.state.app_ids_by_owner.clone(),
+                        schedules: ctx.state.schedules.clone(),
+                        release_client: ctx.state.release_client.clone(),
+                        schedule_reconciler: ctx.state.schedule_reconciler.clone(),
+                        approval_executor: Arc::clone(&ctx.state.approval_executor),
+                        repo_head_verifier: Arc::clone(&ctx.state.repo_head_verifier),
+                        dry_run_check_verifier: Arc::clone(&ctx.state.dry_run_check_verifier),
+                        onboarding_inspector: Arc::clone(&ctx.state.onboarding_inspector),
+                        onboarding_dry_run_executor: Arc::clone(
+                            &ctx.state.onboarding_dry_run_executor,
+                        ),
+                        onboarding_capacity_admitter: ctx
+                            .state
+                            .onboarding_capacity_admitter
+                            .clone(),
+                        onboarding_pr_opener: Arc::clone(&ctx.state.onboarding_pr_opener),
+                        onboarding_pr_status_checker: Arc::clone(
+                            &ctx.state.onboarding_pr_status_checker,
+                        ),
+                        pairing_challenges: Arc::clone(&ctx.state.pairing_challenges),
+                        stream_registry: Arc::clone(&ctx.state.stream_registry),
+                        tls_spki_pin: ctx.state.tls_spki_pin.clone(),
+                        ingress_control_socket: ctx.state.ingress_control_socket.clone(),
+                        lan_host_override: ctx.state.lan_host_override.clone(),
+                        session_dispatcher: ctx.state.session_dispatcher.clone(),
+                        bootstrap_backend: Arc::clone(&ctx.state.bootstrap_backend),
+                        host_config: ctx.state.host_config.clone(),
+                        runner_registry: ctx.state.runner_registry.clone(),
+                        git_hosts: ctx.state.git_hosts.clone(),
+                        ticket_trackers: ctx.state.ticket_trackers.clone(),
+                        platform_summary_cache: Arc::clone(&ctx.state.platform_summary_cache),
+                        enforce_github_com_binding,
+                    });
                     let primary_owner = primary_owner_str.to_string();
                     let primary_name = primary_name_str.to_string();
 
@@ -5802,15 +5917,31 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             // P1 #3 & global lock order: ALWAYS acquire in strict deadlock-free
                             // order: `HostConfigFlockGuard` -> `RegistryFlockGuard` ->
                             // `DryRunReceiptFlockGuard`, and hold `HostConfigFlockGuard` across
-                            // live `host.toml` App ID / `policy_revision` verification, GitHub
-                            // Rulesets reconciliation, and `projects.toml` commit so rotating
-                            // `host.toml` App ID mid-enrollment cannot slip through!
+                            // live `host.toml` App ID / `policy_revision` / `github.com` binding
+                            // verification, GitHub Rulesets reconciliation, and `projects.toml`
+                            // commit so rotating `host.toml` mid-enrollment cannot slip through!
                             let _host_lock = HostConfigFlockGuard::acquire(&state_dir).map_err(|e| {
                                 ProjectsMutationError::PreCommit {
                                     status: StatusCode::INTERNAL_SERVER_ERROR,
                                     message: e,
                                 }
                             })?;
+                            if enforce_github_com_binding
+                                && let Err(resp) =
+                                    crate::ui::console_v2_routes::ensure_github_com_host_binding_locked(
+                                        &state_for_binding,
+                                        false,
+                                        &_host_lock,
+                                    )
+                            {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: resp.status(),
+                                    message: format!(
+                                        "effective github.com host binding check under HostConfigFlockGuard failed for '{}'",
+                                        entry.project_id
+                                    ),
+                                });
+                            }
                             // Acquire `RegistryFlockGuard` BEFORE live HEAD/.tsf.toml verification,
                             // cross-config validation, GitHub ruleset reconciliation, and write so a
                             // default-branch advance during lock contention cannot slip past commit.
@@ -6871,6 +7002,52 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         }
                     }
 
+                    // Round 16 P1-1: Acquire `HostConfigFlockGuard` FIRST (strictly obeying global
+                    // lock order `HostConfigFlockGuard -> DryRunReceiptFlockGuard`), validate the
+                    // effective `github.com` host binding UNDER THE LOCK before calling
+                    // `ruleset_reconciler` preview, `onboarding_inspector`, or `onboarding_pr_opener`,
+                    // and hold `_config_pr_host_lock` through live PR publication so a concurrent
+                    // `host.toml` edit cannot withdraw the GitHub binding before publication!
+                    let _config_pr_host_lock = if ctx.state.enforce_github_com_binding {
+                        let state_dir_lock = state_dir.clone();
+                        let state_for_lock = ctx.state.with_github_com_pinned_clients();
+                        match tokio::task::spawn_blocking(move || {
+                            let host_lock = HostConfigFlockGuard::acquire(&state_dir_lock)?;
+                            if crate::ui::console_v2_routes::ensure_github_com_host_binding_locked(
+                                &state_for_lock,
+                                false,
+                                &host_lock,
+                            )
+                            .is_err()
+                            {
+                                return Err(
+                                    "effective github.com host binding check under HostConfigFlockGuard failed before config PR execution"
+                                        .to_string(),
+                                );
+                            }
+                            Ok::<HostConfigFlockGuard, String>(host_lock)
+                        })
+                        .await
+                        {
+                            Ok(Ok(lock)) => Some(lock),
+                            Ok(Err(reason)) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!("op={}: {reason}", ctx.operation_id),
+                                };
+                            }
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: failed to acquire HostConfigFlockGuard before config PR execution: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     // P1 #5 Check 2: Verify live `policy_revision` matches `manifest.policy_revision`.
                     let live_app_ids = match resolve_live_app_ids_by_owner(
                         Some(&state_dir),
@@ -7287,6 +7464,14 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         }
                     }
 
+                    // Round 15 P1-1 & P1-2: `ctx.state` was already upgraded at the top of
+                    // `execute()` via `with_github_com_pinned_clients()` whenever
+                    // `interactive_approvals.execution_github_hostname == Some("github.com")`,
+                    // so `onboarding_inspector`, `onboarding_pr_opener`, AND `ruleset_reconciler`
+                    // (used during validation preview above) are all consistently pinned.
+                    let effective_inspector = Arc::clone(&ctx.state.onboarding_inspector);
+                    let effective_pr_opener = Arc::clone(&ctx.state.onboarding_pr_opener);
+
                     // P1 #5 Check 4: Read actual pinned files at `manifest.base_sha` and verify
                     // exact recomputed unified diff SHA-256 equals `manifest.diff_sha256` BEFORE
                     // pushing or opening the PR!
@@ -7297,9 +7482,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     for rel_path in payload.extra_files.keys() {
                         paths_to_read.push(rel_path.clone());
                     }
-                    let pinned_snapshot = match ctx
-                        .state
-                        .onboarding_inspector
+                    let pinned_snapshot = match effective_inspector
                         .read_pinned_files(
                             Some(&state_dir),
                             &parsed_repo.owner,
@@ -7465,7 +7648,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         state_dir: Some(state_dir.clone()),
                     };
 
-                    match ctx.state.onboarding_pr_opener.open_config_pr(open_req).await {
+                    match effective_pr_opener.open_config_pr(open_req).await {
                         Ok(opened) => {
                             let now_ms = current_unix_ms();
                             let pr_evidence =
@@ -7576,13 +7759,16 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
         let manifest = ctx.manifest.clone();
         let payload = ctx.canonical_payload.to_string();
         let state_dir = ctx.state_dir.map(Path::to_path_buf);
+        let exec_host = ctx.execution_github_hostname.map(str::to_string);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                Self::reconcile_uncertain_blocking(
+                Self::reconcile_uncertain_blocking_with_gh_bin_and_host(
                     &op_id,
                     &manifest,
                     &payload,
                     state_dir.as_deref(),
+                    None,
+                    exec_host.as_deref(),
                 )
             })
             .await
@@ -7623,14 +7809,6 @@ fn require_session_profile_access(
         },
     )?;
     Ok(session)
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct ListSessionsQuery {
-    pub profile: Option<SessionProfile>,
-    pub project_id: Option<String>,
-    pub state: Option<SessionState>,
-    pub limit: Option<usize>,
 }
 
 pub async fn handle_list_sessions(
@@ -7797,17 +7975,6 @@ pub async fn handle_get_session(
             map_session_ledger_err(e)
         }
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct SessionEventsQuery {
-    pub after: Option<i64>,
-    pub limit: Option<usize>,
-    pub wait_ms: Option<u64>,
-    /// Set `resync=true` during authoritative `410 Gone` recovery pagination so multi-page catch-up
-    /// across >200 surviving pre-boundary events does not re-trigger `410 Gone` mid-resync.
-    #[serde(default)]
-    pub resync: Option<bool>,
 }
 
 /// `GET /sessions/{id}/events` — Deterministic JSON catch-up & long-poll fallback with `410 Gone`
@@ -9207,17 +9374,20 @@ pub(crate) async fn resolve_approval_core(
 
         let claim_res = {
             let guard = state_task.ledger.lock().expect("runs-ledger mutex");
-            guard.claim_approval_for_execution_live(&ClaimApprovalParams {
-                session_id: session_id_task,
-                approval_id: approval_id_task.clone(),
-                decision_idemp_key: idemp,
-                caller_device_id: caller_task.device_id.clone(),
-                caller_principal: caller_task.principal(),
-                caller_authority: caller_task.authority,
-                request: req,
-                // Overridden inside SQLite `BEGIN IMMEDIATE` by `claim_approval_for_execution_live`.
-                now_ms: 0,
-            })
+            guard.claim_approval_for_execution_live_pinning_github_ops(
+                &ClaimApprovalParams {
+                    session_id: session_id_task,
+                    approval_id: approval_id_task.clone(),
+                    decision_idemp_key: idemp,
+                    caller_device_id: caller_task.device_id.clone(),
+                    caller_principal: caller_task.principal(),
+                    caller_authority: caller_task.authority,
+                    request: req,
+                    // Overridden inside SQLite `BEGIN IMMEDIATE` by `claim_approval_for_execution_live`.
+                    now_ms: 0,
+                },
+                state_task.enforce_github_com_binding,
+            )
         };
 
         match claim_res {
@@ -9254,6 +9424,18 @@ pub(crate) async fn resolve_approval_core(
                 }
 
                 // Phase 2: Verify payload_sha256 before dispatching real execution keyed by `operation_id`.
+                // Round 15 P1-1 & P1-2: Upgrade execution state to `with_github_com_pinned_clients()`
+                // whenever `record.execution_github_hostname == Some("github.com")`, even if resolved via v1!
+                let exec_state = if record
+                    .execution_github_hostname
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+                    && !state_task.enforce_github_com_binding
+                {
+                    state_task.with_github_com_pinned_clients()
+                } else {
+                    Arc::clone(&state_task)
+                };
                 let outcome = if let Err(reason) =
                     verify_approval_payload_sha256(&record.manifest, &canonical_payload)
                 {
@@ -9261,14 +9443,14 @@ pub(crate) async fn resolve_approval_core(
                         reason: format!("op={operation_id}: {reason}"),
                     }
                 } else {
-                    state_task
+                    exec_state
                         .approval_executor
                         .execute(ApprovalExecutionContext {
                             operation_id: &operation_id,
                             manifest: &record.manifest,
                             canonical_payload: &canonical_payload,
                             caller: &caller_task,
-                            state: &state_task,
+                            state: &exec_state,
                         })
                         .await
                 };
@@ -9478,11 +9660,6 @@ pub async fn handle_close_session(
         }
         Err(err) => map_session_ledger_err(err),
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct ReconcileSchedulesRequest {
-    pub project_id: Option<String>,
 }
 
 /// `POST /local/v1/schedules/reconcile` — Local Mac UDS only (Spec §3.1, §3.4).

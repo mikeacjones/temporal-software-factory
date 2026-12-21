@@ -51,6 +51,12 @@ pub trait RulesetProtectionReconciler: Send + Sync {
         &self,
         req: &ReconcileRepoProtectionsRequest,
     ) -> Result<RepoProtectionReport, String>;
+
+    /// Return a handle pinned to a specific GitHub hostname (e.g. `"github.com"`) when supported
+    /// by the underlying CLI client so ambient `GH_HOST` cannot redirect ruleset reconciliation.
+    fn pinned_to_hostname(&self, _hostname: &str) -> Option<Arc<dyn RulesetProtectionReconciler>> {
+        None
+    }
 }
 
 /// Production [`RulesetProtectionReconciler`] backed by [`GhCliRulesetClient`].
@@ -81,6 +87,12 @@ impl RulesetProtectionReconciler for LiveGhRulesetProtectionReconciler {
         self.client
             .reconcile_repo_protections(req)
             .map_err(|e| e.to_string())
+    }
+
+    fn pinned_to_hostname(&self, hostname: &str) -> Option<Arc<dyn RulesetProtectionReconciler>> {
+        Some(Arc::new(LiveGhRulesetProtectionReconciler::new(
+            self.client.clone().with_hostname(hostname),
+        )))
     }
 }
 

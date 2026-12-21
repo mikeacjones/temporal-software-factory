@@ -1,0 +1,76 @@
+{
+  "project_id": "shelfarr",
+  "publications": [
+    {
+      "attempt_count": 1,
+      "conclusion": "success",
+      "context_name": "tsf/check",
+      "policy": "base_branch",
+      "published_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+      "receipt": {
+        "context_name": "tsf/check",
+        "external_check_id": "9042002",
+        "external_id": "tsf/shelfarr/workitem/mikeacjones/shelfarr/base/main/01JCONTRACTV20000000000002",
+        "published_at_ms": 1797695012000,
+        "published_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+      },
+      "repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "state": "published",
+      "target": "base_branch"
+    },
+    {
+      "attempt_count": 1,
+      "conclusion": "success",
+      "context_name": "tsf/check",
+      "policy": "pull_request",
+      "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+      "receipt": {
+        "context_name": "tsf/check",
+        "external_check_id": "9042001",
+        "external_id": "tsf/shelfarr/workitem/mikeacjones/shelfarr/pr/42/01JCONTRACTV20000000000001",
+        "published_at_ms": 1797695000000,
+        "published_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3"
+      },
+      "repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "state": "published",
+      "target": "pull_request_head"
+    },
+    {
+      "attempt_count": 2,
+      "conclusion": "failure",
+      "context_name": "tsf/check",
+      "last_error": "transient 503 from Git host API",
+      "policy": "base_branch",
+      "published_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "state": "retrying",
+      "target": "base_branch"
+    },
+    {
+      "attempt_count": 0,
+      "conclusion": "success",
+      "context_name": "",
+      "policy": "ledger_only",
+      "published_sha": "",
+      "repository": {
+        "git_host": "github",
+        "repository": "mikeacjones/shelfarr",
+        "web_url": "https://github.com/mikeacjones/shelfarr"
+      },
+      "state": "not_required",
+      "target": "base_branch"
+    }
+  ]
+}

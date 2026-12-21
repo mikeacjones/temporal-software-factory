@@ -12,7 +12,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use thiserror::Error;
 use tsf_policy::mcp::extract_tsf_artifact_refs;
 
@@ -61,104 +61,10 @@ pub enum PrInspectError {
     Io(#[from] std::io::Error),
 }
 
-/// Summary of one GitHub Check Run on a PR head commit (`GET /repos/{owner}/{repo}/commits/{ref}/check-runs`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrCheckRunSummary {
-    pub id: u64,
-    pub name: String,
-    pub status: String,
-    pub conclusion: Option<String>,
-    pub details_url: Option<String>,
-    pub output_title: Option<String>,
-    pub output_summary: Option<String>,
-}
-
-/// Raw PR changed-file entry returned by `GET /repos/{owner}/{repo}/pulls/{number}/files`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrDiffFileEntry {
-    pub filename: String,
-    pub status: String,
-    pub additions: u64,
-    pub deletions: u64,
-    pub patch: Option<String>,
-}
-
-/// Summary of a pull request review (`GET /repos/{owner}/{repo}/pulls/{number}/reviews`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrReviewSummary {
-    pub id: u64,
-    pub state: String,
-    pub body: String,
-    pub commit_id: Option<String>,
-    pub author_login: String,
-    pub author_is_bot: bool,
-    pub submitted_at: Option<String>,
-}
-
-/// Summary of an inline pull request review comment (`GET /repos/{owner}/{repo}/pulls/{number}/comments`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrReviewCommentSummary {
-    pub id: u64,
-    pub review_id: Option<u64>,
-    pub path: String,
-    pub line: Option<i64>,
-    pub diff_hunk: String,
-    pub body: String,
-    pub author_login: String,
-    pub in_reply_to_id: Option<u64>,
-    pub created_at: Option<String>,
-}
-
-/// Changed file with unified diff patch and truncation marker inside [`PrInspectionDetail`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrDiffFile {
-    pub filename: String,
-    pub status: String,
-    pub additions: u64,
-    pub deletions: u64,
-    pub patch: Option<String>,
-    pub patch_truncated: bool,
-}
-
-/// Extracted screenshot/artifact reference mapped to its authenticated **Operator console** API route.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrArtifactLink {
-    pub filename: String,
-    pub source_url: String,
-    pub api_path: String,
-}
-
-/// Source used to compute per-file unified diffs in [`PrInspectionDetail`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrDiffSource {
-    LocalMirror,
-    GitHubApi,
-}
-
-/// Combined pull request detail payload for the **Operator console**.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrInspectionDetail {
-    pub number: u64,
-    pub title: String,
-    pub body: String,
-    pub state: String,
-    pub is_draft: bool,
-    pub mergeable: Option<bool>,
-    pub head_sha: String,
-    pub base_sha: String,
-    pub head_ref: String,
-    pub base_ref: String,
-    pub author_login: String,
-    pub html_url: Option<String>,
-    pub check_runs: Vec<PrCheckRunSummary>,
-    pub reviews: Vec<PrReviewSummary>,
-    pub review_comments: Vec<PrReviewCommentSummary>,
-    pub files: Vec<PrDiffFile>,
-    pub diff_source: PrDiffSource,
-    pub diff_truncated: bool,
-    pub artifacts: Vec<PrArtifactLink>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    PrArtifactLink, PrCheckRunSummary, PrDiffFile, PrDiffFileEntry, PrDiffSource,
+    PrInspectionDetail, PrReviewCommentSummary, PrReviewSummary,
+};
 
 /// Verified image artifact bytes + MIME content type ready to stream to the **Operator console**.
 #[derive(Debug, Clone, PartialEq, Eq)]

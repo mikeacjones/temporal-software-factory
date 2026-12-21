@@ -1,0 +1,96 @@
+{
+  "git_hosts": [
+    {
+      "adapter": "forgejo",
+      "id": "forgejo-local",
+      "supports_expected_sha_merge": true,
+      "supports_immutable_releases": false,
+      "supports_native_branch_protection": true,
+      "supports_source_pinned_checks": false,
+      "web_base_url": "https://forgejo.local"
+    },
+    {
+      "adapter": "github",
+      "id": "github",
+      "supports_expected_sha_merge": true,
+      "supports_immutable_releases": true,
+      "supports_native_branch_protection": true,
+      "supports_source_pinned_checks": true,
+      "web_base_url": "https://github.com"
+    }
+  ],
+  "platforms": [
+    {
+      "adapter": "tart_linux",
+      "arch": "arm64",
+      "capabilities": [
+        "arm64",
+        "container-verify",
+        "docker-build",
+        "docker-run",
+        "linux"
+      ],
+      "capacity_group": "studio-linux-vm",
+      "diagnostics": [],
+      "image_revision": "tsf-linux-docker-arm64@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "isolation": "disposable_vm_softnet",
+      "os": "linux",
+      "platform_id": "studio-linux-container-vm",
+      "platform_revision": "tart-linux:studio-linux-container-vm:v1",
+      "verified": true
+    },
+    {
+      "adapter": "docker",
+      "arch": "arm64",
+      "capabilities": [
+        "arm64",
+        "linux",
+        "node22",
+        "playwright-chromium",
+        "python3",
+        "rust",
+        "zig"
+      ],
+      "capacity_group": "studio-linux",
+      "diagnostics": [],
+      "image_revision": "tsf-linux-web-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "isolation": "container_egress_guarded",
+      "os": "linux",
+      "platform_id": "studio-linux-web",
+      "platform_revision": "docker:studio-linux-web:v2",
+      "verified": true
+    },
+    {
+      "adapter": "tart_macos",
+      "arch": "arm64",
+      "capabilities": [
+        "arm64",
+        "ios-simulator",
+        "macos",
+        "xcode"
+      ],
+      "capacity_group": "studio-macos",
+      "diagnostics": [],
+      "image_revision": "tsf-macos-xcode-27.2",
+      "isolation": "disposable_vm_softnet",
+      "os": "macos",
+      "platform_id": "studio-macos-xcode",
+      "platform_revision": "tart-macos:studio-macos-xcode:v1",
+      "verified": true
+    }
+  ],
+  "ticket_trackers": [
+    {
+      "adapter": "forgejo",
+      "id": "forgejo-local",
+      "supports_native_dependencies": true,
+      "web_base_url": "https://forgejo.local"
+    },
+    {
+      "adapter": "github",
+      "id": "github",
+      "supports_native_dependencies": true,
+      "web_base_url": "https://github.com"
+    }
+  ]
+}

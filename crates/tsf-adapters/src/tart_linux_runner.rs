@@ -2042,7 +2042,12 @@ impl TartLinuxRunnerBackend {
         };
 
         let bundle_inspection = match self.resolve_vm_bundle_dir() {
-            Some(dir) => Ok(inspect_tart_vm_bundle(&dir)),
+            Some(dir) => match tokio::task::spawn_blocking(move || inspect_tart_vm_bundle(&dir))
+                .await
+            {
+                Ok(res) => Ok(res),
+                Err(err) => Err(format!("Tart Linux VM bundle inspection task failed: {err}")),
+            },
             None => Err(format!(
                 "Tart Linux VM bundle directory for '{base_vm_name}' not found on disk (checked vms_dir / $TART_HOME/vms / $HOME/.tart/vms)"
             )),

@@ -2,7 +2,7 @@
 //! lockstep CI testing (`tsf ctl contract export-fixtures --out testdata/console-contracts/v1`,
 //! Spec §7.3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -12,6 +12,9 @@ use tsf_adapters::archive_inspect::{
     TranscriptCardKind, TranscriptSlice,
 };
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::git_host::{
+    git_host_descriptor_from_config, provider_pull_request_web_url, provider_repository_web_url,
+};
 use tsf_adapters::ledger::{
     CiHealthRow, DiscoveryRow, EventRow, ProjectRollupRow, RunDetail, RunFtsEntry, RunRecord,
 };
@@ -23,8 +26,35 @@ use tsf_adapters::pr_inspect::{
     PrArtifactLink, PrCheckRunSummary, PrDiffFile, PrDiffSource, PrInspectionDetail,
     PrReviewCommentSummary, PrReviewSummary,
 };
+use tsf_adapters::ticket_tracker::{
+    provider_ticket_web_url, ticket_tracker_descriptor_from_config,
+};
+use tsf_policy::ci_migration::{
+    ArchitectureExecutionMode, ArchitectureParity, CiCoverageEntry, CiDisposition, CiMigrationPlan,
+    CiWorkflowEdit, DryRunGroupExecutionEvidence, OnboardingDryRunCheckReceiptV2,
+    PullRequestActivityScope, ReleaseCostAdvisory, TriggerSelector, WorkflowInventoryEntry,
+    compute_plan_coverage_matrix_sha256,
+};
 use tsf_policy::config::{
-    AutonomyMode, ProjectEntry, ProjectRepoEntry, RepoRole, ScheduledTicketPolicy,
+    AutonomyMode, GitHostAdapterKind, GitHostConfig, ProjectEntry, ProjectRepoEntry, RepoRole,
+    ScheduledTicketPolicy, TicketTrackerAdapterKind, TicketTrackerConfig,
+};
+use tsf_policy::console_contracts_v2::{
+    BrakePublicationState, BrakePublicationStatus, BrakePublicationsV2Response,
+    CONSOLE_CONTRACT_VERSION_V2, CiCoverageCountsV2, ConsoleContractManifestV2,
+    ConsoleMetaV2Response, OnboardingCiMigrationPreviewV2Response, PrV2ReferenceBundle,
+    ProjectCiCoverageV2Response, ProjectV2Summary, ProjectsV2Response, RunnerPlatformSummary,
+    RunnerPlatformsV2Response, compute_console_schema_v2_sha256,
+};
+use tsf_policy::execution_plan::{
+    CapacityGroupId, PlatformId, RunnerCapability, RunnerIsolationProfile,
+};
+use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::identity::{
+    GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId, VerificationTarget,
+};
+use tsf_policy::trigger::{
+    BrakePublicationPolicy, PublicationReceipt, deterministic_brake_external_id,
 };
 use tsf_policy::feature::FeaturePlanningLimits;
 use tsf_policy::readiness::{ProjectReadinessMetrics, evaluate_project_readiness};
@@ -1202,6 +1232,751 @@ pub fn export_golden_console_fixtures(out_dir: &Path) -> Result<ConsoleContractM
     };
     let mut manifest_rendered = serde_json::to_string_pretty(&manifest)
         .expect("manifest JSON serialization cannot fail");
+    manifest_rendered.push('\n');
+    fs::write(out_dir.join("manifest.json"), manifest_rendered.as_bytes())?;
+
+    Ok(manifest)
+}
+
+/// Deterministic build identifier stamped into exported Console API v2 golden fixtures.
+pub const GOLDEN_FIXTURE_BUILD_ID_V2: &str = "0.1.0+console-contract-v2";
+
+/// Build all canonical Console API v2 golden fixture JSON payloads keyed by filename (without `.json`).
+///
+/// Covers GitHub (`mikeacjones/shelfarr`) AND Forgejo (`forgejo-local` / `operator/demo-app`),
+/// verified Execution platforms (`studio-linux-web`, `studio-linux-container-vm`,
+/// `studio-macos-xcode`), durable Brake publications (PR & BaseBranch across lifecycle states),
+/// and a schema-valid `CiMigrationPlan` (`Migrated` / `Blocked` / `Retained` + release cost advisory).
+pub fn build_golden_console_v2_fixtures() -> BTreeMap<String, Value> {
+    let schema_sha256 = compute_console_schema_v2_sha256();
+    let pin = "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730".to_string();
+    let mut map = BTreeMap::new();
+
+    let github_host_id = GitHostId::github();
+    let forgejo_host_id = GitHostId::new("forgejo-local").expect("valid forgejo host id");
+    let github_tracker_id = TicketTrackerId::github();
+    let forgejo_tracker_id = TicketTrackerId::new("forgejo-local").expect("valid forgejo tracker id");
+
+    let github_host_cfg = GitHostConfig {
+        adapter: GitHostAdapterKind::Github,
+        base_url: None,
+        credential_account: None,
+    };
+    let forgejo_host_cfg = GitHostConfig {
+        adapter: GitHostAdapterKind::Forgejo,
+        base_url: Some("https://forgejo.local".to_string()),
+        credential_account: Some("tsf-forgejo-factory-token".to_string()),
+    };
+    let github_tracker_cfg = TicketTrackerConfig {
+        adapter: TicketTrackerAdapterKind::Github,
+        base_url: None,
+        credential_account: None,
+    };
+    let forgejo_tracker_cfg = TicketTrackerConfig {
+        adapter: TicketTrackerAdapterKind::Forgejo,
+        base_url: Some("https://forgejo.local".to_string()),
+        credential_account: Some("tsf-forgejo-factory-token".to_string()),
+    };
+
+    let git_hosts = vec![
+        git_host_descriptor_from_config(&forgejo_host_id, &forgejo_host_cfg),
+        git_host_descriptor_from_config(&github_host_id, &github_host_cfg),
+    ];
+    let ticket_trackers = vec![
+        ticket_tracker_descriptor_from_config(&forgejo_tracker_id, &forgejo_tracker_cfg),
+        ticket_tracker_descriptor_from_config(&github_tracker_id, &github_tracker_cfg),
+    ];
+
+    let platform_linux_web = RunnerPlatformSummary {
+        platform_id: PlatformId::new("studio-linux-web").expect("platform id"),
+        adapter: "docker".to_string(),
+        capacity_group: CapacityGroupId::new("studio-linux").expect("cap group"),
+        os: "linux".to_string(),
+        arch: "arm64".to_string(),
+        isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("linux").unwrap(),
+            RunnerCapability::new("node22").unwrap(),
+            RunnerCapability::new("playwright-chromium").unwrap(),
+            RunnerCapability::new("python3").unwrap(),
+            RunnerCapability::new("rust").unwrap(),
+            RunnerCapability::new("zig").unwrap(),
+        ]),
+        platform_revision: "docker:studio-linux-web:v2".to_string(),
+        image_revision:
+            "tsf-linux-web-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+        verified: true,
+        diagnostics: Vec::new(),
+    };
+    let platform_linux_container_vm = RunnerPlatformSummary {
+        platform_id: PlatformId::new("studio-linux-container-vm").expect("platform id"),
+        adapter: "tart_linux".to_string(),
+        capacity_group: CapacityGroupId::new("studio-linux-vm").expect("cap group"),
+        os: "linux".to_string(),
+        arch: "arm64".to_string(),
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("container-verify").unwrap(),
+            RunnerCapability::new("docker-build").unwrap(),
+            RunnerCapability::new("docker-run").unwrap(),
+            RunnerCapability::new("linux").unwrap(),
+        ]),
+        platform_revision: "tart-linux:studio-linux-container-vm:v1".to_string(),
+        image_revision:
+            "tsf-linux-docker-arm64@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+        verified: true,
+        diagnostics: Vec::new(),
+    };
+    let platform_macos_xcode = RunnerPlatformSummary {
+        platform_id: PlatformId::new("studio-macos-xcode").expect("platform id"),
+        adapter: "tart_macos".to_string(),
+        capacity_group: CapacityGroupId::new("studio-macos").expect("cap group"),
+        os: "macos".to_string(),
+        arch: "arm64".to_string(),
+        isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("ios-simulator").unwrap(),
+            RunnerCapability::new("macos").unwrap(),
+            RunnerCapability::new("xcode").unwrap(),
+        ]),
+        platform_revision: "tart-macos:studio-macos-xcode:v1".to_string(),
+        image_revision: "tsf-macos-xcode-27.2".to_string(),
+        verified: true,
+        diagnostics: Vec::new(),
+    };
+    let runner_platforms = vec![
+        platform_linux_container_vm.clone(),
+        platform_linux_web.clone(),
+        platform_macos_xcode,
+    ];
+
+    // 1. meta_v2
+    map.insert(
+        "meta_v2".to_string(),
+        serde_json::to_value(ConsoleMetaV2Response {
+            build_id: GOLDEN_FIXTURE_BUILD_ID_V2.to_string(),
+            contract_version: CONSOLE_CONTRACT_VERSION_V2,
+            schema_sha256: schema_sha256.clone(),
+            tls_spki_pin: Some(pin),
+            routing_policy_version: ACTIVE_ROUTING_POLICY_VERSION.to_string(),
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            capabilities: vec![
+                "console_v2".to_string(),
+                "platforms_v2".to_string(),
+                "ci_coverage_v2".to_string(),
+                "brake_publications_v2".to_string(),
+                "provider_urls_v2".to_string(),
+                "sessions_v1".to_string(),
+                "features_v1".to_string(),
+                "two_phase_approvals".to_string(),
+                "per_device_auth".to_string(),
+                "sse_410_resync".to_string(),
+            ],
+            git_hosts: git_hosts.clone(),
+            ticket_trackers: ticket_trackers.clone(),
+            runner_platforms: runner_platforms.clone(),
+        })
+        .expect("serialize meta_v2"),
+    );
+
+    // 2. platforms_v2
+    map.insert(
+        "platforms_v2".to_string(),
+        serde_json::to_value(RunnerPlatformsV2Response {
+            platforms: runner_platforms.clone(),
+            git_hosts,
+            ticket_trackers,
+        })
+        .expect("serialize platforms_v2"),
+    );
+
+    // Provider-generated RepositoryRefs for GitHub (`shelfarr`) and Forgejo (`demo-app`)
+    let shelfarr_repo = RepositoryRef::new(
+        github_host_id.clone(),
+        "mikeacjones/shelfarr",
+        provider_repository_web_url(&github_host_cfg, "mikeacjones/shelfarr"),
+    )
+    .expect("shelfarr repo ref");
+    let forgejo_repo = RepositoryRef::new(
+        forgejo_host_id.clone(),
+        "operator/demo-app",
+        provider_repository_web_url(&forgejo_host_cfg, "operator/demo-app"),
+    )
+    .expect("forgejo repo ref");
+
+    // Representative BrakePublicationStatus entries (PR + BaseBranch + LedgerOnly, GitHub + Forgejo)
+    let shelfarr_pr_brake = BrakePublicationStatus {
+        policy: BrakePublicationPolicy::PullRequest,
+        target: VerificationTarget::PullRequestHead,
+        repository: shelfarr_repo.clone(),
+        published_sha: "4b227777d4dd1fc61c6f884f48641d02b4d121d3".to_string(),
+        context_name: "tsf/check".to_string(),
+        state: BrakePublicationState::Published,
+        conclusion: Some(CheckRunConclusion::Success),
+        receipt: Some(PublicationReceipt {
+            external_id: deterministic_brake_external_id(
+                "shelfarr",
+                "workitem/mikeacjones/shelfarr/pr/42",
+                "01JCONTRACTV20000000000001",
+            ),
+            external_check_id: Some("9042001".to_string()),
+            published_sha: "4b227777d4dd1fc61c6f884f48641d02b4d121d3".to_string(),
+            context_name: "tsf/check".to_string(),
+            published_at_ms: BASE_TS_MS,
+        }),
+        attempt_count: 1,
+        last_error: None,
+    };
+    let shelfarr_base_brake = BrakePublicationStatus {
+        policy: BrakePublicationPolicy::BaseBranch,
+        target: VerificationTarget::BaseBranch,
+        repository: shelfarr_repo.clone(),
+        published_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string(),
+        context_name: "tsf/check".to_string(),
+        state: BrakePublicationState::Published,
+        conclusion: Some(CheckRunConclusion::Success),
+        receipt: Some(PublicationReceipt {
+            external_id: deterministic_brake_external_id(
+                "shelfarr",
+                "workitem/mikeacjones/shelfarr/base/main",
+                "01JCONTRACTV20000000000002",
+            ),
+            external_check_id: Some("9042002".to_string()),
+            published_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string(),
+            context_name: "tsf/check".to_string(),
+            published_at_ms: BASE_TS_MS + 12_000,
+        }),
+        attempt_count: 1,
+        last_error: None,
+    };
+    let shelfarr_retrying_brake = BrakePublicationStatus {
+        policy: BrakePublicationPolicy::BaseBranch,
+        target: VerificationTarget::BaseBranch,
+        repository: shelfarr_repo.clone(),
+        published_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        context_name: "tsf/check".to_string(),
+        state: BrakePublicationState::Retrying,
+        conclusion: Some(CheckRunConclusion::Failure),
+        receipt: None,
+        attempt_count: 2,
+        last_error: Some("transient 503 from Git host API".to_string()),
+    };
+    let shelfarr_ledger_only_brake = BrakePublicationStatus {
+        policy: BrakePublicationPolicy::LedgerOnly,
+        target: VerificationTarget::BaseBranch,
+        repository: shelfarr_repo.clone(),
+        published_sha: String::new(),
+        context_name: String::new(),
+        state: BrakePublicationState::NotRequired,
+        conclusion: Some(CheckRunConclusion::Success),
+        receipt: None,
+        attempt_count: 0,
+        last_error: None,
+    };
+    let forgejo_pr_brake = BrakePublicationStatus {
+        policy: BrakePublicationPolicy::PullRequest,
+        target: VerificationTarget::PullRequestHead,
+        repository: forgejo_repo.clone(),
+        published_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        context_name: "tsf/check".to_string(),
+        state: BrakePublicationState::Published,
+        conclusion: Some(CheckRunConclusion::Success),
+        receipt: Some(PublicationReceipt {
+            external_id: deterministic_brake_external_id(
+                "demo-app",
+                "workitem/v2/pr/forgejo-local/operator%2Fdemo-app/7",
+                "01JCONTRACTV20000000000003",
+            ),
+            external_check_id: Some("status-701".to_string()),
+            published_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            context_name: "tsf/check".to_string(),
+            published_at_ms: BASE_TS_MS + 20_000,
+        }),
+        attempt_count: 1,
+        last_error: None,
+    };
+
+    // Deterministic, schema-valid shelfarr CiMigrationPlan (Migrated / Blocked / Retained + Advisory)
+    let pr_trigger = TriggerSelector::PullRequest {
+        branches: BTreeSet::from(["main".to_string()]),
+        branches_ignore: BTreeSet::new(),
+        paths: BTreeSet::new(),
+        paths_ignore: BTreeSet::new(),
+        types: BTreeSet::new(),
+        activity_scope: PullRequestActivityScope::HeadUpdatesOnly,
+    };
+    let push_main_trigger = TriggerSelector::Push {
+        branches: BTreeSet::from(["main".to_string()]),
+        branches_ignore: BTreeSet::new(),
+        tags: BTreeSet::new(),
+        tags_ignore: BTreeSet::new(),
+        paths: BTreeSet::new(),
+        paths_ignore: BTreeSet::new(),
+    };
+    let ci_yml_sha = sha256_hex(b"shelfarr:.github/workflows/ci.yml:v1");
+    let release_yml_sha = sha256_hex(b"shelfarr:.github/workflows/release.yml:v1");
+
+    let inventory = vec![
+        WorkflowInventoryEntry {
+            path: ".github/workflows/ci.yml".to_string(),
+            blob_sha256: ci_yml_sha.clone(),
+            workflow_name: Some("CI".to_string()),
+            upstream_workflow_dependencies: Vec::new(),
+            triggers: vec![pr_trigger.clone(), push_main_trigger.clone()],
+            jobs: vec![
+                "container".to_string(),
+                "playwright-e2e".to_string(),
+                "rust-and-openapi".to_string(),
+            ],
+            needs_edges: BTreeMap::new(),
+            runs_on_arch: BTreeMap::from([
+                ("container".to_string(), "x86_64".to_string()),
+                ("playwright-e2e".to_string(), "x86_64".to_string()),
+                ("rust-and-openapi".to_string(), "x86_64".to_string()),
+            ]),
+            checkout_target: BTreeMap::from([
+                ("container".to_string(), VerificationTarget::PullRequestHead),
+                (
+                    "playwright-e2e".to_string(),
+                    VerificationTarget::PullRequestHead,
+                ),
+                (
+                    "rust-and-openapi".to_string(),
+                    VerificationTarget::PullRequestHead,
+                ),
+            ]),
+            artifact_steps: BTreeMap::from([(
+                "playwright-e2e".to_string(),
+                vec!["web/playwright-report/**".to_string()],
+            )]),
+            permissions: BTreeSet::from(["contents:read".to_string()]),
+            secrets_referenced: BTreeSet::new(),
+            is_release_workflow: false,
+            opaque_jobs: BTreeSet::new(),
+        },
+        WorkflowInventoryEntry {
+            path: ".github/workflows/release.yml".to_string(),
+            blob_sha256: release_yml_sha,
+            workflow_name: Some("Release".to_string()),
+            upstream_workflow_dependencies: Vec::new(),
+            triggers: vec![
+                TriggerSelector::Push {
+                    branches: BTreeSet::from(["main".to_string()]),
+                    branches_ignore: BTreeSet::new(),
+                    tags: BTreeSet::from(["v*".to_string()]),
+                    tags_ignore: BTreeSet::new(),
+                    paths: BTreeSet::new(),
+                    paths_ignore: BTreeSet::new(),
+                },
+                TriggerSelector::WorkflowDispatch,
+            ],
+            jobs: vec!["docker-release".to_string()],
+            needs_edges: BTreeMap::new(),
+            runs_on_arch: BTreeMap::from([("docker-release".to_string(), "x86_64".to_string())]),
+            checkout_target: BTreeMap::from([(
+                "docker-release".to_string(),
+                VerificationTarget::BaseBranch,
+            )]),
+            artifact_steps: BTreeMap::new(),
+            permissions: BTreeSet::from(["packages:write".to_string()]),
+            secrets_referenced: BTreeSet::from(["GITHUB_TOKEN".to_string()]),
+            is_release_workflow: true,
+            opaque_jobs: BTreeSet::new(),
+        },
+    ];
+
+    let coverage_entries = vec![
+        CiCoverageEntry {
+            workflow_path: ".github/workflows/ci.yml".to_string(),
+            job_id: "container".to_string(),
+            disposition: CiDisposition::Blocked,
+            target_check_group: Some("container-verify".to_string()),
+            target_platform_id: None,
+            target_image_revision: None,
+            architecture_parity: ArchitectureParity {
+                source_arch: "x86_64".to_string(),
+                target_arch: "arm64".to_string(),
+                execution_mode: ArchitectureExecutionMode::Native,
+                operator_acknowledged: false,
+            },
+            verification_target: VerificationTarget::PullRequestHead,
+            verification_target_operator_acknowledged: true,
+            covered_triggers: BTreeSet::new(),
+            trigger_parity_notes: vec!["Retained until container-verify dry-run passes on studio-linux-container-vm".to_string()],
+            covered_artifacts: BTreeSet::new(),
+            artifact_parity_notes: Vec::new(),
+            blocking_reason: Some(
+                "Awaiting verified disposable Tart Linux VM dry-run receipt for docker-build + container-verify".to_string(),
+            ),
+        },
+        CiCoverageEntry {
+            workflow_path: ".github/workflows/ci.yml".to_string(),
+            job_id: "playwright-e2e".to_string(),
+            disposition: CiDisposition::Migrated,
+            target_check_group: Some("playwright-e2e".to_string()),
+            target_platform_id: Some(platform_linux_web.platform_id.clone()),
+            target_image_revision: Some(platform_linux_web.image_revision.clone()),
+            architecture_parity: ArchitectureParity {
+                source_arch: "x86_64".to_string(),
+                target_arch: "arm64".to_string(),
+                execution_mode: ArchitectureExecutionMode::Native,
+                operator_acknowledged: true,
+            },
+            verification_target: VerificationTarget::PullRequestHead,
+            verification_target_operator_acknowledged: true,
+            covered_triggers: BTreeSet::from([pr_trigger.clone(), push_main_trigger.clone()]),
+            trigger_parity_notes: vec!["PR and post-merge main Brakes verified".to_string()],
+            covered_artifacts: BTreeSet::from(["web/playwright-report/**".to_string()]),
+            artifact_parity_notes: vec!["Failure traces staged via artifacts_on_failure".to_string()],
+            blocking_reason: None,
+        },
+        CiCoverageEntry {
+            workflow_path: ".github/workflows/ci.yml".to_string(),
+            job_id: "rust-and-openapi".to_string(),
+            disposition: CiDisposition::Migrated,
+            target_check_group: Some("rust-and-web".to_string()),
+            target_platform_id: Some(platform_linux_web.platform_id.clone()),
+            target_image_revision: Some(platform_linux_web.image_revision.clone()),
+            architecture_parity: ArchitectureParity {
+                source_arch: "x86_64".to_string(),
+                target_arch: "arm64".to_string(),
+                execution_mode: ArchitectureExecutionMode::Native,
+                operator_acknowledged: true,
+            },
+            verification_target: VerificationTarget::PullRequestHead,
+            verification_target_operator_acknowledged: true,
+            covered_triggers: BTreeSet::from([pr_trigger, push_main_trigger]),
+            trigger_parity_notes: vec!["PR and post-merge main Brakes verified".to_string()],
+            covered_artifacts: BTreeSet::new(),
+            artifact_parity_notes: Vec::new(),
+            blocking_reason: None,
+        },
+        CiCoverageEntry {
+            workflow_path: ".github/workflows/release.yml".to_string(),
+            job_id: "docker-release".to_string(),
+            disposition: CiDisposition::Retained,
+            target_check_group: None,
+            target_platform_id: None,
+            target_image_revision: None,
+            architecture_parity: ArchitectureParity {
+                source_arch: "x86_64".to_string(),
+                target_arch: "x86_64".to_string(),
+                execution_mode: ArchitectureExecutionMode::Native,
+                operator_acknowledged: true,
+            },
+            verification_target: VerificationTarget::BaseBranch,
+            verification_target_operator_acknowledged: true,
+            covered_triggers: BTreeSet::new(),
+            trigger_parity_notes: vec!["Release workflow explicitly retained externally".to_string()],
+            covered_artifacts: BTreeSet::new(),
+            artifact_parity_notes: Vec::new(),
+            blocking_reason: None,
+        },
+    ];
+
+    let advisories = vec![ReleaseCostAdvisory {
+        workflow_path: ".github/workflows/release.yml".to_string(),
+        trigger_summary: "push:main, v* tags, workflow_dispatch".to_string(),
+        build_targets: vec!["linux/amd64".to_string(), "linux/arm64".to_string()],
+        estimated_minutes_per_run: 86,
+        is_observed_cost: true,
+        downstream_references: vec!["nas-management".to_string()],
+        recommendation:
+            "Advisory only: consider restricting multi-arch GHCR publish to v* tags and workflow_dispatch via a separate operator PR."
+                .to_string(),
+    }];
+
+    let coverage_matrix_sha256 = compute_plan_coverage_matrix_sha256(&inventory, &coverage_entries)
+        .expect("compute shelfarr coverage_matrix_sha256");
+
+    let shelfarr_plan = CiMigrationPlan {
+        inventory,
+        coverage_entries: coverage_entries.clone(),
+        proposed_edits: vec![
+            CiWorkflowEdit::RetireJob {
+                path: ".github/workflows/ci.yml".to_string(),
+                expected_blob_sha256: ci_yml_sha.clone(),
+                job_id: "rust-and-openapi".to_string(),
+                workflow_dispatch_disposition: None,
+            },
+            CiWorkflowEdit::RetireJob {
+                path: ".github/workflows/ci.yml".to_string(),
+                expected_blob_sha256: ci_yml_sha,
+                job_id: "playwright-e2e".to_string(),
+                workflow_dispatch_disposition: None,
+            },
+        ],
+        advisories: advisories.clone(),
+        coverage_matrix_sha256,
+    };
+
+    // 3. projects_v2 (GitHub `shelfarr` + Forgejo `demo-app`)
+    map.insert(
+        "projects_v2".to_string(),
+        serde_json::to_value(ProjectsV2Response {
+            projects: vec![
+                ProjectV2Summary {
+                    project_id: "shelfarr".to_string(),
+                    enabled: true,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    publish_base_checks: true,
+                    primary_repository: shelfarr_repo.clone(),
+                    repositories: vec![shelfarr_repo.clone()],
+                    ticket_tracker_id: github_tracker_id.clone(),
+                    ci_coverage_summary: Some(CiCoverageCountsV2::from_plan(&shelfarr_plan)),
+                    latest_brake_publications: vec![
+                        shelfarr_base_brake.clone(),
+                        shelfarr_pr_brake.clone(),
+                    ],
+                },
+                ProjectV2Summary {
+                    project_id: "demo-app".to_string(),
+                    enabled: true,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    publish_base_checks: false,
+                    primary_repository: forgejo_repo.clone(),
+                    repositories: vec![forgejo_repo.clone()],
+                    ticket_tracker_id: forgejo_tracker_id.clone(),
+                    ci_coverage_summary: None,
+                    latest_brake_publications: vec![forgejo_pr_brake.clone()],
+                },
+            ],
+        })
+        .expect("serialize projects_v2"),
+    );
+
+    // 4. project_ci_coverage_v2
+    map.insert(
+        "project_ci_coverage_v2".to_string(),
+        serde_json::to_value(ProjectCiCoverageV2Response {
+            project_id: "shelfarr".to_string(),
+            repository: shelfarr_repo.clone(),
+            publish_base_checks: true,
+            latest_plan: Some(shelfarr_plan.clone()),
+            coverage: coverage_entries.clone(),
+            advisories: advisories.clone(),
+            brake_publications: vec![shelfarr_base_brake.clone(), shelfarr_pr_brake.clone()],
+        })
+        .expect("serialize project_ci_coverage_v2"),
+    );
+
+    // 5. onboarding_ci_migration_preview_v2 (pre-enrollment Local-Mac-UDS wizard preview)
+    let golden_receipt_v2 = OnboardingDryRunCheckReceiptV2 {
+        repository: shelfarr_repo.clone(),
+        attempt_generation: 1,
+        base_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string(),
+        tsf_toml_sha256: sha256_hex(b"shelfarr:.tsf.toml:v2"),
+        extra_files_sha256: tsf_adapters::onboarding_receipt::empty_onboarding_extra_files_sha256(),
+        dry_run_checks_sha256: sha256_hex(b"shelfarr:dry-run-checks:v2"),
+        verified_at_ms: BASE_TS_MS,
+        preflight_passed: true,
+        checks_passed: true,
+        passed_checks: vec![
+            "e2e".to_string(),
+            "openapi-drift".to_string(),
+            "py-unit".to_string(),
+            "rust-checks".to_string(),
+            "web-build".to_string(),
+            "web-unit".to_string(),
+        ],
+        platform_revisions: BTreeMap::from([(
+            platform_linux_web.platform_id.clone(),
+            platform_linux_web.platform_revision.clone(),
+        )]),
+        image_revisions: BTreeMap::from([(
+            platform_linux_web.platform_id.clone(),
+            platform_linux_web.image_revision.clone(),
+        )]),
+        group_executions: BTreeMap::from([
+            (
+                "playwright-e2e".to_string(),
+                DryRunGroupExecutionEvidence {
+                    group_name: "playwright-e2e".to_string(),
+                    platform_id: platform_linux_web.platform_id.clone(),
+                    platform_revision: platform_linux_web.platform_revision.clone(),
+                    image_revision: platform_linux_web.image_revision.clone(),
+                    runner_isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+                    legacy_pool: None,
+                },
+            ),
+            (
+                "rust-and-web".to_string(),
+                DryRunGroupExecutionEvidence {
+                    group_name: "rust-and-web".to_string(),
+                    platform_id: platform_linux_web.platform_id.clone(),
+                    platform_revision: platform_linux_web.platform_revision.clone(),
+                    image_revision: platform_linux_web.image_revision.clone(),
+                    runner_isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+                    legacy_pool: None,
+                },
+            ),
+        ]),
+        coverage_matrix_sha256: shelfarr_plan.coverage_matrix_sha256.clone(),
+    };
+    map.insert(
+        "onboarding_ci_migration_preview_v2".to_string(),
+        serde_json::to_value(OnboardingCiMigrationPreviewV2Response {
+            repository: shelfarr_repo.clone(),
+            plan: shelfarr_plan,
+            coverage: coverage_entries,
+            advisories,
+            verified_receipt_v2: Some(golden_receipt_v2),
+            platforms: runner_platforms,
+        })
+        .expect("serialize onboarding_ci_migration_preview_v2"),
+    );
+
+    // 6. brake_publications_v2
+    map.insert(
+        "brake_publications_v2".to_string(),
+        serde_json::to_value(BrakePublicationsV2Response {
+            project_id: "shelfarr".to_string(),
+            publications: vec![
+                shelfarr_base_brake,
+                shelfarr_pr_brake.clone(),
+                shelfarr_retrying_brake,
+                shelfarr_ledger_only_brake,
+            ],
+        })
+        .expect("serialize brake_publications_v2"),
+    );
+
+    // 8. workitems_v2 (standalone ticket + PR workitems with provider-generated URLs)
+    map.insert(
+        "workitems_v2".to_string(),
+        serde_json::to_value(tsf_policy::console_contracts_v2::WorkItemsV2Response {
+            project_id: "shelfarr".to_string(),
+            workitems: vec![
+                tsf_policy::console_contracts_v2::WorkItemV2Summary {
+                    workitem_id: "workitem/mikeacjones/shelfarr/issue/17".to_string(),
+                    project_id: "shelfarr".to_string(),
+                    repository: shelfarr_repo.clone(),
+                    ticket: Some(TicketRef {
+                        tracker: github_tracker_id.clone(),
+                        ticket_id: "17".to_string(),
+                        display_key: "#17".to_string(),
+                        web_url: provider_ticket_web_url(
+                            &github_tracker_cfg,
+                            "mikeacjones/shelfarr",
+                            "17",
+                        ),
+                    }),
+                    pull_request: None,
+                    status: "running".to_string(),
+                    latest_run_ulid: Some("01JQ0000000000000000000017".to_string()),
+                    head_sha: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string()),
+                },
+                tsf_policy::console_contracts_v2::WorkItemV2Summary {
+                    workitem_id: "workitem/mikeacjones/shelfarr/pr/42".to_string(),
+                    project_id: "shelfarr".to_string(),
+                    repository: shelfarr_repo.clone(),
+                    ticket: None,
+                    pull_request: Some(PullRequestRef {
+                        repository: shelfarr_repo.clone(),
+                        pull_request_id: "42".to_string(),
+                        display_key: "#42".to_string(),
+                        web_url: provider_pull_request_web_url(
+                            &github_host_cfg,
+                            "mikeacjones/shelfarr",
+                            "42",
+                        ),
+                    }),
+                    status: "succeeded".to_string(),
+                    latest_run_ulid: Some("01JQ0000000000000000000042".to_string()),
+                    head_sha: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string()),
+                },
+            ],
+        })
+        .expect("serialize workitems_v2"),
+    );
+
+    // 7. pr_refs_github_v2
+    map.insert(
+        "pr_refs_github_v2".to_string(),
+        serde_json::to_value(PrV2ReferenceBundle {
+            project_id: "shelfarr".to_string(),
+            repository: shelfarr_repo.clone(),
+            pull_request: PullRequestRef {
+                repository: shelfarr_repo,
+                pull_request_id: "42".to_string(),
+                display_key: "#42".to_string(),
+                web_url: provider_pull_request_web_url(
+                    &github_host_cfg,
+                    "mikeacjones/shelfarr",
+                    "42",
+                ),
+            },
+            linked_tickets: vec![TicketRef {
+                tracker: github_tracker_id,
+                ticket_id: "17".to_string(),
+                display_key: "#17".to_string(),
+                web_url: provider_ticket_web_url(&github_tracker_cfg, "mikeacjones/shelfarr", "17"),
+            }],
+            brake_publications: vec![shelfarr_pr_brake],
+        })
+        .expect("serialize pr_refs_github_v2"),
+    );
+
+    // 7. pr_refs_forgejo_v2
+    map.insert(
+        "pr_refs_forgejo_v2".to_string(),
+        serde_json::to_value(PrV2ReferenceBundle {
+            project_id: "demo-app".to_string(),
+            repository: forgejo_repo.clone(),
+            pull_request: PullRequestRef {
+                repository: forgejo_repo,
+                pull_request_id: "7".to_string(),
+                display_key: "#7".to_string(),
+                web_url: provider_pull_request_web_url(
+                    &forgejo_host_cfg,
+                    "operator/demo-app",
+                    "7",
+                ),
+            },
+            linked_tickets: vec![TicketRef {
+                tracker: forgejo_tracker_id,
+                ticket_id: "3".to_string(),
+                display_key: "#3".to_string(),
+                web_url: provider_ticket_web_url(&forgejo_tracker_cfg, "operator/demo-app", "3"),
+            }],
+            brake_publications: vec![forgejo_pr_brake],
+        })
+        .expect("serialize pr_refs_forgejo_v2"),
+    );
+
+    map
+}
+
+/// Export all Console API v2 golden JSON fixtures plus `manifest.json` deterministically into `out_dir`.
+pub fn export_golden_console_v2_fixtures(
+    out_dir: &Path,
+) -> Result<ConsoleContractManifestV2, std::io::Error> {
+    fs::create_dir_all(out_dir)?;
+    let fixtures = build_golden_console_v2_fixtures();
+    let mut fixture_hashes = BTreeMap::new();
+
+    for (name, value) in &fixtures {
+        let filename = format!("{name}.json");
+        let mut rendered = serde_json::to_string_pretty(value)
+            .expect("golden v2 fixture JSON serialization cannot fail");
+        rendered.push('\n');
+        fixture_hashes.insert(filename.clone(), sha256_hex(rendered.as_bytes()));
+        fs::write(out_dir.join(&filename), rendered.as_bytes())?;
+    }
+
+    let manifest = ConsoleContractManifestV2 {
+        contract_version: CONSOLE_CONTRACT_VERSION_V2,
+        schema_sha256: compute_console_schema_v2_sha256(),
+        session_event_schema_version: SESSION_EVENT_SCHEMA_VERSION,
+        fixtures: fixture_hashes,
+    };
+    let mut manifest_rendered = serde_json::to_string_pretty(&manifest)
+        .expect("v2 manifest JSON serialization cannot fail");
     manifest_rendered.push('\n');
     fs::write(out_dir.join("manifest.json"), manifest_rendered.as_bytes())?;
 

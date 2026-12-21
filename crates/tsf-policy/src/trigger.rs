@@ -259,6 +259,18 @@ pub struct BrakePublicationIntent {
     pub summary_title: String,
     pub summary_markdown: String,
     pub created_at_ms: i64,
+    /// Optional provider pull request number associated with this Brake publication (nullable for
+    /// base-branch or legacy rows; enables direct PR-to-ticket and PR-to-brake lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    /// Optional explicit revision target evaluated by this Brake (`pull_request_head`,
+    /// `proposed_merge`, or `base_branch`) so `LedgerOnly` base comparisons never guess from IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_target: Option<VerificationTarget>,
+    /// Optional explicit Brake check context name (e.g. `"tsf/check"`, `"tsf/adversarial-verify"`)
+    /// preserved while `Pending`/`Retrying`/`FailedLocalPreserved` before a receipt is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_name: Option<String>,
 }
 
 /// Durable Brake publication state row stored in `runs-ledger.db` (`brake_publications`).
@@ -282,6 +294,12 @@ pub struct BrakePublicationRecord {
     pub last_error: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_target: Option<VerificationTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_name: Option<String>,
 }
 
 /// Deterministically resolve the [`BrakePublicationPolicy`] for a completed Brake (Spec §2.6).

@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -65,7 +66,7 @@ pub const RETRO_LATENT_TICKET_MARKER_PREFIX: &str = "<!-- tsf-retro-latent-ticke
 // ── 1. Rung 1 / Rung 2 / Rung 3 SQL Graduation Gate (`tsf ctl project readiness`) ────
 
 /// Ledger- and config-derived metrics evaluated by [`evaluate_project_readiness`] (Spec §3.4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectReadinessMetrics {
     pub project_id: String,
     pub has_non_empty_checks: bool,
@@ -129,7 +130,7 @@ impl ProjectReadinessMetrics {
 }
 
 /// Pass/fail evaluation of one named criterion within a graduation rung.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadinessCriterionResult {
     pub name: String,
     pub passed: bool,
@@ -138,7 +139,7 @@ pub struct ReadinessCriterionResult {
 }
 
 /// Pass/fail verdict for one graduation rung (`Rung 1`, `Rung 2`, or `Rung 3`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RungReadinessVerdict {
     pub rung: u8,
     pub title: String,
@@ -147,7 +148,7 @@ pub struct RungReadinessVerdict {
 }
 
 /// Complete Rung 1–3 SQL graduation gate report for a Project (`tsf ctl project readiness`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectReadinessReport {
     pub project_id: String,
     pub max_eligible_rung: u8,

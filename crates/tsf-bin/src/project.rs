@@ -1177,6 +1177,20 @@ pub fn resolve_onboard_git_auth(
     repo: &str,
     gh_bin: Option<&Path>,
 ) -> GitAuth {
+    resolve_onboard_git_auth_for_host(state_dir, remote_url, owner, repo, gh_bin, None)
+}
+
+/// Hostname-aware variant of [`resolve_onboard_git_auth`] that pins `gh auth token` (and operator
+/// identity verification) to `hostname` (e.g. `Some("github.com")`) when falling back to host
+/// `gh` credentials for HTTPS onboarding fetch, while keeping `None` for frozen v1 callers.
+pub(crate) fn resolve_onboard_git_auth_for_host(
+    state_dir: &Path,
+    remote_url: &str,
+    owner: &str,
+    repo: &str,
+    gh_bin: Option<&Path>,
+    hostname: Option<&str>,
+) -> GitAuth {
     let trimmed = remote_url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return GitAuth::None;
@@ -1188,7 +1202,7 @@ pub fn resolve_onboard_git_auth(
     }
 
     // 2. Fall back to host `gh auth token` (operator CLI session) for private repos during onboarding.
-    if let Some(auth) = try_gh_auth_token(gh_bin) {
+    if let Some(auth) = try_gh_auth_token_for_host(gh_bin, hostname) {
         return auth;
     }
 
@@ -1229,20 +1243,27 @@ fn try_mint_app_read_token(state_dir: &Path, owner: &str, repo: &str) -> Option<
     Some(GitAuth::HttpsBearerToken(tok))
 }
 
-fn try_gh_auth_token(gh_bin: Option<&Path>) -> Option<GitAuth> {
+fn try_gh_auth_token_for_host(gh_bin: Option<&Path>, hostname: Option<&str>) -> Option<GitAuth> {
+    let pin = |client: GhCliOperatorClient| -> GhCliOperatorClient {
+        match hostname {
+            Some(host) => client.with_hostname(host),
+            None => client,
+        }
+    };
+
     if let Some(bin) = gh_bin {
-        return GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN)
+        return pin(GhCliOperatorClient::new(bin, DEFAULT_OPERATOR_LOGIN))
             .operator_auth_token()
             .ok()
             .flatten()
             .map(GitAuth::https_bearer_token);
     }
 
-    match GhCliOperatorClient::resolve_default().operator_auth_token() {
+    match pin(GhCliOperatorClient::resolve_default()).operator_auth_token() {
         Ok(Some(token)) => Some(GitAuth::https_bearer_token(token)),
         Ok(None) => None,
         Err(GhOperatorError::Spawn { .. }) => {
-            GhCliOperatorClient::new("/usr/local/bin/gh", DEFAULT_OPERATOR_LOGIN)
+            pin(GhCliOperatorClient::new("/usr/local/bin/gh", DEFAULT_OPERATOR_LOGIN))
                 .operator_auth_token()
                 .ok()
                 .flatten()
@@ -1373,5 +1394,59 @@ mod tests {
             ),
             GitAuth::None
         ));
+    }
+
+    #[test]
+    fn resolve_onboard_git_auth_for_host_pins_github_com_under_ambient_gh_host() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let log_file = tmp.path().join("fetch-auth.log");
+        let mock_gh = tmp.path().join("mock-gh-pin.sh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf 'GH_HOST=%s | ARGS=%s\n' "${{GH_HOST:-}}" "$*" >> "{log}"
+case "$*" in
+  "auth token --hostname github.com")
+    echo ghp_pinned_github_com_fetch_token
+    ;;
+  "api --hostname github.com --method GET user")
+    printf '{{"login":"mikeacjones"}}\n'
+    ;;
+  *)
+    printf 'unexpected gh call: GH_HOST=%s ARGS=%s\n' "${{GH_HOST:-}}" "$*" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display(),
+        );
+        fs::write(&mock_gh, script).unwrap();
+        fs::set_permissions(&mock_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        match resolve_onboard_git_auth_for_host(
+            &state_dir,
+            "https://github.com/mikeacjones/private-repo.git",
+            "mikeacjones",
+            "private-repo",
+            Some(&mock_gh),
+            Some("github.com"),
+        ) {
+            GitAuth::HttpsBearerToken(tok) => {
+                assert_eq!(tok.as_str(), "ghp_pinned_github_com_fetch_token");
+            }
+            other => panic!("expected pinned HttpsBearerToken, got {other:?}"),
+        }
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected auth token + user identity check, got:\n{log}");
+        for line in lines {
+            assert!(
+                line.starts_with("GH_HOST=github.com | ") && line.contains("--hostname github.com"),
+                "HTTPS fetch auth fallback must pin GH_HOST=github.com and --hostname github.com, got: {line}"
+            );
+        }
     }
 }

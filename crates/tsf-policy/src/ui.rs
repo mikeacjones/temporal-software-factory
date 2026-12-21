@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -226,7 +227,7 @@ pub struct UiChannelMetric {
 }
 
 /// Rendered channel node in the compacted `tsf ui` channel tree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UiChannelNode {
     pub channel_path: String,
     pub label: String,
@@ -238,7 +239,7 @@ pub struct UiChannelNode {
 }
 
 /// Compacted channel group for one enrolled (or historical ledger) **Project**.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UiProjectTreeGroup {
     pub project_id: String,
     pub enabled: bool,
@@ -251,7 +252,7 @@ pub struct UiProjectTreeGroup {
 }
 
 /// Complete compacted channel tree rendered in the `tsf ui` sidebar and mobile drawer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UiCompactedChannelTree {
     pub projects: Vec<UiProjectTreeGroup>,
     pub global_channels: Vec<UiChannelNode>,
@@ -565,7 +566,7 @@ fn is_authority_host_allowed(normalized_host: &str, allowed_cidrs: &CidrAllowlis
 }
 
 /// Optimistic concurrency token protecting HITL prompt mutations (`#43`, `#44`, Spec §1.1, §2.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PromptConcurrencyToken {
     pub prompt_rev: i64,
     pub issue_body_sha256: String,

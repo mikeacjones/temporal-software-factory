@@ -168,6 +168,16 @@ pub trait TicketTracker: Send + Sync {
         TicketTrackerAdapterKind::Github
     }
 
+    /// Canonical Console v2 descriptor derived directly from this adapter's real metadata.
+    fn descriptor(&self) -> tsf_policy::console_contracts_v2::TicketTrackerDescriptor {
+        let cfg = tsf_policy::config::TicketTrackerConfig {
+            adapter: self.adapter_kind(),
+            base_url: None,
+            credential_account: None,
+        };
+        ticket_tracker_descriptor_from_config(self.tracker_id(), &cfg)
+    }
+
     /// Provider-generated canonical web URL for a ticket (never constructed in UI).
     fn ticket_web_url(&self, repository: &str, ticket_id: &str) -> String;
 
@@ -202,5 +212,90 @@ pub trait TicketTracker: Send + Sync {
                 "list_open_tickets is not supported by this TicketTracker".into(),
             ))
         })
+    }
+}
+
+/// Resolve the canonical web base URL for a configured [`TicketTrackerConfig`] strictly inside
+/// the adapter layer so upper layers never hardcode provider origins.
+pub fn provider_ticket_tracker_web_base_url(
+    cfg: &tsf_policy::config::TicketTrackerConfig,
+) -> Option<String> {
+    let explicit = cfg
+        .base_url
+        .as_deref()
+        .and_then(crate::git_host::parse_http_web_base_url)
+        .map(|u| u.as_str().trim_end_matches('/').to_string());
+    match cfg.adapter {
+        TicketTrackerAdapterKind::Github => {
+            explicit.or_else(|| Some(crate::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL.to_string()))
+        }
+        TicketTrackerAdapterKind::Forgejo => explicit,
+    }
+}
+
+/// Build a Console v2 [`tsf_policy::console_contracts_v2::TicketTrackerDescriptor`] from a
+/// host-configured [`tsf_policy::config::TicketTrackerConfig`].
+pub fn ticket_tracker_descriptor_from_config(
+    id: &TicketTrackerId,
+    cfg: &tsf_policy::config::TicketTrackerConfig,
+) -> tsf_policy::console_contracts_v2::TicketTrackerDescriptor {
+    tsf_policy::console_contracts_v2::TicketTrackerDescriptor {
+        id: id.clone(),
+        adapter: cfg.adapter.as_str().to_string(),
+        web_base_url: provider_ticket_tracker_web_base_url(cfg),
+        supports_native_dependencies: matches!(
+            cfg.adapter,
+            TicketTrackerAdapterKind::Github | TicketTrackerAdapterKind::Forgejo
+        ),
+    }
+}
+
+/// Synthesize a provider-generated canonical ticket web URL from a configured
+/// [`tsf_policy::config::TicketTrackerConfig`] without hardcoding provider URLs in upper layers.
+pub fn provider_ticket_web_url(
+    cfg: &tsf_policy::config::TicketTrackerConfig,
+    repository: &str,
+    ticket_id: &str,
+) -> Option<String> {
+    let base = provider_ticket_tracker_web_base_url(cfg)?;
+    let num = ticket_id
+        .rsplit_once('#')
+        .map(|(_, n)| n)
+        .unwrap_or(ticket_id)
+        .trim();
+    match cfg.adapter {
+        TicketTrackerAdapterKind::Github | TicketTrackerAdapterKind::Forgejo => {
+            crate::git_host::join_encoded_provider_url(&base, repository, &["issues", num])
+        }
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn structured_ticket_url_joining_encodes_segments_and_rejects_unsafe_inputs() {
+        let gh = tsf_policy::config::TicketTrackerConfig {
+            adapter: TicketTrackerAdapterKind::Github,
+            base_url: None,
+            credential_account: None,
+        };
+        assert_eq!(
+            provider_ticket_web_url(&gh, "mikeacjones/shelfarr", "17").as_deref(),
+            Some("https://github.com/mikeacjones/shelfarr/issues/17")
+        );
+
+        let fg = tsf_policy::config::TicketTrackerConfig {
+            adapter: TicketTrackerAdapterKind::Forgejo,
+            base_url: Some("https://forgejo.local/sub/".into()),
+            credential_account: None,
+        };
+        assert_eq!(
+            provider_ticket_web_url(&fg, "team space/demo-app", "3").as_deref(),
+            Some("https://forgejo.local/sub/team%20space/demo-app/issues/3")
+        );
+        assert_eq!(provider_ticket_web_url(&fg, "operator/../bad", "3"), None);
+        assert_eq!(provider_ticket_web_url(&fg, "operator/demo", "../3"), None);
     }
 }

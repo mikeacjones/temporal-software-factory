@@ -326,26 +326,7 @@ pub struct ScheduleReconcileReport {
     pub skipped_unsupported: Vec<String>,
 }
 
-/// Listed Temporal Schedule summary returned by `tsf ctl schedule list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListedScheduleEntry {
-    pub schedule_id: String,
-    pub project_id: Option<String>,
-    pub repo_name: Option<String>,
-    pub schedule_name: Option<String>,
-    pub workflow_type: Option<String>,
-    pub paused: bool,
-    pub note: Option<String>,
-    pub recent_actions: usize,
-}
-
-/// Outcome report emitted by `tsf ctl schedule {trigger,reassess,retry,pause,resume}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScheduleMutationReport {
-    pub schedule_id: String,
-    pub action: String,
-    pub paused: Option<bool>,
-}
+pub use tsf_policy::console_contracts_v2::{ListedScheduleEntry, ScheduleMutationReport};
 
 /// Atomically reconcile `.tsf.toml` `[[schedules]]` across enrolled Projects in `<state_dir>/projects.toml`
 /// into Temporal Schedules (`tsf-sched/<project>/<repo>/<name>`) via `WorkflowService::create_schedule`

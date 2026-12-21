@@ -55,24 +55,7 @@ pub enum ArchiveInspectError {
 }
 
 /// Existence and byte-size metadata for one file inside `<state_dir>/runs/<ulid>/`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveFileInfo {
-    pub exists: bool,
-    pub size_bytes: Option<u64>,
-}
-
-/// Summary of persisted artifacts inside `<state_dir>/runs/<ulid>/`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunArchiveSummary {
-    pub run_ulid: String,
-    pub run_dir_exists: bool,
-    pub check_log: ArchiveFileInfo,
-    pub transcript: ArchiveFileInfo,
-    pub proposal: ArchiveFileInfo,
-    pub manifest_file: ArchiveFileInfo,
-    pub manifest: Option<Value>,
-    pub artifacts: Vec<String>,
-}
+pub use tsf_policy::console_contracts_v2::{ArchiveFileInfo, RunArchiveSummary};
 
 /// Query parameters for bounded, filtered slices of `check.log.zst`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,55 +86,9 @@ impl Default for CheckLogSliceQuery {
     }
 }
 
-/// One numbered line from a `check.log.zst` slice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckLogLine {
-    pub line_number: usize,
-    pub text: String,
-}
-
-/// Paginated slice of `check.log.zst`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckLogSlice {
-    pub run_ulid: String,
-    pub total_lines: usize,
-    pub matched_total: usize,
-    pub start_line: usize,
-    pub lines: Vec<CheckLogLine>,
-    pub has_more: bool,
-}
-
-/// Normalized card category across `claude` and `agy` transcripts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TranscriptCardKind {
-    System,
-    Assistant,
-    ToolCall,
-    ToolResult,
-    Proposal,
-}
-
-/// Normalized, size-bounded event card extracted from a Run transcript or proposal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscriptCard {
-    pub index: usize,
-    pub kind: TranscriptCardKind,
-    pub title: String,
-    pub body: String,
-    pub truncated: bool,
-}
-
-/// Paginated slice of normalized transcript cards for a Run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscriptSlice {
-    pub run_ulid: String,
-    pub total_cards: usize,
-    pub offset: usize,
-    pub limit: usize,
-    pub cards: Vec<TranscriptCard>,
-    pub has_more: bool,
-}
+pub use tsf_policy::console_contracts_v2::{
+    CheckLogLine, CheckLogSlice, TranscriptCard, TranscriptCardKind, TranscriptSlice,
+};
 
 /// Validate that `run_ulid` is a single safe ASCII-alphanumeric path component.
 pub fn validate_run_ulid(run_ulid: &str) -> Result<(), ArchiveInspectError> {

@@ -232,26 +232,42 @@ impl GitHost for ForgejoGitHost {
         &self.host_id
     }
 
+    fn adapter_kind(&self) -> GitHostAdapterKind {
+        GitHostAdapterKind::Forgejo
+    }
+
+    fn descriptor(&self) -> tsf_policy::console_contracts_v2::GitHostDescriptor {
+        crate::git_host::git_host_descriptor_from_config(
+            &self.host_id,
+            &tsf_policy::config::GitHostConfig {
+                adapter: GitHostAdapterKind::Forgejo,
+                base_url: Some(self.web_base_url.clone()),
+                credential_account: None,
+            },
+        )
+    }
+
     fn repository_web_url(&self, repository: &str) -> String {
-        format!("{}/{}", self.web_base_url, repository.trim_matches('/'))
+        crate::git_host::join_encoded_provider_url(&self.web_base_url, repository, &[])
+            .unwrap_or_default()
     }
 
     fn pull_request_web_url(&self, repository: &str, pull_request_id: &str) -> String {
-        format!(
-            "{}/{}/pulls/{}",
-            self.web_base_url,
-            repository.trim_matches('/'),
-            pull_request_id.trim()
+        crate::git_host::join_encoded_provider_url(
+            &self.web_base_url,
+            repository,
+            &["pulls", pull_request_id.trim()],
         )
+        .unwrap_or_default()
     }
 
     fn commit_web_url(&self, repository: &str, sha: &str) -> String {
-        format!(
-            "{}/{}/commit/{}",
-            self.web_base_url,
-            repository.trim_matches('/'),
-            sha.trim()
+        crate::git_host::join_encoded_provider_url(
+            &self.web_base_url,
+            repository,
+            &["commit", sha.trim()],
         )
+        .unwrap_or_default()
     }
 
     fn inspect<'a>(&'a self, target: &'a RepositoryRef) -> BoxGitHostFuture<'a, RepositorySnapshot> {

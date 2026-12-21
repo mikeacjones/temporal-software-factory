@@ -46,21 +46,7 @@ pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "";
 pub const DEFAULT_TEMPORAL_ADDR: &str = "127.0.0.1:7333";
 pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckStatus {
-    Pass,
-    Fail,
-    Warn,
-    Skip,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostCheckResult {
-    pub name: String,
-    pub status: CheckStatus,
-    pub detail: String,
-}
+pub use tsf_policy::console_contracts_v2::{CheckStatus, HostCheckResult};
 
 /// Unified host readiness summary consumed identically by `tsf doctor` (`doctor_host.rs`)
 /// and Clean-Host Bootstrap (`bootstrap_ops.rs`) (#15).

@@ -117,6 +117,7 @@ struct ImmutableReleasesStatus {
 pub struct GhCliRulesetClient {
     gh_bin: PathBuf,
     expected_operator_login: Option<String>,
+    hostname: Option<String>,
 }
 
 impl GhCliRulesetClient {
@@ -128,7 +129,26 @@ impl GhCliRulesetClient {
         Self {
             gh_bin: gh_bin.into(),
             expected_operator_login: Some(DEFAULT_OPERATOR_LOGIN.to_string()),
+            hostname: None,
         }
+    }
+
+    /// Pin all `gh` CLI invocations to an explicit GitHub hostname (passes `--hostname <host>`
+    /// and sets `GH_HOST=<host>` to override any ambient `GH_HOST`).
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        let host = hostname.into();
+        let trimmed = host.trim();
+        self.hostname = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self
+    }
+
+    /// Construct a client pinned strictly to `github.com`.
+    pub fn for_github_com(gh_bin: impl Into<PathBuf>) -> Self {
+        Self::new(gh_bin).with_hostname("github.com")
     }
 
     /// Require `gh api user` to resolve strictly to `expected_login` (never empty or a `[bot]`)
@@ -160,6 +180,42 @@ impl GhCliRulesetClient {
             .filter(|s| !s.is_empty())
     }
 
+    pub fn hostname(&self) -> Option<&str> {
+        self.hostname.as_deref()
+    }
+
+    fn apply_operator_env(&self, cmd: &mut Command) {
+        cmd.env("GH_PROMPT_DISABLED", "1");
+        cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_TOKEN");
+        if let Some(host) = self.hostname.as_deref() {
+            cmd.env("GH_HOST", host);
+        }
+    }
+
+    fn build_gh_api_command(
+        &self,
+        method: &str,
+        endpoint: &str,
+        has_json_body: bool,
+    ) -> Command {
+        let mut cmd = Command::new(&self.gh_bin);
+        cmd.arg("api");
+        if let Some(host) = self.hostname.as_deref() {
+            cmd.args(["--hostname", host]);
+        }
+        cmd.args(["--method", method, endpoint]);
+        self.apply_operator_env(&mut cmd);
+        if has_json_body {
+            cmd.args(["--input", "-"]);
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    }
+
     fn ensure_verified_operator(&self) -> Result<(), GhRulesetsError> {
         let expected = self
             .expected_operator_login
@@ -174,7 +230,10 @@ impl GhCliRulesetClient {
         }
         // Always perform a live `gh api user` check (with `GH_TOKEN`/`GITHUB_TOKEN` stripped)
         // immediately before each mutating operation; never cache across subprocesses.
-        let op = GhCliOperatorClient::new(&self.gh_bin, expected);
+        let mut op = GhCliOperatorClient::new(&self.gh_bin, expected);
+        if let Some(host) = self.hostname.as_deref() {
+            op = op.with_hostname(host);
+        }
         let _verified = op
             .verify_operator_identity()
             .map_err(|err| match err {
@@ -216,15 +275,16 @@ impl GhCliRulesetClient {
     ) -> Result<Option<String>, GhRulesetsError> {
         let endpoint = format!("repos/{owner}/{repo}/contents/{file_path}");
         let mut cmd = Command::new(&self.gh_bin);
+        cmd.arg("api");
+        if let Some(host) = self.hostname.as_deref() {
+            cmd.args(["--hostname", host]);
+        }
         cmd.args([
-            "api",
             "-H",
             "Accept: application/vnd.github.raw+json",
             &endpoint,
         ]);
-        cmd.env("GH_PROMPT_DISABLED", "1");
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GH_TOKEN");
+        self.apply_operator_env(&mut cmd);
         let output = cmd.output().map_err(|source| GhRulesetsError::Spawn {
             bin: self.gh_bin.clone(),
             source,
@@ -505,18 +565,7 @@ impl GhCliRulesetClient {
         if !method.eq_ignore_ascii_case("GET") {
             self.ensure_verified_operator()?;
         }
-        let mut cmd = Command::new(&self.gh_bin);
-        cmd.args(["api", "--method", method, endpoint]);
-        cmd.env("GH_PROMPT_DISABLED", "1");
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GH_TOKEN");
-        if json_body.is_some() {
-            cmd.args(["--input", "-"]);
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut cmd = self.build_gh_api_command(method, endpoint, json_body.is_some());
 
         let mut child = cmd.spawn().map_err(|source| GhRulesetsError::Spawn {
             bin: self.gh_bin.clone(),
@@ -548,5 +597,51 @@ impl GhCliRulesetClient {
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod hostname_pinning_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn gh_rulesets_for_github_com_pins_hostname_arg_and_env_override() {
+        let pinned = GhCliRulesetClient::for_github_com("/usr/bin/gh");
+        assert_eq!(pinned.hostname(), Some("github.com"));
+        let cmd = pinned.build_gh_api_command("PUT", "repos/org/app/rulesets/1", true);
+        let args: Vec<&str> = cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "PUT",
+                "repos/org/app/rulesets/1",
+                "--input",
+                "-",
+            ]
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == OsStr::new("GH_HOST") && v == Some(OsStr::new("github.com")))
+        );
+
+        let unpinned = GhCliRulesetClient::new("/usr/bin/gh");
+        assert_eq!(unpinned.hostname(), None);
+        let unpinned_cmd = unpinned.build_gh_api_command("GET", "repos/org/app/rulesets", false);
+        let unpinned_args: Vec<&str> = unpinned_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(
+            unpinned_args,
+            vec!["api", "--method", "GET", "repos/org/app/rulesets"]
+        );
     }
 }

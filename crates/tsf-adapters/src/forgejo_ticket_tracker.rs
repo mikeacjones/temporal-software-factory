@@ -232,17 +232,25 @@ impl TicketTracker for ForgejoTicketTracker {
         TicketTrackerAdapterKind::Forgejo
     }
 
+    fn descriptor(&self) -> tsf_policy::console_contracts_v2::TicketTrackerDescriptor {
+        crate::ticket_tracker::ticket_tracker_descriptor_from_config(
+            &self.tracker_id,
+            &tsf_policy::config::TicketTrackerConfig {
+                adapter: TicketTrackerAdapterKind::Forgejo,
+                base_url: Some(self.web_base_url.clone()),
+                credential_account: None,
+            },
+        )
+    }
+
     fn ticket_web_url(&self, repository: &str, ticket_id: &str) -> String {
         let num = ticket_id
             .rsplit_once('#')
             .map(|(_, n)| n)
             .unwrap_or(ticket_id)
             .trim();
-        format!(
-            "{}/{}/issues/{num}",
-            self.web_base_url,
-            repository.trim_matches('/')
-        )
+        crate::git_host::join_encoded_provider_url(&self.web_base_url, repository, &["issues", num])
+            .unwrap_or_default()
     }
 
     fn read<'a>(&'a self, ticket: &'a TicketRef) -> BoxTicketTrackerFuture<'a, TicketSnapshot> {

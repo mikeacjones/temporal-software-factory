@@ -4382,6 +4382,9 @@ role = "companion_working"
                 summary_title: "Check".into(),
                 summary_markdown: "summary".into(),
                 created_at_ms: 1_766_994_000_000,
+                pr_number: None,
+                verification_target: None,
+                context_name: None,
             })
             .unwrap();
     }

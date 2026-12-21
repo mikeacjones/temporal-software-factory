@@ -1,0 +1,114 @@
+{
+  "build_id": "0.1.0+console-contract-v2",
+  "caller_authority": "remote_paired",
+  "capabilities": [
+    "console_v2",
+    "platforms_v2",
+    "ci_coverage_v2",
+    "brake_publications_v2",
+    "provider_urls_v2",
+    "sessions_v1",
+    "features_v1",
+    "two_phase_approvals",
+    "per_device_auth",
+    "sse_410_resync"
+  ],
+  "contract_version": 2,
+  "git_hosts": [
+    {
+      "adapter": "forgejo",
+      "id": "forgejo-local",
+      "supports_expected_sha_merge": true,
+      "supports_immutable_releases": false,
+      "supports_native_branch_protection": true,
+      "supports_source_pinned_checks": false,
+      "web_base_url": "https://forgejo.local"
+    },
+    {
+      "adapter": "github",
+      "id": "github",
+      "supports_expected_sha_merge": true,
+      "supports_immutable_releases": true,
+      "supports_native_branch_protection": true,
+      "supports_source_pinned_checks": true,
+      "web_base_url": "https://github.com"
+    }
+  ],
+  "routing_policy_version": "neon_astra_high_v2",
+  "runner_platforms": [
+    {
+      "adapter": "tart_linux",
+      "arch": "arm64",
+      "capabilities": [
+        "arm64",
+        "container-verify",
+        "docker-build",
+        "docker-run",
+        "linux"
+      ],
+      "capacity_group": "studio-linux-vm",
+      "diagnostics": [],
+      "image_revision": "tsf-linux-docker-arm64@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "isolation": "disposable_vm_softnet",
+      "os": "linux",
+      "platform_id": "studio-linux-container-vm",
+      "platform_revision": "tart-linux:studio-linux-container-vm:v1",
+      "verified": true
+    },
+    {
+      "adapter": "docker",
+      "arch": "arm64",
+      "capabilities": [
+        "arm64",
+        "linux",
+        "node22",
+        "playwright-chromium",
+        "python3",
+        "rust",
+        "zig"
+      ],
+      "capacity_group": "studio-linux",
+      "diagnostics": [],
+      "image_revision": "tsf-linux-web-runner@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "isolation": "container_egress_guarded",
+      "os": "linux",
+      "platform_id": "studio-linux-web",
+      "platform_revision": "docker:studio-linux-web:v2",
+      "verified": true
+    },
+    {
+      "adapter": "tart_macos",
+      "arch": "arm64",
+      "capabilities": [
+        "arm64",
+        "ios-simulator",
+        "macos",
+        "xcode"
+      ],
+      "capacity_group": "studio-macos",
+      "diagnostics": [],
+      "image_revision": "tsf-macos-xcode-27.2",
+      "isolation": "disposable_vm_softnet",
+      "os": "macos",
+      "platform_id": "studio-macos-xcode",
+      "platform_revision": "tart-macos:studio-macos-xcode:v1",
+      "verified": true
+    }
+  ],
+  "schema_sha256": "1ce390e333a66a1e8ffa221dd3bb81653c3222debc6cb875e599e58a7b2ada7c",
+  "ticket_trackers": [
+    {
+      "adapter": "forgejo",
+      "id": "forgejo-local",
+      "supports_native_dependencies": true,
+      "web_base_url": "https://forgejo.local"
+    },
+    {
+      "adapter": "github",
+      "id": "github",
+      "supports_native_dependencies": true,
+      "web_base_url": "https://github.com"
+    }
+  ],
+  "tls_spki_pin": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
+}

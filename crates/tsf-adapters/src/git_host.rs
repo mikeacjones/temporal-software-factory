@@ -8,13 +8,16 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tsf_policy::config::MergeMethod;
+use tsf_policy::config::{GitHostAdapterKind, GitHostConfig, MergeMethod};
+use tsf_policy::console_contracts_v2::GitHostDescriptor;
 use tsf_policy::fault::CheckRunConclusion;
 use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, VerificationTarget};
 use tsf_policy::protection::{ProtectionIntent, ProtectionReport};
 use tsf_policy::trigger::{
     AuthorityContext, BrakePublicationPolicy, CheckoutTarget, PublicationReceipt,
 };
+
+use crate::github_webhook::DEFAULT_GITHUB_WEB_BASE_URL;
 
 /// Boxed `Send` future returned by object-safe [`GitHost`] methods.
 pub type BoxGitHostFuture<'a, T> =
@@ -171,6 +174,21 @@ pub trait GitHost: Send + Sync {
     /// Host-configured provider identifier (e.g. `"github"`, `"forgejo_local"`).
     fn host_id(&self) -> &GitHostId;
 
+    /// Adapter implementation kind backing this [`GitHost`].
+    fn adapter_kind(&self) -> GitHostAdapterKind {
+        GitHostAdapterKind::Github
+    }
+
+    /// Canonical Console v2 descriptor derived directly from this adapter's real metadata.
+    fn descriptor(&self) -> GitHostDescriptor {
+        let cfg = GitHostConfig {
+            adapter: self.adapter_kind(),
+            base_url: None,
+            credential_account: None,
+        };
+        git_host_descriptor_from_config(self.host_id(), &cfg)
+    }
+
     /// Provider-generated canonical web URL for a repository (never constructed in UI).
     fn repository_web_url(&self, repository: &str) -> String;
 
@@ -293,4 +311,173 @@ pub trait GitHost: Send + Sync {
         &'a self,
         req: &'a ConditionalMergeRequest,
     ) -> BoxGitHostFuture<'a, MergeReceipt>;
+}
+
+/// Parse and validate an `http://` or `https://` provider base URL via structured URL parsing.
+pub(crate) fn parse_http_web_base_url(raw: &str) -> Option<reqwest::Url> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    if parsed.cannot_be_a_base() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Append repository segments (`<owner>/<repo>` or multi-segment provider path) plus optional
+/// trailing segments to a validated base URL using structured `path_segments_mut` encoding.
+pub(crate) fn join_encoded_provider_url(
+    base_url: &str,
+    repository: &str,
+    extra_segments: &[&str],
+) -> Option<String> {
+    let mut url = parse_http_web_base_url(base_url)?;
+    let repo_segments: Vec<&str> = repository
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if repo_segments.is_empty()
+        || repo_segments
+            .iter()
+            .any(|seg| *seg == "." || *seg == ".." || seg.contains('\\'))
+    {
+        return None;
+    }
+    for seg in extra_segments {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') {
+            return None;
+        }
+    }
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.pop_if_empty();
+        for seg in repo_segments {
+            segments.push(seg);
+        }
+        for seg in extra_segments {
+            segments.push(seg.trim());
+        }
+    }
+    Some(url.into())
+}
+
+/// Resolve the canonical web base URL for a configured [`GitHostConfig`] strictly inside the
+/// adapter layer so upper layers never hardcode provider origins.
+pub fn provider_git_host_web_base_url(cfg: &GitHostConfig) -> Option<String> {
+    let explicit = cfg
+        .base_url
+        .as_deref()
+        .and_then(parse_http_web_base_url)
+        .map(|u| u.as_str().trim_end_matches('/').to_string());
+    match cfg.adapter {
+        GitHostAdapterKind::Github => {
+            explicit.or_else(|| Some(DEFAULT_GITHUB_WEB_BASE_URL.to_string()))
+        }
+        GitHostAdapterKind::Forgejo => explicit,
+    }
+}
+
+/// Build a Console v2 [`GitHostDescriptor`] from a host-configured [`GitHostConfig`].
+pub fn git_host_descriptor_from_config(id: &GitHostId, cfg: &GitHostConfig) -> GitHostDescriptor {
+    match cfg.adapter {
+        GitHostAdapterKind::Github => GitHostDescriptor {
+            id: id.clone(),
+            adapter: cfg.adapter.as_str().to_string(),
+            web_base_url: provider_git_host_web_base_url(cfg),
+            supports_native_branch_protection: true,
+            supports_source_pinned_checks: true,
+            supports_expected_sha_merge: true,
+            supports_immutable_releases: true,
+        },
+        GitHostAdapterKind::Forgejo => GitHostDescriptor {
+            id: id.clone(),
+            adapter: cfg.adapter.as_str().to_string(),
+            web_base_url: provider_git_host_web_base_url(cfg),
+            supports_native_branch_protection: true,
+            supports_source_pinned_checks: false,
+            supports_expected_sha_merge: true,
+            supports_immutable_releases: false,
+        },
+    }
+}
+
+/// Synthesize a provider-generated canonical repository web URL from a configured
+/// [`GitHostConfig`] without hardcoding provider URLs in upper layers.
+pub fn provider_repository_web_url(cfg: &GitHostConfig, repository: &str) -> Option<String> {
+    let base = provider_git_host_web_base_url(cfg)?;
+    join_encoded_provider_url(&base, repository, &[])
+}
+
+/// Synthesize a provider-generated canonical pull request web URL from a configured
+/// [`GitHostConfig`] without hardcoding provider URLs in upper layers.
+pub fn provider_pull_request_web_url(
+    cfg: &GitHostConfig,
+    repository: &str,
+    pull_request_id: &str,
+) -> Option<String> {
+    let base = provider_git_host_web_base_url(cfg)?;
+    let pr = pull_request_id.trim();
+    match cfg.adapter {
+        GitHostAdapterKind::Github => join_encoded_provider_url(&base, repository, &["pull", pr]),
+        GitHostAdapterKind::Forgejo => join_encoded_provider_url(&base, repository, &["pulls", pr]),
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn structured_git_host_url_joining_encodes_segments_and_rejects_unsafe_inputs() {
+        let gh = GitHostConfig {
+            adapter: GitHostAdapterKind::Github,
+            base_url: None,
+            credential_account: None,
+        };
+        assert_eq!(
+            provider_repository_web_url(&gh, "mikeacjones/shelfarr").as_deref(),
+            Some("https://github.com/mikeacjones/shelfarr")
+        );
+        assert_eq!(
+            provider_pull_request_web_url(&gh, "mikeacjones/shelfarr", "42").as_deref(),
+            Some("https://github.com/mikeacjones/shelfarr/pull/42")
+        );
+
+        let fg = GitHostConfig {
+            adapter: GitHostAdapterKind::Forgejo,
+            base_url: Some("https://forgejo.local/git/".into()),
+            credential_account: None,
+        };
+        assert_eq!(
+            provider_repository_web_url(&fg, "team space/app#1").as_deref(),
+            Some("https://forgejo.local/git/team%20space/app%231")
+        );
+        assert_eq!(
+            provider_pull_request_web_url(&fg, "operator/demo-app", "7").as_deref(),
+            Some("https://forgejo.local/git/operator/demo-app/pulls/7")
+        );
+
+        // Reject traversal segments and non-http(s) schemes.
+        assert_eq!(provider_repository_web_url(&fg, "operator/../secret"), None);
+        assert_eq!(
+            provider_pull_request_web_url(&fg, "operator/demo-app", "../7"),
+            None
+        );
+        let bad_scheme = GitHostConfig {
+            adapter: GitHostAdapterKind::Forgejo,
+            base_url: Some("javascript:alert(1)".into()),
+            credential_account: None,
+        };
+        assert_eq!(
+            provider_repository_web_url(&bad_scheme, "operator/demo-app"),
+            None
+        );
+    }
 }

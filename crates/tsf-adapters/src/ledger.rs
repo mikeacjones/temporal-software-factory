@@ -63,52 +63,10 @@ pub struct CheckOutcomePersistence<'a> {
 }
 
 /// One row of the `runs` table (Spec §1.6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunRecord {
-    pub run_ulid: String,
-    pub workitem_id: String,
-    pub project_id: String,
-    pub repo: String,
-    pub task: String,
-    pub tier: String,
-    pub runner_pool: String,
-    pub harness: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub epoch_id: i64,
-    pub base_sha: Option<String>,
-    pub head_sha: Option<String>,
-    pub failure_bucket: Option<String>,
-    pub fault_code: Option<String>,
-    pub failure_sig_hash: Option<String>,
-    pub duration_ms: Option<i64>,
-    pub turns: Option<i64>,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub cache_read_tokens: Option<i64>,
-    pub thinking_tokens: Option<i64>,
-    pub landed_at_ms: Option<i64>,
-    pub archive_pruned_stage: i64,
-    pub started_at_ms: i64,
-    pub finished_at_ms: Option<i64>,
-}
-
-/// Bounded (`<= 64 KiB`) FTS5 search excerpt indexed for a single Run (`runs_fts`, Spec §1.6).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RunFtsEntry {
-    pub summary_text: String,
-    pub findings_text: String,
-    pub check_excerpt: String,
-    pub tool_signatures: String,
-}
-
-/// Detailed view of a persisted Run (`tsf ctl runs show`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunDetail {
-    pub run: RunRecord,
-    pub fts: Option<RunFtsEntry>,
-    pub events: Vec<EventRow>,
-}
+pub use tsf_policy::console_contracts_v2::{
+    CiHealthRow, DiscoveryRow, EventRow, ProjectRollupRow, RunDetail, RunFtsEntry, RunRecord,
+    RunSearchHit, UiInboxStateRow,
+};
 
 /// Filter parameters for [`RunsLedger::list_runs`] (`tsf ctl runs list`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -128,14 +86,6 @@ pub struct RunSearchFilter {
     pub project_id: Option<String>,
     pub repo: Option<String>,
     pub limit: Option<usize>,
-}
-
-/// Ranked FTS5 search match returned by [`RunsLedger::search_runs`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunSearchHit {
-    pub run: RunRecord,
-    pub rank: f64,
-    pub snippet: String,
 }
 
 /// One row of `quota_snapshots` (Spec §1.6).
@@ -204,65 +154,7 @@ pub struct EventInsert {
 }
 
 /// One persisted row of the cursor-ordered `events` table (Spec §1.6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventRow {
-    pub cursor_id: i64,
-    pub project_id: String,
-    pub channel_path: String,
-    pub thread_id: String,
-    pub workitem_id: Option<String>,
-    pub run_ulid: Option<String>,
-    pub block_schema: String,
-    pub actionable: bool,
-    pub prompt_rev: Option<i64>,
-    pub issue_body_sha256: Option<String>,
-    pub payload_json: String,
-    pub created_at_ms: i64,
-}
-
-/// One row of `ui_inbox_state` (Spec §1.6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiInboxStateRow {
-    pub thread_id: String,
-    pub unread_from_cursor: i64,
-    pub is_unread: bool,
-    pub snoozed_until_ms: Option<i64>,
-    pub last_reply_cursor: Option<i64>,
-    pub updated_at_ms: i64,
-}
-
 /// One row of the `discoveries` Evidence blackboard table (Spec §1.6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveryRow {
-    pub discovery_id: String,
-    pub project_id: String,
-    pub repo: String,
-    pub kind: String,
-    pub anchor_hash: String,
-    pub paths_json: String,
-    pub symbol: Option<String>,
-    pub summary: String,
-    pub status: String,
-    pub source_run_ulid: String,
-    pub created_at_ms: i64,
-    pub expires_at_ms: i64,
-}
-
-/// One row of `ci_health` (Spec §1.6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CiHealthRow {
-    pub sighting_id: i64,
-    pub project_id: String,
-    pub repo: String,
-    pub step_name: String,
-    pub event_kind: String,
-    pub duration_ms: i64,
-    pub failure_sig_hash: Option<String>,
-    pub fault_code: Option<String>,
-    pub run_ulid: String,
-    pub recorded_at_ms: i64,
-}
-
 /// One row of `scout_cursors` (Spec §1.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScoutCursorRow {
@@ -306,17 +198,6 @@ pub struct RunArchivePruneCandidate {
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
     pub archive_pruned_stage: i64,
-}
-
-/// One row of `project_rollups` (Spec §1.6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectRollupRow {
-    pub project_id: String,
-    pub merged_delivery_prs: i64,
-    pub retro_watermark_pr_count: i64,
-    pub last_post_merge_break_at_ms: Option<i64>,
-    pub last_human_revert_at_ms: Option<i64>,
-    pub rolling_outcomes_json: String,
 }
 
 /// One row of `upstream_watch_cursors` (Schema v2, Spec §2.2, ADR-0016).
@@ -1247,7 +1128,8 @@ impl RunsLedger {
             "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
                     head_sha, policy, conclusion, summary_title, summary_markdown,
                     status, attempt_count, external_check_id, published_sha, context_name,
-                    published_at_ms, last_error, created_at_ms, updated_at_ms
+                    published_at_ms, last_error, created_at_ms, updated_at_ms,
+                    pr_number, verification_target
              FROM brake_publications
              WHERE run_id = ?1
              ORDER BY created_at_ms ASC, external_id ASC",
@@ -1270,13 +1152,266 @@ impl RunsLedger {
             "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
                     head_sha, policy, conclusion, summary_title, summary_markdown,
                     status, attempt_count, external_check_id, published_sha, context_name,
-                    published_at_ms, last_error, created_at_ms, updated_at_ms
+                    published_at_ms, last_error, created_at_ms, updated_at_ms,
+                    pr_number, verification_target
              FROM brake_publications
              WHERE status = 'pending' AND policy != 'ledger_only'
              ORDER BY updated_at_ms ASC, created_at_ms ASC, external_id ASC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], row_to_brake_publication_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// List durable [`BrakePublicationRecord`] rows for `project_id`, newest first
+    /// (backed by `idx_brake_pub_project`, Console API v2).
+    pub fn list_brake_publications_for_project(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<BrakePublicationRecord>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
+                    head_sha, policy, conclusion, summary_title, summary_markdown,
+                    status, attempt_count, external_check_id, published_sha, context_name,
+                    published_at_ms, last_error, created_at_ms, updated_at_ms,
+                    pr_number, verification_target
+             FROM brake_publications
+             WHERE project_id = ?1
+             ORDER BY created_at_ms DESC, updated_at_ms DESC, external_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![project_id, limit as i64],
+            row_to_brake_publication_record,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// List distinct non-empty `workitem_id` values associated with a pull request across:
+    /// 1. `brake_publications` rows matching `(project_id, git_host, repository, pr_number)`
+    ///    (covers clean passing ticket-backed PRs even when zero failure/review-finding events exist),
+    /// 2. production `{project_id}/prs` events (matching `pr_number` + repository/host), AND
+    /// 3. legacy `{project_id}/pr/{pr_number}` channels, with explicit SQL `LIMIT` (Standards P1-1).
+    pub fn list_workitem_ids_for_pr(
+        &self,
+        project_id: &str,
+        git_host: &str,
+        repository: &str,
+        pr_number: u64,
+        limit: usize,
+    ) -> Result<Vec<String>, LedgerError> {
+        let legacy_channel = format!("{project_id}/pr/{pr_number}");
+        let prod_channel = format!("{project_id}/prs");
+        let short_repo = repository
+            .rsplit_once('/')
+            .map(|(_, r)| r)
+            .unwrap_or(repository);
+        let mut stmt = self.conn.prepare(
+            "SELECT workitem_id FROM (
+                 SELECT DISTINCT bp.workitem_id AS workitem_id
+                 FROM brake_publications bp
+                 WHERE bp.project_id = ?1
+                   AND LOWER(bp.git_host) = LOWER(?6)
+                   AND LOWER(bp.repository) = LOWER(?4)
+                   AND bp.pr_number = ?5
+                   AND bp.workitem_id != ''
+                 UNION
+                 SELECT DISTINCT e.workitem_id AS workitem_id
+                 FROM events e
+                 LEFT JOIN runs r ON e.run_ulid = r.run_ulid
+                 WHERE e.project_id = ?1
+                   AND e.workitem_id IS NOT NULL
+                   AND e.workitem_id != ''
+                   AND (
+                       (
+                           e.channel_path = ?2
+                           AND LOWER(?6) = 'github'
+                           AND (r.repo IS NULL OR LOWER(r.repo) = LOWER(?4))
+                       )
+                       OR (
+                           e.channel_path = ?3
+                           AND json_valid(e.payload_json)
+                           AND CAST(json_extract(e.payload_json, '$.pr_number') AS INTEGER) = ?5
+                           AND json_extract(e.payload_json, '$.public_repo') IS NULL
+                           AND (
+                               (
+                                   instr(
+                                       COALESCE(
+                                           NULLIF(json_extract(e.payload_json, '$.repo'), ''),
+                                           NULLIF(json_extract(e.payload_json, '$.repository'), ''),
+                                           ''
+                                       ),
+                                       '/'
+                                   ) > 0
+                                   AND LOWER(COALESCE(
+                                       NULLIF(json_extract(e.payload_json, '$.repo'), ''),
+                                       NULLIF(json_extract(e.payload_json, '$.repository'), '')
+                                   )) = LOWER(?4)
+                               )
+                               OR (
+                                   instr(
+                                       COALESCE(
+                                           NULLIF(json_extract(e.payload_json, '$.repo'), ''),
+                                           NULLIF(json_extract(e.payload_json, '$.repository'), ''),
+                                           ''
+                                       ),
+                                       '/'
+                                   ) = 0
+                                   AND (
+                                       COALESCE(
+                                           NULLIF(json_extract(e.payload_json, '$.repo'), ''),
+                                           NULLIF(json_extract(e.payload_json, '$.repository'), ''),
+                                           ''
+                                       ) = ''
+                                       OR LOWER(COALESCE(
+                                           NULLIF(json_extract(e.payload_json, '$.repo'), ''),
+                                           NULLIF(json_extract(e.payload_json, '$.repository'), '')
+                                       )) = LOWER(?7)
+                                   )
+                                   AND (r.repo IS NULL OR r.repo = '' OR LOWER(r.repo) = LOWER(?4))
+                                   AND (
+                                       e.workitem_id NOT LIKE 'workitem/%'
+                                       OR e.workitem_id LIKE 'workitem/v2/%'
+                                       OR LOWER(e.workitem_id) LIKE 'workitem/' || LOWER(?4) || '/%'
+                                   )
+                               )
+                           )
+                           AND (
+                               json_extract(e.payload_json, '$.git_host') IS NULL
+                               OR LOWER(json_extract(e.payload_json, '$.git_host')) = LOWER(?6)
+                           )
+                       )
+                   )
+             )
+             ORDER BY workitem_id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                project_id,
+                legacy_channel,
+                prod_channel,
+                repository,
+                pr_number as i64,
+                git_host,
+                short_repo,
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            if out.len() >= limit {
+                break;
+            }
+            let wi_id = row?;
+            // Standards P2-2 & P2-5: Verify structured `WorkItemIdentity` host & repository match
+            // BEFORE applying `limit`, so unrelated v2 ticket IDs on another `(git_host, repo)`
+            // can never match OR crowd out a matching ticket!
+            if let Ok(identity) = tsf_policy::identity::WorkItemIdentity::from_workflow_id(&wi_id) {
+                let id_repo = identity.repository();
+                if !id_repo.repository.eq_ignore_ascii_case(repository) {
+                    continue;
+                }
+                // Standards P2-1: Legacy `workitem/<owner>/<repo>/...` IDs parse with
+                // `GitHostId::github()`, so enforce exact `git_host` match for BOTH v1 and v2 IDs!
+                if !id_repo.git_host.as_str().eq_ignore_ascii_case(git_host) {
+                    continue;
+                }
+            }
+            out.push(wi_id);
+        }
+        Ok(out)
+    }
+
+    /// List durable [`BrakePublicationRecord`] rows for a specific pull request filtered
+    /// directly by `(project_id, git_host, repository, policy = 'pull_request')` and matching
+    /// `pr_number`, canonical PR workitem ID, or `linked_workitem_ids` in SQL BEFORE `LIMIT`
+    /// so older PRs are never truncated by newer PRs and companion repositories sharing the same
+    /// PR number never bleed across repositories (Standards P1-1, P1-2, Spec P2-2).
+    pub fn list_brake_publications_for_pr(
+        &self,
+        project_id: &str,
+        git_host: &str,
+        repository: &str,
+        pr_number: u64,
+        linked_workitem_ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<BrakePublicationRecord>, LedgerError> {
+        use rusqlite::types::Value as SqlValue;
+
+        let canonical_pr_wi = tsf_policy::identity::GitHostId::new(git_host)
+            .ok()
+            .and_then(|host| {
+                let repo_ref = tsf_policy::identity::RepositoryRef::new(host, repository, None).ok()?;
+                let wi = tsf_policy::identity::WorkItemIdentity::PullRequest {
+                    pull_request: tsf_policy::identity::PullRequestRef {
+                        repository: repo_ref,
+                        pull_request_id: pr_number.to_string(),
+                        display_key: format!("#{pr_number}"),
+                        web_url: None,
+                    },
+                };
+                wi.to_workflow_id().ok()
+            });
+
+        let pr_suffix = format!("%/pr/{pr_number}");
+        let mut sql = String::from(
+            "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
+                    head_sha, policy, conclusion, summary_title, summary_markdown,
+                    status, attempt_count, external_check_id, published_sha, context_name,
+                    published_at_ms, last_error, created_at_ms, updated_at_ms,
+                    pr_number, verification_target
+             FROM brake_publications
+             WHERE project_id = ?
+               AND LOWER(git_host) = LOWER(?)
+               AND LOWER(repository) = LOWER(?)
+               AND policy = 'pull_request'
+               AND (
+                   pr_number = ?
+                   OR (pr_number IS NULL AND workitem_id LIKE ?)",
+        );
+        let mut bound: Vec<SqlValue> = vec![
+            SqlValue::Text(project_id.to_string()),
+            SqlValue::Text(git_host.to_string()),
+            SqlValue::Text(repository.to_string()),
+            SqlValue::Integer(pr_number as i64),
+            SqlValue::Text(pr_suffix),
+        ];
+        if let Some(canon) = canonical_pr_wi {
+            sql.push_str(" OR (pr_number IS NULL AND workitem_id = ?)");
+            bound.push(SqlValue::Text(canon));
+        }
+        if !linked_workitem_ids.is_empty() {
+            sql.push_str(" OR (pr_number IS NULL AND workitem_id IN (");
+            for (idx, wi) in linked_workitem_ids.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+                bound.push(SqlValue::Text(wi.clone()));
+            }
+            sql.push_str("))");
+        }
+        sql.push_str(
+            ")
+             ORDER BY created_at_ms DESC, updated_at_ms DESC, external_id ASC
+             LIMIT ?",
+        );
+        bound.push(SqlValue::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(bound),
+            row_to_brake_publication_record,
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -1293,7 +1428,8 @@ impl RunsLedger {
                 "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
                         head_sha, policy, conclusion, summary_title, summary_markdown,
                         status, attempt_count, external_check_id, published_sha, context_name,
-                        published_at_ms, last_error, created_at_ms, updated_at_ms
+                        published_at_ms, last_error, created_at_ms, updated_at_ms,
+                        pr_number, verification_target
                  FROM brake_publications
                  WHERE external_id = ?1",
                 params![external_id],
@@ -3441,7 +3577,8 @@ CREATE TABLE IF NOT EXISTS interactive_approvals (
     execution_result           TEXT,
     expires_at_ms              INTEGER NOT NULL,
     created_at_ms              INTEGER NOT NULL,
-    resolved_at_ms             INTEGER
+    resolved_at_ms             INTEGER,
+    execution_github_hostname  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_iapprovals_status ON interactive_approvals(status, expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_iapprovals_created ON interactive_approvals(created_at_ms);
@@ -3546,26 +3683,28 @@ CREATE TABLE IF NOT EXISTS forgejo_issue_labels (
 
 const SCHEMA_BRAKE_PUBLICATIONS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS brake_publications (
-    external_id       TEXT PRIMARY KEY,
-    project_id        TEXT NOT NULL,
-    workitem_id       TEXT NOT NULL,
-    run_id            TEXT NOT NULL,
-    git_host          TEXT NOT NULL,
-    repository        TEXT NOT NULL,
-    head_sha          TEXT NOT NULL,
-    policy            TEXT NOT NULL CHECK (policy IN ('ledger_only','pull_request','base_branch')),
-    conclusion        TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
-    summary_title     TEXT NOT NULL,
-    summary_markdown  TEXT NOT NULL,
-    status            TEXT NOT NULL CHECK (status IN ('pending','published','exhausted','not_required')),
-    attempt_count     INTEGER NOT NULL DEFAULT 0,
-    external_check_id TEXT,
-    published_sha     TEXT,
-    context_name      TEXT,
-    published_at_ms   INTEGER,
-    last_error        TEXT,
-    created_at_ms     INTEGER NOT NULL,
-    updated_at_ms     INTEGER NOT NULL
+    external_id         TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL,
+    workitem_id         TEXT NOT NULL,
+    run_id              TEXT NOT NULL,
+    git_host            TEXT NOT NULL,
+    repository          TEXT NOT NULL,
+    head_sha            TEXT NOT NULL,
+    policy              TEXT NOT NULL CHECK (policy IN ('ledger_only','pull_request','base_branch')),
+    conclusion          TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
+    summary_title       TEXT NOT NULL,
+    summary_markdown    TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN ('pending','published','exhausted','not_required')),
+    attempt_count       INTEGER NOT NULL DEFAULT 0,
+    external_check_id   TEXT,
+    published_sha       TEXT,
+    context_name        TEXT,
+    published_at_ms     INTEGER,
+    last_error          TEXT,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    pr_number           INTEGER,
+    verification_target TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_brake_pub_status ON brake_publications(status, updated_at_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_brake_pub_project ON brake_publications(project_id, created_at_ms DESC);
@@ -3697,15 +3836,24 @@ fn upsert_brake_publication_intent_conn(
     } else {
         BrakePublicationStatus::Pending.as_str()
     };
+    let verification_target_str = intent.verification_target.map(verification_target_as_str);
+    let pr_number_i64 = intent.pr_number.and_then(|n| i64::try_from(n).ok());
+    let normalized_ctx = intent
+        .context_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let inserted = conn.execute(
         "INSERT INTO brake_publications (
             external_id, project_id, workitem_id, run_id, git_host, repository,
             head_sha, policy, conclusion, summary_title, summary_markdown,
-            status, attempt_count, created_at_ms, updated_at_ms
+            status, attempt_count, context_name, created_at_ms, updated_at_ms,
+            pr_number, verification_target
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
-            ?12, 0, ?13, ?13
+            ?12, 0, ?13, ?14, ?14,
+            ?15, ?16
          )
          ON CONFLICT(external_id) DO NOTHING",
         params![
@@ -3721,62 +3869,157 @@ fn upsert_brake_publication_intent_conn(
             intent.summary_title,
             intent.summary_markdown,
             initial_status,
+            normalized_ctx,
             intent.created_at_ms,
+            pr_number_i64,
+            verification_target_str,
         ],
     )?;
     if inserted == 0 {
         // Key already existed — verify persisted intent identity matches exactly so
         // conflicting re-persistence fails closed and rolls back the transaction rather
-        // than silently retaining a stale SHA/verdict/host/policy record (Spec §2.6).
-        let existing: (String, String, String, String, String, String, String, String) = conn
-            .query_row(
-                "SELECT project_id, workitem_id, run_id, git_host, repository, head_sha, policy, conclusion
-                 FROM brake_publications WHERE external_id = ?1",
-                params![intent.external_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ))
-                },
-            )?;
-        let (ex_proj, ex_wi, ex_run, ex_host, ex_repo, ex_sha, ex_policy, ex_conclusion) = existing;
+        // than silently retaining a stale SHA/verdict/host/policy/PR/target/context record
+        // (Spec §2.6, Standards P2).
+        type ExistingBrakeIntentRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        );
+        let existing: ExistingBrakeIntentRow = conn.query_row(
+            "SELECT project_id, workitem_id, run_id, git_host, repository, head_sha, policy,
+                    conclusion, status, pr_number, verification_target, context_name
+             FROM brake_publications WHERE external_id = ?1",
+            params![intent.external_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )?;
+        let (
+            ex_proj,
+            ex_wi,
+            ex_run,
+            ex_host,
+            ex_repo,
+            ex_sha,
+            ex_policy,
+            ex_conclusion,
+            _ex_status,
+            ex_pr_number,
+            ex_target,
+            ex_ctx,
+        ) = existing;
         let mut mismatches = Vec::new();
         if ex_proj != intent.project_id {
-            mismatches.push(format!("project_id persisted='{ex_proj}' vs requested='{}'", intent.project_id));
+            mismatches.push(format!(
+                "project_id persisted='{ex_proj}' vs requested='{}'",
+                intent.project_id
+            ));
         }
         if ex_wi != intent.workitem_id {
-            mismatches.push(format!("workitem_id persisted='{ex_wi}' vs requested='{}'", intent.workitem_id));
+            mismatches.push(format!(
+                "workitem_id persisted='{ex_wi}' vs requested='{}'",
+                intent.workitem_id
+            ));
         }
         if ex_run != intent.run_id {
-            mismatches.push(format!("run_id persisted='{ex_run}' vs requested='{}'", intent.run_id));
+            mismatches.push(format!(
+                "run_id persisted='{ex_run}' vs requested='{}'",
+                intent.run_id
+            ));
         }
         if ex_host != intent.repository.git_host.as_str() {
-            mismatches.push(format!("git_host persisted='{ex_host}' vs requested='{}'", intent.repository.git_host.as_str()));
+            mismatches.push(format!(
+                "git_host persisted='{ex_host}' vs requested='{}'",
+                intent.repository.git_host.as_str()
+            ));
         }
         if ex_repo != intent.repository.repository {
-            mismatches.push(format!("repository persisted='{ex_repo}' vs requested='{}'", intent.repository.repository));
+            mismatches.push(format!(
+                "repository persisted='{ex_repo}' vs requested='{}'",
+                intent.repository.repository
+            ));
         }
         if ex_sha != intent.head_sha {
-            mismatches.push(format!("head_sha persisted='{ex_sha}' vs requested='{}'", intent.head_sha));
+            mismatches.push(format!(
+                "head_sha persisted='{ex_sha}' vs requested='{}'",
+                intent.head_sha
+            ));
         }
         if ex_policy != policy_str {
-            mismatches.push(format!("policy persisted='{ex_policy}' vs requested='{policy_str}'"));
+            mismatches.push(format!(
+                "policy persisted='{ex_policy}' vs requested='{policy_str}'"
+            ));
         }
         if ex_conclusion != conclusion_str {
-            mismatches.push(format!("conclusion persisted='{ex_conclusion}' vs requested='{conclusion_str}'"));
+            mismatches.push(format!(
+                "conclusion persisted='{ex_conclusion}' vs requested='{conclusion_str}'"
+            ));
+        }
+        // Nullable metadata columns added in Phase 4F (`pr_number`, `verification_target`,
+        // `context_name`): reject conflicting non-NULL values, while allowing migrated legacy
+        // `NULL` columns to be reconciled (backfilled) idempotently on retry (Standards P1-1).
+        if let (Some(ex), Some(req)) = (ex_pr_number, pr_number_i64)
+            && ex != req
+        {
+            mismatches.push(format!("pr_number persisted='{ex}' vs requested='{req}'"));
+        }
+        if let (Some(ex), Some(req)) = (ex_target.as_deref(), verification_target_str)
+            && ex != req
+        {
+            mismatches.push(format!(
+                "verification_target persisted='{ex}' vs requested='{req}'"
+            ));
+        }
+        if let (Some(ex), Some(req)) = (ex_ctx.as_deref(), normalized_ctx)
+            && ex != req
+        {
+            mismatches.push(format!("context_name persisted='{ex}' vs requested='{req}'"));
         }
         if !mismatches.is_empty() {
             return Err(LedgerError::BrakePublicationIntentConflict {
                 external_id: intent.external_id.clone(),
                 detail: mismatches.join("; "),
             });
+        }
+        let needs_backfill = (ex_pr_number.is_none() && pr_number_i64.is_some())
+            || (ex_target.is_none() && verification_target_str.is_some())
+            || (ex_ctx.is_none() && normalized_ctx.is_some());
+        if needs_backfill {
+            conn.execute(
+                "UPDATE brake_publications
+                 SET pr_number = COALESCE(pr_number, ?2),
+                     verification_target = COALESCE(verification_target, ?3),
+                     context_name = COALESCE(context_name, ?4)
+                 WHERE external_id = ?1",
+                params![
+                    intent.external_id,
+                    pr_number_i64,
+                    verification_target_str,
+                    normalized_ctx,
+                ],
+            )?;
         }
     }
     Ok(())
@@ -3792,32 +4035,35 @@ fn migrate_brake_publications_status_constraint_if_needed(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(sql) = table_sql
-        && !sql.contains("not_required")
-    {
+    let Some(sql) = table_sql else {
+        return Ok(());
+    };
+    if !sql.contains("not_required") {
         conn.execute_batch(
             "ALTER TABLE brake_publications RENAME TO brake_publications_old;
              CREATE TABLE brake_publications (
-                 external_id       TEXT PRIMARY KEY,
-                 project_id        TEXT NOT NULL,
-                 workitem_id       TEXT NOT NULL,
-                 run_id            TEXT NOT NULL,
-                 git_host          TEXT NOT NULL,
-                 repository        TEXT NOT NULL,
-                 head_sha          TEXT NOT NULL,
-                 policy            TEXT NOT NULL CHECK (policy IN ('ledger_only','pull_request','base_branch')),
-                 conclusion        TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
-                 summary_title     TEXT NOT NULL,
-                 summary_markdown  TEXT NOT NULL,
-                 status            TEXT NOT NULL CHECK (status IN ('pending','published','exhausted','not_required')),
-                 attempt_count     INTEGER NOT NULL DEFAULT 0,
-                 external_check_id TEXT,
-                 published_sha     TEXT,
-                 context_name      TEXT,
-                 published_at_ms   INTEGER,
-                 last_error        TEXT,
-                 created_at_ms     INTEGER NOT NULL,
-                 updated_at_ms     INTEGER NOT NULL
+                 external_id         TEXT PRIMARY KEY,
+                 project_id          TEXT NOT NULL,
+                 workitem_id         TEXT NOT NULL,
+                 run_id              TEXT NOT NULL,
+                 git_host            TEXT NOT NULL,
+                 repository          TEXT NOT NULL,
+                 head_sha            TEXT NOT NULL,
+                 policy              TEXT NOT NULL CHECK (policy IN ('ledger_only','pull_request','base_branch')),
+                 conclusion          TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
+                 summary_title       TEXT NOT NULL,
+                 summary_markdown    TEXT NOT NULL,
+                 status              TEXT NOT NULL CHECK (status IN ('pending','published','exhausted','not_required')),
+                 attempt_count       INTEGER NOT NULL DEFAULT 0,
+                 external_check_id   TEXT,
+                 published_sha       TEXT,
+                 context_name        TEXT,
+                 published_at_ms     INTEGER,
+                 last_error          TEXT,
+                 created_at_ms       INTEGER NOT NULL,
+                 updated_at_ms       INTEGER NOT NULL,
+                 pr_number           INTEGER,
+                 verification_target TEXT
              );
              INSERT INTO brake_publications (
                  external_id, project_id, workitem_id, run_id, git_host, repository,
@@ -3836,8 +4082,59 @@ fn migrate_brake_publications_status_constraint_if_needed(
              CREATE INDEX IF NOT EXISTS idx_brake_pub_status ON brake_publications(status, updated_at_ms ASC);
              CREATE INDEX IF NOT EXISTS idx_brake_pub_project ON brake_publications(project_id, created_at_ms DESC);",
         )?;
+    } else {
+        if !sql.contains("context_name") {
+            conn.execute_batch("ALTER TABLE brake_publications ADD COLUMN context_name TEXT;")?;
+        }
+        if !sql.contains("pr_number") {
+            conn.execute_batch("ALTER TABLE brake_publications ADD COLUMN pr_number INTEGER;")?;
+        }
+        if !sql.contains("verification_target") {
+            conn.execute_batch(
+                "ALTER TABLE brake_publications ADD COLUMN verification_target TEXT;",
+            )?;
+        }
+    }
+    // Create the PR-scoped index ONLY AFTER column migrations have ensured `pr_number` exists
+    // on both fresh and pre-Phase-4F SQLite databases (Standards P1-1).
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_brake_pub_pr ON brake_publications(project_id, git_host, repository, pr_number, created_at_ms DESC);",
+    )?;
+    // Idempotently add server-controlled `execution_github_hostname` column to
+    // `interactive_approvals` on existing databases so v2 approval resolution durably pins
+    // crash recovery to `github.com` without mutating `canonical_payload` / `payload_sha256`.
+    let approvals_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'interactive_approvals'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(tbl_sql) = approvals_sql
+        && !tbl_sql.contains("execution_github_hostname")
+    {
+        conn.execute_batch(
+            "ALTER TABLE interactive_approvals ADD COLUMN execution_github_hostname TEXT;",
+        )?;
     }
     Ok(())
+}
+
+fn verification_target_as_str(target: tsf_policy::identity::VerificationTarget) -> &'static str {
+    match target {
+        tsf_policy::identity::VerificationTarget::PullRequestHead => "pull_request_head",
+        tsf_policy::identity::VerificationTarget::ProposedMerge => "proposed_merge",
+        tsf_policy::identity::VerificationTarget::BaseBranch => "base_branch",
+    }
+}
+
+fn parse_verification_target(raw: &str) -> Option<tsf_policy::identity::VerificationTarget> {
+    match raw {
+        "pull_request_head" => Some(tsf_policy::identity::VerificationTarget::PullRequestHead),
+        "proposed_merge" => Some(tsf_policy::identity::VerificationTarget::ProposedMerge),
+        "base_branch" => Some(tsf_policy::identity::VerificationTarget::BaseBranch),
+        _ => None,
+    }
 }
 
 fn brake_policy_as_str(policy: BrakePublicationPolicy) -> &'static str {
@@ -3878,7 +4175,7 @@ fn row_to_brake_publication_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<
     let context_name: Option<String> = row.get(15)?;
     let published_at_ms: Option<i64> = row.get(16)?;
 
-    let receipt = match (published_sha, context_name, published_at_ms) {
+    let receipt = match (published_sha, context_name.clone(), published_at_ms) {
         (Some(sha), Some(ctx), Some(ts)) => Some(PublicationReceipt {
             external_id: external_id.clone(),
             external_check_id,
@@ -3911,6 +4208,14 @@ fn row_to_brake_publication_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<
         last_error: row.get(17)?,
         created_at_ms: row.get(18)?,
         updated_at_ms: row.get(19)?,
+        pr_number: row
+            .get::<_, Option<i64>>(20)?
+            .and_then(|n| u64::try_from(n).ok()),
+        verification_target: row
+            .get::<_, Option<String>>(21)?
+            .as_deref()
+            .and_then(parse_verification_target),
+        context_name,
     })
 }
 

@@ -3046,6 +3046,77 @@ pub fn onboarding_dry_run_workflows_meta_path(
     Some(parent.join(format!("{sha}.meta.json")))
 }
 
+/// Deterministic path for a persisted read-only pre-enrollment onboarding checkout snapshot
+/// qualified by `git_host`:
+/// - `github`: `<state_dir>/onboarding-workspaces/<sha256(owner/repo)>/<pinned_sha>/` (legacy compatible)
+/// - non-GitHub hosts: `<state_dir>/onboarding-workspaces/<sha256(git_host:owner/repo)>/<pinned_sha>/`
+pub fn onboarding_pinned_workspace_dir_for_host(
+    state_dir: &Path,
+    git_host: &tsf_policy::identity::GitHostId,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Option<PathBuf> {
+    if *git_host == tsf_policy::identity::GitHostId::github() {
+        return onboarding_pinned_workspace_dir(state_dir, owner, repo, pinned_sha);
+    }
+    let sha = pinned_sha.trim().to_ascii_lowercase();
+    if !is_valid_40_hex_sha_mcp(&sha) {
+        return None;
+    }
+    let owner_norm = owner.trim().to_ascii_lowercase();
+    let repo_norm = repo.trim().to_ascii_lowercase();
+    if owner_norm.is_empty() || repo_norm.is_empty() {
+        return None;
+    }
+    let host_norm = git_host.as_str().trim().to_ascii_lowercase();
+    let key_hash = sha256_hex(format!("{host_norm}:{owner_norm}/{repo_norm}").as_bytes());
+    Some(
+        state_dir
+            .join("onboarding-workspaces")
+            .join(key_hash)
+            .join(sha),
+    )
+}
+
+/// Sidecar metadata path (`<sha>.meta.json`) qualified by `git_host` (Spec P1-1).
+pub fn onboarding_pinned_workspace_meta_path_for_host(
+    state_dir: &Path,
+    git_host: &tsf_policy::identity::GitHostId,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+) -> Option<PathBuf> {
+    let dir = onboarding_pinned_workspace_dir_for_host(state_dir, git_host, owner, repo, pinned_sha)?;
+    let parent = dir.parent()?;
+    let sha = dir.file_name()?.to_str()?;
+    Some(parent.join(format!("{sha}.meta.json")))
+}
+
+/// Returns `Some(true)` if `<sha>.meta.json` exists and its `git_host` (defaulting unlabelled
+/// legacy metadata to `"github"`) matches `expected_git_host`, `Some(false)` if it exists with
+/// a different `git_host` (or corrupt JSON), and `None` if `<sha>.meta.json` does not exist.
+fn onboarding_meta_matches_git_host(
+    meta_path: &Path,
+    expected_git_host: &tsf_policy::identity::GitHostId,
+) -> Option<bool> {
+    let raw = match fs::read_to_string(meta_path) {
+        Ok(r) => r,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(false),
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Some(false);
+    };
+    let meta_host = val
+        .get("git_host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("github");
+    Some(meta_host.eq_ignore_ascii_case(expected_git_host.as_str()))
+}
+
 /// Shared host-owned repository default branch resolver used identically across MCP and wizard
 /// onboarding flows (Round-7 P2 #10, Round-8 P2 #10, Round-17 Standards P2-1, Round-39 Standards P2-1),
 /// in strict freshness order:
@@ -3060,15 +3131,48 @@ pub fn resolve_authoritative_default_branch(
     repo: &str,
     base_sha: &str,
 ) -> Option<String> {
+    resolve_authoritative_default_branch_for_host(
+        state_dir,
+        workspace_root,
+        &tsf_policy::identity::GitHostId::github(),
+        owner,
+        repo,
+        base_sha,
+    )
+}
+
+/// Provider-qualified variant of [`resolve_authoritative_default_branch`] enforcing `git_host`
+/// isolation so non-GitHub previews (e.g. `forgejo-local`) NEVER consume GitHub or legacy
+/// unlabelled `<sha>.meta.json` or GitHub bare mirror metadata (Spec P1-1).
+pub fn resolve_authoritative_default_branch_for_host(
+    state_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+    expected_git_host: &tsf_policy::identity::GitHostId,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> Option<String> {
+    let is_github = *expected_git_host == tsf_policy::identity::GitHostId::github();
     if let Some(sd) = state_dir {
-        // 1. Prefer FRESH pinned onboarding inspection metadata over potentially stale bare mirror HEAD.
-        for meta_path in [
-            onboarding_pinned_workspace_meta_path(sd, owner, repo, base_sha),
-            onboarding_dry_run_workflows_meta_path(sd, owner, repo, base_sha),
-        ]
-        .into_iter()
-        .flatten()
+        // 1. Prefer FRESH pinned onboarding inspection metadata matching `expected_git_host`.
+        let mut meta_candidates = Vec::new();
+        if let Some(p) =
+            onboarding_pinned_workspace_meta_path_for_host(sd, expected_git_host, owner, repo, base_sha)
         {
+            meta_candidates.push(p);
+        }
+        if !is_github
+            && let Some(p) = onboarding_pinned_workspace_meta_path(sd, owner, repo, base_sha)
+        {
+            meta_candidates.push(p);
+        }
+        if let Some(p) = onboarding_dry_run_workflows_meta_path(sd, owner, repo, base_sha) {
+            meta_candidates.push(p);
+        }
+        for meta_path in meta_candidates {
+            if onboarding_meta_matches_git_host(&meta_path, expected_git_host) != Some(true) {
+                continue;
+            }
             if let Ok(raw) = fs::read_to_string(&meta_path)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
                 && let Some(branch) = val
@@ -3080,9 +3184,10 @@ pub fn resolve_authoritative_default_branch(
             }
         }
 
-        // 2. Host bare mirror HEAD symref.
-        if let Ok(mirror) =
-            crate::git_mirror::BareMirrorStore::in_state_dir(sd).repo_mirror_path(owner, repo)
+        // 2. Host bare mirror HEAD symref (legacy `mirrors/<owner>/<repo>.git` is GitHub-scoped).
+        if is_github
+            && let Ok(mirror) =
+                crate::git_mirror::BareMirrorStore::in_state_dir(sd).repo_mirror_path(owner, repo)
             && mirror.exists()
             && let Ok(out) = Command::new("git")
                 .arg("--git-dir")
@@ -3212,17 +3317,45 @@ pub fn resolve_shared_pinned_onboarding_workspace(
     pinned_sha: &str,
     allow_dry_run_workflow_cache: bool,
 ) -> Option<PathBuf> {
+    resolve_shared_pinned_onboarding_workspace_for_host(
+        workspace_root,
+        state_dir,
+        &tsf_policy::identity::GitHostId::github(),
+        owner,
+        repo,
+        pinned_sha,
+        allow_dry_run_workflow_cache,
+    )
+}
+
+/// Provider-qualified variant of [`resolve_shared_pinned_onboarding_workspace`] enforcing
+/// `git_host` isolation on pinned workspaces, bare mirrors, and `<sha>.meta.json` sidecars
+/// (Spec P1-1):
+/// - Legacy unlabelled `<sha>.meta.json` and `BareMirrorStore` are strictly GitHub-scoped.
+/// - Non-GitHub hosts resolve provider-namespaced workspaces (`onboarding_pinned_workspace_dir_for_host`)
+///   or a legacy workspace ONLY when its `<sha>.meta.json` explicitly declares matching `git_host`.
+pub fn resolve_shared_pinned_onboarding_workspace_for_host(
+    workspace_root: Option<&Path>,
+    state_dir: Option<&Path>,
+    expected_git_host: &tsf_policy::identity::GitHostId,
+    owner: &str,
+    repo: &str,
+    pinned_sha: &str,
+    allow_dry_run_workflow_cache: bool,
+) -> Option<PathBuf> {
     let sha = pinned_sha.trim();
     if !is_valid_40_hex_sha_mcp(sha) {
         return None;
     }
+    let is_github = *expected_git_host == tsf_policy::identity::GitHostId::github();
     if let Some(ws) = workspace_root
         && crate::ci_workflow_parser::is_git_repo_or_bare_mirror(ws)
         && git_repo_contains_commit(ws, sha)
     {
         return Some(ws.to_path_buf());
     }
-    if let Some(sd) = state_dir
+    if is_github
+        && let Some(sd) = state_dir
         && let Ok(mirror) =
             crate::git_mirror::BareMirrorStore::in_state_dir(sd).repo_mirror_path(owner, repo)
         && mirror.is_dir()
@@ -3231,19 +3364,52 @@ pub fn resolve_shared_pinned_onboarding_workspace(
     {
         return Some(mirror);
     }
-    if let Some(sd) = state_dir
-        && let Some(pinned) = onboarding_pinned_workspace_dir(sd, owner, repo, sha)
-        && pinned.is_dir()
-    {
-        touch_onboarding_snapshot_access(&pinned);
-        return Some(pinned);
+    if let Some(sd) = state_dir {
+        if let Some(host_pinned) =
+            onboarding_pinned_workspace_dir_for_host(sd, expected_git_host, owner, repo, sha)
+            && host_pinned.is_dir()
+        {
+            let meta_ok = onboarding_pinned_workspace_meta_path_for_host(
+                sd,
+                expected_git_host,
+                owner,
+                repo,
+                sha,
+            )
+            .and_then(|mp| onboarding_meta_matches_git_host(&mp, expected_git_host))
+            .unwrap_or(true);
+            if meta_ok {
+                touch_onboarding_snapshot_access(&host_pinned);
+                return Some(host_pinned);
+            }
+        }
+        // For non-GitHub hosts, allow a legacy `<repo_hash>/<sha>` snapshot ONLY when its
+        // `<sha>.meta.json` explicitly binds `git_host == expected_git_host`.
+        if !is_github
+            && let Some(legacy_pinned) = onboarding_pinned_workspace_dir(sd, owner, repo, sha)
+            && legacy_pinned.is_dir()
+            && let Some(meta_path) = onboarding_pinned_workspace_meta_path(sd, owner, repo, sha)
+            && onboarding_meta_matches_git_host(&meta_path, expected_git_host) == Some(true)
+        {
+            touch_onboarding_snapshot_access(&legacy_pinned);
+            return Some(legacy_pinned);
+        }
     }
     if allow_dry_run_workflow_cache
         && let Some(sd) = state_dir
         && let Some(wf_cache) = onboarding_dry_run_workflows_dir(sd, owner, repo, sha)
         && wf_cache.is_dir()
     {
-        return Some(wf_cache);
+        let meta_match = onboarding_dry_run_workflows_meta_path(sd, owner, repo, sha)
+            .and_then(|mp| onboarding_meta_matches_git_host(&mp, expected_git_host));
+        let allowed = if is_github {
+            meta_match.unwrap_or(true)
+        } else {
+            meta_match == Some(true)
+        };
+        if allowed {
+            return Some(wf_cache);
+        }
     }
     None
 }
@@ -3997,6 +4163,14 @@ fn synthesize_config_pr_proposal_metadata(
     companion_repo_verifier: Option<&dyn OnboardingCompanionRepoVerifier>,
     probe_live_platforms: Option<&dyn Fn() -> Result<LiveHostPlatformsAndBudgets, String>>,
 ) -> Result<SynthesizedConfigPrMetadata, ToolCallFailure> {
+    // Server-controlled execution host pinning MUST never be spoofed by untrusted agent payloads.
+    if payload_val.get("github_hostname").is_some() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "forbidden_payload_field",
+            format!("agent {operation} payload must not specify server-controlled field 'github_hostname'"),
+        ));
+    }
     let parsed: McpConfigPrPayload = serde_json::from_value(payload_val.clone()).map_err(|e| {
         ToolCallFailure::new(
             JSONRPC_ERR_INVALID_PARAMS,

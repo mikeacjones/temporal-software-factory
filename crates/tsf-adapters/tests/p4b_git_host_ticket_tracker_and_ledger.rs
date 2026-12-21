@@ -1289,6 +1289,9 @@ fn durable_brake_publications_ledger_enforces_idempotency_and_retry_state_transi
         summary_title: "Checks passed".into(),
         summary_markdown: "All groups green".into(),
         created_at_ms: 1_770_000_000_000,
+        pr_number: Some(17),
+        verification_target: None,
+        context_name: None,
     };
 
     // 1. Atomic intent insert before external call -> pending, attempt_count = 0.
@@ -1808,6 +1811,9 @@ fn codex_p4b_p1_5_and_p2_2_atomic_check_outcome_persistence_rollback_and_idempot
         summary_title: "Checks failed".into(),
         summary_markdown: "Unit step failed".into(),
         created_at_ms: 1_780_000_001_500,
+        pr_number: Some(17),
+        verification_target: None,
+        context_name: None,
     };
 
     // 1. Atomic rollback: invalid event block_schema AFTER runs/ci_health/base_cache/brake_publications
@@ -2450,4 +2456,221 @@ async fn r3_p2_3_reconcile_plan_prefers_exact_plan_item_marker_over_earlier_lega
     assert!(g.created_issues.is_empty());
     assert_eq!(g.updated_issues.len(), 1);
     assert_eq!(g.updated_issues[0].0, 20);
+}
+
+#[test]
+fn existing_pre_phase4f_runs_ledger_db_migrates_idempotently_preserving_brake_publications() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("legacy-runs.sqlite");
+
+    // 1. Seed a real pre-Phase-4F (`92f2f0a`-format) SQLite DB whose `brake_publications` table
+    //    has `not_required` in its CHECK constraint, but LACKS `pr_number` and `verification_target`
+    //    (the exact existing DB shape that previously failed with `no such column: pr_number`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE brake_publications (
+                external_id       TEXT PRIMARY KEY,
+                project_id        TEXT NOT NULL,
+                workitem_id       TEXT NOT NULL,
+                run_id            TEXT NOT NULL,
+                git_host          TEXT NOT NULL,
+                repository        TEXT NOT NULL,
+                head_sha          TEXT NOT NULL,
+                policy            TEXT NOT NULL CHECK (policy IN ('ledger_only','pull_request','base_branch')),
+                conclusion        TEXT NOT NULL CHECK (conclusion IN ('success','failure','action_required','neutral')),
+                summary_title     TEXT NOT NULL,
+                summary_markdown  TEXT NOT NULL,
+                status            TEXT NOT NULL CHECK (status IN ('pending','published','exhausted','not_required')),
+                attempt_count     INTEGER NOT NULL DEFAULT 0,
+                external_check_id TEXT,
+                published_sha     TEXT,
+                context_name      TEXT,
+                published_at_ms   INTEGER,
+                last_error        TEXT,
+                created_at_ms     INTEGER NOT NULL,
+                updated_at_ms     INTEGER NOT NULL
+            );
+            INSERT INTO brake_publications (
+                external_id, project_id, workitem_id, run_id, git_host, repository,
+                head_sha, policy, conclusion, summary_title, summary_markdown,
+                status, attempt_count, context_name, created_at_ms, updated_at_ms
+            ) VALUES (
+                'tsf-legacy-pending-1',
+                'shelfarr',
+                'workitem/mikeacjones/shelfarr/pr/17',
+                '01JLEGACY00000000000000001',
+                'github',
+                'mikeacjones/shelfarr',
+                '1111222233334444555566667777888899990000',
+                'pull_request',
+                'success',
+                'Checks passed',
+                'Legacy pending publication',
+                'pending',
+                1,
+                'tsf/adversarial-verify',
+                1770000000000,
+                1770000005000
+            );",
+        )
+        .expect("seed legacy brake_publications");
+    }
+
+    // 2. Open via `RunsLedger::open` TWICE to prove migration succeeds cleanly and is idempotent!
+    {
+        let ledger = RunsLedger::open(&db_path).expect("first migration open must succeed");
+        let pending = ledger
+            .list_pending_brake_publications(10)
+            .expect("list pending after first open");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].external_id, "tsf-legacy-pending-1");
+        assert_eq!(
+            pending[0].context_name.as_deref(),
+            Some("tsf/adversarial-verify")
+        );
+        assert_eq!(pending[0].pr_number, None);
+        assert_eq!(pending[0].verification_target, None);
+    }
+    {
+        let ledger = RunsLedger::open(&db_path).expect("second idempotent open must succeed");
+        let rec = ledger
+            .get_brake_publication("tsf-legacy-pending-1")
+            .expect("query preserved row")
+            .expect("legacy pending row must be preserved");
+        assert_eq!(rec.status, BrakePublicationStatus::Pending);
+        assert_eq!(rec.attempt_count, 1);
+        assert_eq!(rec.context_name.as_deref(), Some("tsf/adversarial-verify"));
+
+        // 3. Standards P1-1: Re-persisting the migrated legacy row on retry with newly populated
+        //    nullable metadata (`pr_number`, `verification_target`) MUST succeed and backfill
+        //    without throwing a conflict error!
+        let mut retry_intent = BrakePublicationIntent {
+            external_id: "tsf-legacy-pending-1".into(),
+            project_id: "shelfarr".into(),
+            workitem_id: "workitem/mikeacjones/shelfarr/pr/17".into(),
+            run_id: "01JLEGACY00000000000000001".into(),
+            repository: RepositoryRef::new(GitHostId::github(), "mikeacjones/shelfarr", None)
+                .unwrap(),
+            head_sha: "1111222233334444555566667777888899990000".into(),
+            policy: BrakePublicationPolicy::PullRequest,
+            conclusion: CheckRunConclusion::Success,
+            summary_title: "Checks passed".into(),
+            summary_markdown: "Legacy pending publication".into(),
+            created_at_ms: 1_770_000_000_000,
+            pr_number: Some(17),
+            verification_target: Some(tsf_policy::identity::VerificationTarget::PullRequestHead),
+            context_name: Some("tsf/adversarial-verify".into()),
+        };
+        let backfilled = ledger
+            .upsert_brake_publication_intent(&retry_intent)
+            .expect("migrated legacy row retry MUST reconcile nullable metadata without conflict");
+        assert_eq!(backfilled.pr_number, Some(17));
+        assert_eq!(
+            backfilled.verification_target,
+            Some(tsf_policy::identity::VerificationTarget::PullRequestHead)
+        );
+        assert_eq!(
+            backfilled.context_name.as_deref(),
+            Some("tsf/adversarial-verify")
+        );
+
+        // 4. Subsequent contradictory non-NULL `pr_number` MUST STILL fail closed with conflict!
+        retry_intent.pr_number = Some(99);
+        let err = ledger
+            .upsert_brake_publication_intent(&retry_intent)
+            .expect_err("contradictory non-NULL pr_number must reject with conflict");
+        assert!(
+            matches!(
+                err,
+                tsf_adapters::ledger::LedgerError::BrakePublicationIntentConflict { .. }
+            ),
+            "expected BrakePublicationIntentConflict, got {err:?}"
+        );
+
+        // 5. Standards P2-3: Bare short repo payload (`"repo": "app"`) linked to a conflicting
+        //    full slug (`"second/app"`) MUST NOT match `"org/app"`!
+        ledger
+            .upsert_run(
+                &tsf_adapters::ledger::RunRecord {
+                    run_ulid: "01JSHORTREPO00000000000001".into(),
+                    workitem_id: "workitem/second/app/issue/5".into(),
+                    project_id: "multi".into(),
+                    repo: "second/app".into(),
+                    task: "review".into(),
+                    tier: "standard".into(),
+                    runner_pool: "linux-standard".into(),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    epoch_id: 1,
+                    base_sha: None,
+                    head_sha: None,
+                    failure_bucket: None,
+                    fault_code: None,
+                    failure_sig_hash: None,
+                    duration_ms: None,
+                    turns: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    thinking_tokens: None,
+                    landed_at_ms: None,
+                    archive_pruned_stage: 0,
+                    started_at_ms: 1_770_000_010_000,
+                    finished_at_ms: None,
+                },
+                None,
+            )
+            .unwrap();
+        ledger
+            .append_event(&tsf_adapters::ledger::EventInsert {
+                project_id: "multi".into(),
+                channel_path: "multi/prs".into(),
+                thread_id: "workitem/second/app/issue/5".into(),
+                workitem_id: Some("workitem/second/app/issue/5".into()),
+                run_ulid: Some("01JSHORTREPO00000000000001".into()),
+                block_schema: "review-finding@1".into(),
+                actionable: false,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: serde_json::json!({ "pr_number": 5, "repo": "app" }).to_string(),
+                created_at_ms: 1_770_000_011_000,
+            })
+            .unwrap();
+        let org_app_items = ledger
+            .list_workitem_ids_for_pr("multi", "github", "org/app", 5, 10)
+            .unwrap();
+        assert!(
+            org_app_items.is_empty(),
+            "bare short repo 'app' for run on 'second/app' must NOT match 'org/app': {org_app_items:?}"
+        );
+
+        // 6. Standards P2-2: Even with ZERO `runs` row, a `workitem/v2/...` ticket for Forgejo
+        //    `second/app` on a bare `"repo": "app"` event MUST NOT match GitHub `org/app`!
+        ledger
+            .append_event(&tsf_adapters::ledger::EventInsert {
+                project_id: "multi".into(),
+                channel_path: "multi/prs".into(),
+                thread_id: "workitem/v2/ticket/forgejo-local/forgejo-local/second%2Fapp/8".into(),
+                workitem_id: Some(
+                    "workitem/v2/ticket/forgejo-local/forgejo-local/second%2Fapp/8".into(),
+                ),
+                run_ulid: None,
+                block_schema: "review-finding@1".into(),
+                actionable: false,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: serde_json::json!({ "pr_number": 8, "repo": "app" }).to_string(),
+                created_at_ms: 1_770_000_012_000,
+            })
+            .unwrap();
+        let org_app_v2_items = ledger
+            .list_workitem_ids_for_pr("multi", "github", "org/app", 8, 10)
+            .unwrap();
+        assert!(
+            org_app_v2_items.is_empty(),
+            "Forgejo v2 ticket on 'second/app' with no Run row must NOT match GitHub 'org/app': {org_app_v2_items:?}"
+        );
+    }
 }

@@ -761,6 +761,7 @@ pub async fn run_ingress_daemon(
     }
     let processor = Arc::new(processor_builder);
 
+    let console_host_cfg = host_cfg.clone();
     let webhook_bind = args.webhook_bind.unwrap_or(host_cfg.ingress.webhook_bind);
     let ui_bind = args.ui_bind.unwrap_or(host_cfg.ingress.ui_bind);
 
@@ -858,6 +859,7 @@ pub async fn run_ingress_daemon(
         tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
     ))
     .with_app_ids_by_owner(host_cfg.github.app_ids_by_owner())
+    .with_host_config(console_host_cfg)
     .with_schedules(Arc::new(TemporalUiScheduleClient::new(
         temporal_client.clone(),
         state_dir.clone(),

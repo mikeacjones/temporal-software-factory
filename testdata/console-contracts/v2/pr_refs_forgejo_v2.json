@@ -1,0 +1,49 @@
+{
+  "brake_publications": [
+    {
+      "attempt_count": 1,
+      "conclusion": "success",
+      "context_name": "tsf/check",
+      "policy": "pull_request",
+      "published_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "receipt": {
+        "context_name": "tsf/check",
+        "external_check_id": "status-701",
+        "external_id": "tsf/demo-app/workitem/v2/pr/forgejo-local/operator%2Fdemo-app/7/01JCONTRACTV20000000000003",
+        "published_at_ms": 1797695020000,
+        "published_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "repository": {
+        "git_host": "forgejo-local",
+        "repository": "operator/demo-app",
+        "web_url": "https://forgejo.local/operator/demo-app"
+      },
+      "state": "published",
+      "target": "pull_request_head"
+    }
+  ],
+  "linked_tickets": [
+    {
+      "display_key": "#3",
+      "ticket_id": "3",
+      "tracker": "forgejo-local",
+      "web_url": "https://forgejo.local/operator/demo-app/issues/3"
+    }
+  ],
+  "project_id": "demo-app",
+  "pull_request": {
+    "display_key": "#7",
+    "pull_request_id": "7",
+    "repository": {
+      "git_host": "forgejo-local",
+      "repository": "operator/demo-app",
+      "web_url": "https://forgejo.local/operator/demo-app"
+    },
+    "web_url": "https://forgejo.local/operator/demo-app/pulls/7"
+  },
+  "repository": {
+    "git_host": "forgejo-local",
+    "repository": "operator/demo-app",
+    "web_url": "https://forgejo.local/operator/demo-app"
+  }
+}

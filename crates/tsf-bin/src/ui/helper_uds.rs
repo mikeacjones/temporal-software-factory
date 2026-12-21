@@ -32,7 +32,9 @@ use tsf_adapters::keychain::random_hex;
 use zeroize::Zeroizing;
 
 use crate::ui::auth::{LOCAL_CAPABILITY_HEADER, enforce_local_uds_capability};
-use crate::ui::{UiConsoleState, actions, bootstrap_ops, console_routes, onboarding_routes};
+use crate::ui::{
+    UiConsoleState, actions, bootstrap_ops, console_routes, console_v2_routes, onboarding_routes,
+};
 
 /// Default UDS socket filename inside `<state_dir>/run/`.
 pub const CONSOLE_LOCAL_SOCKET_NAME: &str = "console-local.sock";
@@ -358,13 +360,16 @@ pub fn build_local_helper_router(
         .method_not_allowed_fallback(local_not_found)
         .fallback(local_not_found)
         .layer(middleware::from_fn_with_state(
-            cap,
+            Arc::clone(&cap),
             enforce_local_uds_capability,
         ))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
+
+    let local_v2 = console_v2_routes::build_local_v2_router(state, cap);
 
     Router::new()
         .nest("/local/v1", local_v1)
+        .nest("/local/v2", local_v2)
         .fallback(local_not_found)
 }
 
