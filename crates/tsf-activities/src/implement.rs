@@ -1314,12 +1314,19 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
     > {
         Box::pin(async move {
             let mut bindings = self.resolve_bindings(&input)?;
-            // P1-7 (Round 9): Standalone PR Rework (`workitem/.../pr/<n>`) carries the PR number
-            // on `primary_git_host` in `input.issue_number`, NOT an issue number on a Ticket
-            // tracker. Route discussion updates strictly through `GitHost::publish_pr_discussion_update`
-            // (never fabricating a TicketTrackerId from primary_git_host)!
+            // P1-7 (Round 9) & P1-4 (Round 10): Standalone PR Rework (`workitem/.../pr/<n>`)
+            // carries the PR number on the PR's OWN Git host (including companion repos!).
+            // Resolve the owning repository's GitHostId and route discussion updates strictly
+            // through `GitHost::publish_pr_discussion_update`!
             let is_standalone_pr_workitem = input.workitem_id.contains("/pr/");
             if is_standalone_pr_workitem {
+                bindings.primary_git_host = crate::runner_common::resolve_repo_git_host_for_slug(
+                    &self.state_dir,
+                    Some(&input.project_id),
+                    &input.owner,
+                    &input.repo,
+                )
+                .unwrap_or_else(|_| bindings.primary_git_host.clone());
                 bindings.standalone_pr_mode = true;
             }
             let effective_role = match &input.effect {

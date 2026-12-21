@@ -1486,24 +1486,49 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 else {
                                     continue;
                                 };
+                                // P1-6 (Round 10): Never certify a companion PR whose head SHA
+                                // advanced past the reviewed mirror snapshot, and propagate Brake
+                                // publication failures before attempting human handoff.
+                                let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+                                if let Ok(reviewed_comp_sha) = mirrors.resolve_commit_sha_for_host(
+                                    &comp_host,
+                                    &comp.owner,
+                                    &comp.name,
+                                    &format!("refs/heads/{primary_head_ref}"),
+                                ) && reviewed_comp_sha != comp_pr.head_sha
+                                {
+                                    return Err(ActivityError::Application(Box::new(
+                                        ApplicationFailure::non_retryable(format!(
+                                            "companion PR {comp_slug}#{} head SHA moved from reviewed '{}' to '{}' before Automated review publication",
+                                            comp_pr.pull_request.pull_request_id,
+                                            reviewed_comp_sha,
+                                            comp_pr.head_sha
+                                        )),
+                                    )));
+                                }
                                 if !comp_pr.head_sha.is_empty() {
-                                    let _ = host
-                                        .publish_brake(&BrakePublicationRequest {
-                                            external_id: format!(
-                                                "tsf-review-{}-{}",
-                                                input.run_id, comp_pr.head_sha
-                                            ),
-                                            repository: comp_repo_ref,
-                                            head_sha: comp_pr.head_sha.clone(),
-                                            context_name: AUTOMATED_REVIEW_CHECK_NAME.into(),
-                                            conclusion,
-                                            summary_title: title.clone(),
-                                            summary_markdown: summary.clone(),
-                                            details_text: (!findings_fts.is_empty())
-                                                .then_some(findings_fts.clone()),
-                                            policy: BrakePublicationPolicy::PullRequest,
-                                        })
-                                        .await;
+                                    host.publish_brake(&BrakePublicationRequest {
+                                        external_id: format!(
+                                            "tsf-review-{}-{}",
+                                            input.run_id, comp_pr.head_sha
+                                        ),
+                                        repository: comp_repo_ref,
+                                        head_sha: comp_pr.head_sha.clone(),
+                                        context_name: AUTOMATED_REVIEW_CHECK_NAME.into(),
+                                        conclusion,
+                                        summary_title: title.clone(),
+                                        summary_markdown: summary.clone(),
+                                        details_text: (!findings_fts.is_empty())
+                                            .then_some(findings_fts.clone()),
+                                        policy: BrakePublicationPolicy::PullRequest,
+                                    })
+                                    .await
+                                    .map_err(|err| {
+                                        git_host_error_to_activity_error(
+                                            "publish_brake(companion_automated_review)",
+                                            err,
+                                        )
+                                    })?;
                                 }
                                 if *handoff_to_human_review
                                     && blocking_count == 0
@@ -1535,24 +1560,48 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             else {
                                 continue;
                             };
+                            let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+                            if let Ok(reviewed_comp_sha) = mirrors.resolve_commit_sha_for_host(
+                                &comp_host,
+                                &comp.owner,
+                                &comp.name,
+                                &format!("refs/heads/{primary_head_ref}"),
+                            ) && reviewed_comp_sha != comp_pr.head_sha
+                            {
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "companion PR {}/{}#{} head SHA moved from reviewed '{}' to '{}' before Automated review publication",
+                                        comp.owner,
+                                        comp.name,
+                                        comp_pr.number,
+                                        reviewed_comp_sha,
+                                        comp_pr.head_sha
+                                    )),
+                                )));
+                            }
                             if !comp_pr.head_sha.is_empty() {
-                                let _ = gh
-                                    .create_check_run(
-                                        &comp.owner,
-                                        &comp.name,
-                                        &CreateCheckRunRequest {
-                                            name: AUTOMATED_REVIEW_CHECK_NAME.into(),
-                                            head_sha: comp_pr.head_sha.clone(),
-                                            status: "completed".into(),
-                                            conclusion: Some(conclusion),
-                                            external_id: Some(input.run_id.to_string()),
-                                            output_title: title.clone(),
-                                            output_summary: summary.clone(),
-                                            output_text: (!findings_fts.is_empty())
-                                                .then_some(findings_fts.clone()),
-                                        },
+                                gh.create_check_run(
+                                    &comp.owner,
+                                    &comp.name,
+                                    &CreateCheckRunRequest {
+                                        name: AUTOMATED_REVIEW_CHECK_NAME.into(),
+                                        head_sha: comp_pr.head_sha.clone(),
+                                        status: "completed".into(),
+                                        conclusion: Some(conclusion),
+                                        external_id: Some(input.run_id.to_string()),
+                                        output_title: title.clone(),
+                                        output_summary: summary.clone(),
+                                        output_text: (!findings_fts.is_empty())
+                                            .then_some(findings_fts.clone()),
+                                    },
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error(
+                                        "create_check_run(companion_automated_review)",
+                                        err,
                                     )
-                                    .await;
+                                })?;
 
                                 let comp_slug = format!("{}/{}", comp.owner, comp.name);
                                 let comp_verdict = ReviewVerdictProposal {
@@ -1611,8 +1660,8 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             }
                             if *handoff_to_human_review && blocking_count == 0 {
                                 let _ = self
-                                    .handoff_draft_pr_to_human_reviewer(
-                                        &bindings,
+                                    .handoff_pr_for_host(
+                                        &comp_host,
                                         &comp.owner,
                                         &comp.name,
                                         comp_pr.number,

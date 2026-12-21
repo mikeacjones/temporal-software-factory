@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_host::{BrakePublicationRequest, GitHost};
 use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest, git_commit_exists};
 use tsf_adapters::github::{
     CheckPublishSurface, CreateCheckRunRequest, GitHubAppClient, HumanSurface, OpsFaultReport,
@@ -26,6 +27,7 @@ use tsf_adapters::runner::{
     RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError, write_check_archive_zst,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
+use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::adversarial::{
     ADVERSARIAL_PROOF_BLOCK_SCHEMA, ADVERSARIAL_VERIFY_CHECK_NAME, DiffTamperingReport,
@@ -45,6 +47,10 @@ use tsf_policy::config::{AutonomyMode, CheckStepConfig, RepoConfig, RunnerPool};
 use tsf_policy::contract::{evaluate_base_anchored_repo_config, prepend_greppable_error_summary};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
+use tsf_policy::identity::{
+    GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId,
+};
+use tsf_policy::trigger::{AuthorityContext, BrakePublicationPolicy};
 use tsf_policy::implement::{
     CLARIFICATION_MARKER_PREFIX, PromptCommentInput, is_bot_status_comment,
 };
@@ -60,6 +66,10 @@ use tsf_workflows::activities::{
 };
 
 use crate::check::{DEFAULT_FREE_SSD_FLOOR_GIB, RUNNER_HEARTBEAT_INTERVAL};
+use crate::implement::{
+    ResolvedProjectProviderBindings, git_host_error_to_activity_error,
+    resolve_project_provider_bindings, ticket_tracker_error_to_activity_error,
+};
 use crate::runner_common::{
     CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     ensure_egress_guard, exec_cancellable_params, load_companion_working_repos,
@@ -1344,18 +1354,40 @@ impl AdversarialStage1Executor for RunnerAdversarialStage1Executor {
 /// `prior_attempts`, prior PR review threads, or generator PR prose.
 pub struct LiveAdversarialStage2ContextFetcher {
     state_dir: PathBuf,
-    github: Arc<dyn HumanSurface>,
+    github: Option<Arc<dyn HumanSurface>>,
     github_app_client: Option<Arc<GitHubAppClient>>,
     git_remote_base_url: Option<String>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveAdversarialStage2ContextFetcher {
     pub fn new(state_dir: PathBuf, github: Arc<dyn HumanSurface>) -> Self {
         Self {
             state_dir,
+            github: Some(github),
+            github_app_client: None,
+            git_remote_base_url: None,
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
+        }
+    }
+
+    /// Multi-provider [`LiveAdversarialStage2ContextFetcher`] supporting GitHub, Forgejo, and
+    /// hybrid Projects independently (`P4H` P1-5, ADR-0020).
+    pub fn new_multi_provider(
+        state_dir: PathBuf,
+        github: Option<Arc<dyn HumanSurface>>,
+        git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        Self {
+            state_dir,
             github,
             github_app_client: None,
             git_remote_base_url: None,
+            git_hosts,
+            ticket_trackers,
         }
     }
 
@@ -1382,32 +1414,113 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
         >,
     > {
         Box::pin(async move {
-            let pr = self
-                .github
-                .get_pull_request(&input.owner, &input.repo, input.pr_number)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
-
-            let head_sha = input
-                .head_sha_hint
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| pr.head_sha.clone());
-            let base_sha = input
-                .base_sha_hint
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| pr.base_sha.clone());
-
+            let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+                || self
+                    .ticket_trackers
+                    .keys()
+                    .any(|k| *k != TicketTrackerId::github());
+            let bindings = resolve_project_provider_bindings(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.github.is_some(),
+            )?;
             let repo_git_host = resolve_repo_git_host_for_slug(
                 &self.state_dir,
                 Some(&input.project_id),
                 &input.owner,
                 &input.repo,
             )
-            .map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-            })?;
+            .unwrap_or_else(|_| bindings.primary_git_host.clone());
+
+            let (
+                pr_number,
+                pr_title,
+                pr_state,
+                pr_draft,
+                pr_head_ref,
+                pr_head_sha,
+                pr_base_ref,
+                pr_base_sha,
+                pr_author_login,
+                pr_author_is_bot,
+                pr_body,
+            ) = if repo_git_host != GitHostId::github() {
+                let host = self.git_hosts.get(&repo_git_host).ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(
+                            "git host '{}' not configured for FetchAdversarialStage2Context on project '{}'",
+                            repo_git_host, input.project_id
+                        ),
+                    )))
+                })?;
+                let repo_slug = format!("{}/{}", input.owner, input.repo);
+                let pr_ref = PullRequestRef {
+                    repository: RepositoryRef {
+                        git_host: repo_git_host.clone(),
+                        repository: repo_slug.clone(),
+                        web_url: Some(host.repository_web_url(&repo_slug)),
+                    },
+                    pull_request_id: input.pr_number.to_string(),
+                    display_key: format!("#{}", input.pr_number),
+                    web_url: Some(
+                        host.pull_request_web_url(&repo_slug, &input.pr_number.to_string()),
+                    ),
+                };
+                let snap = host.get_pull_request(&pr_ref).await.map_err(|err| {
+                    git_host_error_to_activity_error("get_pull_request(adversarial_stage2)", err)
+                })?;
+                (
+                    input.pr_number,
+                    snap.title,
+                    snap.state,
+                    snap.is_draft,
+                    snap.head_branch,
+                    snap.head_sha,
+                    snap.base_branch,
+                    snap.base_sha,
+                    snap.author_login,
+                    snap.author_is_bot,
+                    snap.body,
+                )
+            } else {
+                let gh = self.github.as_ref().ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        "GitHub client not configured for FetchAdversarialStage2Context",
+                    )))
+                })?;
+                let pr = gh
+                    .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+                (
+                    pr.number,
+                    pr.title,
+                    pr.state,
+                    pr.draft,
+                    pr.head_ref,
+                    pr.head_sha,
+                    pr.base_ref,
+                    pr.base_sha,
+                    pr.author_login,
+                    pr.author_is_bot,
+                    pr.body,
+                )
+            };
+
+            let head_sha = input
+                .head_sha_hint
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pr_head_sha);
+            let base_sha = input
+                .base_sha_hint
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pr_base_sha);
+
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
                 .repo_mirror_path_for_host(&repo_git_host, &input.owner, &input.repo)
@@ -1428,7 +1541,7 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 let extra = resolve_pr_head_refspecs(
                     &input.owner,
                     &input.repo,
-                    pr.number,
+                    pr_number,
                     Some(head_sha.clone()),
                     self.git_remote_base_url.as_deref(),
                 );
@@ -1510,7 +1623,7 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                     &comp_host,
                     &comp.owner,
                     &comp.name,
-                    Some(&pr.head_ref),
+                    Some(&pr_head_ref),
                 ) && comp_head != comp_base
                     && let Ok(comp_mirror) =
                         mirrors.repo_mirror_path_for_host(&comp_host, &comp.owner, &comp.name)
@@ -1523,20 +1636,64 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
 
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
                 (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
-                    let issue = self
-                        .github
-                        .get_issue(&input.owner, &input.repo, issue_num)
-                        .await
-                        .map_err(|err| github_error_to_activity_error("get_issue", err))?;
-                    let gh_comments = self
-                        .github
-                        .list_issue_comments(&input.owner, &input.repo, issue_num)
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("list_issue_comments", err)
-                        })?;
+                    let (issue_title, issue_body, prompt_comments) =
+                        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+                            let ticket_ref = TicketRef {
+                                tracker: bindings.tracker_id.clone(),
+                                ticket_id: format!("{}#{issue_num}", bindings.tracker_repo_slug),
+                                display_key: format!("#{issue_num}"),
+                                web_url: None,
+                            };
+                            let snap = tracker.read(&ticket_ref).await.map_err(|err| {
+                                ticket_tracker_error_to_activity_error(
+                                    "read(adversarial_stage2)",
+                                    err,
+                                )
+                            })?;
+                            let comments: Vec<PromptCommentInput> = snap
+                                .comments
+                                .into_iter()
+                                .map(|c| PromptCommentInput {
+                                    id: c.comment_id.parse::<u64>().unwrap_or(0),
+                                    author: c.author,
+                                    is_bot: c.is_bot,
+                                    body: c.body,
+                                })
+                                .collect();
+                            (snap.title, snap.body, comments)
+                        } else if bindings.tracker_id == TicketTrackerId::github()
+                            && let Some(gh) = &self.github
+                        {
+                            let issue = gh
+                                .get_issue(&input.owner, &input.repo, issue_num)
+                                .await
+                                .map_err(|err| github_error_to_activity_error("get_issue", err))?;
+                            let gh_comments = gh
+                                .list_issue_comments(&input.owner, &input.repo, issue_num)
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error("list_issue_comments", err)
+                                })?;
+                            let comments: Vec<PromptCommentInput> = gh_comments
+                                .into_iter()
+                                .map(|c| PromptCommentInput {
+                                    id: c.id,
+                                    author: c.author,
+                                    is_bot: c.is_bot,
+                                    body: c.body,
+                                })
+                                .collect();
+                            (issue.title, issue.body, comments)
+                        } else {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::non_retryable(format!(
+                                    "ticket tracker '{}' is not configured for FetchAdversarialStage2Context on project '{}'",
+                                    bindings.tracker_id, input.project_id
+                                )),
+                            )));
+                        };
 
-                    let human_broker_comments: Vec<BrokerContextItemDto> = gh_comments
+                    let human_broker_comments: Vec<BrokerContextItemDto> = prompt_comments
                         .iter()
                         .filter(|c| {
                             !c.is_bot
@@ -1559,21 +1716,11 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                         })
                         .collect();
 
-                    let prompt_comments: Vec<PromptCommentInput> = gh_comments
-                        .into_iter()
-                        .map(|c| PromptCommentInput {
-                            id: c.id,
-                            author: c.author,
-                            is_bot: c.is_bot,
-                            body: c.body,
-                        })
-                        .collect();
-
                     (
                         Stage2AdversarialOrigin::Delivery {
                             issue_number: issue_num,
-                            issue_title: issue.title,
-                            issue_body: issue.body,
+                            issue_title,
+                            issue_body,
                             comments: prompt_comments,
                         },
                         human_broker_comments,
@@ -1581,11 +1728,11 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
                 }
                 _ => (
                     Stage2AdversarialOrigin::StandalonePr {
-                        pr_number: pr.number,
-                        pr_title: pr.title.clone(),
-                        pr_author: pr.author_login.clone(),
-                        pr_author_is_bot: pr.author_is_bot,
-                        pr_body: pr.body.clone(),
+                        pr_number,
+                        pr_title: pr_title.clone(),
+                        pr_author: pr_author_login,
+                        pr_author_is_bot,
+                        pr_body,
                     },
                     Vec::new(),
                 ),
@@ -1594,10 +1741,10 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             let packet = build_stage2_adversarial_prompt_packet(&Stage2AdversarialPromptInput {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
-                pr_number: pr.number,
-                base_branch: pr.base_ref.clone(),
+                pr_number,
+                base_branch: pr_base_ref.clone(),
                 base_sha: base_sha.clone(),
-                head_branch: pr.head_ref.clone(),
+                head_branch: pr_head_ref.clone(),
                 head_sha: head_sha.clone(),
                 pool: effective_pool,
                 origin,
@@ -1608,7 +1755,7 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             let system_prompt = build_stage2_adversarial_system_prompt(
                 &input.owner,
                 &input.repo,
-                pr.number,
+                pr_number,
                 &base_sha,
                 &head_sha,
                 packet.ui_probe.grant,
@@ -1616,13 +1763,13 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             let ui_grant = packet.ui_probe.grant;
 
             Ok(FetchAdversarialStage2ContextOutput {
-                pr_number: pr.number,
-                pr_title: pr.title,
-                pr_state: pr.state,
-                pr_is_draft: pr.draft,
-                head_branch: pr.head_ref,
+                pr_number,
+                pr_title,
+                pr_state,
+                pr_is_draft: pr_draft,
+                head_branch: pr_head_ref,
                 head_sha,
-                base_branch: pr.base_ref,
+                base_branch: pr_base_ref,
                 base_sha,
                 changed_paths,
                 ui_grant,
@@ -1649,10 +1796,12 @@ pub struct AdversarialPublisherConfig {
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
-/// Production retryable `PublishAdversarialEffects` implementation on `orchestrator` (`#46` AC 4, `#52` AC 1).
+/// Production retryable `PublishAdversarialEffects` implementation on `orchestrator` (`#46` AC 4, `#52` AC 1, `P4H` P1-5).
 pub struct LiveAdversarialEffectsPublisher {
     cfg: AdversarialPublisherConfig,
     state_dir: Option<PathBuf>,
+    git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>,
+    ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
 }
 
 impl LiveAdversarialEffectsPublisher {
@@ -1660,6 +1809,8 @@ impl LiveAdversarialEffectsPublisher {
         Self {
             cfg,
             state_dir: None,
+            git_hosts: BTreeMap::new(),
+            ticket_trackers: BTreeMap::new(),
         }
     }
 
@@ -1668,36 +1819,322 @@ impl LiveAdversarialEffectsPublisher {
         self
     }
 
-    async fn publish_companion_check_runs(
+    pub fn with_git_hosts(mut self, git_hosts: BTreeMap<GitHostId, Arc<dyn GitHost>>) -> Self {
+        self.git_hosts.extend(git_hosts);
+        self
+    }
+
+    pub fn with_ticket_trackers(
+        mut self,
+        ticket_trackers: BTreeMap<TicketTrackerId, Arc<dyn TicketTracker>>,
+    ) -> Self {
+        self.ticket_trackers.extend(ticket_trackers);
+        self
+    }
+
+    fn resolve_bindings(
+        &self,
+        input: &PublishAdversarialEffectsInput,
+    ) -> Result<ResolvedProjectProviderBindings, ActivityError> {
+        let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+            || self
+                .ticket_trackers
+                .keys()
+                .any(|k| *k != TicketTrackerId::github());
+        let mut bindings = if let Some(sd) = &self.state_dir {
+            let mut b = resolve_project_provider_bindings(
+                sd,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.cfg.github.is_some(),
+            )?;
+            b.primary_git_host = resolve_repo_git_host_for_slug(
+                sd,
+                Some(&input.project_id),
+                &input.owner,
+                &input.repo,
+            )
+            .unwrap_or_else(|_| b.primary_git_host.clone());
+            b
+        } else {
+            ResolvedProjectProviderBindings {
+                tracker_id: TicketTrackerId::github(),
+                tracker_repo_slug: format!("{}/{}", input.owner, input.repo),
+                primary_git_host: GitHostId::github(),
+                standalone_pr_mode: false,
+            }
+        };
+        if input.issue_number.is_none() || input.workitem_id.contains("/pr/") {
+            bindings.standalone_pr_mode = true;
+        }
+        Ok(bindings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_adversarial_brake_and_companions(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        input: &PublishAdversarialEffectsInput,
+        run_id_str: &str,
+        conclusion: CheckRunConclusion,
+        title: &str,
+        summary: &str,
+        output_text: Option<String>,
+    ) -> Result<Option<u64>, ActivityError> {
+        let check_run_id = if bindings.primary_git_host != GitHostId::github() {
+            let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "git host '{}' not configured for publish_brake(adversarial)",
+                    bindings.primary_git_host
+                ))))
+            })?;
+            let repo_slug = format!("{}/{}", input.owner, input.repo);
+            let receipt = host
+                .publish_brake(&BrakePublicationRequest {
+                    external_id: format!("tsf-adv-{run_id_str}-{}", input.head_sha),
+                    repository: RepositoryRef {
+                        git_host: bindings.primary_git_host.clone(),
+                        repository: repo_slug.clone(),
+                        web_url: Some(host.repository_web_url(&repo_slug)),
+                    },
+                    head_sha: input.head_sha.clone(),
+                    context_name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                    conclusion,
+                    summary_title: title.to_string(),
+                    summary_markdown: summary.to_string(),
+                    details_text: output_text.clone(),
+                    policy: BrakePublicationPolicy::PullRequest,
+                })
+                .await
+                .map_err(|err| {
+                    git_host_error_to_activity_error("publish_brake(adversarial)", err)
+                })?;
+            Some(
+                receipt
+                    .external_check_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0),
+            )
+        } else if let Some(gh) = &self.cfg.github {
+            let primary_req = CreateCheckRunRequest {
+                name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                head_sha: input.head_sha.clone(),
+                status: "completed".into(),
+                conclusion: Some(conclusion),
+                external_id: Some(run_id_str.to_string()),
+                output_title: title.to_string(),
+                output_summary: summary.to_string(),
+                output_text: output_text.clone(),
+            };
+            let resp = gh
+                .create_check_run(&input.owner, &input.repo, &primary_req)
+                .await
+                .map_err(|err| github_error_to_activity_error("create_check_run", err))?;
+            Some(resp.id)
+        } else {
+            None
+        };
+
+        // Companion propagation strictly using each companion's own GitHostId (`P4H` P1-5).
+        if let Some(state_dir) = &self.state_dir {
+            let mirrors = BareMirrorStore::in_state_dir(state_dir);
+            if let Ok(mirror_dir) = mirrors.repo_mirror_path_for_host(
+                &bindings.primary_git_host,
+                &input.owner,
+                &input.repo,
+            ) && let Some(branch) = find_branch_at_sha(&mirror_dir, &input.head_sha)
+            {
+                for comp in load_companion_working_repos(
+                    state_dir,
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                ) {
+                    let comp_host = comp.effective_git_host_id();
+                    if comp_host != GitHostId::github() {
+                        if let Some(host) = self.git_hosts.get(&comp_host) {
+                            let comp_slug = format!("{}/{}", comp.owner, comp.name);
+                            let comp_repo_ref = RepositoryRef {
+                                git_host: comp_host.clone(),
+                                repository: comp_slug.clone(),
+                                web_url: Some(host.repository_web_url(&comp_slug)),
+                            };
+                            if let Ok(Some(comp_pr)) = host
+                                .find_open_pr_for_branch(&comp_repo_ref, &branch)
+                                .await
+                                && !comp_pr.head_sha.is_empty()
+                            {
+                                let _ = host
+                                    .publish_brake(&BrakePublicationRequest {
+                                        external_id: format!(
+                                            "tsf-adv-{run_id_str}-{}",
+                                            comp_pr.head_sha
+                                        ),
+                                        repository: comp_repo_ref,
+                                        head_sha: comp_pr.head_sha,
+                                        context_name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                                        conclusion,
+                                        summary_title: title.to_string(),
+                                        summary_markdown: summary.to_string(),
+                                        details_text: output_text.clone(),
+                                        policy: BrakePublicationPolicy::PullRequest,
+                                    })
+                                    .await;
+                            }
+                        }
+                    } else if let Some(gh) = &self.cfg.github
+                        && let Ok(Some(comp_pr)) = gh
+                            .find_open_pr_for_branch(&comp.owner, &comp.name, &branch)
+                            .await
+                        && !comp_pr.head_sha.is_empty()
+                    {
+                        let _ = gh
+                            .create_check_run(
+                                &comp.owner,
+                                &comp.name,
+                                &CreateCheckRunRequest {
+                                    name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                                    head_sha: comp_pr.head_sha,
+                                    status: "completed".into(),
+                                    conclusion: Some(conclusion),
+                                    external_id: Some(run_id_str.to_string()),
+                                    output_title: title.to_string(),
+                                    output_summary: summary.to_string(),
+                                    output_text: output_text.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
+        Ok(check_run_id)
+    }
+
+    async fn publish_adversarial_discussion(
+        &self,
+        bindings: &ResolvedProjectProviderBindings,
+        owner: &str,
+        repo: &str,
+        target_num: u64,
+        kind: TicketUpdateKind,
+    ) -> Result<Option<u64>, ActivityError> {
+        if bindings.standalone_pr_mode {
+            let host_id = &bindings.primary_git_host;
+            if let Some(host) = self.git_hosts.get(host_id) {
+                let repo_slug = format!("{owner}/{repo}");
+                let pr_ref = PullRequestRef {
+                    repository: RepositoryRef {
+                        git_host: host_id.clone(),
+                        repository: repo_slug.clone(),
+                        web_url: Some(host.repository_web_url(&repo_slug)),
+                    },
+                    pull_request_id: target_num.to_string(),
+                    display_key: format!("#{target_num}"),
+                    web_url: Some(host.pull_request_web_url(&repo_slug, &target_num.to_string())),
+                };
+                let receipt = host
+                    .publish_pr_discussion_update(&pr_ref, &kind, AuthorityContext::Factory)
+                    .await
+                    .map_err(|err| {
+                        git_host_error_to_activity_error("publish_pr_discussion_update(adv)", err)
+                    })?;
+                return Ok(Some(
+                    receipt
+                        .external_check_id
+                        .as_deref()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .or_else(|| receipt.external_id.parse::<u64>().ok())
+                        .unwrap_or(0),
+                ));
+            }
+            if *host_id == GitHostId::github()
+                && let Some(gh) = &self.cfg.github
+            {
+                return self.publish_github_discussion(gh, owner, repo, target_num, kind).await;
+            }
+            return Ok(None);
+        }
+
+        if let Some(tracker) = self.ticket_trackers.get(&bindings.tracker_id) {
+            let repository = RepositoryRef {
+                git_host: GitHostId::new(bindings.tracker_id.as_str())
+                    .unwrap_or_else(|_| bindings.primary_git_host.clone()),
+                repository: bindings.tracker_repo_slug.clone(),
+                web_url: None,
+            };
+            let ticket = TicketRef {
+                tracker: bindings.tracker_id.clone(),
+                ticket_id: format!("{}#{target_num}", bindings.tracker_repo_slug),
+                display_key: format!("#{target_num}"),
+                web_url: None,
+            };
+            let receipt = tracker
+                .publish_update(&TicketUpdate {
+                    repository,
+                    ticket,
+                    kind,
+                    authority: AuthorityContext::Factory,
+                })
+                .await
+                .map_err(|err| {
+                    ticket_tracker_error_to_activity_error("publish_update(adversarial)", err)
+                })?;
+            return Ok(Some(
+                receipt
+                    .external_check_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| receipt.external_id.parse::<u64>().ok())
+                    .unwrap_or(0),
+            ));
+        }
+
+        if bindings.tracker_id == TicketTrackerId::github()
+            && let Some(gh) = &self.cfg.github
+        {
+            return self.publish_github_discussion(gh, owner, repo, target_num, kind).await;
+        }
+        Ok(None)
+    }
+
+    async fn publish_github_discussion(
         &self,
         gh: &Arc<dyn CheckPublishSurface>,
-        input: &PublishAdversarialEffectsInput,
-        primary_req: &CreateCheckRunRequest,
-    ) {
-        let Some(state_dir) = &self.state_dir else {
-            return;
-        };
-        let mirrors = BareMirrorStore::in_state_dir(state_dir);
-        let Ok(mirror_dir) = mirrors.repo_mirror_path(&input.owner, &input.repo) else {
-            return;
-        };
-        let Some(branch) = find_branch_at_sha(&mirror_dir, &input.head_sha) else {
-            return;
-        };
-        for comp in
-            load_companion_working_repos(state_dir, &input.project_id, &input.owner, &input.repo)
-        {
-            if let Ok(Some(comp_pr)) = gh
-                .find_open_pr_for_branch(&comp.owner, &comp.name, &branch)
-                .await
-                && !comp_pr.head_sha.is_empty()
-            {
-                let mut comp_req = primary_req.clone();
-                comp_req.head_sha = comp_pr.head_sha;
-                let _ = gh
-                    .create_check_run(&comp.owner, &comp.name, &comp_req)
-                    .await;
+        owner: &str,
+        repo: &str,
+        target_num: u64,
+        kind: TicketUpdateKind,
+    ) -> Result<Option<u64>, ActivityError> {
+        match kind {
+            TicketUpdateKind::AddLabels { labels } => {
+                gh.add_labels(owner, repo, target_num, &labels)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                Ok(None)
             }
+            TicketUpdateKind::PinnedStatusComment { workitem_id, body } => {
+                let cid = gh
+                    .upsert_pinned_status_comment(owner, repo, target_num, &workitem_id, &body)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("upsert_pinned_status_comment", err)
+                    })?;
+                Ok(Some(cid))
+            }
+            TicketUpdateKind::Comment { body } => {
+                gh.create_escalation_comment(owner, repo, target_num, &body)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("create_escalation_comment", err)
+                    })?;
+                Ok(None)
+            }
+            _ => Ok(None),
         }
     }
 }
@@ -1712,6 +2149,7 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
         >,
     > {
         Box::pin(async move {
+            let bindings = self.resolve_bindings(&input)?;
             let repo_slug = format!("{}/{}", input.owner, input.repo);
             let run_id_str = input.run_id.to_string();
             let comment_target = input.issue_number.unwrap_or(input.pr_number);
@@ -1874,66 +2312,56 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                         }
                     }
 
-                    // 2. Publish `tsf/adversarial-verify` GitHub Check Run + quiet/loud comments.
-                    let mut check_run_id = None;
-                    let mut pinned_comment_id = None;
-                    if let Some(gh) = &self.cfg.github {
-                        let primary_req = CreateCheckRunRequest {
-                            name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
-                            head_sha: input.head_sha.clone(),
-                            status: "completed".into(),
-                            conclusion: Some(*conclusion),
-                            external_id: Some(run_id_str),
-                            output_title: title.clone(),
-                            output_summary: summary.clone(),
-                            output_text: (!outcome.raw_excerpt.is_empty())
-                                .then(|| outcome.raw_excerpt.clone()),
-                        };
-                        let resp = gh
-                            .create_check_run(&input.owner, &input.repo, &primary_req)
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("create_check_run", err)
-                            })?;
-                        check_run_id = Some(resp.id);
-                        self.publish_companion_check_runs(gh, &input, &primary_req)
-                            .await;
-
-                        if !add_labels.is_empty() {
-                            gh.add_labels(&input.owner, &input.repo, comment_target, add_labels)
-                                .await
-                                .map_err(|err| github_error_to_activity_error("add_labels", err))?;
-                        }
-                        if let Some(pinned_msg) = pinned_status_message {
-                            let cid = gh
-                                .upsert_pinned_status_comment(
-                                    &input.owner,
-                                    &input.repo,
-                                    comment_target,
-                                    &input.workitem_id,
-                                    pinned_msg,
-                                )
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error(
-                                        "upsert_pinned_status_comment",
-                                        err,
-                                    )
-                                })?;
-                            pinned_comment_id = Some(cid);
-                        }
-                        if let Some(loud_msg) = loud_escalation_message {
-                            gh.create_escalation_comment(
-                                &input.owner,
-                                &input.repo,
-                                comment_target,
-                                loud_msg,
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("create_escalation_comment", err)
-                            })?;
-                        }
+                    // 2. Publish `tsf/adversarial-verify` Brake + quiet/loud comments via provider registries.
+                    let check_run_id = self
+                        .publish_adversarial_brake_and_companions(
+                            &bindings,
+                            &input,
+                            &run_id_str,
+                            *conclusion,
+                            title,
+                            summary,
+                            (!outcome.raw_excerpt.is_empty()).then(|| outcome.raw_excerpt.clone()),
+                        )
+                        .await?;
+                    if !add_labels.is_empty() {
+                        self.publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::AddLabels {
+                                labels: add_labels.clone(),
+                            },
+                        )
+                        .await?;
+                    }
+                    let pinned_comment_id = if let Some(pinned_msg) = pinned_status_message {
+                        self.publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::PinnedStatusComment {
+                                workitem_id: input.workitem_id.clone(),
+                                body: pinned_msg.clone(),
+                            },
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                    if let Some(loud_msg) = loud_escalation_message {
+                        self.publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::Comment {
+                                body: loud_msg.clone(),
+                            },
+                        )
+                        .await?;
                     }
 
                     if *trigger_global_ops
@@ -2039,46 +2467,31 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                         });
                     }
 
-                    let mut check_run_id = None;
-                    let mut pinned_comment_id = None;
-                    if let Some(gh) = &self.cfg.github {
-                        let resp = gh
-                            .create_check_run(
-                                &input.owner,
-                                &input.repo,
-                                &CreateCheckRunRequest {
-                                    name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
-                                    head_sha: input.head_sha.clone(),
-                                    status: "completed".into(),
-                                    conclusion: Some(CheckRunConclusion::Neutral),
-                                    external_id: Some(run_id_str),
-                                    output_title: title,
-                                    output_summary: summary.clone(),
-                                    output_text: None,
-                                },
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("create_check_run", err)
-                            })?;
-                        check_run_id = Some(resp.id);
-
-                        let cid = gh
-                            .upsert_pinned_status_comment(
-                                &input.owner,
-                                &input.repo,
-                                comment_target,
-                                &input.workitem_id,
-                                &format!(
+                    let check_run_id = self
+                        .publish_adversarial_brake_and_companions(
+                            &bindings,
+                            &input,
+                            &run_id_str,
+                            CheckRunConclusion::Neutral,
+                            &title,
+                            &summary,
+                            None,
+                        )
+                        .await?;
+                    let pinned_comment_id = self
+                        .publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::PinnedStatusComment {
+                                workitem_id: input.workitem_id.clone(),
+                                body: format!(
                                     "`{ADVERSARIAL_VERIFY_CHECK_NAME}` marked `neutral` via `/tsf skip-verify` by `@{actor}` ({reason}); proceeding to `tsf/automated-review`."
                                 ),
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("upsert_pinned_status_comment", err)
-                            })?;
-                        pinned_comment_id = Some(cid);
-                    }
+                            },
+                        )
+                        .await?;
 
                     Ok(PublishAdversarialEffectsOutput {
                         run_id: input.run_id,
@@ -2196,19 +2609,20 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                         }
                     }
 
-                    let mut pinned_comment_id = None;
-                    if let Some(gh) = &self.cfg.github {
-                        pinned_comment_id = gh
-                            .upsert_pinned_status_comment(
-                                &input.owner,
-                                &input.repo,
-                                comment_target,
-                                &input.workitem_id,
-                                summary,
-                            )
-                            .await
-                            .ok();
-                    }
+                    let pinned_comment_id = self
+                        .publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::PinnedStatusComment {
+                                workitem_id: input.workitem_id.clone(),
+                                body: summary.clone(),
+                            },
+                        )
+                        .await
+                        .ok()
+                        .flatten();
 
                     Ok(PublishAdversarialEffectsOutput {
                         run_id: input.run_id,
@@ -2371,73 +2785,63 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                         }
                     }
 
-                    let mut check_run_id = None;
-                    let mut pinned_comment_id = None;
-                    if let Some(gh) = &self.cfg.github {
-                        let combined_output_text = if !diff_text.is_empty()
-                            || !excerpt_text.is_empty()
-                        {
-                            Some(format!(
-                                "### Counterexample Test Diff\n```diff\n{diff_text}\n```\n\n### Runtime Failure Excerpt\n```\n{excerpt_text}\n```"
-                            ))
-                        } else {
-                            None
-                        };
-                        let primary_req = CreateCheckRunRequest {
-                            name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
-                            head_sha: input.head_sha.clone(),
-                            status: "completed".into(),
-                            conclusion: Some(*conclusion),
-                            external_id: Some(run_id_str),
-                            output_title: title.clone(),
-                            output_summary: summary.clone(),
-                            output_text: combined_output_text,
-                        };
-                        let resp = gh
-                            .create_check_run(&input.owner, &input.repo, &primary_req)
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("create_check_run", err)
-                            })?;
-                        check_run_id = Some(resp.id);
-                        self.publish_companion_check_runs(gh, &input, &primary_req)
-                            .await;
-
-                        if !add_labels.is_empty() {
-                            gh.add_labels(&input.owner, &input.repo, comment_target, add_labels)
-                                .await
-                                .map_err(|err| github_error_to_activity_error("add_labels", err))?;
-                        }
-                        if let Some(pinned_msg) = pinned_status_message {
-                            let cid = gh
-                                .upsert_pinned_status_comment(
-                                    &input.owner,
-                                    &input.repo,
-                                    comment_target,
-                                    &input.workitem_id,
-                                    pinned_msg,
-                                )
-                                .await
-                                .map_err(|err| {
-                                    github_error_to_activity_error(
-                                        "upsert_pinned_status_comment",
-                                        err,
-                                    )
-                                })?;
-                            pinned_comment_id = Some(cid);
-                        }
-                        if let Some(loud_msg) = loud_escalation_message {
-                            gh.create_escalation_comment(
-                                &input.owner,
-                                &input.repo,
-                                comment_target,
-                                loud_msg,
-                            )
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("create_escalation_comment", err)
-                            })?;
-                        }
+                    let combined_output_text = if !diff_text.is_empty() || !excerpt_text.is_empty()
+                    {
+                        Some(format!(
+                            "### Counterexample Test Diff\n```diff\n{diff_text}\n```\n\n### Runtime Failure Excerpt\n```\n{excerpt_text}\n```"
+                        ))
+                    } else {
+                        None
+                    };
+                    let check_run_id = self
+                        .publish_adversarial_brake_and_companions(
+                            &bindings,
+                            &input,
+                            &run_id_str,
+                            *conclusion,
+                            title,
+                            summary,
+                            combined_output_text,
+                        )
+                        .await?;
+                    if !add_labels.is_empty() {
+                        self.publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::AddLabels {
+                                labels: add_labels.clone(),
+                            },
+                        )
+                        .await?;
+                    }
+                    let pinned_comment_id = if let Some(pinned_msg) = pinned_status_message {
+                        self.publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::PinnedStatusComment {
+                                workitem_id: input.workitem_id.clone(),
+                                body: pinned_msg.clone(),
+                            },
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                    if let Some(loud_msg) = loud_escalation_message {
+                        self.publish_adversarial_discussion(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            TicketUpdateKind::Comment {
+                                body: loud_msg.clone(),
+                            },
+                        )
+                        .await?;
                     }
 
                     if *trigger_global_ops

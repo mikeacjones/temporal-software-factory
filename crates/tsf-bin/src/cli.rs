@@ -887,7 +887,9 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         ops_sink: ops_sink.clone(),
                     },
                 )
-                .with_state_dir(state_dir.clone()),
+                .with_state_dir(state_dir.clone())
+                .with_git_hosts(git_hosts_registry.clone())
+                .with_ticket_trackers(ticket_trackers_registry.clone()),
             ));
 
         if let Some(gh) = gh_client {
@@ -913,9 +915,11 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     .with_github_app_client(Arc::clone(&gh)),
                 ))
                 .with_adversarial_stage2_context_fetcher(Arc::new(
-                    tsf_activities::adversarial::LiveAdversarialStage2ContextFetcher::new(
+                    tsf_activities::adversarial::LiveAdversarialStage2ContextFetcher::new_multi_provider(
                         state_dir.clone(),
-                        Arc::clone(&human_surface),
+                        Some(Arc::clone(&human_surface)),
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
                     )
                     .with_github_app_client(Arc::clone(&gh)),
                 ))
@@ -1141,6 +1145,14 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             }
         } else if !git_hosts_registry.is_empty() || !ticket_trackers_registry.is_empty() {
             orch_impl = orch_impl
+                .with_adversarial_stage2_context_fetcher(Arc::new(
+                    tsf_activities::adversarial::LiveAdversarialStage2ContextFetcher::new_multi_provider(
+                        state_dir.clone(),
+                        None,
+                        git_hosts_registry.clone(),
+                        ticket_trackers_registry.clone(),
+                    ),
+                ))
                 .with_rework_context_fetcher(Arc::new(
                     tsf_activities::rework::LiveReworkContextFetcher::new_multi_provider(
                         state_dir.clone(),
@@ -1308,9 +1320,14 @@ fn build_webhook_replayer(
     let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
         Arc::clone(&gh_surface),
     ));
+    let gh_tracker: Arc<dyn tsf_adapters::ticket_tracker::TicketTracker> =
+        Arc::new(tsf_adapters::github_ticket_tracker::GitHubTicketTracker::new(
+            Arc::clone(&gh),
+        ));
     let mut processor_builder = WebhookProcessor::new(ledger, projects, trigger_client)
         .with_dependency_resolver(resolver)
         .with_github_surface(gh_surface)
+        .with_ticket_tracker(gh_tracker)
         .with_schedule_reconciler(sched_reconciler)
         .with_state_dir(state_dir.to_path_buf());
 

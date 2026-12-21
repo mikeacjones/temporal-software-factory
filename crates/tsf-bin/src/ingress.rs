@@ -640,9 +640,14 @@ pub async fn run_ingress_daemon(
         let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
             Arc::clone(&gh_surface),
         ));
+        let gh_tracker: Arc<dyn tsf_adapters::ticket_tracker::TicketTracker> =
+            Arc::new(tsf_adapters::github_ticket_tracker::GitHubTicketTracker::new(
+                Arc::clone(gh),
+            ));
         processor_builder = processor_builder
             .with_dependency_resolver(resolver)
-            .with_github_surface(gh_surface);
+            .with_github_surface(gh_surface)
+            .with_ticket_tracker(gh_tracker);
     }
 
     // Wire configured Forgejo Git hosts and Ticket trackers from `host.toml` + Keychain

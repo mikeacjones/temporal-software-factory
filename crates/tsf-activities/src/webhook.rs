@@ -1877,13 +1877,22 @@ impl WebhookProcessor {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(base_branch.as_str());
 
-                // P1-3 (Round 8): When a primary PR merges onto the repository's default branch
-                // on a hybrid or separate-ticket-repo Project, the PR intentionally omits local
-                // `Closes #N`; reconcile and close the authoritative Ticket tracker item here,
-                // failing closed and releasing `delivery_guid` if the tracker is missing or
-                // closure fails so webhook redelivery retries durably.
+                let source_git_host = provider_resolver_id
+                    .and_then(|id| GitHostId::new(id).ok())
+                    .unwrap_or_else(GitHostId::github);
+                let is_primary_repo_source = is_primary_source
+                    && project_entry
+                        .and_then(|p| p.primary_repo())
+                        .is_some_and(|pr| pr.effective_git_host_id() == source_git_host);
+
+                // P1-3 (Round 8) & P1-1 (Round 10): When a primary PR (matching BOTH provider
+                // and repository slug) merges onto the repository's default branch on a hybrid or
+                // separate-ticket-repo Project, the PR intentionally omits local `Closes #N`;
+                // reconcile and close the authoritative Ticket tracker item here, failing closed
+                // and releasing `delivery_guid` if the tracker is missing or closure fails so
+                // webhook redelivery retries durably.
                 if pr_merged
-                    && is_primary_source
+                    && is_primary_repo_source
                     && !is_human_revert_pr
                     && !is_retro_pr
                     && pr_base_ref == Some(repo_default_branch)

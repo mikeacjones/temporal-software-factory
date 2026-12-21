@@ -695,8 +695,30 @@ fn validate_provider_id_equivalence(
             )));
         }
         let norm_url = |u: Option<&String>| -> Option<String> {
-            u.map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
+            u.map(|s| {
+                let trimmed = s.trim().trim_end_matches('/');
+                if let Some((scheme, rest)) = trimmed.split_once("://") {
+                    match rest.find('/') {
+                        Some(idx) => {
+                            let (authority, path) = rest.split_at(idx);
+                            format!(
+                                "{}://{}{}",
+                                scheme.to_ascii_lowercase(),
+                                authority.to_ascii_lowercase(),
+                                path
+                            )
+                        }
+                        None => format!(
+                            "{}://{}",
+                            scheme.to_ascii_lowercase(),
+                            rest.to_ascii_lowercase()
+                        ),
+                    }
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .filter(|s| !s.is_empty())
         };
         let gh_url = norm_url(gh_cfg.base_url.as_ref());
         let tt_url = norm_url(tt_cfg.base_url.as_ref());

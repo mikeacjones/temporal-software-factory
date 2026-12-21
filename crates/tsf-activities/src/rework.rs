@@ -40,7 +40,8 @@ use crate::implement::{
     ticket_tracker_error_to_activity_error,
 };
 use crate::runner_common::{
-    MirrorRunSyncParams, resolve_pr_head_refspecs, sync_bare_mirror_for_run_with_host,
+    MirrorRunSyncParams, resolve_pr_head_refspecs, resolve_repo_git_host_for_slug,
+    sync_bare_mirror_for_run_with_host,
 };
 
 const MAX_REWORK_CHECK_LOG_BYTES: usize = 64 * 1024;
@@ -132,21 +133,30 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 has_non_github,
                 self.github.is_some(),
             )?;
+            // P1-4 (Round 10): Resolve the reworked repository's OWN GitHostId so standalone
+            // companion PR Rework never routes to the Project's primary Git host!
+            let target_git_host = resolve_repo_git_host_for_slug(
+                &self.state_dir,
+                Some(&input.project_id),
+                &input.owner,
+                &input.repo,
+            )
+            .unwrap_or_else(|_| bindings.primary_git_host.clone());
 
             let (pr_number, pr_title, pr_draft, pr_head_ref, pr_head_sha, pr_base_ref, pr_base_sha) =
-                if bindings.primary_git_host != GitHostId::github() {
-                    let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
+                if target_git_host != GitHostId::github() {
+                    let host = self.git_hosts.get(&target_git_host).ok_or_else(|| {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                             format!(
                                 "git host '{}' not configured for FetchReworkContext on project '{}'",
-                                bindings.primary_git_host, input.project_id
+                                target_git_host, input.project_id
                             ),
                         )))
                     })?;
                     let repo_slug = format!("{}/{}", input.owner, input.repo);
                     let pr_ref = PullRequestRef {
                         repository: RepositoryRef {
-                            git_host: bindings.primary_git_host.clone(),
+                            git_host: target_git_host.clone(),
                             repository: repo_slug.clone(),
                             web_url: Some(host.repository_web_url(&repo_slug)),
                         },
@@ -213,7 +223,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
             // 1. Sync provider-qualified bare mirror so `base_sha` and `head_sha` are ready.
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
-                .repo_mirror_path_for_host(&bindings.primary_git_host, &input.owner, &input.repo)
+                .repo_mirror_path_for_host(&target_git_host, &input.owner, &input.repo)
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("invalid repository identifier: {e}"),
@@ -225,7 +235,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
             if needs_sync
                 && (self.github_app_client.is_some()
                     || self.git_remote_base_url.is_some()
-                    || bindings.primary_git_host != GitHostId::github())
+                    || target_git_host != GitHostId::github())
             {
                 let mut extra = resolve_pr_head_refspecs(
                     &input.owner,
@@ -249,7 +259,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         target_sha: &head_sha,
                         extra_refspecs: &extra,
                     },
-                    Some(&bindings.primary_git_host),
+                    Some(&target_git_host),
                 )
                 .await;
             }
@@ -377,7 +387,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     summary_body_hint,
                 } => {
                     let (resolved_reviewer, summary_body) = if review_id > 0
-                        && bindings.primary_git_host == GitHostId::github()
+                        && target_git_host == GitHostId::github()
                         && let Some(gh) = &self.github
                     {
                         match gh
@@ -408,7 +418,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     };
 
                     let raw_inline = if review_id > 0
-                        && bindings.primary_git_host == GitHostId::github()
+                        && target_git_host == GitHostId::github()
                         && let Some(gh) = &self.github
                     {
                         gh.list_pull_request_review_comments(
