@@ -319,6 +319,7 @@ mod main_v1_workitem_fixture {
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: input.owner.clone(),
                             repo: input.repo.clone(),
+                            git_host: None,
                             head_sha: head_sha.clone(),
                             base_sha: Some(context.base_sha.clone()),
                             pr_number: Some(pr_num),
@@ -359,6 +360,7 @@ mod main_v1_workitem_fixture {
                         project_id: input.project_id.clone(),
                         owner: input.owner.clone(),
                         repo: input.repo.clone(),
+                        git_host: None,
                         pr_number: Some(pr_num),
                         issue_number: Some(issue_number),
                         head_sha: head_sha.clone(),

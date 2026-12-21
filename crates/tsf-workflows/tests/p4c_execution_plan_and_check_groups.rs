@@ -670,6 +670,7 @@ async fn run_workflow_records_plan_before_admission_and_handles_stale_plan_drift
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "shelfarr".into(),
+                            git_host: None,
                             head_sha: "abc123".into(),
                             base_sha: Some("base000".into()),
                             pr_number: Some(10),
@@ -763,6 +764,7 @@ async fn run_workflow_records_plan_before_admission_and_handles_stale_plan_drift
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "shelfarr".into(),
+                            git_host: None,
                             head_sha: "def456".into(),
                             base_sha: Some("base000".into()),
                             pr_number: Some(11),
@@ -1645,6 +1647,7 @@ async fn live_coordinator_update_budget_immediately_admits_newly_added_capacity_
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "shelfarr".into(),
+                            git_host: None,
                             head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                             base_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
                             pr_number: Some(99),
@@ -2817,6 +2820,7 @@ async fn p4c_r4_p1_3_public_release_stale_plan_readmission_preserves_primary_con
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "demo-public".into(),
+                            git_host: None,
                             head_sha: "1111111111111111111111111111111111111111".into(),
                             base_sha: Some("2222222222222222222222222222222222222222".into()),
                             pr_number: None,

@@ -626,6 +626,7 @@ impl RegressionActivities {
                         published_repos: vec![PublishedRepoEffect {
                             owner: "mikeacjones".into(),
                             repo: "companion-kit".into(),
+                            git_host: None,
                             is_primary: false,
                             pr_number: 88,
                             pr_url: Some(
@@ -653,6 +654,7 @@ impl RegressionActivities {
                         published_repos: vec![PublishedRepoEffect {
                             owner: input.owner.clone(),
                             repo: input.repo.clone(),
+                            git_host: None,
                             is_primary: true,
                             pr_number: 42,
                             pr_url: Some(

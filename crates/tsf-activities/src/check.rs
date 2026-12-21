@@ -82,7 +82,8 @@ use crate::runner_common::{
     ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError,
     MirrorRunSyncParams, companion_workspace_dir_name, ensure_egress_guard,
     exec_cancellable_params, find_delivery_branch_at_sha_for_host, load_companion_working_repos,
-    load_companion_working_repos_excluding_host, resolve_checkout_refspecs,
+    load_companion_working_repos_excluding_host, load_project_working_repos,
+    resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
     resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
     write_initial_active_run_lease,
@@ -405,16 +406,29 @@ impl RunnerCheckRunExecutor {
         //    (falling back to paired `primary` `.tsf.toml` for zero-bot `public_release` clean-room Checks)
         //    plus `<base_sha>:.tsf.toml` policy floors (`#45`, `#46` AC 2).
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-        let repo_git_host = resolve_workitem_repo_git_host_opt(
-            &self.cfg.state_dir,
-            input.workitem_id.as_deref(),
-            Some(&input.project_id),
-            &input.owner,
-            &input.repo,
-        )
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-        })?;
+        let repo_git_host = if let Some(raw_host) = input
+            .git_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            GitHostId::new(raw_host).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "invalid explicit git_host '{raw_host}': {e}"
+                ))))
+            })?
+        } else {
+            resolve_workitem_repo_git_host_opt(
+                &self.cfg.state_dir,
+                input.workitem_id.as_deref(),
+                Some(&input.project_id),
+                &input.owner,
+                &input.repo,
+            )
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?
+        };
         let public_release_ctx = resolve_public_release_project_context(
             &self.cfg.state_dir,
             &input.project_id,
@@ -1351,6 +1365,12 @@ impl RunnerCheckRunExecutor {
                 &repo_cfg.git.base_branch,
             )
         };
+        let all_working_repos = load_project_working_repos(
+            &self.cfg.state_dir,
+            &input.project_id,
+            &input.owner,
+            &input.repo,
+        );
         let companion_entries = if public_release_ctx.is_some() {
             Vec::new()
         } else {
@@ -1408,8 +1428,13 @@ impl RunnerCheckRunExecutor {
             ) {
                 let modified_on_branch =
                     existing_tip.as_deref().is_some_and(|tip| tip != comp_base);
-                let comp_workspace_dir =
-                    companion_workspace_dir_name(&input.repo, &comp_git_host, &comp.name);
+                let comp_workspace_dir = companion_workspace_dir_name(
+                    &all_working_repos,
+                    &input.repo,
+                    &comp_git_host,
+                    &comp.owner,
+                    &comp.name,
+                );
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),
@@ -1443,7 +1468,7 @@ impl RunnerCheckRunExecutor {
                         name: comp.name.clone(),
                         workspace_dir_name: comp_workspace_dir,
                         head_sha: comp_sha,
-                        git_host: comp.git_host.clone(),
+                        git_host: Some(comp_git_host.as_str().to_string()),
                         tar_bytes: bytes,
                         repo_cfg: comp_cfg,
                         modified_on_branch,
@@ -4190,19 +4215,26 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 current_unix_ms()
             };
 
-            let explicit_workitem_git_host =
-                crate::runner_common::extract_git_host_and_repo_from_workitem_id(
-                    &effects.workitem_id,
-                )
-                .filter(|(_, slug)| slug.eq_ignore_ascii_case(&repo_slug))
-                .map(|(h, _)| h);
+            let explicit_workitem_git_host = effects
+                .git_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    crate::runner_common::extract_git_host_and_repo_from_workitem_id(
+                        &effects.workitem_id,
+                    )
+                    .filter(|(_, slug)| slug.eq_ignore_ascii_case(&repo_slug))
+                    .map(|(h, _)| h.as_str().to_string())
+                });
             let binding = self.resolve_repo_binding(
                 &effects.project_id,
                 &effects.owner,
                 &effects.repo,
                 input.repo_role,
                 input.publish_base_checks_override,
-                explicit_workitem_git_host.as_ref().map(|h| h.as_str()),
+                explicit_workitem_git_host.as_deref(),
             )?;
             let policy = if !effects.is_base_check && !effects.publish_github_check {
                 BrakePublicationPolicy::LedgerOnly

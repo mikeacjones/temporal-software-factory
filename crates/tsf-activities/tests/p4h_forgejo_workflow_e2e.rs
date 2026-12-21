@@ -2258,6 +2258,7 @@ role = "companion_working"
                         project_id: "same-slug-proj".into(),
                         owner: Some("operator".into()),
                         repo: Some("forgejo-app".into()),
+                        git_host: None,
                         commit_sha: Some(seed_sha.clone()),
                         base_sha: None,
                         task_kind: tsf_workflows::activities::ExecutionPlanTaskKind::Check,
@@ -2280,6 +2281,7 @@ role = "companion_working"
                         project_id: "same-slug-proj".into(),
                         owner: Some("operator".into()),
                         repo: Some("forgejo-app".into()),
+                        git_host: None,
                         commit_sha: Some(seed_sha),
                         base_sha: None,
                         task_kind: tsf_workflows::activities::ExecutionPlanTaskKind::Check,
@@ -2313,6 +2315,7 @@ role = "companion_working"
                             project_id: "same-slug-proj".into(),
                             owner: "operator".into(),
                             repo: "forgejo-app".into(),
+                            git_host: None,
                             pr_number: Some(fj_pr.number),
                             issue_number: None,
                             head_sha: fj_pr.head.sha.clone(),
@@ -2423,6 +2426,7 @@ role = "companion_working"
                             project_id: "same-slug-proj".into(),
                             owner: "operator".into(),
                             repo: "forgejo-app".into(),
+                            git_host: None,
                             pr_number: Some(fj_pr.number),
                             issue_number: Some(42),
                             head_sha: fj_pr.head.sha.clone(),
@@ -2757,22 +2761,159 @@ role = "companion_working"
                     self_excluded_companions.is_empty(),
                     "standalone Forgejo companion PR MUST NOT discover itself as its own companion, got {self_excluded_companions:?}"
                 );
+                let all_same_slug_working =
+                    tsf_activities::runner_common::load_project_working_repos(
+                        ambig_dir.path(),
+                        "same-slug-proj",
+                        "operator",
+                        "forgejo-app",
+                    );
                 assert_eq!(
                     tsf_activities::runner_common::companion_workspace_dir_name(
+                        &all_same_slug_working,
                         "forgejo-app",
                         &forgejo_host_id,
-                        "forgejo-app"
+                        "operator",
+                        "forgejo-app",
                     ),
-                    "forgejo_local-forgejo-app"
+                    "forgejo_local-operator-forgejo-app"
                 );
                 assert_eq!(
                     tsf_activities::runner_common::companion_bundle_filename(
+                        &all_same_slug_working,
                         "forgejo-app",
                         &forgejo_host_id,
-                        "forgejo-app"
+                        "operator",
+                        "forgejo-app",
                     ),
-                    "workspace-forgejo_local-forgejo-app.bundle"
+                    "workspace-forgejo_local-operator-forgejo-app.bundle"
                 );
+
+                // Round-17 P1-2 & P1-6:
+                // (a) Multi-companion same-name repos (`github:org/lib` + `forgejo_local:org/lib`)
+                //     allocate distinct workspace dirs and bundle filenames!
+                // (b) Canonical Phase 4 §2.3 `repository = "<owner>/<repo>"` entries (empty raw
+                //     owner/name) normalize cleanly in `load_companion_working_repos_excluding_host`!
+                let multi_comp_dir = TempDir::new().expect("multi comp tempdir");
+                std::fs::write(
+                    multi_comp_dir.path().join("projects.toml"),
+                    r#"
+version = 1
+
+[[projects]]
+project_id = "multi-comp-proj"
+enabled = true
+autonomy_mode = "human_merge"
+operator_acknowledged_protection_limitations = true
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 0
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+git_host = "github"
+repository = "org/app"
+role = "primary"
+
+[[projects.repos]]
+git_host = "github"
+repository = "org/lib"
+role = "companion_working"
+
+[[projects.repos]]
+git_host = "forgejo_local"
+repository = "org/lib"
+role = "companion_working"
+"#,
+                )
+                .unwrap();
+                let multi_working = tsf_activities::runner_common::load_project_working_repos(
+                    multi_comp_dir.path(),
+                    "multi-comp-proj",
+                    "org",
+                    "app",
+                );
+                let multi_comps =
+                    tsf_activities::runner_common::load_companion_working_repos_excluding_host(
+                        multi_comp_dir.path(),
+                        "multi-comp-proj",
+                        &GitHostId::github(),
+                        "org",
+                        "app",
+                    );
+                assert_eq!(multi_comps.len(), 2);
+                assert!(multi_comps.iter().all(|c| c.owner == "org" && c.name == "lib"));
+                let gh_lib_dir = tsf_activities::runner_common::companion_workspace_dir_name(
+                    &multi_working,
+                    "app",
+                    &GitHostId::github(),
+                    "org",
+                    "lib",
+                );
+                let fj_lib_dir = tsf_activities::runner_common::companion_workspace_dir_name(
+                    &multi_working,
+                    "app",
+                    &forgejo_host_id,
+                    "org",
+                    "lib",
+                );
+                assert_ne!(
+                    gh_lib_dir, fj_lib_dir,
+                    "two same-name companions on different Git hosts MUST receive distinct workspace dirs"
+                );
+                let gh_lib_bundle = tsf_activities::runner_common::companion_bundle_filename(
+                    &multi_working,
+                    "app",
+                    &GitHostId::github(),
+                    "org",
+                    "lib",
+                );
+                let fj_lib_bundle = tsf_activities::runner_common::companion_bundle_filename(
+                    &multi_working,
+                    "app",
+                    &forgejo_host_id,
+                    "org",
+                    "lib",
+                );
+                assert_ne!(
+                    gh_lib_bundle, fj_lib_bundle,
+                    "two same-name companions on different Git hosts MUST receive distinct bundle filenames"
+                );
+
+                // Round-17 P1-4: Explicit `git_host: Some("forgejo_local")` on
+                // `ResolveExecutionPlanInput` & `PublishCheckEffectsInput` disambiguates a
+                // companion-only Check even when the parent `workitem_id` is unqualified!
+                let explicit_host_plan = plan_resolver
+                    .resolve_direct(tsf_workflows::activities::ResolveExecutionPlanInput {
+                        run_id: RunId::from_parts(1_700_000_000_211, 98),
+                        workitem_id: Some("workitem/operator/forgejo-app/issue/1".into()),
+                        project_id: "same-slug-proj".into(),
+                        owner: Some("operator".into()),
+                        repo: Some("forgejo-app".into()),
+                        git_host: Some("forgejo_local".into()),
+                        commit_sha: Some(
+                            BareMirrorStore::in_state_dir(ambig_dir.path())
+                                .resolve_commit_sha_for_host(
+                                    &forgejo_host_id,
+                                    "operator",
+                                    "forgejo-app",
+                                    "HEAD",
+                                )
+                                .unwrap(),
+                        ),
+                        base_sha: None,
+                        task_kind: tsf_workflows::activities::ExecutionPlanTaskKind::Check,
+                        task_name: None,
+                        check_group_name: None,
+                        fallback_pool: RunnerPool::LinuxStandard,
+                        requested_timeout_minutes: None,
+                        explicit_requirements: None,
+                    })
+                    .await
+                    .expect("explicit git_host on ResolveExecutionPlanInput must disambiguate companion-only Check");
+                assert!(!explicit_host_plan.plan.platform_id.as_str().is_empty());
                 let bundle_meta_run = RunId::from_parts(1_700_000_000_209, 99);
                 tsf_activities::runner_common::write_companion_bundles_atomic(
                     ambig_dir.path(),
@@ -2994,6 +3135,7 @@ role = "companion_working"
                         project_id: "forgejo-proj".into(),
                         owner: "operator".into(),
                         repo: "forgejo-app".into(),
+                        git_host: None,
                         pr_number: None,
                         issue_number: Some(blocker_num),
                         head_sha: live_main_branch.commit.id.clone(),

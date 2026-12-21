@@ -444,6 +444,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                             issue_number: Some(issue_number),
                             target_owner: None,
                             target_repo: None,
+                            target_git_host: None,
                             refresh_verification_contract: false,
                         });
                     });
@@ -495,6 +496,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                                     issue_number: Some(issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                     refresh_verification_contract: false,
                                 });
                             }

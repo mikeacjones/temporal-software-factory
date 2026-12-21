@@ -1600,7 +1600,7 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             for comp in load_companion_working_repos_excluding_host(
                 &self.state_dir,
                 &input.project_id,
-                &bindings.primary_git_host,
+                &repo_git_host,
                 &input.owner,
                 &input.repo,
             ) {

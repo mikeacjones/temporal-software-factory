@@ -335,6 +335,7 @@ async fn run_post_merge_check_child(
         task_kind: RunTaskKind::Check(RunCheckTaskInput {
             owner: base_chk.owner.clone(),
             repo: base_chk.repo.clone(),
+            git_host: None,
             head_sha: base_chk.base_sha.clone(),
             base_sha: None,
             pr_number: None,
@@ -398,6 +399,7 @@ async fn execute_post_merge_base_check(
                 project_id: trigger_input.project_id.clone(),
                 owner: Some(base_chk.owner.clone()),
                 repo: Some(base_chk.repo.clone()),
+                git_host: None,
                 commit_sha: Some(base_chk.base_sha.clone()),
                 base_sha: None,
                 task_kind: ExecutionPlanTaskKind::Check,
@@ -539,6 +541,7 @@ async fn execute_post_merge_base_check(
         project_id: trigger_input.project_id.clone(),
         owner: base_chk.owner,
         repo: base_chk.repo,
+        git_host: None,
         head_sha: base_chk.base_sha,
         base_sha: None,
         pr_number: None,

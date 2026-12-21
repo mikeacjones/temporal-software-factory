@@ -1801,6 +1801,7 @@ async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_de
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "temporal-sdk-zig".into(),
+                            git_host: None,
                             head_sha: "pr723head".into(),
                             base_sha: Some("ddf81da0dbbb".into()),
                             pr_number: Some(723),

@@ -169,14 +169,16 @@ pub fn git_host_error_to_activity_error(op: &str, err: GitHostError) -> Activity
                 .next_retry_delay(std::time::Duration::from_secs(retry_after_secs.max(1)))
                 .build(),
         )),
-        GitHostError::Provider(msg) | GitHostError::Conflict(msg) | GitHostError::NotFound(msg) => {
+        GitHostError::Provider(msg) | GitHostError::Conflict(msg) => {
             ActivityError::Application(Box::new(
                 ApplicationFailure::builder(format!("{op} transient Git host error: {msg}"))
                     .type_name(FaultCode::NetworkBlip.as_str().to_string())
                     .build(),
             ))
         }
-        GitHostError::InvalidTarget(msg) | GitHostError::UnsupportedCapability(msg) => {
+        GitHostError::NotFound(msg)
+        | GitHostError::InvalidTarget(msg)
+        | GitHostError::UnsupportedCapability(msg) => {
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
                 "{op} permanent Git host error: {msg}"
             ))))

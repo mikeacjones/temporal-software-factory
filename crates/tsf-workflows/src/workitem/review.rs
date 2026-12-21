@@ -1360,6 +1360,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                                         issue_number: issue_opt,
                                                                         target_owner: None,
                                                                         target_repo: None,
+                                                                        target_git_host: None,
                                                                         refresh_verification_contract:
                                                                             false,
                                                                     });
@@ -1410,6 +1411,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                                 issue_number: issue_opt,
                                                                 target_owner: None,
                                                                 target_repo: None,
+                                                                target_git_host: None,
                                                                 refresh_verification_contract:
                                                                     false,
                                                             });
@@ -1677,6 +1679,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                                 issue_number: issue_opt,
                                                                 target_owner: None,
                                                                 target_repo: None,
+                                                                target_git_host: None,
                                                                 refresh_verification_contract:
                                                                     false,
                                                             });
@@ -1725,6 +1728,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                             issue_number: issue_opt,
                                                             target_owner: None,
                                                             target_repo: None,
+                                                            target_git_host: None,
                                                             refresh_verification_contract: false,
                                                         });
                                                     });

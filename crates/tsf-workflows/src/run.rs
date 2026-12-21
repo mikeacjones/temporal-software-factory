@@ -90,6 +90,8 @@ pub fn pr_head_checkout_target(
 pub struct RunCheckTaskInput {
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub head_sha: String,
     #[serde(default)]
     pub base_sha: Option<String>,
@@ -704,6 +706,7 @@ impl RunWorkflow {
                                     project_id: input.project_id.clone(),
                                     owner: Some(req.owner.clone()),
                                     repo: Some(req.repo.clone()),
+                                    git_host: req.git_host.clone(),
                                     commit_sha: Some(req.head_sha.clone()),
                                     base_sha: resolve_base_sha,
                                     task_kind: ExecutionPlanTaskKind::Check,
@@ -817,6 +820,7 @@ impl RunWorkflow {
                             project_id: input.project_id.clone(),
                             owner: req.owner.clone(),
                             repo: req.repo.clone(),
+                            git_host: req.git_host.clone(),
                             head_sha: req.head_sha.clone(),
                             base_sha: req.base_sha.clone(),
                             pr_number: req.pr_number,
@@ -1004,6 +1008,7 @@ impl RunWorkflow {
                     project_id: input.project_id.clone(),
                     owner: req.owner.clone(),
                     repo: req.repo.clone(),
+                    git_host: req.git_host.clone(),
                     head_sha: req.head_sha.clone(),
                     base_sha: req.base_sha.clone(),
                     pr_number: req.pr_number,
@@ -1275,6 +1280,7 @@ impl RunWorkflow {
                                     project_id: input.project_id.clone(),
                                     owner: Some(req.owner.clone()),
                                     repo: Some(req.repo.clone()),
+                                    git_host: None,
                                     commit_sha: req
                                         .head_sha
                                         .clone()

@@ -71,6 +71,8 @@ pub struct ExecuteCheckRunInput {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub head_sha: String,
     #[serde(default)]
     pub base_sha: Option<String>,
@@ -465,6 +467,8 @@ pub struct PublishCheckEffectsInput {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub pr_number: Option<u64>,
     pub issue_number: Option<u64>,
     pub head_sha: String,
@@ -812,6 +816,8 @@ pub struct PublishImplementEffectsInput {
 pub struct PublishedRepoEffect {
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     pub is_primary: bool,
     pub pr_number: u64,
     #[serde(default)]
@@ -3867,6 +3873,8 @@ pub struct ResolveExecutionPlanInput {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
     /// Optional PR `base_sha` for ADR-0013 base-anchored Check group floor resolution so base

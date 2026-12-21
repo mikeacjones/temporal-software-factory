@@ -251,6 +251,7 @@ async fn run_single_public_clean_room_check_child(
         task_kind: RunTaskKind::Check(RunCheckTaskInput {
             owner: prep.public_owner.clone(),
             repo: prep.public_repo.clone(),
+            git_host: None,
             head_sha: candidate_check_sha.to_string(),
             base_sha: prep.public_base_sha.clone(),
             pr_number: None,
@@ -321,6 +322,7 @@ async fn run_public_clean_room_check_child(
             project_id: input.project_id.clone(),
             owner: Some(prep.public_owner.clone()),
             repo: Some(prep.public_repo.clone()),
+            git_host: None,
             commit_sha: Some(candidate_check_sha.to_string()),
             base_sha: None,
             task_kind: ExecutionPlanTaskKind::Check,

@@ -527,6 +527,7 @@ impl WorkItemWorkflow {
                                 issue_number: self.resolve_issue_number(sig.issue_number),
                                 target_owner: None,
                                 target_repo: None,
+                                target_git_host: None,
                                 refresh_verification_contract: false,
                             });
                         }
@@ -775,6 +776,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                     refresh_verification_contract: true,
                                 });
                             } else {
@@ -1010,6 +1012,7 @@ impl WorkItemWorkflow {
                                                 .resolve_issue_number(sig.issue_number),
                                             target_owner: None,
                                             target_repo: None,
+                                            target_git_host: None,
                                             refresh_verification_contract: true,
                                         });
                                     }
@@ -1527,6 +1530,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                     refresh_verification_contract: true,
                                 });
                             }
@@ -1557,6 +1561,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                     refresh_verification_contract: false,
                                 });
                             }
@@ -1696,6 +1701,7 @@ impl WorkItemWorkflow {
                                 issue_number: self.resolve_issue_number(sig.issue_number),
                                 target_owner: Some(comp_owner),
                                 target_repo: Some(comp_repo),
+                                target_git_host: None,
                                 refresh_verification_contract: false,
                             });
                         }
@@ -1754,6 +1760,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: Some(comp_owner),
                                     target_repo: Some(comp_repo),
+                                    target_git_host: None,
                                     refresh_verification_contract: false,
                                 });
                             }
@@ -1832,6 +1839,7 @@ impl WorkItemWorkflow {
                             issue_number: sig.issue_number.or(self.last_issue_number),
                             target_owner: None,
                             target_repo: None,
+                            target_git_host: None,
                             refresh_verification_contract: false,
                         });
                     }
@@ -1859,6 +1867,7 @@ impl WorkItemWorkflow {
                                     issue_number: None,
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                     refresh_verification_contract: false,
                                 });
                             } else if !self.reviewed_keys.contains(&scoped_review_idempotency_key(
@@ -1911,6 +1920,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                     refresh_verification_contract: false,
                                 });
                             } else if !self.reviewed_keys.contains(&scoped_review_idempotency_key(
@@ -1981,6 +1991,7 @@ impl WorkItemWorkflow {
                                 issue_number: sig.issue_number.or(self.last_issue_number),
                                 target_owner: None,
                                 target_repo: None,
+                                target_git_host: None,
                                 refresh_verification_contract: false,
                             });
                         }

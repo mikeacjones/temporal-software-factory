@@ -91,7 +91,8 @@ use crate::runner_common::{
     CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
     PersistedCompanionBundleMeta, companion_bundle_filename, companion_workspace_dir_name,
     ensure_egress_guard, find_delivery_branch_at_sha_for_host,
-    load_companion_working_repos_excluding_host, make_lease_pgid_updater,
+    load_companion_working_repos_excluding_host, load_project_working_repos,
+    make_lease_pgid_updater,
     read_reviewed_companion_shas, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
     resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
@@ -905,6 +906,12 @@ impl RunnerAgentRunExecutor {
                 )
             });
 
+            let all_working_repos = load_project_working_repos(
+                &self.cfg.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            );
             let comp_entries = if input.role == AgentTaskRole::PublicRelease {
                 Vec::new()
             } else {
@@ -1043,8 +1050,13 @@ impl RunnerAgentRunExecutor {
 
                 // P1-1 & P1-5 (Round 16): Allocate collision-free workspace directory name via
                 // shared helper and carry it on `StagedCompanionCheckout` across all operations.
-                let comp_workspace_dir =
-                    companion_workspace_dir_name(&input.repo, &comp_git_host, &comp.name);
+                let comp_workspace_dir = companion_workspace_dir_name(
+                    &all_working_repos,
+                    &input.repo,
+                    &comp_git_host,
+                    &comp.owner,
+                    &comp.name,
+                );
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),
@@ -2262,8 +2274,18 @@ impl RunnerAgentRunExecutor {
             if !matches!(input.role, AgentTaskRole::Simplify | AgentTaskRole::Optimize) {
                 for comp in companion_checkouts {
                     let comp_wd = format!("{workspace_root}/{}", comp.workspace_dir_name);
-                    let comp_bundle_filename =
-                        companion_bundle_filename(&input.repo, &comp.git_host, &comp.repo);
+                    let comp_bundle_filename = companion_bundle_filename(
+                        &load_project_working_repos(
+                            &self.cfg.state_dir,
+                            &input.project_id,
+                            &input.owner,
+                            &input.repo,
+                        ),
+                        &input.repo,
+                        &comp.git_host,
+                        &comp.owner,
+                        &comp.repo,
+                    );
                     let comp_guest_path = format!("/tmp/{comp_bundle_filename}");
                     let comp_script = format!(
                         "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",

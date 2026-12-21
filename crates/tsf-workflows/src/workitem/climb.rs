@@ -363,6 +363,7 @@ pub(crate) async fn run_climb_issue_task(
                     issue_number: Some(pending.issue_number),
                     target_owner: None,
                     target_repo: None,
+                    target_git_host: None,
                     refresh_verification_contract: false,
                 });
             }

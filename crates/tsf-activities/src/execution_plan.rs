@@ -126,12 +126,14 @@ impl LiveExecutionPlanResolver {
             .unwrap_or(HOST_MAX_TIMEOUT_MINUTES)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_pinned_repo_config(
         &self,
         workitem_id: Option<&str>,
         project_id: Option<&str>,
         owner: Option<&str>,
         repo: Option<&str>,
+        explicit_git_host: Option<&str>,
         commit_sha: Option<&str>,
         fail_closed_on_unreadable: bool,
     ) -> Result<Option<RepoConfig>, ActivityError> {
@@ -143,16 +145,26 @@ impl LiveExecutionPlanResolver {
             return Ok(None);
         };
 
-        let repo_git_host = resolve_workitem_repo_git_host_opt(
-            &self.state_dir,
-            workitem_id,
-            project_id,
-            owner,
-            repo,
-        )
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
-        })?;
+        let repo_git_host = if let Some(raw_host) =
+            explicit_git_host.map(str::trim).filter(|s| !s.is_empty())
+        {
+            tsf_policy::identity::GitHostId::new(raw_host).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "invalid explicit git_host '{raw_host}': {e}"
+                ))))
+            })?
+        } else {
+            resolve_workitem_repo_git_host_opt(
+                &self.state_dir,
+                workitem_id,
+                project_id,
+                owner,
+                repo,
+            )
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+            })?
+        };
         let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
         let mut blob = mirrors.read_blob_at_verified_commit_for_host(
             &repo_git_host,
@@ -360,6 +372,7 @@ impl LiveExecutionPlanResolver {
                 Some(input.project_id.as_str()),
                 eff_owner.as_deref(),
                 eff_repo.as_deref(),
+                input.git_host.as_deref(),
                 eff_commit_sha.as_deref(),
                 false,
             )
@@ -381,6 +394,7 @@ impl LiveExecutionPlanResolver {
                     Some(input.project_id.as_str()),
                     Some(primary_owner.as_str()),
                     Some(primary_repo.as_str()),
+                    None,
                     Some(primary_rev),
                     true,
                 )
@@ -415,6 +429,7 @@ impl LiveExecutionPlanResolver {
                         Some(input.project_id.as_str()),
                         eff_owner.as_deref(),
                         eff_repo.as_deref(),
+                        input.git_host.as_deref(),
                         input.base_sha.as_deref(),
                         true,
                     )

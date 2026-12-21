@@ -374,6 +374,7 @@ impl InteractiveTurnWorkflow {
                         .unwrap_or_else(|| format!("_session/{}", input.profile.as_db_str())),
                     owner: hint_owner,
                     repo: hint_repo,
+                    git_host: None,
                     commit_sha: hint_sha,
                     base_sha: None,
                     task_kind: ExecutionPlanTaskKind::InteractiveTurn,

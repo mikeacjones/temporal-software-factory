@@ -102,30 +102,66 @@ impl PersistedCompanionBundleMeta {
 }
 
 /// Allocate a collision-free guest workspace directory name for a `companion_working` repository
-/// shared across Agent and Check Runners (`P4H` Round-16 P1-1 & P1-2).
+/// Allocate a collision-free guest workspace directory name for a `companion_working` repository
+/// across the COMPLETE Project working repository set (`P4H` Round-16/17 P1-1, P1-2).
+///
+/// When multiple working repos share the same `comp_repo` name (either matching the primary repo
+/// OR two companions on different hosts/owners sharing a repo name like `org/lib`), disambiguates
+/// with `{git_host}-{owner}-{repo}` which is guaranteed unique by `ProjectsConfig::validate`.
 pub fn companion_workspace_dir_name(
+    all_working_repos: &[ProjectRepoEntry],
     primary_repo: &str,
     comp_git_host: &GitHostId,
+    comp_owner: &str,
     comp_repo: &str,
 ) -> String {
-    if comp_repo.eq_ignore_ascii_case(primary_repo) {
-        format!("{}-{comp_repo}", comp_git_host.as_str())
+    let matching_name_count = all_working_repos
+        .iter()
+        .filter(|r| {
+            r.effective_owner_and_name()
+                .map(|(_, n)| n)
+                .unwrap_or(r.name.as_str())
+                .eq_ignore_ascii_case(comp_repo)
+        })
+        .count();
+    if matching_name_count > 1 || comp_repo.eq_ignore_ascii_case(primary_repo) {
+        format!("{}-{comp_owner}-{comp_repo}", comp_git_host.as_str())
     } else {
         comp_repo.to_string()
     }
 }
 
-/// Allocate a collision-free bundle filename for a `companion_working` repository (`P4H` Round-16 P1-1).
+/// Allocate a collision-free bundle filename for a `companion_working` repository across the
+/// COMPLETE Project working repository set (`P4H` Round-16/17 P1-1, P1-2).
 pub fn companion_bundle_filename(
+    all_working_repos: &[ProjectRepoEntry],
     primary_repo: &str,
     comp_git_host: &GitHostId,
+    comp_owner: &str,
     comp_repo: &str,
 ) -> String {
-    if comp_repo.eq_ignore_ascii_case(primary_repo) {
-        format!("workspace-{}-{comp_repo}.bundle", comp_git_host.as_str())
-    } else {
-        format!("workspace-{comp_repo}.bundle")
+    let dir_name = companion_workspace_dir_name(
+        all_working_repos,
+        primary_repo,
+        comp_git_host,
+        comp_owner,
+        comp_repo,
+    );
+    format!("workspace-{dir_name}.bundle")
+}
+
+/// Normalize a [`ProjectRepoEntry`] so `owner` and `name` are always populated from
+/// `effective_owner_and_name()` even when configured via Phase 4 §2.3 `repository = "<owner>/<repo>"`.
+fn normalize_project_repo_entry(mut entry: ProjectRepoEntry) -> ProjectRepoEntry {
+    if (entry.owner.trim().is_empty() || entry.name.trim().is_empty())
+        && let Some((o, n)) = entry
+            .effective_owner_and_name()
+            .map(|(o, n)| (o.to_string(), n.to_string()))
+    {
+        entry.owner = o;
+        entry.name = n;
     }
+    entry
 }
 
 /// Resolve all working repositories (`primary` + `companion_working`, physically excluding
@@ -148,13 +184,25 @@ pub fn load_project_working_repos(
                 cfg.projects.iter().find(|p| {
                     p.repos.iter().any(|r| {
                         r.role != RepoRole::PublicRelease
-                            && r.owner.eq_ignore_ascii_case(primary_owner)
-                            && r.name.eq_ignore_ascii_case(primary_repo)
+                            && r.effective_owner_and_name()
+                                .map(|(o, n)| {
+                                    o.eq_ignore_ascii_case(primary_owner)
+                                        && n.eq_ignore_ascii_case(primary_repo)
+                                })
+                                .unwrap_or_else(|| {
+                                    r.owner.eq_ignore_ascii_case(primary_owner)
+                                        && r.name.eq_ignore_ascii_case(primary_repo)
+                                })
                     })
                 })
             });
         if let Some(proj) = matched {
-            let working: Vec<ProjectRepoEntry> = proj.working_repos().into_iter().cloned().collect();
+            let working: Vec<ProjectRepoEntry> = proj
+                .working_repos()
+                .into_iter()
+                .cloned()
+                .map(normalize_project_repo_entry)
+                .collect();
             if !working.is_empty() {
                 return working;
             }
@@ -807,14 +855,6 @@ pub(crate) fn resolve_non_github_repo_remote_and_auth_for_host(
         .unwrap_or(GitAuth::None);
 
     Ok(Some((host_id, base_url, auth)))
-}
-
-pub(crate) fn resolve_non_github_repo_remote_and_auth(
-    state_dir: &Path,
-    owner: &str,
-    repo: &str,
-) -> Result<Option<(GitHostId, String, GitAuth)>, String> {
-    resolve_non_github_repo_remote_and_auth_for_host(state_dir, owner, repo, None)
 }
 
 /// Resolve GitHub PR-head fetch refspecs exclusively through [`GitHubGitHost::checkout_refspec_for_target`].

@@ -637,6 +637,8 @@ pub struct PendingCheck {
     pub target_owner: Option<String>,
     #[serde(default)]
     pub target_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_git_host: Option<String>,
     /// When `true` (e.g. queued by `/tsf retry`), re-hydrate the latest operator
     /// `<!-- tsf-verification-contract ... -->` override from GitHub issue comments before
     /// launching the child `Check` Run (`#78`).
@@ -646,6 +648,9 @@ pub struct PendingCheck {
 
 impl PendingCheck {
     pub(crate) fn is_companion(&self, primary_owner: &str, primary_repo: &str) -> bool {
+        if self.target_git_host.is_some() {
+            return true;
+        }
         let owner = self.target_owner.as_deref().unwrap_or(primary_owner);
         let repo = self.target_repo.as_deref().unwrap_or(primary_repo);
         !owner.eq_ignore_ascii_case(primary_owner) || !repo.eq_ignore_ascii_case(primary_repo)

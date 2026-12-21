@@ -757,6 +757,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "demo".into(),
+                            git_host: None,
                             head_sha: "sha-cap-hold".into(),
                             base_sha: None,
                             pr_number: None,
@@ -795,6 +796,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "demo".into(),
+                            git_host: None,
                             head_sha: "sha-p4".into(),
                             base_sha: None,
                             pr_number: None,
@@ -843,6 +845,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         task_kind: RunTaskKind::Check(RunCheckTaskInput {
                             owner: "mikeacjones".into(),
                             repo: "demo".into(),
+                            git_host: None,
                             head_sha: "sha-p1".into(),
                             base_sha: None,
                             pr_number: None,

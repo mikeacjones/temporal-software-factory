@@ -55,7 +55,7 @@ use tsf_workflows::activities::{
 
 use crate::runner_common::{
     PersistedCompanionBundleMeta, load_companion_working_repos_excluding_host,
-    read_companion_bundles_meta, resolve_non_github_repo_remote_and_auth,
+    read_companion_bundles_meta, resolve_non_github_repo_remote_and_auth_for_host,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -1096,11 +1096,19 @@ impl LiveImplementEffectsPublisher {
                 return Ok((url, GitAuth::None));
             }
             if *target_git_host != GitHostId::github() {
-                let auth = resolve_non_github_repo_remote_and_auth(&self.state_dir, owner, repo)
-                    .ok()
-                    .flatten()
-                    .map(|(_, _, a)| a)
-                    .unwrap_or(GitAuth::None);
+                let auth = resolve_non_github_repo_remote_and_auth_for_host(
+                    &self.state_dir,
+                    owner,
+                    repo,
+                    Some(target_git_host),
+                )
+                .map_err(|err| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "failed to resolve non-GitHub push credentials for {target_git_host}:{owner}/{repo}: {err}"
+                    ))))
+                })?
+                .map(|(_, _, a)| a)
+                .unwrap_or(GitAuth::None);
                 return Ok((url, auth));
             }
             let gh = self.github.as_ref().ok_or_else(|| {
@@ -1116,9 +1124,18 @@ impl LiveImplementEffectsPublisher {
         }
 
         if *target_git_host != GitHostId::github() {
-            if let Ok(Some((_, base_url, auth))) =
-                resolve_non_github_repo_remote_and_auth(&self.state_dir, owner, repo)
-            {
+            let resolved = resolve_non_github_repo_remote_and_auth_for_host(
+                &self.state_dir,
+                owner,
+                repo,
+                Some(target_git_host),
+            )
+            .map_err(|err| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "failed to resolve non-GitHub remote/auth for {target_git_host}:{owner}/{repo}: {err}"
+                ))))
+            })?;
+            if let Some((_, base_url, auth)) = resolved {
                 return Ok((
                     format!("{}/{owner}/{repo}.git", base_url.trim_end_matches('/')),
                     auth,
@@ -1436,31 +1453,67 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         &input.owner,
                         &input.repo,
                     );
-                    let active_companions: Vec<(PersistedCompanionBundleMeta, GitHostId)> =
-                        read_companion_bundles_meta(&self.state_dir, input.run_id)
-                            .into_iter()
-                            .filter_map(|meta| {
-                                if !run_dir.join(&meta.bundle_filename).exists() {
-                                    return None;
-                                }
-                                let matched_entry = enrolled_companions.iter().find(|c| {
-                                    let host_ok = meta
-                                        .git_host
-                                        .as_deref()
-                                        .map(|h| c.effective_git_host_id().as_str() == h)
-                                        .unwrap_or(true);
+                    // P1-3 (Round 17): Every staged companion bundle file MUST match EXACTLY ONE
+                    // enrolled companion repository before any push executes (fail closed on 0
+                    // matches or >1 ambiguous matches!).
+                    let mut active_companions: Vec<(PersistedCompanionBundleMeta, GitHostId)> =
+                        Vec::new();
+                    for meta in read_companion_bundles_meta(&self.state_dir, input.run_id) {
+                        if !run_dir.join(&meta.bundle_filename).exists() {
+                            continue;
+                        }
+                        let matches: Vec<&tsf_policy::config::ProjectRepoEntry> =
+                            enrolled_companions
+                                .iter()
+                                .filter(|c| {
+                                    let host_ok = match meta.git_host.as_deref() {
+                                        Some(h) => c.effective_git_host_id().as_str() == h,
+                                        None => true,
+                                    };
                                     host_ok
                                         && c.owner.eq_ignore_ascii_case(&meta.owner)
                                         && c.name.eq_ignore_ascii_case(&meta.repo)
-                                })?;
+                                })
+                                .collect();
+                        match matches.as_slice() {
+                            [single] => {
                                 let comp_host = meta
                                     .git_host
                                     .as_deref()
                                     .and_then(|h| GitHostId::new(h).ok())
-                                    .unwrap_or_else(|| matched_entry.effective_git_host_id());
-                                Some((meta, comp_host))
-                            })
-                            .collect();
+                                    .unwrap_or_else(|| single.effective_git_host_id());
+                                active_companions.push((meta, comp_host));
+                            }
+                            [] => {
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "staged companion bundle '{}' ({}/{}, git_host={:?}) does not match any enrolled companion_working repository in project '{}'",
+                                        meta.bundle_filename,
+                                        meta.owner,
+                                        meta.repo,
+                                        meta.git_host,
+                                        input.project_id
+                                    )),
+                                )));
+                            }
+                            many => {
+                                let hosts: Vec<String> = many
+                                    .iter()
+                                    .map(|c| c.effective_git_host_id().to_string())
+                                    .collect();
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "staged companion bundle '{}' ({}/{}) is ambiguous across multiple enrolled Git hosts ({}) in project '{}'",
+                                        meta.bundle_filename,
+                                        meta.owner,
+                                        meta.repo,
+                                        hosts.join(", "),
+                                        input.project_id
+                                    )),
+                                )));
+                            }
+                        }
+                    }
 
                     struct WorkingPublishTarget {
                         is_primary: bool,
@@ -2636,6 +2689,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         .map(|r| PublishedRepoEffect {
                             owner: r.owner.clone(),
                             repo: r.repo.clone(),
+                            git_host: Some(r.git_host.as_str().to_string()),
                             is_primary: r.is_primary,
                             pr_number: r.pr.number,
                             pr_url: r.pr.html_url.clone(),

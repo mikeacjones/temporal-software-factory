@@ -329,7 +329,7 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             for comp in load_companion_working_repos_excluding_host(
                 &self.state_dir,
                 &input.project_id,
-                &bindings.primary_git_host,
+                &reviewed_git_host,
                 &input.owner,
                 &input.repo,
             ) {

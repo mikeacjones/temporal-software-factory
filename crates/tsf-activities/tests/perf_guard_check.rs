@@ -289,6 +289,7 @@ fn check_input(
         project_id: "perf-demo".into(),
         owner: "mikeacjones".into(),
         repo: "perf-demo".into(),
+        git_host: None,
         head_sha: head_sha.into(),
         base_sha: Some(base_sha.into()),
         pr_number: Some(run_seq as u64),

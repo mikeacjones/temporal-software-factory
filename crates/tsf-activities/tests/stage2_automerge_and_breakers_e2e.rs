@@ -977,6 +977,7 @@ async fn three_instant_circuit_breakers_demote_projects_toml_restore_human_revie
                 project_id: "demo".into(),
                 owner: "mikeacjones".into(),
                 repo: "demo".into(),
+                git_host: None,
                 head_sha: "broken_main_sha".into(),
                 base_sha: None,
                 pr_number: None,

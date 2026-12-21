@@ -305,6 +305,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                             issue_number: context.issue_number.or(pending.issue_number),
                             target_owner: None,
                             target_repo: None,
+                            target_git_host: None,
                             refresh_verification_contract: false,
                         });
                     });
@@ -357,6 +358,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                                     issue_number: issue_opt,
                                     target_owner: None,
                                     target_repo: None,
+                                    target_git_host: None,
                                     refresh_verification_contract: false,
                                 });
                             }
