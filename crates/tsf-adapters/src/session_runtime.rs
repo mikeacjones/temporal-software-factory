@@ -52,7 +52,7 @@ use tsf_policy::console_contracts::{
     SessionEventKind, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionTurnDto,
     SessionTurnState,
 };
-use tsf_policy::execution_plan::{ResolvedExecutionPlan, RunnerIsolationProfile, RunnerOs};
+use tsf_policy::execution_plan::ResolvedExecutionPlan;
 use tsf_policy::id::RunId;
 use tsf_policy::skills::{
     SkillResolutionProfile, resolve_skills_for_profile, validate_skill_rel_path,
@@ -11234,6 +11234,15 @@ impl RunnerSessionTurnExecutor {
             });
         };
 
+        // Fail closed for TartLinux container-verification VMs (minimal Docker-only image with
+        // no interactive agent CLI toolchain; must never misroute through Docker or macOS paths).
+        if backend.platform_config().adapter == tsf_policy::config::RunnerAdapterKind::TartLinux {
+            return Err(SessionRuntimeError::Executor(format!(
+                "Interactive Agent Session turns are not supported on TartLinux platform '{}' (use a Docker or Tart macOS Execution platform)",
+                plan.platform_id
+            )));
+        }
+
         // Fail-closed live revision verification BEFORE staging or launching any Runner (Spec §3.3).
         let live = backend.inspect().await.map_err(|err| {
             SessionRuntimeError::StaleExecutionPlan {
@@ -11327,8 +11336,8 @@ impl RunnerSessionTurnExecutor {
             stage_restored_continuation_dir(&staging.continuation_dir, bundle)?;
         }
 
-        let is_tart_vm = plan.isolation == RunnerIsolationProfile::DisposableVmSoftnet
-            || backend.platform_config().os == RunnerOs::Macos;
+        let is_tart_vm =
+            backend.platform_config().adapter == tsf_policy::config::RunnerAdapterKind::TartMacos;
         let guest_mcp_dir = if is_tart_vm {
             format!("{TART_GUEST_RUN_DIR}/tsf-mcp")
         } else {

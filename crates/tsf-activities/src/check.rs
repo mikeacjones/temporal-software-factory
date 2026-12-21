@@ -1702,6 +1702,7 @@ impl RunnerCheckRunExecutor {
                         RunnerError::ExecReadinessTimeout { .. } => {
                             RunnerFailureKind::ExecReadinessTimeout
                         }
+                        RunnerError::CleanupFailed { .. } => RunnerFailureKind::CleanupFailed,
                         _ => RunnerFailureKind::StartFailed,
                     };
                     return Ok(runner_failed_output(
@@ -1736,12 +1737,23 @@ impl RunnerCheckRunExecutor {
                             duration_ms: 0,
                         })
                         .collect();
-                    let executed_tests = outcome
-                        .steps
-                        .iter()
-                        .filter(|s| s.phase == "check")
-                        .filter_map(|s| parse_executed_test_count(&s.output))
-                        .reduce(u64::saturating_add);
+                    let any_check_step_truncated =
+                        is_captured_output_truncated(&outcome.combined_output)
+                            || outcome
+                                .steps
+                                .iter()
+                                .filter(|s| s.phase == "check")
+                                .any(|s| is_captured_output_truncated(&s.output));
+                    let executed_tests = if any_check_step_truncated {
+                        None
+                    } else {
+                        outcome
+                            .steps
+                            .iter()
+                            .filter(|s| s.phase == "check")
+                            .filter_map(|s| parse_executed_test_count(&s.output))
+                            .reduce(u64::saturating_add)
+                    };
                     let failure_artifact_paths = persist_captured_failure_artifacts(
                         &self.cfg.state_dir,
                         input.run_id,
@@ -1984,6 +1996,7 @@ impl RunnerCheckRunExecutor {
                         RunnerError::ExecReadinessTimeout { .. } => {
                             RunnerFailureKind::ExecReadinessTimeout
                         }
+                        RunnerError::CleanupFailed { .. } => RunnerFailureKind::CleanupFailed,
                         _ => RunnerFailureKind::StartFailed,
                     };
                     return Ok(runner_failed_output(
@@ -2091,7 +2104,13 @@ impl RunnerCheckRunExecutor {
         // 9b. Persist executed test count cache for both full `effective_checks` AND any
         //     configured `[adversarial].stage1_checks` subset so Stage-1 `AdversarialVerify` can
         //     reuse `head_sha` and `base_sha` counts at 0 re-run cost (`#84`).
+        let truncated_steps = state.truncated_test_steps;
         let compute_subset_count = |subset: &[CheckStepConfig]| -> Option<u64> {
+            // R7 P2-3: Suppress caching executed_tests if ANY step in the subset had truncated
+            // output so an incomplete prefix can never poison the base-check test count cache.
+            if subset.iter().any(|s| truncated_steps.contains(&s.name)) {
+                return None;
+            }
             let mut sum = 0u64;
             let mut saw_any = false;
             for s in subset {
@@ -2495,16 +2514,19 @@ impl RunnerCheckRunExecutor {
                     .await
                     {
                         Ok(out) if out.exit_code == Some(0) => {
-                            full_log.push_str(&format!(
-                                "[preflight:cmd] `{pf_cmd}` OK\n{}\n",
-                                out.combined_output
-                            ));
+                            append_bounded_check_log(
+                                &mut full_log,
+                                &format!("[preflight:cmd] `{pf_cmd}` OK\n{}", out.combined_output),
+                            );
                         }
                         Ok(out) => {
-                            full_log.push_str(&format!(
-                                "[preflight:cmd] `{pf_cmd}` FAILED (exit {:?}):\n{}\n",
-                                out.exit_code, out.combined_output
-                            ));
+                            append_bounded_check_log(
+                                &mut full_log,
+                                &format!(
+                                    "[preflight:cmd] `{pf_cmd}` FAILED (exit {:?}):\n{}",
+                                    out.exit_code, out.combined_output
+                                ),
+                            );
                             preflight_failure = Some(PreflightFailure::PreflightCommandFailed {
                                 command: pf_cmd.clone(),
                                 detail: truncate_tail(&out.combined_output, 1024),
@@ -2543,10 +2565,7 @@ impl RunnerCheckRunExecutor {
                 .await
                 {
                     Ok(out) => {
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
-                        }
+                        append_bounded_check_log(&mut full_log, &out.combined_output);
                         if out.exit_code != Some(0) {
                             failing_step = Some(step_label);
                             failing_exit = out.exit_code;
@@ -2578,6 +2597,7 @@ impl RunnerCheckRunExecutor {
         //    - Boot simulators (if deferred) and execute remaining `[[checks]]`.
         let mut step_test_counts: Vec<(String, Option<u64>)> =
             Vec::with_capacity(effective_checks.len());
+        let mut truncated_test_steps: BTreeSet<String> = BTreeSet::new();
         let mut perf_guard_results: Vec<PerfGuardResult> = Vec::new();
         let perf_insert_idx = if has_applicable_perf_guards {
             first_simulator_idx.unwrap_or(effective_checks.len())
@@ -2610,14 +2630,16 @@ impl RunnerCheckRunExecutor {
                 {
                     Ok(out) => {
                         let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        step_test_counts.push((
-                            step.name.clone(),
-                            parse_executed_test_count(&out.combined_output),
-                        ));
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
+                        if is_captured_output_truncated(&out.combined_output) {
+                            truncated_test_steps.insert(step.name.clone());
+                            step_test_counts.push((step.name.clone(), None));
+                        } else {
+                            step_test_counts.push((
+                                step.name.clone(),
+                                parse_executed_test_count(&out.combined_output),
+                            ));
                         }
+                        append_bounded_check_log(&mut full_log, &out.combined_output);
                         let step_ok = out.exit_code == Some(0);
                         step_results.push(CheckStepResult {
                             name: step.name.clone(),
@@ -3023,14 +3045,16 @@ impl RunnerCheckRunExecutor {
                 {
                     Ok(out) => {
                         let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        step_test_counts.push((
-                            step.name.clone(),
-                            parse_executed_test_count(&out.combined_output),
-                        ));
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
+                        if is_captured_output_truncated(&out.combined_output) {
+                            truncated_test_steps.insert(step.name.clone());
+                            step_test_counts.push((step.name.clone(), None));
+                        } else {
+                            step_test_counts.push((
+                                step.name.clone(),
+                                parse_executed_test_count(&out.combined_output),
+                            ));
                         }
+                        append_bounded_check_log(&mut full_log, &out.combined_output);
                         let step_ok = out.exit_code == Some(0);
                         step_results.push(CheckStepResult {
                             name: step.name.clone(),
@@ -3097,10 +3121,7 @@ impl RunnerCheckRunExecutor {
                     {
                         Ok(out) => {
                             let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                            full_log.push_str(&out.combined_output);
-                            if !full_log.ends_with('\n') {
-                                full_log.push('\n');
-                            }
+                            append_bounded_check_log(&mut full_log, &out.combined_output);
                             let step_ok = out.exit_code == Some(0);
                             step_results.push(CheckStepResult {
                                 name: step_label.clone(),
@@ -3155,10 +3176,7 @@ impl RunnerCheckRunExecutor {
                 {
                     Ok(out) => {
                         let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
-                        }
+                        append_bounded_check_log(&mut full_log, &out.combined_output);
                         let step_ok = out.exit_code == Some(0);
                         step_results.push(CheckStepResult {
                             name: step_label.clone(),
@@ -3222,10 +3240,7 @@ impl RunnerCheckRunExecutor {
                 {
                     Ok(out) => {
                         let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
-                        full_log.push_str(&out.combined_output);
-                        if !full_log.ends_with('\n') {
-                            full_log.push('\n');
-                        }
+                        append_bounded_check_log(&mut full_log, &out.combined_output);
                         if out.exit_code != Some(0) {
                             step_results.push(CheckStepResult {
                                 name: step_label.clone(),
@@ -3245,6 +3260,20 @@ impl RunnerCheckRunExecutor {
                             if oom_hit {
                                 runner_failure = Some(RunnerFailureKind::RunnerOom);
                             }
+                            break;
+                        }
+                        if is_captured_output_truncated(&out.combined_output) {
+                            full_log.push_str(&format!(
+                                "metric output truncated on sample {sample_idx}; refusing to parse incomplete metric\n"
+                            ));
+                            step_results.push(CheckStepResult {
+                                name: step_label.clone(),
+                                passed: false,
+                                exit_code: Some(1),
+                                duration_ms: step_dur,
+                            });
+                            failing_step = Some(step_label);
+                            failing_exit = Some(1);
                             break;
                         }
                         match parse_metric_sample_json(&out.combined_output) {
@@ -3320,6 +3349,7 @@ impl RunnerCheckRunExecutor {
             full_log,
             step_results,
             step_test_counts,
+            truncated_test_steps,
             perf_guard_results,
             failing_step,
             failing_exit,
@@ -3353,10 +3383,7 @@ impl RunnerCheckRunExecutor {
         .await?;
 
         full_log.push_str(&format!("[{label}]\n"));
-        full_log.push_str(&out.combined_output);
-        if !full_log.ends_with('\n') {
-            full_log.push('\n');
-        }
+        append_bounded_check_log(full_log, &out.combined_output);
         if out.exit_code != Some(0) {
             let oom = out.exit_code == Some(137)
                 || self
@@ -3368,6 +3395,16 @@ impl RunnerCheckRunExecutor {
             return Ok(PerfSampleRunOutcome::Failed {
                 exit_code: out.exit_code,
                 oom,
+            });
+        }
+
+        if is_captured_output_truncated(&out.combined_output) {
+            full_log.push_str(&format!(
+                "[{label}] metric output was truncated; refusing to parse incomplete metric\n"
+            ));
+            return Ok(PerfSampleRunOutcome::Failed {
+                exit_code: Some(1),
+                oom: false,
             });
         }
 
@@ -3401,10 +3438,18 @@ impl CheckRunExecutor for RunnerCheckRunExecutor {
     }
 }
 
-/// Production `ReapAndClassifyOrphanRun` executor for disposable Runners (ADR-0005, ADR-0008).
+/// Production `ReapAndClassifyOrphanRun` executor for disposable Runners (ADR-0005, ADR-0008, ADR-0021).
+///
+/// When configured with a host-owned [`RunnerBackendRegistry`] and optional [`RunsLedger`],
+/// verifies adapter agreement against persisted `runner_vm_ownership` records and dispatches
+/// targeted single-run cleanup strictly through the matching [`RunnerBackend::reconcile`]
+/// (`Docker`, `TartMacos`, or `TartLinux`) — failing closed (`container_removed = false`) on
+/// missing registry/platform or adapter disagreement rather than letting Docker report empty success.
 pub struct RunnerReapOrphanExecutor {
     runner: Arc<dyn Runner>,
     cache_dir: PathBuf,
+    runner_backend_registry: Option<Arc<RunnerBackendRegistry>>,
+    ledger: Option<Arc<Mutex<RunsLedger>>>,
 }
 
 impl RunnerReapOrphanExecutor {
@@ -3412,7 +3457,36 @@ impl RunnerReapOrphanExecutor {
         Self {
             runner: runner.into(),
             cache_dir,
+            runner_backend_registry: None,
+            ledger: None,
         }
+    }
+
+    /// Attach the host-owned [`RunnerBackendRegistry`] so activity-timeout and `CleanupFailed`
+    /// recovery dispatch to the exact admitted Execution platform (`docker`, `tart_macos`,
+    /// `tart_linux`).
+    pub fn with_runner_backend_registry(
+        mut self,
+        registry: Arc<RunnerBackendRegistry>,
+    ) -> Self {
+        self.runner_backend_registry = Some(registry);
+        self
+    }
+
+    /// Attach the host [`RunsLedger`] so targeted recovery verifies persisted `runner_vm_ownership`
+    /// adapter kind before confirming cleanup.
+    pub fn with_ledger(mut self, ledger: Arc<Mutex<RunsLedger>>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+}
+
+fn runner_kind_matches_adapter(runner_kind: &str, adapter_kind: &str) -> bool {
+    match adapter_kind {
+        "docker" => runner_kind == "docker",
+        "tart_macos" => runner_kind == "tart" || runner_kind == "tart_macos",
+        "tart_linux" => runner_kind == "tart_linux",
+        _ => runner_kind == adapter_kind,
     }
 }
 
@@ -3423,18 +3497,292 @@ impl ReapOrphanRunExecutor for RunnerReapOrphanExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ReapOrphanRunOutput, ActivityError>> + Send + 'a>> {
         Box::pin(async move {
             let name = input.run_id.runner_name();
-            let failure_kind = match self.runner.inspect_oom(&name).await {
-                Ok(insp) if insp.is_oom() => RunnerFailureKind::RunnerOom,
-                _ => RunnerFailureKind::RunnerReaped,
+            let ownership = tsf_adapters::runner_backend::ResourceOwnership {
+                run_id: Some(input.run_id),
+                workitem_id: None,
+                owner_workflow_id: None,
+                active_run_ids: std::collections::BTreeSet::new(),
             };
-            let removed = self.runner.remove_container(&name).await.is_ok();
+
+            let requested_platform_id = input
+                .platform_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // P1-1 (fail-closed): NEVER silently swallow ledger lock poisoning or SQLite query
+            // errors into `None` ("absent"). When a durable ledger is attached, any query error
+            // MUST fail closed (`container_removed = false`, `CleanupFailed`) so coordinator
+            // capacity is retained. Likewise, when multi-platform registry / explicit platform_id
+            // recovery runs without a durable ledger attached, fail closed instead of assuming no
+            // VM ownership record exists.
+            let persisted_ownership = match self.ledger.as_ref() {
+                Some(ledger) => match ledger.lock() {
+                    Ok(guard) => match guard.get_runner_vm_ownership(&name) {
+                        Ok(row) => row,
+                        Err(err) => {
+                            let _ = wipe_active_run_dir(&self.cache_dir, input.run_id);
+                            return Ok(ReapOrphanRunOutput {
+                                run_id: input.run_id,
+                                failure_kind: RunnerFailureKind::CleanupFailed,
+                                container_removed: false,
+                                detail: format!(
+                                    "{} (failed querying runner_vm_ownership from runs-ledger: {err})",
+                                    input.error_detail
+                                ),
+                            });
+                        }
+                    },
+                    Err(err) => {
+                        let _ = wipe_active_run_dir(&self.cache_dir, input.run_id);
+                        return Ok(ReapOrphanRunOutput {
+                            run_id: input.run_id,
+                            failure_kind: RunnerFailureKind::CleanupFailed,
+                            container_removed: false,
+                            detail: format!(
+                                "{} (runs-ledger mutex poisoned while reading runner_vm_ownership: {err})",
+                                input.error_detail
+                            ),
+                        });
+                    }
+                },
+                None => {
+                    if self.runner_backend_registry.is_some() || requested_platform_id.is_some() {
+                        let _ = wipe_active_run_dir(&self.cache_dir, input.run_id);
+                        return Ok(ReapOrphanRunOutput {
+                            run_id: input.run_id,
+                            failure_kind: RunnerFailureKind::CleanupFailed,
+                            container_removed: false,
+                            detail: format!(
+                                "{} (durable runs-ledger unavailable to verify runner_vm_ownership)",
+                                input.error_detail
+                            ),
+                        });
+                    }
+                    None
+                }
+            };
+            let expected_adapter = persisted_ownership
+                .as_ref()
+                .map(|r| r.adapter_kind.as_str());
+            let target_platform_id = requested_platform_id.or_else(|| {
+                persisted_ownership
+                    .as_ref()
+                    .map(|r| r.platform_id.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+            let (failure_kind, removed, detail) = if let Some(pid_str) = target_platform_id {
+                let Some(registry) = self.runner_backend_registry.as_ref() else {
+                    let _ = wipe_active_run_dir(&self.cache_dir, input.run_id);
+                    return Ok(ReapOrphanRunOutput {
+                        run_id: input.run_id,
+                        failure_kind: RunnerFailureKind::CleanupFailed,
+                        container_removed: false,
+                        detail: format!(
+                            "{} (cannot confirm cleanup for platform '{pid_str}' without RunnerBackendRegistry)",
+                            input.error_detail
+                        ),
+                    });
+                };
+
+                if let Some(backend) = registry.get(&tsf_policy::execution_plan::PlatformId(
+                    pid_str.to_string(),
+                )) {
+                    let backend_adapter = backend.platform_config().adapter.as_str();
+                    if let Some(exp_adapter) = expected_adapter
+                        && backend_adapter != exp_adapter
+                    {
+                        let _ = wipe_active_run_dir(&self.cache_dir, input.run_id);
+                        return Ok(ReapOrphanRunOutput {
+                            run_id: input.run_id,
+                            failure_kind: RunnerFailureKind::CleanupFailed,
+                            container_removed: false,
+                            detail: format!(
+                                "{} (adapter mismatch for platform '{pid_str}': persisted ownership requires '{exp_adapter}', registry resolved '{backend_adapter}')",
+                                input.error_detail
+                            ),
+                        });
+                    }
+                    let failure_kind = if backend.platform_config().adapter
+                        == tsf_policy::config::RunnerAdapterKind::Docker
+                    {
+                        match self.runner.inspect_oom(&name).await {
+                            Ok(insp) if insp.is_oom() => RunnerFailureKind::RunnerOom,
+                            _ => RunnerFailureKind::RunnerReaped,
+                        }
+                    } else {
+                        RunnerFailureKind::RunnerReaped
+                    };
+                    match backend.reconcile(&ownership).await {
+                        Ok(cleanup) if cleanup.errors.is_empty() => {
+                            if persisted_ownership.is_some()
+                                && let Some(ref ledger) = self.ledger
+                                && let Ok(guard) = ledger.lock()
+                            {
+                                let _ = guard.clear_runner_vm_ownership(&name);
+                            }
+                            (failure_kind, true, input.error_detail)
+                        }
+                        Ok(cleanup) => (
+                            RunnerFailureKind::CleanupFailed,
+                            false,
+                            format!(
+                                "{} (backend '{}' reconcile errors: {})",
+                                input.error_detail,
+                                pid_str,
+                                cleanup.errors.join("; ")
+                            ),
+                        ),
+                        Err(err) => (
+                            RunnerFailureKind::CleanupFailed,
+                            false,
+                            format!(
+                                "{} (backend '{}' reconcile failed: {err})",
+                                input.error_detail, pid_str
+                            ),
+                        ),
+                    }
+                } else {
+                    (
+                        RunnerFailureKind::CleanupFailed,
+                        false,
+                        format!(
+                            "{} (admitted platform '{}' missing from RunnerBackendRegistry)",
+                            input.error_detail, pid_str
+                        ),
+                    )
+                }
+            } else if let Some(exp_adapter) = expected_adapter {
+                // Persisted ownership without explicit platform_id: must match a backend with
+                // identical adapter kind or our fallback runner's exact kind!
+                if let Some(registry) = self.runner_backend_registry.as_ref() {
+                    let matching: Vec<_> = registry
+                        .platform_ids()
+                        .into_iter()
+                        .filter_map(|pid| registry.get(&pid).cloned())
+                        .filter(|b| b.platform_config().adapter.as_str() == exp_adapter)
+                        .collect();
+                    if matching.is_empty() {
+                        (
+                            RunnerFailureKind::CleanupFailed,
+                            false,
+                            format!(
+                                "{} (no backend matching persisted adapter '{exp_adapter}')",
+                                input.error_detail
+                            ),
+                        )
+                    } else {
+                        let mut all_ok = true;
+                        let mut errs = Vec::new();
+                        for backend in matching {
+                            match backend.reconcile(&ownership).await {
+                                Ok(cleanup) if cleanup.errors.is_empty() => {}
+                                Ok(cleanup) => {
+                                    all_ok = false;
+                                    errs.push(cleanup.errors.join("; "));
+                                }
+                                Err(err) => {
+                                    all_ok = false;
+                                    errs.push(err.to_string());
+                                }
+                            }
+                        }
+                        if all_ok {
+                            if let Some(ref ledger) = self.ledger
+                                && let Ok(guard) = ledger.lock()
+                            {
+                                let _ = guard.clear_runner_vm_ownership(&name);
+                            }
+                            (RunnerFailureKind::RunnerReaped, true, input.error_detail)
+                        } else {
+                            (
+                                RunnerFailureKind::CleanupFailed,
+                                false,
+                                format!("{} (reconcile errors: {})", input.error_detail, errs.join("; ")),
+                            )
+                        }
+                    }
+                } else if runner_kind_matches_adapter(self.runner.runner_kind(), exp_adapter) {
+                    let removed = self.runner.remove_container(&name).await.is_ok();
+                    if removed
+                        && let Some(ref ledger) = self.ledger
+                        && let Ok(guard) = ledger.lock()
+                    {
+                        let _ = guard.clear_runner_vm_ownership(&name);
+                    }
+                    (
+                        if removed {
+                            RunnerFailureKind::RunnerReaped
+                        } else {
+                            RunnerFailureKind::CleanupFailed
+                        },
+                        removed,
+                        input.error_detail,
+                    )
+                } else {
+                    (
+                        RunnerFailureKind::CleanupFailed,
+                        false,
+                        format!(
+                            "{} (fallback runner '{}' cannot confirm cleanup for persisted '{}' VM)",
+                            input.error_detail,
+                            self.runner.runner_kind(),
+                            exp_adapter
+                        ),
+                    )
+                }
+            } else if let Some(registry) = self.runner_backend_registry.as_ref() {
+                let failure_kind = match self.runner.inspect_oom(&name).await {
+                    Ok(insp) if insp.is_oom() => RunnerFailureKind::RunnerOom,
+                    _ => RunnerFailureKind::RunnerReaped,
+                };
+                let mut all_ok = self.runner.remove_container(&name).await.is_ok();
+                let mut errs = Vec::new();
+                for pid in registry.platform_ids() {
+                    if let Some(backend) = registry.get(&pid) {
+                        match backend.reconcile(&ownership).await {
+                            Ok(cleanup) if cleanup.errors.is_empty() => {}
+                            Ok(cleanup) => {
+                                all_ok = false;
+                                errs.push(format!("{}: {}", pid, cleanup.errors.join("; ")));
+                            }
+                            Err(err) => {
+                                all_ok = false;
+                                errs.push(format!("{pid}: {err}"));
+                            }
+                        }
+                    }
+                }
+                if all_ok {
+                    (failure_kind, true, input.error_detail)
+                } else {
+                    (
+                        RunnerFailureKind::CleanupFailed,
+                        false,
+                        format!(
+                            "{} (reconcile errors: {})",
+                            input.error_detail,
+                            errs.join("; ")
+                        ),
+                    )
+                }
+            } else {
+                let failure_kind = match self.runner.inspect_oom(&name).await {
+                    Ok(insp) if insp.is_oom() => RunnerFailureKind::RunnerOom,
+                    _ => RunnerFailureKind::RunnerReaped,
+                };
+                let removed = self.runner.remove_container(&name).await.is_ok();
+                (failure_kind, removed, input.error_detail)
+            };
+
             let _ = wipe_active_run_dir(&self.cache_dir, input.run_id);
 
             Ok(ReapOrphanRunOutput {
                 run_id: input.run_id,
                 failure_kind,
                 container_removed: removed,
-                detail: input.error_detail,
+                detail,
             })
         })
     }
@@ -5310,11 +5658,54 @@ struct SpecializedCheckSharedInputs {
     ctx_and_drain: Option<(ActivityContext, Arc<AtomicBool>)>,
 }
 
+/// Maximum in-memory log bytes retained in `full_log` during specialized Check execution
+/// (companion checkouts, perf guards, climb measurements) so verbose commands never cause OOM
+/// while preserving both the initial context head and the latest failing tail (R6 P2-4).
+const MAX_SPECIALIZED_CHECK_LOG_BYTES: usize = 2 * 1024 * 1024;
+const SPECIALIZED_CHECK_LOG_HEAD_BYTES: usize = 512 * 1024;
+
+fn append_bounded_check_log(full_log: &mut String, chunk: &str) {
+    full_log.push_str(chunk);
+    if !full_log.ends_with('\n') {
+        full_log.push('\n');
+    }
+    if full_log.len() > MAX_SPECIALIZED_CHECK_LOG_BYTES {
+        let marker = "\n...[check log truncated]...\n";
+        let head_budget = SPECIALIZED_CHECK_LOG_HEAD_BYTES
+            .min(MAX_SPECIALIZED_CHECK_LOG_BYTES.saturating_sub(marker.len()));
+        let tail_budget = MAX_SPECIALIZED_CHECK_LOG_BYTES
+            .saturating_sub(head_budget)
+            .saturating_sub(marker.len());
+        let mut head_end = head_budget.min(full_log.len());
+        while head_end > 0 && !full_log.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let mut tail_start = full_log.len().saturating_sub(tail_budget);
+        while tail_start < full_log.len() && !full_log.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let mut compacted = String::with_capacity(MAX_SPECIALIZED_CHECK_LOG_BYTES);
+        compacted.push_str(&full_log[..head_end]);
+        compacted.push_str(marker);
+        if tail_start > head_end {
+            compacted.push_str(&full_log[tail_start..]);
+        }
+        *full_log = compacted;
+    }
+}
+
+fn is_captured_output_truncated(output: &str) -> bool {
+    output.contains("...[truncated]")
+        || output.contains("...[output truncated]")
+        || output.contains("...[check log truncated]...")
+}
+
 #[derive(Default)]
 struct SpecializedCheckRunState {
     full_log: String,
     step_results: Vec<CheckStepResult>,
     step_test_counts: Vec<(String, Option<u64>)>,
+    truncated_test_steps: BTreeSet<String>,
     perf_guard_results: Vec<PerfGuardResult>,
     failing_step: Option<String>,
     failing_exit: Option<i32>,

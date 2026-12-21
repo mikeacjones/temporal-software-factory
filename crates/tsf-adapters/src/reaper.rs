@@ -20,7 +20,7 @@ use tokio::process::Command as TokioCommand;
 use tsf_policy::id::RunId;
 use tsf_policy::inception::workitem_inception_workflow_id;
 
-use crate::ledger::RunsLedger;
+use crate::ledger::{RunnerVmOwnershipRow, RunsLedger};
 
 /// Grace window (`2 minutes = 120,000 ms`) during which freshly spawned resources are never reaped (ADR-0008).
 pub const ORPHAN_GRACE_WINDOW_MS: u64 = 2 * 60 * 1000;
@@ -428,6 +428,29 @@ pub trait OrphanResourceBackend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Optional durable VM ownership records persisted in `runs-ledger.db` (`runner_vm_ownership`,
+    /// Spec §3.4 step 2) so crashed/restarted workers always reconcile leaked VMs.
+    fn list_persisted_vm_ownership<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RunnerVmOwnershipRow>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Clear a persisted VM ownership row after confirmed `remove_tart_vm` teardown.
+    fn clear_persisted_vm_ownership<'a>(
+        &'a self,
+        _vm_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Optional Tart VM bundles directory (`<vms_dir>/.tsf-launch-locks`) used by `OrphanReaper`
+    /// to write per-run launch fences and check exclusive launch flocks before reaping Tart VMs
+    /// or releasing coordinator leases (P1-1). Production host backends return `Some(default_tart_vms_dir())`.
+    fn tart_vms_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Optional secondary fence checking whether a non-workflow onboarding dry-run
@@ -510,6 +533,8 @@ pub struct OrphanReaper {
     backend: Arc<dyn OrphanResourceBackend>,
     session_turn_fence: Option<Arc<dyn SessionTurnLeaseFence>>,
     onboarding_fence: Option<Arc<dyn OnboardingLeaseFence>>,
+    vm_ownership_ledger: Option<Arc<Mutex<RunsLedger>>>,
+    tart_launch_vms_dir: Option<PathBuf>,
     grace_window_ms: u64,
 }
 
@@ -523,8 +548,24 @@ impl OrphanReaper {
             backend,
             session_turn_fence: None,
             onboarding_fence: None,
+            vm_ownership_ledger: None,
+            tart_launch_vms_dir: None,
             grace_window_ms: ORPHAN_GRACE_WINDOW_MS,
         }
+    }
+
+    /// Override the Tart VM bundles directory (`<vms_dir>/.tsf-launch-locks`) used for per-run
+    /// launch fencing and exclusive launch flock checks during Tart VM reaping and lease release.
+    pub fn with_tart_vms_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.tart_launch_vms_dir = Some(dir.into());
+        self
+    }
+
+    /// Attach a [`RunsLedger`] handle so `OrphanReaper` merges persisted `runner_vm_ownership`
+    /// records (Spec §3.4 step 2) and clears them only after confirmed VM deletion.
+    pub fn with_vm_ownership_ledger(mut self, ledger: Arc<Mutex<RunsLedger>>) -> Self {
+        self.vm_ownership_ledger = Some(ledger);
+        self
     }
 
     pub fn with_grace_window_ms(mut self, grace_window_ms: u64) -> Self {
@@ -588,7 +629,7 @@ impl OrphanReaper {
                     (Vec::new(), false)
                 }
             };
-        let (tart_vms, tart_inventory_ok) = match self.backend.list_tart_vms().await {
+        let (mut tart_vms, tart_inventory_ok) = match self.backend.list_tart_vms().await {
             Ok(list) => (list, true),
             Err(err) => {
                 tracing::warn!(
@@ -601,6 +642,56 @@ impl OrphanReaper {
                 (Vec::new(), false)
             }
         };
+        let mut vm_ownership_inventory_ok = true;
+        let mut persisted_vm_rows: Vec<RunnerVmOwnershipRow> =
+            match self.backend.list_persisted_vm_ownership().await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "persisted runner_vm_ownership backend query failed during orphan scan; preserving Tart VMs and coordinator leases"
+                    );
+                    report
+                        .inventory_errors
+                        .push(format!("vm ownership backend inventory failed: {err}"));
+                    vm_ownership_inventory_ok = false;
+                    Vec::new()
+                }
+            };
+        if let Some(ref ledger) = self.vm_ownership_ledger {
+            match ledger.lock() {
+                Ok(guard) => match guard.list_runner_vm_ownership() {
+                    Ok(rows) => persisted_vm_rows.extend(rows),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "runs-ledger runner_vm_ownership query failed during orphan scan; preserving Tart VMs and coordinator leases"
+                        );
+                        report
+                            .inventory_errors
+                            .push(format!("vm ownership ledger inventory failed: {err}"));
+                        vm_ownership_inventory_ok = false;
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "runs-ledger mutex poisoned during orphan scan; preserving Tart VMs and coordinator leases"
+                    );
+                    report
+                        .inventory_errors
+                        .push(format!("vm ownership ledger mutex poisoned: {err}"));
+                    vm_ownership_inventory_ok = false;
+                }
+            }
+        }
+        let mut persisted_vm_map: BTreeMap<String, RunnerVmOwnershipRow> = BTreeMap::new();
+        for row in persisted_vm_rows {
+            if !tart_vms.iter().any(|existing| existing == &row.vm_name) {
+                tart_vms.push(row.vm_name.clone());
+            }
+            persisted_vm_map.entry(row.vm_name.clone()).or_insert(row);
+        }
         let staging_refs = self
             .backend
             .list_staging_refs()
@@ -649,14 +740,28 @@ impl OrphanReaper {
                     .or_insert_with(|| owner.to_string());
             }
         }
+        for row in persisted_vm_map.values() {
+            if let Ok(run_id) = row.run_ulid.parse::<RunId>()
+                && let Some(owner) = normalized_non_empty(row.owner_workflow_id.as_deref())
+            {
+                known_owners
+                    .entry(run_id)
+                    .or_insert_with(|| owner.to_string());
+            }
+        }
 
         // 2. Collect unique owning workflow IDs whose age >= grace_window_ms and fence EVERY one BEFORE reaping anything!
+        //    Track every RunId whose container or VM is still protected by the grace window so
+        //    we NEVER release its coordinator lease while its Runner is preserved!
         let mut candidate_workflows: BTreeMap<String, ()> = BTreeMap::new();
+        let mut grace_protected_run_ids: std::collections::BTreeSet<RunId> =
+            std::collections::BTreeSet::new();
 
         let mut container_owners: Vec<Option<String>> = Vec::with_capacity(containers.len());
         for c in &containers {
             if is_within_grace(c.run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
                 report.skipped_grace_window += 1;
+                grace_protected_run_ids.insert(c.run_id);
                 container_owners.push(None);
             } else {
                 let wf_id = resolve_owner_workflow_id(
@@ -670,19 +775,33 @@ impl OrphanReaper {
         }
 
         let mut tart_owners: Vec<Option<String>> = Vec::with_capacity(tart_vms.len());
-        for vm in &tart_vms {
-            if let Some(run_id) = parse_tsf_runner_name(vm) {
-                if is_within_grace(run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
-                    report.skipped_grace_window += 1;
-                    tart_owners.push(None);
+        if vm_ownership_inventory_ok {
+            for vm in &tart_vms {
+                let persisted = persisted_vm_map.get(vm);
+                let run_id_opt = parse_tsf_runner_name(vm)
+                    .or_else(|| persisted.and_then(|r| r.run_ulid.parse::<RunId>().ok()));
+                if let Some(run_id) = run_id_opt {
+                    let effective_ts = persisted
+                        .map(|r| (r.created_at_ms.max(0) as u64).max(run_id.timestamp_ms()))
+                        .unwrap_or_else(|| run_id.timestamp_ms());
+                    if is_within_grace(effective_ts, now_ms, self.grace_window_ms) {
+                        report.skipped_grace_window += 1;
+                        grace_protected_run_ids.insert(run_id);
+                        tart_owners.push(None);
+                    } else {
+                        let explicit_owner = persisted.and_then(|r| r.owner_workflow_id.as_deref());
+                        let wf_id = resolve_owner_workflow_id(run_id, explicit_owner, &known_owners);
+                        candidate_workflows.insert(wf_id.clone(), ());
+                        tart_owners.push(Some(wf_id));
+                    }
                 } else {
-                    let wf_id = resolve_owner_workflow_id(run_id, None, &known_owners);
-                    candidate_workflows.insert(wf_id.clone(), ());
-                    tart_owners.push(Some(wf_id));
+                    tart_owners.push(None);
                 }
-            } else {
-                tart_owners.push(None);
             }
+        } else {
+            // Fail closed when persisted VM ownership metadata is unreadable: do not reap Tart
+            // VMs whose grace timestamps (`created_at_ms`) cannot be verified.
+            tart_owners.resize(tart_vms.len(), None);
         }
 
         let mut staging_owners: Vec<Option<String>> = Vec::with_capacity(staging_refs.len());
@@ -870,17 +989,68 @@ impl OrphanReaper {
             }
         }
 
+        let effective_tart_vms_dir = self
+            .tart_launch_vms_dir
+            .clone()
+            .or_else(|| self.backend.tart_vms_dir());
+
         for (vm, owner_opt) in tart_vms.into_iter().zip(tart_owners.iter()) {
             if is_owner_reapable(owner_opt) {
+                let vm_run_id = parse_tsf_runner_name(&vm).or_else(|| {
+                    persisted_vm_map
+                        .get(&vm)
+                        .and_then(|r| r.run_ulid.parse::<RunId>().ok())
+                });
+                let _launch_fence_guard = if let Some(ref vms_dir) = effective_tart_vms_dir {
+                    match crate::tart_linux_runner::fence_and_try_lock_tart_run(Some(vms_dir), &vm)
+                    {
+                        Ok(Some(guard)) => Some(guard),
+                        Ok(None) => {
+                            let msg = format!(
+                                "{vm}: Tart VM launch/clone still in flight (fenced); retaining ownership and coordinator lease"
+                            );
+                            tracing::warn!(vm = %vm, "{msg}");
+                            report.inventory_errors.push(msg);
+                            if let Some(run_id) = vm_run_id {
+                                failed_removal_run_ids.insert(run_id);
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "{vm}: failed acquiring Tart launch fence/lock ({err}); retaining ownership and coordinator lease"
+                            );
+                            tracing::warn!(vm = %vm, "{msg}");
+                            report.inventory_errors.push(msg);
+                            if let Some(run_id) = vm_run_id {
+                                failed_removal_run_ids.insert(run_id);
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 match self.backend.remove_tart_vm(&vm).await {
-                    Ok(()) => report.reaped_tart_vms.push(vm),
+                    Ok(()) => {
+                        if persisted_vm_map.contains_key(&vm) {
+                            let _ = self.backend.clear_persisted_vm_ownership(&vm).await;
+                            if let Some(ref ledger) = self.vm_ownership_ledger
+                                && let Ok(guard) = ledger.lock()
+                            {
+                                let _ = guard.clear_runner_vm_ownership(&vm);
+                            }
+                        }
+                        report.reaped_tart_vms.push(vm);
+                    }
                     Err(err) => {
                         tracing::warn!(
                             vm = %vm,
                             error = %err,
                             "failed to remove orphaned Tart VM; retaining coordinator lease"
                         );
-                        if let Some(run_id) = parse_tsf_runner_name(&vm) {
+                        if let Some(run_id) = vm_run_id {
                             failed_removal_run_ids.insert(run_id);
                         }
                     }
@@ -898,16 +1068,24 @@ impl OrphanReaper {
 
         for (lease, owner_opt) in coord_leases.into_iter().zip(lease_owners.iter()) {
             if is_owner_reapable(owner_opt) {
-                // Fail-closed (ADR-0008, ADR-0021): require BOTH Docker and Tart inventories to
-                // succeed before releasing any coordinator lease so host.toml remaps, mixed
-                // capacity groups, or stale mappings can NEVER release a lease for a still-live Runner.
-                if !docker_inventory_ok || !tart_inventory_ok {
+                // Fail-closed (ADR-0008, ADR-0021): require Docker, Tart, AND persisted VM
+                // ownership inventories to succeed before releasing any coordinator lease so
+                // host.toml remaps, mixed capacity groups, grace-protected VMs, or stale mappings
+                // can NEVER release a lease for a still-live Runner.
+                if !docker_inventory_ok || !tart_inventory_ok || !vm_ownership_inventory_ok {
                     let msg = format!(
-                        "skipping coordinator lease release for {} because runner inventory is incomplete (docker_ok={docker_inventory_ok}, tart_ok={tart_inventory_ok})",
+                        "skipping coordinator lease release for {} because runner inventory is incomplete (docker_ok={docker_inventory_ok}, tart_ok={tart_inventory_ok}, vm_ownership_ok={vm_ownership_inventory_ok})",
                         lease.run_id
                     );
                     tracing::warn!(run_id = %lease.run_id, "{msg}");
                     report.inventory_errors.push(msg);
+                    continue;
+                }
+                if grace_protected_run_ids.contains(&lease.run_id) {
+                    tracing::debug!(
+                        run_id = %lease.run_id,
+                        "skipping coordinator lease release because container/VM is still within grace window"
+                    );
                     continue;
                 }
                 if failed_removal_run_ids.contains(&lease.run_id) {
@@ -917,6 +1095,132 @@ impl OrphanReaper {
                     );
                     continue;
                 }
+                // P1 (R4 P1-1 + R5 P1): Lease-only recovery MUST fence, acquire the per-run
+                // exclusive launch flock, AND under that lock re-verify BOTH live Tart VM inventory
+                // AND durable persisted `runner_vm_ownership` (including fresh-ownership grace
+                // window). Retain capacity on VM presence, persisted ownership, or ANY inventory /
+                // ledger read error so a delayed worker that registered and booted between initial
+                // sweep inventory and lease recovery can NEVER have its capacity released!
+                let _lease_launch_guard = if let Some(ref vms_dir) = effective_tart_vms_dir {
+                    let vm_name = lease.run_id.runner_name();
+                    let guard = match crate::tart_linux_runner::fence_and_try_lock_tart_run(
+                        Some(vms_dir),
+                        &vm_name,
+                    ) {
+                        Ok(Some(guard)) => guard,
+                        Ok(None) => {
+                            let msg = format!(
+                                "skipping coordinator lease release for {} because Tart VM launch/clone is still in flight (fenced)",
+                                lease.run_id
+                            );
+                            tracing::warn!(run_id = %lease.run_id, "{msg}");
+                            report.inventory_errors.push(msg);
+                            continue;
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "skipping coordinator lease release for {} because Tart launch fence/lock failed: {err}",
+                                lease.run_id
+                            );
+                            tracing::warn!(run_id = %lease.run_id, "{msg}");
+                            report.inventory_errors.push(msg);
+                            continue;
+                        }
+                    };
+
+                    // Re-check live Tart VM inventory under the acquired launch lock!
+                    match self.backend.list_tart_vms().await {
+                        Ok(fresh_vms) => {
+                            if fresh_vms.iter().any(|v| v == &vm_name) {
+                                let msg = format!(
+                                    "skipping coordinator lease release for {} because live Tart VM '{vm_name}' appeared before lease recovery",
+                                    lease.run_id
+                                );
+                                tracing::warn!(run_id = %lease.run_id, "{msg}");
+                                report.inventory_errors.push(msg);
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "skipping coordinator lease release for {} because Tart inventory recheck failed under launch lock: {err}",
+                                lease.run_id
+                            );
+                            tracing::warn!(run_id = %lease.run_id, "{msg}");
+                            report.inventory_errors.push(msg);
+                            continue;
+                        }
+                    }
+
+                    // Re-check durable persisted `runner_vm_ownership` under the acquired launch
+                    // lock (both backend & directly attached ledger), honoring the fresh-ownership
+                    // grace window and failing closed on ANY query error or newly present row!
+                    let mut fresh_rows = match self.backend.list_persisted_vm_ownership().await {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            let msg = format!(
+                                "skipping coordinator lease release for {} because backend vm ownership recheck failed under launch lock: {err}",
+                                lease.run_id
+                            );
+                            tracing::warn!(run_id = %lease.run_id, "{msg}");
+                            report.inventory_errors.push(msg);
+                            continue;
+                        }
+                    };
+                    if let Some(ref ledger) = self.vm_ownership_ledger {
+                        match ledger.lock() {
+                            Ok(lguard) => match lguard.list_runner_vm_ownership() {
+                                Ok(rows) => fresh_rows.extend(rows),
+                                Err(err) => {
+                                    let msg = format!(
+                                        "skipping coordinator lease release for {} because runs-ledger vm ownership recheck failed under launch lock: {err}",
+                                        lease.run_id
+                                    );
+                                    tracing::warn!(run_id = %lease.run_id, "{msg}");
+                                    report.inventory_errors.push(msg);
+                                    continue;
+                                }
+                            },
+                            Err(err) => {
+                                let msg = format!(
+                                    "skipping coordinator lease release for {} because runs-ledger mutex poisoned during vm ownership recheck: {err}",
+                                    lease.run_id
+                                );
+                                tracing::warn!(run_id = %lease.run_id, "{msg}");
+                                report.inventory_errors.push(msg);
+                                continue;
+                            }
+                        }
+                    }
+                    let lease_ulid = lease.run_id.to_string();
+                    if let Some(row) = fresh_rows
+                        .iter()
+                        .find(|r| r.vm_name == vm_name || r.run_ulid == lease_ulid)
+                    {
+                        let effective_ts = (row.created_at_ms.max(0) as u64)
+                            .max(lease.run_id.timestamp_ms());
+                        if is_within_grace(effective_ts, now_ms, self.grace_window_ms) {
+                            report.skipped_grace_window += 1;
+                            tracing::debug!(
+                                run_id = %lease.run_id,
+                                vm = %vm_name,
+                                "skipping coordinator lease release because fresh persisted VM ownership appeared within grace window"
+                            );
+                        } else {
+                            let msg = format!(
+                                "skipping coordinator lease release for {} because persisted VM ownership for '{vm_name}' is still present under launch lock",
+                                lease.run_id
+                            );
+                            tracing::warn!(run_id = %lease.run_id, "{msg}");
+                            report.inventory_errors.push(msg);
+                        }
+                        continue;
+                    }
+
+                    Some(guard)
+                } else {
+                    None
+                };
                 if self
                     .backend
                     .release_coordinator_lease(lease.run_id)
@@ -1456,15 +1760,22 @@ pub async fn remove_host_docker_container(docker_bin: &Path, name: &str) -> Resu
     Ok(())
 }
 
-/// List `tsf-run-<ulid>` / `tsf-session-<ulid>` Tart VM clones (`tart list -q`), returning `Err`
-/// whenever `tart` cannot be executed or exits non-zero so `OrphanReaper` never mistakes a broken
-/// Tart inventory for an empty VM list.
+/// List `tsf-run-<ulid>` / `tsf-session-<ulid>` Tart VM clones (`tart list -q`), bounded with a
+/// 10-second PGID-isolated timeout so a hung `tart` invocation can never hold a launch lock
+/// indefinitely. Returns `Err` on spawn error, non-zero exit, or timeout so `OrphanReaper` fails
+/// closed and retains capacity.
 pub async fn list_host_tart_vms() -> Result<Vec<String>, String> {
-    let output = TokioCommand::new("tart")
-        .args(["list", "-q"])
-        .output()
-        .await
-        .map_err(|e| format!("failed to run tart list -q: {e}"))?;
+    let mut cmd = TokioCommand::new("tart");
+    cmd.args(["list", "-q"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crate::tart_linux_runner::run_tart_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| format!("failed to run tart list -q: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -1482,19 +1793,112 @@ pub async fn list_host_tart_vms() -> Result<Vec<String>, String> {
     Ok(vms)
 }
 
-/// Stop (`tart stop --timeout 1`) and delete (`tart delete`) a Tart VM clone (ADR-0008).
-pub async fn remove_host_tart_vm(name: &str) -> Result<(), String> {
-    let _ = TokioCommand::new("tart")
-        .args(["stop", "--timeout", "1", name])
-        .output()
-        .await;
-    let output = TokioCommand::new("tart")
-        .args(["delete", name])
-        .output()
+/// Strictly parse `tart list --format json` output into VM names.
+///
+/// Rejects malformed JSON, non-array payloads, or entries missing a non-empty string `"Name"` field
+/// so callers never mistake corrupted inventory output for confirmed VM absence.
+pub fn parse_tart_list_json_names(stdout: &str) -> Result<Vec<String>, String> {
+    let entries: Vec<serde_json::Value> = serde_json::from_str(stdout)
+        .map_err(|e| format!("failed to parse `tart list --format json` output: {e}"))?;
+    let mut names = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| "expected JSON object entry in `tart list --format json`".to_string())?;
+        let name = obj
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "missing or non-string `Name` field in `tart list --format json`".to_string()
+            })?;
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+/// Verify strictly via `tart list --format json` (with bounded timeout) that `vm_name` is absent
+/// from Tart inventory. Never infers absence from stderr substrings!
+pub async fn verify_tart_vm_absent_json(
+    tart_bin: &str,
+    vm_name: &str,
+    timeout: std::time::Duration,
+) -> Result<bool, String> {
+    let mut cmd = TokioCommand::new(tart_bin);
+    cmd.kill_on_drop(true)
+        .args(["list", "--format", "json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(timeout, cmd.output())
         .await
+        .map_err(|_| format!("`tart list --format json` timed out after {timeout:?}"))?
+        .map_err(|e| format!("failed to run `tart list --format json`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("`tart list --format json` exited with status {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let names = parse_tart_list_json_names(&stdout)?;
+    Ok(!names.iter().any(|n| n == vm_name))
+}
+
+/// Stop (`tart stop --timeout 1`) and delete (`tart delete`) a Tart VM clone (ADR-0008).
+///
+/// NEVER relies on arbitrary stderr substring matching (`"not found"` / `"does not exist"`). If
+/// `tart delete` fails, runs a strict `tart list --format json` check and returns `Ok(())` ONLY
+/// when the parsed JSON inventory positively confirms `name` is absent.
+pub async fn remove_host_tart_vm(name: &str) -> Result<(), String> {
+    let mut stop_cmd = TokioCommand::new("tart");
+    stop_cmd
+        .kill_on_drop(true)
+        .args(["stop", "--timeout", "1", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), stop_cmd.output()).await;
+
+    let mut del_cmd = TokioCommand::new("tart");
+    del_cmd
+        .kill_on_drop(true)
+        .args(["delete", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), del_cmd.output())
+        .await
+        .map_err(|_| format!("tart delete {name} timed out after 15s"))?
         .map_err(|e| format!("failed to run tart delete: {e}"))?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        match verify_tart_vm_absent_json("tart", name, std::time::Duration::from_secs(5)).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                return Err(if stderr.is_empty() {
+                    format!(
+                        "tart delete {name} exited with status {} and VM is still present in tart list",
+                        output.status
+                    )
+                } else {
+                    stderr
+                });
+            }
+            Err(list_err) => {
+                return Err(if stderr.is_empty() {
+                    format!(
+                        "tart delete {name} exited with status {} and inventory verification failed: {list_err}",
+                        output.status
+                    )
+                } else {
+                    format!("{stderr} (inventory verification failed: {list_err})")
+                });
+            }
+        }
     }
     Ok(())
 }

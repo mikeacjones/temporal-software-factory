@@ -575,14 +575,33 @@ fn validate_capacity_groups_and_platforms(
                 }
             }
             RunnerAdapterKind::TartLinux => {
-                if platform
-                    .base_image
-                    .as_deref()
-                    .is_none_or(|s| s.trim().is_empty())
-                {
+                if platform.os != RunnerOs::Linux {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' with adapter = \"tart_linux\" requires os = \"linux\" (got \"{}\")",
+                        platform.id,
+                        platform.os.as_str()
+                    )));
+                }
+                if platform.arch != RunnerArch::Arm64 {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' with adapter = \"tart_linux\" requires arch = \"arm64\" per Spec §3.4 (got \"{}\")",
+                        platform.id,
+                        platform.arch.as_str()
+                    )));
+                }
+                let base_image = platform.base_image.as_deref().map(str::trim).unwrap_or("");
+                if base_image.is_empty() {
                     return Err(ConfigError::validation(format!(
                         "runner_platforms '{}' with adapter = \"tart_linux\" requires a non-empty base_image",
                         platform.id
+                    )));
+                }
+                // Spec §3.4 unconditionally requires a digest-pinned ARM64 Linux base VM image
+                // (`<vm>@sha256:<64 lowercase hex>`); `allow_mutable_tag` applies to Docker tags only.
+                if !is_digest_pinned_docker_image(base_image) {
+                    return Err(ConfigError::validation(format!(
+                        "runner_platforms '{}' (tart_linux) base_image '{}' must be digest-pinned ('<vm>@sha256:<64 lowercase hex>') per Spec §3.4",
+                        platform.id, base_image
                     )));
                 }
             }

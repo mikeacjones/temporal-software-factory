@@ -13,7 +13,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -34,10 +34,12 @@ use tsf_policy::execution_plan::{
 use tsf_policy::id::RunId;
 
 use crate::crypto::sha256_hex;
+use crate::ledger::RunsLedger;
 use crate::runner::{
     DockerRunner, DockerRunnerConfig, EgressGuardStatus, Runner, RunnerError, TSF_MANAGED_LABEL,
     linux_cache_volume_mounts,
 };
+pub use crate::tart_linux_runner::TartLinuxRunnerBackend;
 use crate::tart_runner::{
     TART_GUEST_WORKSPACE_ROOT, TartRunner, TartRunnerConfig,
 };
@@ -923,6 +925,7 @@ impl DockerRunnerBackend {
         let mut last_exit_code = Some(0);
         let mut failure_artifacts = Vec::new();
         let mut extracted_files = Vec::new();
+        let stream_budget = OutputStreamBudget::new();
 
         for (idx, pre_cmd) in parts.options.pre_exec_commands.iter().enumerate() {
             let exec_out = exec_docker_shell_cancellable(
@@ -930,8 +933,10 @@ impl DockerRunnerBackend {
                 container_name,
                 Some(workdir),
                 pre_cmd,
+                parts.max_output_bytes,
                 cancel,
                 parts.options.output_tx.as_ref(),
+                &stream_budget,
             )
             .await?;
             let step_passed = exec_out.exit_code == Some(0);
@@ -991,8 +996,10 @@ impl DockerRunnerBackend {
                         container_name,
                         Some(workdir),
                         cmd,
+                        parts.max_output_bytes,
                         cancel,
                         parts.options.output_tx.as_ref(),
+                        &stream_budget,
                     )
                     .await?;
 
@@ -1568,6 +1575,7 @@ impl TartMacosRunnerBackend {
         let mut last_exit_code = Some(0);
         let mut failure_artifacts = Vec::new();
         let mut extracted_files = Vec::new();
+        let stream_budget = OutputStreamBudget::new();
 
         for (idx, pre_cmd) in parts.options.pre_exec_commands.iter().enumerate() {
             let exec_out = exec_tart_shell_cancellable(
@@ -1575,8 +1583,10 @@ impl TartMacosRunnerBackend {
                 vm_name,
                 &workdir,
                 pre_cmd,
+                parts.max_output_bytes,
                 cancel,
                 parts.options.output_tx.as_ref(),
+                &stream_budget,
             )
             .await?;
             let step_passed = exec_out.exit_code == Some(0);
@@ -1636,8 +1646,10 @@ impl TartMacosRunnerBackend {
                         vm_name,
                         &workdir,
                         cmd,
+                        parts.max_output_bytes,
                         cancel,
                         parts.options.output_tx.as_ref(),
+                        &stream_budget,
                     )
                     .await?;
 
@@ -1801,13 +1813,23 @@ impl RunnerBackendRegistry {
     }
 
     /// Construct a [`RunnerBackendRegistry`] from a validated [`HostConfig`]'s effective platforms.
-    ///
-    /// Note: `TartLinux` platforms (`P4D`) will be registered once `TartLinuxRunnerBackend` lands.
     pub fn from_host_config(
         host: &HostConfig,
         docker_bin: Option<PathBuf>,
         tart_bin: Option<PathBuf>,
         softnet_bin: Option<PathBuf>,
+    ) -> Self {
+        Self::from_host_config_with_ledger(host, docker_bin, tart_bin, softnet_bin, None)
+    }
+
+    /// Construct a [`RunnerBackendRegistry`] from a validated [`HostConfig`]'s effective platforms,
+    /// optionally wiring `RunsLedger` for durable disposable VM ownership registration (Spec §3.4).
+    pub fn from_host_config_with_ledger(
+        host: &HostConfig,
+        docker_bin: Option<PathBuf>,
+        tart_bin: Option<PathBuf>,
+        softnet_bin: Option<PathBuf>,
+        ledger: Option<Arc<Mutex<RunsLedger>>>,
     ) -> Self {
         let mut reg = Self::new();
         for platform in host.effective_runner_platforms() {
@@ -1826,7 +1848,15 @@ impl RunnerBackendRegistry {
                     )));
                 }
                 RunnerAdapterKind::TartLinux => {
-                    // Provisioned in P4D (`TartLinuxRunnerBackend`).
+                    let mut backend = TartLinuxRunnerBackend::new(
+                        platform,
+                        tart_bin.clone(),
+                        softnet_bin.clone(),
+                    );
+                    if let Some(ref l) = ledger {
+                        backend = backend.with_ledger(Arc::clone(l));
+                    }
+                    reg.register(Arc::new(backend));
                 }
             }
         }
@@ -1925,18 +1955,18 @@ impl RunnerBackendRegistry {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-struct WorkloadParts<'a> {
-    workspace_tar: Option<&'a [u8]>,
-    caches: &'a [RunnerCache],
-    env: &'a [(String, String)],
-    commands: Vec<(&'static str, &'a str, &'a str)>,
-    artifacts_on_failure: &'a [String],
-    max_output_bytes: usize,
-    max_artifact_bytes: usize,
-    options: &'a WorkloadExecutionOptions,
+pub(crate) struct WorkloadParts<'a> {
+    pub(crate) workspace_tar: Option<&'a [u8]>,
+    pub(crate) caches: &'a [RunnerCache],
+    pub(crate) env: &'a [(String, String)],
+    pub(crate) commands: Vec<(&'static str, &'a str, &'a str)>,
+    pub(crate) artifacts_on_failure: &'a [String],
+    pub(crate) max_output_bytes: usize,
+    pub(crate) max_artifact_bytes: usize,
+    pub(crate) options: &'a WorkloadExecutionOptions,
 }
 
-fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
+pub(crate) fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
     match workload {
         RunnerWorkload::CheckGroup(w) => {
             let mut commands: Vec<(&'static str, &str, &str)> = Vec::new();
@@ -1999,7 +2029,7 @@ fn decompose_workload(workload: &RunnerWorkload) -> WorkloadParts<'_> {
     }
 }
 
-fn verify_live_matches_admitted(
+pub(crate) fn verify_live_matches_admitted(
     admitted: &ResolvedExecutionPlan,
     live: &RunnerCapabilities,
 ) -> Result<(), RunnerError> {
@@ -2013,7 +2043,7 @@ fn verify_live_matches_admitted(
     })
 }
 
-async fn run_cancellable<T, F>(
+pub(crate) async fn run_cancellable<T, F>(
     cancel: &CancellationToken,
     fut: F,
     reason: &str,
@@ -2028,13 +2058,33 @@ where
     }
 }
 
+/// Shared workload-wide byte counter + truncation flag bounding all chunks forwarded to
+/// `output_tx` across every `pre_exec` and check-step command in one workload (P2-4).
+#[derive(Debug, Clone)]
+pub(crate) struct OutputStreamBudget {
+    forwarded_bytes: Arc<AtomicUsize>,
+    truncated_notified: Arc<AtomicBool>,
+}
+
+impl OutputStreamBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            forwarded_bytes: Arc::new(AtomicUsize::new(0)),
+            truncated_notified: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn exec_docker_shell_cancellable(
     docker_bin: &std::path::Path,
     container_name: &str,
     workdir: Option<&str>,
     script: &str,
+    max_output_bytes: usize,
     cancel: &CancellationToken,
     output_tx: Option<&mpsc::UnboundedSender<String>>,
+    stream_budget: &OutputStreamBudget,
 ) -> Result<crate::runner::ContainerExecOutput, RunnerError> {
     let mut cmd = TokioCommand::new(docker_bin);
     cmd.kill_on_drop(true).arg("exec");
@@ -2047,22 +2097,27 @@ async fn exec_docker_shell_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    run_output_cancellable(
+    run_output_cancellable_with_budget(
         cmd,
+        max_output_bytes,
         cancel,
         "cancelled during Docker command execution",
         output_tx,
+        Some(stream_budget),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exec_tart_shell_cancellable(
     tart_bin: &std::path::Path,
     vm_name: &str,
     workdir: &str,
     script: &str,
+    max_output_bytes: usize,
     cancel: &CancellationToken,
     output_tx: Option<&mpsc::UnboundedSender<String>>,
+    stream_budget: &OutputStreamBudget,
 ) -> Result<crate::runner::ContainerExecOutput, RunnerError> {
     let wrapped = format!(
         "export HOME='/Users/admin'; export PATH='/Users/admin/.local/bin:/opt/homebrew/bin:/usr/local/bin:'\"$PATH\"; cd '{}' && {{ {script}\n}}",
@@ -2075,73 +2130,126 @@ async fn exec_tart_shell_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    run_output_cancellable(
+    run_output_cancellable_with_budget(
         cmd,
+        max_output_bytes,
         cancel,
         "cancelled during Tart VM command execution",
         output_tx,
+        Some(stream_budget),
     )
     .await
 }
 
-async fn run_output_cancellable(
+pub(crate) async fn run_output_cancellable_with_budget(
     mut cmd: TokioCommand,
+    max_output_bytes: usize,
     cancel: &CancellationToken,
     cancel_reason: &str,
     output_tx: Option<&mpsc::UnboundedSender<String>>,
+    stream_budget: Option<&OutputStreamBudget>,
 ) -> Result<crate::runner::ContainerExecOutput, RunnerError> {
     if cancel.is_cancelled() {
         return Err(RunnerError::Cancelled {
             reason: cancel_reason.to_string(),
         });
     }
+    let cap = max_output_bytes.max(1024);
+    crate::process::configure_isolated_process_group(&mut cmd);
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
+    let child_pid = child.id().and_then(|p| i32::try_from(p).ok());
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
+    // Drain both stdout and stderr completely to EOF so the child never stalls on a full pipe
+    // or receives SIGPIPE, while strictly bounding BOTH in-memory accumulation AND chunks
+    // forwarded to `output_tx` across the entire workload to `cap` bytes total!
+    let (forwarded_bytes, tx_trunc_notified) = match stream_budget {
+        Some(b) => (
+            Arc::clone(&b.forwarded_bytes),
+            Arc::clone(&b.truncated_notified),
+        ),
+        None => (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ),
+    };
+
     let tx_out = output_tx.cloned();
+    let fwd_out = Arc::clone(&forwarded_bytes);
+    let trunc_out = Arc::clone(&tx_trunc_notified);
     let stdout_task = tokio::spawn(async move {
         let mut collected = Vec::new();
+        let mut truncated = false;
         if let Some(mut reader) = stdout_pipe {
             let mut buf = [0u8; 4096];
-            while let Ok(n) = reader.read(&mut buf).await {
+            loop {
+                let n = reader.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
                 if let Some(ref tx) = tx_out {
-                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    forward_bounded_stream_chunk(tx, &buf[..n], cap, &fwd_out, &trunc_out);
                 }
-                collected.extend_from_slice(&buf[..n]);
+                if collected.len() < cap {
+                    let rem = cap - collected.len();
+                    let take = n.min(rem);
+                    collected.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
             }
         }
-        collected
+        Ok::<(Vec<u8>, bool), std::io::Error>((collected, truncated))
     });
 
     let tx_err = output_tx.cloned();
+    let fwd_err = Arc::clone(&forwarded_bytes);
+    let trunc_err = Arc::clone(&tx_trunc_notified);
     let stderr_task = tokio::spawn(async move {
         let mut collected = Vec::new();
+        let mut truncated = false;
         if let Some(mut reader) = stderr_pipe {
             let mut buf = [0u8; 4096];
-            while let Ok(n) = reader.read(&mut buf).await {
+            loop {
+                let n = reader.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
                 if let Some(ref tx) = tx_err {
-                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    forward_bounded_stream_chunk(tx, &buf[..n], cap, &fwd_err, &trunc_err);
                 }
-                collected.extend_from_slice(&buf[..n]);
+                if collected.len() < cap {
+                    let rem = cap - collected.len();
+                    let take = n.min(rem);
+                    collected.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
             }
         }
-        collected
+        Ok::<(Vec<u8>, bool), std::io::Error>((collected, truncated))
     });
+
+    let mut cleanup_guard = crate::tart_linux_runner::ChildPgidAndReadersGuard::new(
+        child_pid,
+        vec![stdout_task.abort_handle(), stderr_task.abort_handle()],
+    );
 
     let status = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
+            cleanup_guard.kill_now();
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            cleanup_guard.disarm();
             return Err(RunnerError::Cancelled {
                 reason: cancel_reason.to_string(),
             });
@@ -2149,15 +2257,55 @@ async fn run_output_cancellable(
         res = child.wait() => res?,
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    // Bound pipe draining against BOTH cancellation and a 2s post-exit grace period, propagating
+    // pipe read / reader-task join errors fail-closed (R5 P2-1, R7 P2-2, R8 P2-2).
+    let ((stdout_bytes, stdout_trunc), (stderr_bytes, stderr_trunc)) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            cleanup_guard.kill_now();
+            cleanup_guard.disarm();
+            return Err(RunnerError::Cancelled {
+                reason: cancel_reason.to_string(),
+            });
+        }
+        drained = tokio::time::timeout(Duration::from_secs(2), async {
+            let stdout_fut = async {
+                stdout_task
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("stdout reader task failed: {e}")))?
+            };
+            let stderr_fut = async {
+                stderr_task
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("stderr reader task failed: {e}")))?
+            };
+            tokio::try_join!(stdout_fut, stderr_fut)
+        }) => {
+            match drained {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(io_err)) => {
+                    cleanup_guard.kill_now();
+                    cleanup_guard.disarm();
+                    return Err(RunnerError::Io(io_err));
+                }
+                Err(_) => {
+                    cleanup_guard.kill_now();
+                    ((Vec::new(), true), (Vec::new(), true))
+                }
+            }
+        }
+    };
+    cleanup_guard.disarm();
     let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !stderr.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
         }
-        combined.push_str(&stderr);
+        append_bounded_output(&mut combined, &stderr, cap);
+    }
+    if (stdout_trunc || stderr_trunc) && !combined.ends_with("\n...[truncated]") {
+        combined.push_str("\n...[truncated]");
     }
     Ok(crate::runner::ContainerExecOutput {
         exit_code: status.code(),
@@ -2165,7 +2313,42 @@ async fn run_output_cancellable(
     })
 }
 
-fn compute_platform_revision(
+fn forward_bounded_stream_chunk(
+    tx: &mpsc::UnboundedSender<String>,
+    chunk: &[u8],
+    cap: usize,
+    forwarded_bytes: &AtomicUsize,
+    trunc_notified: &AtomicBool,
+) {
+    // Convert lossy UTF-8 FIRST so byte accounting charges the exact UTF-8 bytes forwarded
+    // (preventing invalid UTF-8 sequences from expanding 3x past `cap` via U+FFFD, R6 P2-3).
+    let text = String::from_utf8_lossy(chunk);
+    let text_len = text.len();
+    let prev = forwarded_bytes.fetch_add(text_len, Ordering::SeqCst);
+    if prev >= cap {
+        if !trunc_notified.swap(true, Ordering::SeqCst) {
+            let _ = tx.send("\n...[output truncated]\n".to_string());
+        }
+        return;
+    }
+    let rem = cap - prev;
+    if text_len <= rem {
+        let _ = tx.send(text.into_owned());
+    } else {
+        let mut end = rem;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end > 0 {
+            let _ = tx.send(text[..end].to_string());
+        }
+        if !trunc_notified.swap(true, Ordering::SeqCst) {
+            let _ = tx.send("\n...[output truncated]\n".to_string());
+        }
+    }
+}
+
+pub(crate) fn compute_platform_revision(
     platform: &RunnerPlatformConfig,
     image_revision: &str,
     egress_verified: bool,
@@ -2219,13 +2402,13 @@ fn extract_docker_image_revision(raw: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
-struct TartBaseImageMetadata {
-    image_revision: String,
-    vm_os: Option<String>,
-    vm_arch: Option<String>,
-    vm_disk_gb: Option<u64>,
-    declared_vm_capabilities: Option<BTreeSet<String>>,
-    xcode_present: Option<bool>,
+pub(crate) struct TartBaseImageMetadata {
+    pub(crate) image_revision: String,
+    pub(crate) vm_os: Option<String>,
+    pub(crate) vm_arch: Option<String>,
+    pub(crate) vm_disk_gb: Option<u64>,
+    pub(crate) declared_vm_capabilities: Option<BTreeSet<String>>,
+    pub(crate) xcode_present: Option<bool>,
 }
 
 fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
@@ -2248,7 +2431,7 @@ fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn parse_tart_get_json_metadata(
+pub(crate) fn parse_tart_get_json_metadata(
     raw_json: &str,
     base_image: &str,
 ) -> Result<TartBaseImageMetadata, RunnerError> {
@@ -2353,9 +2536,10 @@ fn parse_tart_get_json_metadata(
 }
 
 #[derive(Debug, Clone)]
-struct TartVmBundleInspection {
-    bundle_fingerprint: Option<String>,
-    sidecar_capabilities: Option<Result<BTreeSet<String>, String>>,
+pub(crate) struct TartVmBundleInspection {
+    pub(crate) bundle_fingerprint: Option<String>,
+    pub(crate) disk_sha256: Option<String>,
+    pub(crate) sidecar_capabilities: Option<Result<BTreeSet<String>, String>>,
 }
 
 type TartDiskHashCacheKey = (PathBuf, u64, u128, u128, u64);
@@ -2442,7 +2626,7 @@ fn hash_tart_disk_image_cached(disk_path: &Path) -> Result<(u64, String), String
 /// identical `tart get` JSON always changes `image_revision` and triggers `StaleExecutionPlan`.
 ///
 /// Fails closed if either `config.json` or `disk.img` is missing from `vm_dir`.
-fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspection, String> {
+pub(crate) fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspection, String> {
     let mut hash_parts: Vec<String> = Vec::new();
     let mut sidecar_capabilities: Option<Result<BTreeSet<String>, String>> = None;
 
@@ -2496,6 +2680,7 @@ fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspection, Strin
 
     Ok(TartVmBundleInspection {
         bundle_fingerprint,
+        disk_sha256: Some(disk_sha256),
         sidecar_capabilities,
     })
 }
@@ -2667,7 +2852,7 @@ fn verify_tart_macos_capabilities(
     (verified, diagnostics)
 }
 
-fn parse_tart_vm_names(tart_list_stdout: &str) -> Vec<String> {
+pub(crate) fn parse_tart_vm_names(tart_list_stdout: &str) -> Vec<String> {
     let trimmed = tart_list_stdout.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -2700,12 +2885,12 @@ fn parse_tart_vm_names(tart_list_stdout: &str) -> Vec<String> {
     names
 }
 
-fn parse_run_id_from_runner_name(name: &str) -> Option<RunId> {
+pub(crate) fn parse_run_id_from_runner_name(name: &str) -> Option<RunId> {
     let suffix = name.strip_prefix("tsf-run-")?;
     suffix.parse::<RunId>().ok()
 }
 
-fn truncate_utf8_owned(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_utf8_owned(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
@@ -2718,7 +2903,7 @@ fn truncate_utf8_owned(s: &str, max_bytes: usize) -> String {
     out
 }
 
-fn append_bounded_output(dst: &mut String, chunk: &str, max_bytes: usize) {
+pub(crate) fn append_bounded_output(dst: &mut String, chunk: &str, max_bytes: usize) {
     if dst.len() >= max_bytes {
         return;
     }

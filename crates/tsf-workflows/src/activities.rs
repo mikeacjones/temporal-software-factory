@@ -270,6 +270,10 @@ pub struct ReapOrphanRunInput {
     pub pool: Option<RunnerPool>,
     #[serde(default)]
     pub error_detail: String,
+    /// Optional admitted Phase 4 platform ID so `ReapAndClassifyOrphanRun` dispatches through
+    /// the exact `RunnerBackend` (`docker`, `tart_macos`, `tart_linux`, Spec §3.3, §3.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
 }
 
 /// Output from `RunnerActivities::reap_and_classify_orphan_run`.

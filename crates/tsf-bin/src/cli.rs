@@ -522,13 +522,27 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             .map(Arc::new)
     });
 
-    let shared_ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))
-        .ok()
-        .map(|l| Arc::new(Mutex::new(l)));
+    let shared_ledger = match RunsLedger::open(state_dir.join("runs-ledger.db")) {
+        Ok(l) => Some(Arc::new(Mutex::new(l))),
+        Err(err) => {
+            tracing::error!(
+                path = %state_dir.join("runs-ledger.db").display(),
+                error = %err,
+                "failed to open runs-ledger.db on worker startup (TartLinux VM launches will fail closed without durable ownership ledger)"
+            );
+            None
+        }
+    };
 
-    let runner_backend_registry: Option<Arc<RunnerBackendRegistry>> = host_cfg
-        .as_ref()
-        .map(|hc| Arc::new(RunnerBackendRegistry::from_host_config(hc, None, None, None)));
+    let runner_backend_registry: Option<Arc<RunnerBackendRegistry>> = host_cfg.as_ref().map(|hc| {
+        Arc::new(RunnerBackendRegistry::from_host_config_with_ledger(
+            hc,
+            None,
+            None,
+            None,
+            shared_ledger.clone(),
+        ))
+    });
 
     let docker = DockerRunner::new(DockerRunnerConfig::default());
     let mut check_cfg =
@@ -548,15 +562,20 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     adv_cfg.ledger = shared_ledger.clone();
     check_cfg.runner_backend_registry = runner_backend_registry.clone();
 
+    let mut linux_reap_exec = RunnerReapOrphanExecutor::new(docker.clone(), cache_dir.clone());
+    if let Some(ref reg) = runner_backend_registry {
+        linux_reap_exec = linux_reap_exec.with_runner_backend_registry(Arc::clone(reg));
+    }
+    if let Some(ref ledger) = shared_ledger {
+        linux_reap_exec = linux_reap_exec.with_ledger(Arc::clone(ledger));
+    }
+
     let mut runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
         .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)))
         .with_adversarial_executor(Arc::new(
             tsf_activities::adversarial::RunnerAdversarialStage1Executor::new(adv_cfg),
         ))
-        .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
-            docker.clone(),
-            cache_dir.clone(),
-        )));
+        .with_reap_executor(Arc::new(linux_reap_exec));
 
     let mut tart_cfg = tsf_adapters::tart_runner::TartRunnerConfig {
         runner_caches_dir: Some(cache_dir.join("runner-caches")),
@@ -584,16 +603,20 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     macos_check_cfg.ledger = shared_ledger.clone();
     macos_adv_cfg.ledger = shared_ledger.clone();
     macos_check_cfg.runner_backend_registry = runner_backend_registry.clone();
+    let mut macos_reap_exec = RunnerReapOrphanExecutor::new(tart.clone(), cache_dir.clone());
+    if let Some(ref reg) = runner_backend_registry {
+        macos_reap_exec = macos_reap_exec.with_runner_backend_registry(Arc::clone(reg));
+    }
+    if let Some(ref ledger) = shared_ledger {
+        macos_reap_exec = macos_reap_exec.with_ledger(Arc::clone(ledger));
+    }
     let mut macos_runner_impl =
         RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
             .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(macos_check_cfg)))
             .with_adversarial_executor(Arc::new(
                 tsf_activities::adversarial::RunnerAdversarialStage1Executor::new(macos_adv_cfg),
             ))
-            .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
-                tart.clone(),
-                cache_dir.clone(),
-            )));
+            .with_reap_executor(Arc::new(macos_reap_exec));
 
     if let Some(ledger) = &shared_ledger {
         let host_home = std::env::var_os("HOME")

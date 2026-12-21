@@ -17,7 +17,7 @@ use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::github_inception::{
     list_inception_reservations_in_state_dir, release_inception_reservation_atomic,
 };
-use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::ledger::{RunnerVmOwnershipRow, RunsLedger};
 use tsf_adapters::reaper::{
     ActiveRunDirEntry, CoordinatorLeaseEntry, FenceError, InceptionReservationEntry,
     LedgerSessionTurnFence, ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OnboardingLeaseFence,
@@ -164,6 +164,10 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
         Box::pin(async move { remove_host_tart_vm(name).await })
     }
 
+    fn tart_vms_dir(&self) -> Option<PathBuf> {
+        Some(tsf_adapters::tart_linux_runner::default_tart_vms_dir())
+    }
+
     fn list_staging_refs<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<StagingRefEntry>, String>> + Send + 'a>> {
@@ -274,6 +278,55 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
                 &entry.slug,
             )
             .map(|_| ())
+        })
+    }
+
+    fn list_persisted_vm_ownership<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RunnerVmOwnershipRow>, String>> + Send + 'a>> {
+        let ledger_path = self.state_dir.join("runs-ledger.db");
+        Box::pin(async move {
+            match ledger_path.try_exists() {
+                Ok(false) => return Ok(Vec::new()),
+                Ok(true) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed checking existence of runs-ledger.db at '{}': {err}",
+                        ledger_path.display()
+                    ));
+                }
+            }
+            let ledger = RunsLedger::open(&ledger_path)
+                .map_err(|e| format!("failed opening runs-ledger.db for VM ownership: {e}"))?;
+            ledger
+                .list_runner_vm_ownership()
+                .map_err(|e| format!("failed listing runner_vm_ownership: {e}"))
+        })
+    }
+
+    fn clear_persisted_vm_ownership<'a>(
+        &'a self,
+        vm_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let ledger_path = self.state_dir.join("runs-ledger.db");
+        let name = vm_name.to_string();
+        Box::pin(async move {
+            match ledger_path.try_exists() {
+                Ok(false) => return Ok(()),
+                Ok(true) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed checking existence of runs-ledger.db at '{}': {err}",
+                        ledger_path.display()
+                    ));
+                }
+            }
+            let ledger = RunsLedger::open(&ledger_path)
+                .map_err(|e| format!("failed opening runs-ledger.db for VM ownership clear: {e}"))?;
+            ledger
+                .clear_runner_vm_ownership(&name)
+                .map(|_| ())
+                .map_err(|e| format!("failed clearing runner_vm_ownership for '{name}': {e}"))
         })
     }
 }

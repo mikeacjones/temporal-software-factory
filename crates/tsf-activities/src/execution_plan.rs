@@ -400,7 +400,17 @@ impl LiveExecutionPlanResolver {
                 )
                 .await?;
         }
-        let descriptors = self.registry.inspect_descriptors().await;
+        let all_descriptors = self.registry.inspect_descriptors().await;
+        // Exclude `tart_linux` container-verification VMs when resolving InteractiveTurn plans
+        // so unsupported workload/platform combinations fail cleanly BEFORE capacity admission.
+        let descriptors = if input.task_kind == ExecutionPlanTaskKind::InteractiveTurn {
+            all_descriptors
+                .into_iter()
+                .filter(|d| d.adapter != tsf_policy::config::RunnerAdapterKind::TartLinux.as_str())
+                .collect()
+        } else {
+            all_descriptors
+        };
 
         if let Some(ref explicit_req) = input.explicit_requirements {
             let plan = resolve_execution_plan(

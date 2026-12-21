@@ -1484,18 +1484,21 @@ impl RunnerAgentRunExecutor {
                     }
                 }
                 Err(err) => {
-                    let runner_failure = match err {
+                    let (runner_failure, fault_code) = match err {
                         RunnerError::ExecReadinessTimeout { .. } => {
-                            RunnerFailureKind::ExecReadinessTimeout
+                            (RunnerFailureKind::ExecReadinessTimeout, FaultCode::StartFailed)
                         }
-                        _ => RunnerFailureKind::StartFailed,
+                        RunnerError::CleanupFailed { .. } => {
+                            (RunnerFailureKind::CleanupFailed, FaultCode::RunnerReaped)
+                        }
+                        _ => (RunnerFailureKind::StartFailed, FaultCode::StartFailed),
                     };
                     Ok(failed_agent_output(FailedAgentOutputSpec {
                         run_id: input.run_id,
                         harness: Some(selected.harness),
                         model: Some(selected.model),
                         failure_bucket: FailureBucket::RunnerFault,
-                        fault_code: FaultCode::StartFailed,
+                        fault_code,
                         detail: format!("failed to execute Agent via RunnerBackend: {err}"),
                         quota_exhausted_reset_ms: None,
                         runner_failure: Some(runner_failure),

@@ -59,7 +59,7 @@ use tsf_adapters::runner::{DEFAULT_LINUX_RUNNER_IMAGE, RunnerError};
 use tsf_adapters::runner_backend::{
     AdmittedExecutionPlan, CancellationToken, DEFAULT_MAX_ARTIFACT_BYTES, DockerRunnerBackend,
     ExecutionOutcome, OnboardingDryRunWorkload, ResourceOwnership, RunnerBackend,
-    RunnerBackendRegistry, RunnerWorkload, TartMacosRunnerBackend,
+    RunnerBackendRegistry, RunnerWorkload, TartLinuxRunnerBackend, TartMacosRunnerBackend,
 };
 use tsf_policy::capacity::{
     CapacityAdmissionState, CapacityBudget, CapacityGroupBudget, LeasePriority, LeaseRequest,
@@ -3987,6 +3987,12 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 let budget = CapacityBudget::from(&host_cfg);
                 let groups = budget.capacity_groups.clone();
 
+                let onboarding_ledger = tsf_adapters::ledger::RunsLedger::open(
+                    state_dir.join("runs-ledger.db"),
+                )
+                .ok()
+                .map(|l| Arc::new(std::sync::Mutex::new(l)));
+
                 let registry = if host_cfg.runner_platforms.is_empty()
                     && (self.linux_image != DEFAULT_LINUX_RUNNER_IMAGE
                         || self.tart_base_image != DEFAULT_ONBOARDING_TART_BASE_IMAGE)
@@ -4009,16 +4015,27 @@ impl LiveDisposableOnboardingDryRunExecutor {
                                     Some(self.softnet_bin.clone()),
                                 )));
                             }
-                            RunnerAdapterKind::TartLinux => {}
+                            RunnerAdapterKind::TartLinux => {
+                                let mut backend = TartLinuxRunnerBackend::new(
+                                    platform,
+                                    Some(self.tart_bin.clone()),
+                                    Some(self.softnet_bin.clone()),
+                                );
+                                if let Some(ref ledger) = onboarding_ledger {
+                                    backend = backend.with_ledger(Arc::clone(ledger));
+                                }
+                                reg.register(Arc::new(backend));
+                            }
                         }
                     }
                     reg
                 } else {
-                    RunnerBackendRegistry::from_host_config(
+                    RunnerBackendRegistry::from_host_config_with_ledger(
                         &host_cfg,
                         Some(self.docker_bin.clone()),
                         Some(self.tart_bin.clone()),
                         Some(self.softnet_bin.clone()),
+                        onboarding_ledger,
                     )
                 };
                 Ok((Arc::new(registry), groups, budget))

@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::common::error::IncomingError;
 use temporalio_workflow::{
-    ActivityCancellationType, ActivityExecutionError, ActivityOptions, RetryPolicy,
-    SignalWorkflowOptions, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
-    WorkflowResult,
+    ActivityCancellationType, ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions,
+    RetryPolicy, SignalWorkflowOptions, SyncWorkflowContext, WorkflowCancellationToken,
+    WorkflowContext, WorkflowResult,
 };
 use tsf_policy::capacity::{
     CliSlotKind, DEFAULT_MAX_PROJECT_WORKITEMS, LeasePriority, LeaseRequest,
@@ -436,7 +436,52 @@ async fn release_agent_coordinator_lease(
 }
 
 /// Invoke `ReapAndClassifyOrphanRun` with a detached token after a Runner crash, OOM,
-/// heartbeat timeout, or Stage-A drain reap (ADR-0008).
+/// heartbeat timeout, `CleanupFailed`, or Stage-A drain reap (ADR-0008, ADR-0021).
+async fn reap_orphan_runner_for_platform(
+    ctx: &mut WorkflowContext<RunWorkflow>,
+    runner_queue: &str,
+    run_id: RunId,
+    pool: RunnerPool,
+    platform_id: Option<String>,
+    error_detail: String,
+) -> (RunnerFailureKind, bool) {
+    let detached = WorkflowCancellationToken::new();
+    let reap_opts = ActivityOptions::with_close_timeouts(
+        ActivityCloseTimeouts::ScheduleAndStartToClose {
+            start_to_close: Duration::from_secs(60),
+            schedule_to_close: Duration::from_secs(90),
+        },
+    )
+    .task_queue(runner_queue)
+    .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+    .cancellation_token(detached)
+    .build();
+
+    match ctx
+        .execute_activity(
+            RunnerActivities::reap_and_classify_orphan_run,
+            ReapOrphanRunInput {
+                run_id,
+                pool: Some(pool),
+                error_detail,
+                platform_id,
+            },
+            reap_opts,
+        )
+        .await
+    {
+        Ok(reap_out) => {
+            let kind = if reap_out.container_removed {
+                reap_out.failure_kind
+            } else {
+                RunnerFailureKind::CleanupFailed
+            };
+            (kind, reap_out.container_removed)
+        }
+        Err(_) => (RunnerFailureKind::CleanupFailed, false),
+    }
+}
+
 async fn reap_orphan_runner(
     ctx: &mut WorkflowContext<RunWorkflow>,
     runner_queue: &str,
@@ -458,6 +503,7 @@ async fn reap_orphan_runner(
                 run_id,
                 pool: Some(pool),
                 error_detail,
+                platform_id: None,
             },
             reap_opts,
         )
@@ -911,52 +957,119 @@ impl RunWorkflow {
                             });
                         }
 
-                        let (succeeded, reaped_on_drain, cancelled, check_outcome, error_summary) =
-                            match check_res {
-                                Ok(out) => {
+                        let cleanup_reconcile_v1 = ctx.patched("p4d_cleanup_failed_reconcile_v1");
+                        let (
+                            succeeded,
+                            reaped_on_drain,
+                            cancelled,
+                            check_outcome,
+                            error_summary,
+                            cleanup_confirmed,
+                        ) = match check_res {
+                            Ok(mut out) => {
+                                if cleanup_reconcile_v1
+                                    && out.runner_failure == Some(RunnerFailureKind::CleanupFailed)
+                                {
+                                    let (_kind, removed) = reap_orphan_runner_for_platform(
+                                        ctx,
+                                        &runner_queue,
+                                        input.run_id,
+                                        req.pool,
+                                        executed_platform_id.clone(),
+                                        out.raw_excerpt.clone(),
+                                    )
+                                    .await;
+                                    if !removed {
+                                        out.runner_failure = Some(RunnerFailureKind::CleanupFailed);
+                                    }
+                                    let err_msg = out.raw_excerpt.clone();
+                                    (false, false, false, Some(out), Some(err_msg), removed)
+                                } else {
                                     let ok = out.passed;
-                                    (ok, false, false, Some(out), None)
+                                    (ok, false, false, Some(out), None, true)
                                 }
-                                Err(err) => {
-                                    if ctx.cancellation_token().is_cancelled() {
-                                        (
-                                            false,
-                                            false,
-                                            true,
-                                            None,
-                                            Some("cancelled: superseded head_sha".into()),
-                                        )
-                                    } else {
-                                        let msg = format_error_chain(&err);
-                                        let reaped = matches!(
-                                            classify_activity_fault_code(&err),
-                                            Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
-                                        );
-                                        let failure_kind = reap_orphan_runner(
+                            }
+                            Err(err) => {
+                                if ctx.cancellation_token().is_cancelled() {
+                                    let removed = if cleanup_reconcile_v1 {
+                                        reap_orphan_runner_for_platform(
                                             ctx,
                                             &runner_queue,
                                             input.run_id,
                                             req.pool,
+                                            executed_platform_id.clone(),
+                                            "cancelled: superseded head_sha".into(),
+                                        )
+                                        .await
+                                        .1
+                                    } else {
+                                        true
+                                    };
+                                    (
+                                        false,
+                                        false,
+                                        true,
+                                        None,
+                                        Some("cancelled: superseded head_sha".into()),
+                                        removed,
+                                    )
+                                } else {
+                                    let msg = format_error_chain(&err);
+                                    let reaped = matches!(
+                                        classify_activity_fault_code(&err),
+                                        Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
+                                    );
+                                    let (failure_kind, removed) = if cleanup_reconcile_v1 {
+                                        let (kind, removed) = reap_orphan_runner_for_platform(
+                                            ctx,
+                                            &runner_queue,
+                                            input.run_id,
+                                            req.pool,
+                                            executed_platform_id.clone(),
                                             msg.clone(),
                                         )
                                         .await;
-                                        let synth_out = synthetic_check_failure(
-                                            input.run_id,
-                                            failure_kind,
-                                            msg.clone(),
-                                        );
-                                        (false, reaped, false, Some(synth_out), Some(msg))
-                                    }
+                                        let eff_kind = if removed {
+                                            kind
+                                        } else {
+                                            RunnerFailureKind::CleanupFailed
+                                        };
+                                        (eff_kind, removed)
+                                    } else {
+                                        (
+                                            reap_orphan_runner(
+                                                ctx,
+                                                &runner_queue,
+                                                input.run_id,
+                                                req.pool,
+                                                msg.clone(),
+                                            )
+                                            .await,
+                                            true,
+                                        )
+                                    };
+                                    let synth_out = synthetic_check_failure(
+                                        input.run_id,
+                                        failure_kind,
+                                        msg.clone(),
+                                    );
+                                    (false, reaped, false, Some(synth_out), Some(msg), removed)
                                 }
-                            };
+                            }
+                        };
 
-                        // 3. ALWAYS release capacity lease in `finally` path using a detached token.
-                        let lease_released = release_coordinator_lease(
-                            ctx,
-                            input.coordinator_workflow_id.as_deref(),
-                            input.run_id,
-                        )
-                        .await;
+                        // 3. Release capacity lease ONLY when Runner cleanup is confirmed so
+                        //    `CapacityCoordinatorWorkflow` never double-admits while a live VM remains.
+                        let lease_released = if cleanup_confirmed {
+                            release_coordinator_lease(
+                                ctx,
+                                input.coordinator_workflow_id.as_deref(),
+                                input.run_id,
+                            )
+                            .await
+                        } else {
+                            false
+                        };
 
                         return Ok(RunWorkflowOutput {
                             run_id: input.run_id,
@@ -1629,8 +1742,15 @@ impl RunWorkflow {
                             });
                         }
 
-                        let (succeeded, reaped_on_drain, cancelled, agent_outcome, error_summary) =
-                            match agent_res {
+                        let cleanup_reconcile_v1 = ctx.patched("p4d_cleanup_failed_reconcile_v1");
+                        let (
+                            succeeded,
+                            reaped_on_drain,
+                            cancelled,
+                            agent_outcome,
+                            error_summary,
+                            cleanup_confirmed,
+                        ) = match agent_res {
                                 Ok(mut out) => {
                                     if req.role == AgentTaskRole::DecisionArbiter
                                         && out.succeeded
@@ -1665,18 +1785,54 @@ impl RunWorkflow {
                                             out.error_detail = Some(reason);
                                         }
                                     }
-                                    let ok = out.succeeded;
-                                    let err = out.error_detail.clone();
-                                    (ok, false, false, Some(out), err)
+                                    if cleanup_reconcile_v1
+                                        && out.runner_failure
+                                            == Some(RunnerFailureKind::CleanupFailed)
+                                    {
+                                        let detail = out.error_detail.clone().unwrap_or_default();
+                                        let (_kind, removed) = reap_orphan_runner_for_platform(
+                                            ctx,
+                                            &runner_queue,
+                                            input.run_id,
+                                            req.pool,
+                                            executed_platform_id.clone(),
+                                            detail.clone(),
+                                        )
+                                        .await;
+                                        if !removed {
+                                            out.runner_failure =
+                                                Some(RunnerFailureKind::CleanupFailed);
+                                        }
+                                        (false, false, false, Some(out), Some(detail), removed)
+                                    } else {
+                                        let ok = out.succeeded;
+                                        let err = out.error_detail.clone();
+                                        (ok, false, false, Some(out), err, true)
+                                    }
                                 }
                                 Err(err) => {
                                     if ctx.cancellation_token().is_cancelled() {
+                                        let removed = if cleanup_reconcile_v1 {
+                                            reap_orphan_runner_for_platform(
+                                                ctx,
+                                                &runner_queue,
+                                                input.run_id,
+                                                req.pool,
+                                                executed_platform_id.clone(),
+                                                "cancelled before agent run completed".into(),
+                                            )
+                                            .await
+                                            .1
+                                        } else {
+                                            true
+                                        };
                                         (
                                             false,
                                             false,
                                             true,
                                             None,
                                             Some("cancelled before agent run completed".into()),
+                                            removed,
                                         )
                                     } else {
                                         let msg = format_error_chain(&err);
@@ -1684,20 +1840,41 @@ impl RunWorkflow {
                                             classify_activity_fault_code(&err),
                                             Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
                                         );
-                                        let failure_kind = reap_orphan_runner(
-                                            ctx,
-                                            &runner_queue,
-                                            input.run_id,
-                                            req.pool,
-                                            msg.clone(),
-                                        )
-                                        .await;
+                                        let (failure_kind, removed) = if cleanup_reconcile_v1 {
+                                            let (kind, removed) = reap_orphan_runner_for_platform(
+                                                ctx,
+                                                &runner_queue,
+                                                input.run_id,
+                                                req.pool,
+                                                executed_platform_id.clone(),
+                                                msg.clone(),
+                                            )
+                                            .await;
+                                            let eff_kind = if removed {
+                                                kind
+                                            } else {
+                                                RunnerFailureKind::CleanupFailed
+                                            };
+                                            (eff_kind, removed)
+                                        } else {
+                                            (
+                                                reap_orphan_runner(
+                                                    ctx,
+                                                    &runner_queue,
+                                                    input.run_id,
+                                                    req.pool,
+                                                    msg.clone(),
+                                                )
+                                                .await,
+                                                true,
+                                            )
+                                        };
                                         let synth = synthetic_agent_failure(
                                             input.run_id,
                                             failure_kind,
                                             msg.clone(),
                                         );
-                                        (false, reaped, false, Some(synth), Some(msg))
+                                        (false, reaped, false, Some(synth), Some(msg), removed)
                                     }
                                 }
                             };
@@ -1706,27 +1883,27 @@ impl RunWorkflow {
                             .as_ref()
                             .and_then(|out| out.harness)
                             .map(HarnessKind::cli_slot);
-                        let lease_released =
-                            if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
-                                if ctx.patched("p2-cli-fallback-slot-accounting") {
-                                    release_agent_coordinator_lease(
-                                        ctx,
-                                        coord_id,
-                                        ReleaseAgentLeaseRequest {
-                                            run_id: input.run_id,
-                                            preferred_cli_slot: preferred_slot,
-                                            fallback_cli_slot: fallback_slot,
-                                            observed_cli_slot,
-                                        },
-                                    )
-                                    .await
-                                } else {
-                                    release_coordinator_lease(ctx, Some(coord_id), input.run_id)
-                                        .await
-                                }
+                        let lease_released = if !cleanup_confirmed {
+                            false
+                        } else if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
+                            if ctx.patched("p2-cli-fallback-slot-accounting") {
+                                release_agent_coordinator_lease(
+                                    ctx,
+                                    coord_id,
+                                    ReleaseAgentLeaseRequest {
+                                        run_id: input.run_id,
+                                        preferred_cli_slot: preferred_slot,
+                                        fallback_cli_slot: fallback_slot,
+                                        observed_cli_slot,
+                                    },
+                                )
+                                .await
                             } else {
-                                false
-                            };
+                                release_coordinator_lease(ctx, Some(coord_id), input.run_id).await
+                            }
+                        } else {
+                            false
+                        };
 
                         return Ok(RunWorkflowOutput {
                             run_id: input.run_id,

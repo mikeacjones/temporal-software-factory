@@ -48,6 +48,7 @@ pub mod session_runtime;
 pub mod signing;
 pub mod skills_pack;
 pub mod stage_home;
+pub mod tart_linux_runner;
 pub mod tart_runner;
 pub mod telemetry;
 pub mod ticket_tracker;

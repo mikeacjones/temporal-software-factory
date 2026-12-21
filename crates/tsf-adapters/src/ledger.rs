@@ -338,6 +338,22 @@ pub struct UpstreamWatchCursorRow {
     pub updated_at_ms: i64,
 }
 
+/// One persisted disposable VM ownership record in `runner_vm_ownership` (Spec §3.4 step 2, ADR-0021).
+///
+/// Written durably to `runs-ledger.db` BEFORE booting a disposable Tart VM clone and cleared
+/// ONLY after confirmed `tart stop` + `tart delete` teardown, allowing `OrphanReaper` to recover
+/// leaked VMs across worker crashes and restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerVmOwnershipRow {
+    pub vm_name: String,
+    pub run_ulid: String,
+    pub platform_id: String,
+    pub adapter_kind: String,
+    pub owner_workflow_id: Option<String>,
+    pub workitem_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
 /// One row of `upstream_watch_assessments` (Schema v2, Spec §2.2, ADR-0016).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamWatchAssessmentRow {
@@ -695,6 +711,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_V3_SQL)?;
         self.conn.execute_batch(SCHEMA_BRAKE_PUBLICATIONS_SQL)?;
         self.conn.execute_batch(SCHEMA_FORGEJO_ISSUE_LABELS_SQL)?;
+        self.conn.execute_batch(SCHEMA_RUNNER_VM_OWNERSHIP_SQL)?;
         migrate_brake_publications_status_constraint_if_needed(&self.conn)?;
         crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
         self.conn
@@ -741,6 +758,103 @@ impl RunsLedger {
             tables.push(name?);
         }
         Ok(tables)
+    }
+
+    /// Persist durable ownership of a disposable Tart VM clone BEFORE boot (Spec §3.4 step 2).
+    pub fn register_runner_vm_ownership(
+        &self,
+        row: &RunnerVmOwnershipRow,
+    ) -> Result<(), LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn.execute(
+            "INSERT INTO runner_vm_ownership (
+                vm_name, run_ulid, platform_id, adapter_kind,
+                owner_workflow_id, workitem_id, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(vm_name) DO UPDATE SET
+                run_ulid = excluded.run_ulid,
+                platform_id = excluded.platform_id,
+                adapter_kind = excluded.adapter_kind,
+                owner_workflow_id = excluded.owner_workflow_id,
+                workitem_id = excluded.workitem_id,
+                created_at_ms = excluded.created_at_ms",
+            params![
+                row.vm_name,
+                row.run_ulid,
+                row.platform_id,
+                row.adapter_kind,
+                row.owner_workflow_id,
+                row.workitem_id,
+                row.created_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear durable VM ownership AFTER confirmed `tart stop` + `tart delete` teardown.
+    pub fn clear_runner_vm_ownership(&self, vm_name: &str) -> Result<bool, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let affected = self.conn.execute(
+            "DELETE FROM runner_vm_ownership WHERE vm_name = ?1",
+            params![vm_name],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Look up one persisted VM ownership record by `vm_name`.
+    pub fn get_runner_vm_ownership(
+        &self,
+        vm_name: &str,
+    ) -> Result<Option<RunnerVmOwnershipRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT vm_name, run_ulid, platform_id, adapter_kind,
+                        owner_workflow_id, workitem_id, created_at_ms
+                 FROM runner_vm_ownership
+                 WHERE vm_name = ?1",
+                params![vm_name],
+                |row| {
+                    Ok(RunnerVmOwnershipRow {
+                        vm_name: row.get(0)?,
+                        run_ulid: row.get(1)?,
+                        platform_id: row.get(2)?,
+                        adapter_kind: row.get(3)?,
+                        owner_workflow_id: row.get(4)?,
+                        workitem_id: row.get(5)?,
+                        created_at_ms: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// List all persisted disposable VM ownership records ordered oldest-first for `OrphanReaper`.
+    pub fn list_runner_vm_ownership(&self) -> Result<Vec<RunnerVmOwnershipRow>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT vm_name, run_ulid, platform_id, adapter_kind,
+                    owner_workflow_id, workitem_id, created_at_ms
+             FROM runner_vm_ownership
+             ORDER BY created_at_ms ASC, vm_name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RunnerVmOwnershipRow {
+                vm_name: row.get(0)?,
+                run_ulid: row.get(1)?,
+                platform_id: row.get(2)?,
+                adapter_kind: row.get(3)?,
+                owner_workflow_id: row.get(4)?,
+                workitem_id: row.get(5)?,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Insert or update a Run record and (optionally) its `<= 64 KiB` FTS5 search index row.
@@ -3455,6 +3569,19 @@ CREATE TABLE IF NOT EXISTS brake_publications (
 );
 CREATE INDEX IF NOT EXISTS idx_brake_pub_status ON brake_publications(status, updated_at_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_brake_pub_project ON brake_publications(project_id, created_at_ms DESC);
+"#;
+
+const SCHEMA_RUNNER_VM_OWNERSHIP_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS runner_vm_ownership (
+    vm_name           TEXT PRIMARY KEY,
+    run_ulid          TEXT NOT NULL,
+    platform_id       TEXT NOT NULL,
+    adapter_kind      TEXT NOT NULL,
+    owner_workflow_id TEXT,
+    workitem_id       TEXT,
+    created_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runner_vm_ownership_run_ulid ON runner_vm_ownership(run_ulid);
 "#;
 
 fn upsert_run_conn(

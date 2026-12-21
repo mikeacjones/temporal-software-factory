@@ -34,13 +34,14 @@ pub enum RunnerFailureKind {
     ExecReadinessTimeout,
     RunnerOom,
     TimeoutExceeded,
+    CleanupFailed,
 }
 
 impl RunnerFailureKind {
     pub const fn fault_code(self) -> FaultCode {
         match self {
             Self::StartFailed | Self::ExecReadinessTimeout => FaultCode::StartFailed,
-            Self::RunnerReaped => FaultCode::RunnerReaped,
+            Self::RunnerReaped | Self::CleanupFailed => FaultCode::RunnerReaped,
             Self::RunnerOom => FaultCode::RunnerOom,
             Self::TimeoutExceeded => FaultCode::TimeoutExceeded,
         }
@@ -185,16 +186,22 @@ pub fn evaluate_six_gate_triage(input: &CheckFailureTriageInput) -> TriageDecisi
         let fault = runner_fail.fault_code();
         if runner_fail == RunnerFailureKind::RunnerOom
             || runner_fail == RunnerFailureKind::TimeoutExceeded
+            || runner_fail == RunnerFailureKind::CleanupFailed
         {
             return TriageDecision::Halt {
                 gate: 1,
                 fault,
                 conclusion: CheckRunConclusion::ActionRequired,
                 failure_sig_hash: None,
-                reason: if runner_fail == RunnerFailureKind::RunnerOom {
-                    "gate 1 runner OOM: halted without retry".into()
-                } else {
-                    "gate 1 runner timeout exceeded: halted without retry".into()
+                reason: match runner_fail {
+                    RunnerFailureKind::RunnerOom => {
+                        "gate 1 runner OOM: halted without retry".into()
+                    }
+                    RunnerFailureKind::CleanupFailed => {
+                        "gate 1 runner cleanup failed: halted without retry to prevent orphan leak"
+                            .into()
+                    }
+                    _ => "gate 1 runner timeout exceeded: halted without retry".into(),
                 },
                 triggers_autonomy_demotion: false,
             };
