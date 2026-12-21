@@ -2076,37 +2076,74 @@ impl LiveAdversarialEffectsPublisher {
             }
         }
 
-        // STEP 2 (Round-14 P1-2): Durable receipt-backed, external-ID-reconciled publication for
-        // BOTH primary and verified companions via `RunsLedger::brake_publications`, ensuring
-        // retries NEVER duplicate already-published GitHub Check Runs or Forgejo commit statuses.
+        // STEP 2 (Round-15 P1-2, P1-3, P1-4):
+        //  - Persist the COMPLETE verified publication set (primary + ALL verified companions)
+        //    atomically in ONE SQLite `BEGIN IMMEDIATE` transaction STRICTLY BEFORE issuing the
+        //    first external mutation (P1-4, Spec §2.6).
+        //  - Route publication through reconciled `GitHost::publish_brake` (including GitHub when
+        //    `GitHubGitHost` is registered in `self.git_hosts`, reconciling external_id even if a
+        //    prior HTTP response was lost while the ledger row stayed `Pending`, P1-2).
+        //  - Propagate EVERY receipt persistence failure (never discarding with `let _ =`, P1-3).
         let primary_slug = format!("{}/{}", input.owner, input.repo);
         let primary_ext_id = format!("tsf-adv-{run_id_str}-{}", input.head_sha);
-        let primary_existing = {
-            let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-            guard
-                .upsert_brake_publication_intent(&tsf_policy::trigger::BrakePublicationIntent {
-                    external_id: primary_ext_id.clone(),
+        let mut all_intents = Vec::with_capacity(1 + verified_companions.len());
+        all_intents.push(tsf_policy::trigger::BrakePublicationIntent {
+            external_id: primary_ext_id.clone(),
+            project_id: input.project_id.clone(),
+            workitem_id: input.workitem_id.clone(),
+            run_id: run_id_str.to_string(),
+            repository: RepositoryRef {
+                git_host: bindings.primary_git_host.clone(),
+                repository: primary_slug.clone(),
+                web_url: None,
+            },
+            head_sha: input.head_sha.clone(),
+            policy: BrakePublicationPolicy::PullRequest,
+            conclusion,
+            summary_title: title.to_string(),
+            summary_markdown: summary.to_string(),
+            created_at_ms: now_ms,
+        });
+        let companion_ext_ids: Vec<String> = verified_companions
+            .iter()
+            .map(|(comp_host, comp_owner, comp_name, comp_head_sha)| {
+                let comp_slug = format!("{comp_owner}/{comp_name}");
+                let comp_ext_id = format!(
+                    "tsf-adv-{run_id_str}-{}-{comp_slug}-{comp_head_sha}",
+                    comp_host.as_str()
+                );
+                all_intents.push(tsf_policy::trigger::BrakePublicationIntent {
+                    external_id: comp_ext_id.clone(),
                     project_id: input.project_id.clone(),
                     workitem_id: input.workitem_id.clone(),
                     run_id: run_id_str.to_string(),
                     repository: RepositoryRef {
-                        git_host: bindings.primary_git_host.clone(),
-                        repository: primary_slug.clone(),
+                        git_host: comp_host.clone(),
+                        repository: comp_slug,
                         web_url: None,
                     },
-                    head_sha: input.head_sha.clone(),
+                    head_sha: comp_head_sha.clone(),
                     policy: BrakePublicationPolicy::PullRequest,
                     conclusion,
                     summary_title: title.to_string(),
                     summary_markdown: summary.to_string(),
                     created_at_ms: now_ms,
-                })
+                });
+                comp_ext_id
+            })
+            .collect();
+
+        let existing_records = {
+            let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+            guard
+                .upsert_brake_publication_intents_atomic(&all_intents)
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                        "RunsLedger::upsert_brake_publication_intent(primary_adv) failed: {e}"
+                        "RunsLedger::upsert_brake_publication_intents_atomic(adv) failed: {e}"
                     ))))
                 })?
         };
+        let primary_existing = &existing_records[0];
 
         let check_run_id = if primary_existing.status
             == tsf_policy::trigger::BrakePublicationStatus::Published
@@ -2119,13 +2156,7 @@ impl LiveAdversarialEffectsPublisher {
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0),
             )
-        } else if bindings.primary_git_host != GitHostId::github() {
-            let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                    "git host '{}' not configured for publish_brake(adversarial)",
-                    bindings.primary_git_host
-                ))))
-            })?;
+        } else if let Some(host) = self.git_hosts.get(&bindings.primary_git_host) {
             let receipt = host
                 .publish_brake(&BrakePublicationRequest {
                     external_id: primary_ext_id.clone(),
@@ -2148,12 +2179,18 @@ impl LiveAdversarialEffectsPublisher {
                 })?;
             {
                 let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                let _ = guard.record_brake_publication_attempt_result(
-                    &primary_ext_id,
-                    Ok(&receipt),
-                    now_ms,
-                    false,
-                );
+                guard
+                    .record_brake_publication_attempt_result(
+                        &primary_ext_id,
+                        Ok(&receipt),
+                        now_ms,
+                        false,
+                    )
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+                            "RunsLedger::record_brake_publication_attempt_result(primary_adv) failed: {e}"
+                        ))))
+                    })?;
             }
             Some(
                 receipt
@@ -2162,6 +2199,13 @@ impl LiveAdversarialEffectsPublisher {
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0),
             )
+        } else if bindings.primary_git_host != GitHostId::github() {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "git host '{}' not configured for publish_brake(adversarial)",
+                    bindings.primary_git_host
+                )),
+            )));
         } else if let Some(gh) = &self.cfg.github {
             let primary_req = CreateCheckRunRequest {
                 name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
@@ -2186,62 +2230,34 @@ impl LiveAdversarialEffectsPublisher {
             };
             {
                 let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                let _ = guard.record_brake_publication_attempt_result(
-                    &primary_ext_id,
-                    Ok(&receipt),
-                    now_ms,
-                    false,
-                );
+                guard
+                    .record_brake_publication_attempt_result(
+                        &primary_ext_id,
+                        Ok(&receipt),
+                        now_ms,
+                        false,
+                    )
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+                            "RunsLedger::record_brake_publication_attempt_result(primary_adv_gh) failed: {e}"
+                        ))))
+                    })?;
             }
             Some(resp.id)
         } else {
             None
         };
 
-        for (comp_host, comp_owner, comp_name, comp_head_sha) in verified_companions {
+        for (idx, (comp_host, comp_owner, comp_name, comp_head_sha)) in
+            verified_companions.into_iter().enumerate()
+        {
             let comp_slug = format!("{comp_owner}/{comp_name}");
-            let comp_ext_id = format!(
-                "tsf-adv-{run_id_str}-{}-{comp_slug}-{comp_head_sha}",
-                comp_host.as_str()
-            );
-            let comp_existing = {
-                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                guard
-                    .upsert_brake_publication_intent(&tsf_policy::trigger::BrakePublicationIntent {
-                        external_id: comp_ext_id.clone(),
-                        project_id: input.project_id.clone(),
-                        workitem_id: input.workitem_id.clone(),
-                        run_id: run_id_str.to_string(),
-                        repository: RepositoryRef {
-                            git_host: comp_host.clone(),
-                            repository: comp_slug.clone(),
-                            web_url: None,
-                        },
-                        head_sha: comp_head_sha.clone(),
-                        policy: BrakePublicationPolicy::PullRequest,
-                        conclusion,
-                        summary_title: title.to_string(),
-                        summary_markdown: summary.to_string(),
-                        created_at_ms: now_ms,
-                    })
-                    .map_err(|e| {
-                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
-                            format!(
-                                "RunsLedger::upsert_brake_publication_intent(companion_adv) failed: {e}"
-                            ),
-                        )))
-                    })?
-            };
+            let comp_ext_id = &companion_ext_ids[idx];
+            let comp_existing = &existing_records[idx + 1];
             if comp_existing.status == tsf_policy::trigger::BrakePublicationStatus::Published {
                 continue;
             }
-            if comp_host != GitHostId::github() {
-                let host = self.git_hosts.get(&comp_host).ok_or_else(|| {
-                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                        "git host '{}' not configured for companion adversarial publication on {comp_slug}",
-                        comp_host
-                    ))))
-                })?;
+            if let Some(host) = self.git_hosts.get(&comp_host) {
                 let comp_repo_ref = RepositoryRef {
                     git_host: comp_host.clone(),
                     repository: comp_slug.clone(),
@@ -2267,12 +2283,25 @@ impl LiveAdversarialEffectsPublisher {
                         )
                     })?;
                 let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                let _ = guard.record_brake_publication_attempt_result(
-                    &comp_ext_id,
-                    Ok(&receipt),
-                    now_ms,
-                    false,
-                );
+                guard
+                    .record_brake_publication_attempt_result(
+                        comp_ext_id,
+                        Ok(&receipt),
+                        now_ms,
+                        false,
+                    )
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+                            "RunsLedger::record_brake_publication_attempt_result(companion_adv) failed: {e}"
+                        ))))
+                    })?;
+            } else if comp_host != GitHostId::github() {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!(
+                        "git host '{}' not configured for companion adversarial publication on {comp_slug}",
+                        comp_host
+                    )),
+                )));
             } else if let Some(gh) = &self.cfg.github {
                 let resp = gh
                     .create_check_run(
@@ -2304,12 +2333,18 @@ impl LiveAdversarialEffectsPublisher {
                     published_at_ms: now_ms,
                 };
                 let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                let _ = guard.record_brake_publication_attempt_result(
-                    &comp_ext_id,
-                    Ok(&receipt),
-                    now_ms,
-                    false,
-                );
+                guard
+                    .record_brake_publication_attempt_result(
+                        comp_ext_id,
+                        Ok(&receipt),
+                        now_ms,
+                        false,
+                    )
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+                            "RunsLedger::record_brake_publication_attempt_result(companion_adv_gh) failed: {e}"
+                        ))))
+                    })?;
             }
         }
 

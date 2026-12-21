@@ -1025,6 +1025,27 @@ impl RunsLedger {
         Ok(record)
     }
 
+    /// Atomically persist a complete set of [`BrakePublicationIntent`] rows (primary + all
+    /// verified companions) in a single SQLite `BEGIN IMMEDIATE` transaction strictly before
+    /// issuing any external provider publication call (`P4H` Round-15 P1-4, Spec §2.6).
+    pub fn upsert_brake_publication_intents_atomic(
+        &self,
+        intents: &[BrakePublicationIntent],
+    ) -> Result<Vec<BrakePublicationRecord>, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let mut records = Vec::with_capacity(intents.len());
+        for intent in intents {
+            upsert_brake_publication_intent_conn(&self.conn, intent)?;
+            let record = self
+                .get_brake_publication_inner(&intent.external_id)?
+                .ok_or_else(|| LedgerError::BrakePublicationNotFound(intent.external_id.clone()))?;
+            records.push(record);
+        }
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(records)
+    }
+
     /// Record the result of one external Brake publication attempt for `external_id` (Spec §2.6).
     ///
     /// - `Ok(receipt)`: transitions to `published` and records receipt metadata atomically.

@@ -138,17 +138,28 @@ pub fn load_project_working_repos(
 }
 
 /// Resolve strictly `RepoRole::CompanionWorking` repositories for `(project_id, primary_owner, primary_repo)`.
+///
+/// Compares complete provider-qualified repository identities (`effective_git_host_id()`, `owner`,
+/// `name`) so a same-slug `companion_working` repo on a distinct Git host (e.g. `github:org/app`
+/// primary + `forgejo_local:org/app` companion) is NEVER excluded (`P4H` Round-15 P1-5).
 pub fn load_companion_working_repos(
     state_dir: &Path,
     project_id: &str,
     primary_owner: &str,
     primary_repo: &str,
 ) -> Vec<ProjectRepoEntry> {
-    load_project_working_repos(state_dir, project_id, primary_owner, primary_repo)
+    let working = load_project_working_repos(state_dir, project_id, primary_owner, primary_repo);
+    let primary_host = working
+        .iter()
+        .find(|r| r.role == RepoRole::Primary)
+        .map(|r| r.effective_git_host_id())
+        .unwrap_or_else(GitHostId::github);
+    working
         .into_iter()
         .filter(|r| {
             r.role == RepoRole::CompanionWorking
-                && !(r.owner.eq_ignore_ascii_case(primary_owner)
+                && !(r.effective_git_host_id() == primary_host
+                    && r.owner.eq_ignore_ascii_case(primary_owner)
                     && r.name.eq_ignore_ascii_case(primary_repo))
         })
         .collect()
@@ -244,7 +255,12 @@ pub fn resolve_repo_git_host_for_slug(
 /// Legacy `workitem/<owner>/<repo>/{issue,pr}/<n>` IDs return `None` so same-slug ambiguity
 /// continues to fail closed for unqualified legacy identities.
 pub fn extract_git_host_and_repo_from_workitem_id(workitem_id: &str) -> Option<(GitHostId, String)> {
-    if !workitem_id.starts_with("workitem/v2/") {
+    // P2-2 (Round 15): Require the complete v2 qualified prefix (`workitem/v2/pr/` or
+    // `workitem/v2/ticket/`) so legacy GitHub owner `"v2"` (`workitem/v2/demo/issue/7`) is never
+    // misclassified as explicitly provider-qualified.
+    let is_v2_qualified = workitem_id.starts_with("workitem/v2/pr/")
+        || workitem_id.starts_with("workitem/v2/ticket/");
+    if !is_v2_qualified {
         return None;
     }
     let identity = tsf_policy::identity::WorkItemIdentity::from_workflow_id(workitem_id).ok()?;

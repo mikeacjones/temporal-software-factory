@@ -2721,6 +2721,35 @@ role = "companion_working"
                     1,
                     "receipt-backed retry MUST NOT create duplicate GitHub Check Runs"
                 );
+
+                // Round-15 P1-5: Same-slug companion on distinct Git host (`github:operator/forgejo-app`
+                // primary + `forgejo_local:operator/forgejo-app` companion) MUST NOT be excluded by
+                // `load_companion_working_repos`!
+                let same_slug_companions = tsf_activities::runner_common::load_companion_working_repos(
+                    ambig_dir.path(),
+                    "same-slug-proj",
+                    "operator",
+                    "forgejo-app",
+                );
+                assert_eq!(
+                    same_slug_companions.len(),
+                    1,
+                    "same-slug companion on distinct git_host must be discovered, got {same_slug_companions:?}"
+                );
+                assert_eq!(
+                    same_slug_companions[0].effective_git_host_id().as_str(),
+                    "forgejo_local"
+                );
+
+                // Round-15 P2-2: Legacy GitHub owner `"v2"` (`workitem/v2/demo/issue/7`) MUST NOT
+                // be misclassified as an explicitly provider-qualified v2 workflow ID!
+                assert!(
+                    tsf_activities::runner_common::extract_git_host_and_repo_from_workitem_id(
+                        "workitem/v2/demo/issue/7"
+                    )
+                    .is_none(),
+                    "legacy GitHub owner 'v2' workflow ID must return None (unqualified legacy)"
+                );
             }
             let pr_statuses = client
                 .list_commit_statuses(

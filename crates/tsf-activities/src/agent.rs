@@ -982,34 +982,53 @@ impl RunnerAgentRunExecutor {
                         ));
                     }
                 };
-                if let Some(pinned_sha) = pinned_companion_shas
-                    .as_ref()
-                    .and_then(|m| m.get(&comp_key))
-                {
-                    if mirrors
-                        .resolve_commit_sha_for_host(
-                            &comp_git_host,
-                            &comp.owner,
-                            &comp.name,
-                            pinned_sha,
-                        )
-                        .is_ok()
-                    {
-                        comp_checkout_sha = pinned_sha.clone();
-                        comp_existing_tip = Some(pinned_sha.clone());
-                    } else {
+                if let Some(ref snapshot_map) = pinned_companion_shas {
+                    if let Some(pinned_sha) = snapshot_map.get(&comp_key) {
+                        if mirrors
+                            .resolve_commit_sha_for_host(
+                                &comp_git_host,
+                                &comp.owner,
+                                &comp.name,
+                                pinned_sha,
+                            )
+                            .is_ok()
+                        {
+                            comp_checkout_sha = pinned_sha.clone();
+                            comp_existing_tip = Some(pinned_sha.clone());
+                            evaluated_companion_shas
+                                .insert(comp_key.clone(), comp_checkout_sha.clone());
+                        } else {
+                            return Ok(start_failed_output(
+                                input.run_id,
+                                &selected,
+                                format!(
+                                    "pinned companion revision '{pinned_sha}' for {comp_key} is missing from bare mirror"
+                                ),
+                                started_at_ms,
+                            ));
+                        }
+                    } else if comp_existing_tip.is_some() {
+                        // P1-1 (Round 15): Reject newly discovered companion delivery tips that
+                        // were absent when verification context (`changed_paths`, prompt,
+                        // `ui_grant`) was built so verification context must be rebuilt first.
                         return Ok(start_failed_output(
                             input.run_id,
                             &selected,
                             format!(
-                                "pinned companion revision '{pinned_sha}' for {comp_key} is missing from bare mirror"
+                                "companion delivery branch for {comp_key} appeared after verification context fetch (absent from persisted snapshot); rebuild verification context before evaluating"
                             ),
                             started_at_ms,
                         ));
                     }
-                }
-                if comp_existing_tip.is_some() {
-                    evaluated_companion_shas.insert(comp_key.clone(), comp_checkout_sha.clone());
+                } else if verification_snapshot_scope.is_some() && comp_existing_tip.is_some() {
+                    return Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        format!(
+                            "missing persisted verification context snapshot for companion {comp_key}; refusing to evaluate uncontextualized companion delivery branch"
+                        ),
+                        started_at_ms,
+                    ));
                 }
                 let comp_screen_globs = comp_cfg
                     .as_ref()
@@ -1017,6 +1036,13 @@ impl RunnerAgentRunExecutor {
                     .map(|e| e.require_pr_screenshots_on_globs.clone())
                     .unwrap_or_default();
 
+                // P1-5 (Round 15): Disambiguate companion checkout directory name when a same-slug
+                // companion on another Git host shares `input.repo` so directories never collide.
+                let comp_workspace_dir = if comp.name.eq_ignore_ascii_case(&input.repo) {
+                    format!("{}-{}", comp_git_host.as_str(), comp.name)
+                } else {
+                    comp.name.clone()
+                };
                 let comp_req = CheckoutStreamRequest {
                     owner: comp.owner.clone(),
                     repo: comp.name.clone(),
@@ -1027,7 +1053,7 @@ impl RunnerAgentRunExecutor {
                         vec![]
                     },
                     extra_refs: Vec::new(),
-                    workspace_dir_name: Some(comp.name.clone()),
+                    workspace_dir_name: Some(comp_workspace_dir),
                     remote_url: None,
                 };
                 let mirrors_c = mirrors.clone();
@@ -1073,19 +1099,24 @@ impl RunnerAgentRunExecutor {
 
             if let Some(scope) = verification_snapshot_scope
                 && let Some(wid) = input.workitem_id.as_deref()
-            {
-                write_reviewed_companion_shas_atomic(
+                && let Err(err) = write_reviewed_companion_shas_atomic(
                     &self.cfg.state_dir,
                     scope,
                     wid,
                     &checkout_sha,
                     &evaluated_companion_shas,
                 )
-                .map_err(|err| {
-                    ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+            {
+                // P2-1 (Round 15): Classify snapshot write failures via `start_failed_output`
+                // per ADR-0010 instead of escaping as raw `Err(ActivityError)`.
+                return Ok(start_failed_output(
+                    input.run_id,
+                    &selected,
+                    format!(
                         "failed to persist Runner-evaluated companion SHA snapshot ({scope}): {err}"
-                    ))))
-                })?;
+                    ),
+                    started_at_ms,
+                ));
             }
 
             // Extract authoritative repository instructions strictly from trusted `base_sha`
