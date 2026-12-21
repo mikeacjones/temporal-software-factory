@@ -3303,12 +3303,15 @@ impl GrantedLeaseGuard {
     }
 
     async fn release_now(mut self) {
-        if let Some(lease) = self.lease.take() {
+        if let Some(lease) = self.lease.clone() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(10),
                 self.admitter.release_lease(lease),
             )
             .await;
+            // Disarm ONLY AFTER the awaited release finishes so aborting mid-await still
+            // triggers `Drop`'s detached release!
+            self.lease = None;
         }
     }
 }

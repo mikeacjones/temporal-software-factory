@@ -1,6 +1,7 @@
 //! Live Temporal-fenced `ReconcileOrphanResources` activity executor (`DescribeWorkflowExecution`,
 //! fail-closed on gRPC errors, `2m` grace window, ADR-0008).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -338,6 +339,7 @@ pub struct LiveOrphanReconcileExecutor {
     backend: Arc<dyn OrphanResourceBackend>,
     session_turn_fence: Option<Arc<dyn SessionTurnLeaseFence>>,
     onboarding_fence: Option<Arc<dyn OnboardingLeaseFence>>,
+    capacity_group_adapters: Option<BTreeMap<String, BTreeSet<tsf_policy::config::RunnerAdapterKind>>>,
 }
 
 impl LiveOrphanReconcileExecutor {
@@ -350,6 +352,7 @@ impl LiveOrphanReconcileExecutor {
             backend,
             session_turn_fence: None,
             onboarding_fence: None,
+            capacity_group_adapters: None,
         }
     }
 
@@ -399,11 +402,28 @@ impl LiveOrphanReconcileExecutor {
             };
         let onboarding_fence: Arc<dyn OnboardingLeaseFence> =
             Arc::new(StateDirOnboardingFence::new(state_dir));
+        let host_toml_path = state_dir.join("host.toml");
+        let capacity_group_adapters = if host_toml_path.exists() {
+            match std::fs::read_to_string(&host_toml_path)
+                .ok()
+                .and_then(|raw| tsf_policy::config::HostConfig::from_toml_str(&raw).ok())
+            {
+                Some(cfg) => Some(tsf_adapters::reaper::capacity_group_adapters_from_host_config(
+                    &cfg,
+                )),
+                // Unreadable/malformed host.toml fails closed: empty map forces BOTH Docker and
+                // Tart inventory verification before releasing any capacity-group lease.
+                None => Some(BTreeMap::new()),
+            }
+        } else {
+            None
+        };
         Self {
             fence,
             backend,
             session_turn_fence: Some(session_turn_fence),
             onboarding_fence: Some(onboarding_fence),
+            capacity_group_adapters,
         }
     }
 
@@ -419,6 +439,9 @@ impl LiveOrphanReconcileExecutor {
         }
         if let Some(onboarding_fence) = &self.onboarding_fence {
             reaper = reaper.with_onboarding_fence(onboarding_fence.clone());
+        }
+        if let Some(group_adapters) = &self.capacity_group_adapters {
+            reaper = reaper.with_capacity_group_adapters(group_adapters.clone());
         }
         reaper
     }
