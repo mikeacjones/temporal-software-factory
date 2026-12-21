@@ -237,40 +237,23 @@ pub fn resolve_repo_git_host_for_slug(
         .unwrap_or_else(GitHostId::github))
 }
 
-/// Extract an explicit provider [`GitHostId`] and decoded `<owner>/<repo>` slug embedded in a
-/// provider-qualified standalone PR workflow ID (`workitem/v2/pr/<git_host>/<encoded_repo>/<pr_num>`)
-/// (`P4H` Round-11/12 P1-3).
+/// Extract an explicit provider [`GitHostId`] and canonical `<owner>/<repo>` slug embedded in any
+/// provider-qualified `workitem/v2/...` workflow ID (`workitem/v2/pr/...` OR `workitem/v2/ticket/...`)
+/// using [`tsf_policy::identity::WorkItemIdentity::from_workflow_id`] (`P4H` Round-11/14 P1-3).
+///
+/// Legacy `workitem/<owner>/<repo>/{issue,pr}/<n>` IDs return `None` so same-slug ambiguity
+/// continues to fail closed for unqualified legacy identities.
 pub fn extract_git_host_and_repo_from_workitem_id(workitem_id: &str) -> Option<(GitHostId, String)> {
-    let rest = workitem_id.strip_prefix("workitem/v2/pr/")?;
-    let (host_str, tail) = rest.split_once('/')?;
-    let (encoded_repo, _pr_num) = tail.rsplit_once('/')?;
-    let host = GitHostId::new(host_str).ok()?;
-    let decoded_repo = percent_decode_repo_segment(encoded_repo);
-    Some((host, decoded_repo))
-}
-
-fn percent_decode_repo_segment(encoded: &str) -> String {
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+    if !workitem_id.starts_with("workitem/v2/") {
+        return None;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let identity = tsf_policy::identity::WorkItemIdentity::from_workflow_id(workitem_id).ok()?;
+    let repo_ref = identity.repository();
+    Some((repo_ref.git_host.clone(), repo_ref.repository.clone()))
 }
 
-/// Extract an explicit provider [`GitHostId`] embedded in a provider-qualified standalone PR
-/// workflow ID (`workitem/v2/pr/<git_host>/<encoded_repo>/<pr_num>`) (`P4H` Round-11 P1-3).
+/// Extract an explicit provider [`GitHostId`] embedded in a provider-qualified `workitem/v2/...`
+/// workflow ID (`P4H` Round-11/14 P1-3).
 pub fn extract_git_host_from_workitem_id(workitem_id: &str) -> Option<GitHostId> {
     extract_git_host_and_repo_from_workitem_id(workitem_id).map(|(host, _)| host)
 }

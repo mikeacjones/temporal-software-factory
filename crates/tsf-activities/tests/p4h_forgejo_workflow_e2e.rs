@@ -2398,6 +2398,329 @@ role = "companion_working"
                         .any(|s| s.context == "tsf/check" && s.status == "success"),
                     "expected live Forgejo tsf/check success status on same-slug PR head, got {live_check_statuses:?}"
                 );
+
+                // Round-14 P1-3: Provider-qualified TICKET workflow ID
+                // (`workitem/v2/ticket/forgejo_local/github/operator%2Fforgejo-app/42`) MUST ALSO
+                // disambiguate cleanly across resolver, PersistBrakeOutcome, AND PublishBrake(git_host: None)!
+                let v2_ticket_wid =
+                    "workitem/v2/ticket/forgejo_local/github/operator%2Fforgejo-app/42";
+                let resolved_v2_ticket =
+                    tsf_activities::runner_common::resolve_workitem_repo_git_host(
+                        ambig_dir.path(),
+                        v2_ticket_wid,
+                        "same-slug-proj",
+                        "operator",
+                        "forgejo-app",
+                    )
+                    .expect("provider-qualified v2 TICKET ID must disambiguate cleanly");
+                assert_eq!(resolved_v2_ticket.as_str(), "forgejo_local");
+                let ticket_brake_run_id = RunId::from_parts(1_700_000_000_203, 94);
+                let ticket_persisted = same_slug_check_pub
+                    .persist_brake_outcome(PersistBrakeOutcomeInput {
+                        effects: PublishCheckEffectsInput {
+                            run_id: ticket_brake_run_id,
+                            workitem_id: v2_ticket_wid.into(),
+                            project_id: "same-slug-proj".into(),
+                            owner: "operator".into(),
+                            repo: "forgejo-app".into(),
+                            pr_number: Some(fj_pr.number),
+                            issue_number: Some(42),
+                            head_sha: fj_pr.head.sha.clone(),
+                            base_sha: Some(fj_pr.base.sha.clone()),
+                            epoch_id: 1,
+                            pool: RunnerPool::LinuxStandard,
+                            check_config_sha: "cfg-sha-p1-3-ticket".into(),
+                            is_base_check: false,
+                            publish_github_check: true,
+                            conclusion: tsf_policy::fault::CheckRunConclusion::Success,
+                            ci_health_kind: CiHealthKind::Pass,
+                            fault_code: None,
+                            failing_step: None,
+                            failure_sig_hash: None,
+                            title: "tsf/check passed".into(),
+                            summary: "Same-slug v2 ticket Forgejo check passed".into(),
+                            excerpt: String::new(),
+                            duration_ms: 40,
+                            started_at_ms: 1_700_000_000_203,
+                            finished_at_ms: 1_700_000_000_243,
+                            pinned_status_message: None,
+                            loud_escalation_message: None,
+                            trigger_global_ops: false,
+                            add_labels: Vec::new(),
+                            step_results: Vec::new(),
+                            verified_companions: Vec::new(),
+                        },
+                        is_base_comparison: false,
+                        repo_role: None,
+                        publish_base_checks_override: None,
+                    })
+                    .await
+                    .expect("PersistBrakeOutcome MUST succeed for provider-qualified v2 TICKET ID");
+                let ticket_published = same_slug_check_pub
+                    .publish_brake(PublishBrakeInput {
+                        run_id: ticket_brake_run_id,
+                        workitem_id: v2_ticket_wid.into(),
+                        project_id: "same-slug-proj".into(),
+                        owner: "operator".into(),
+                        repo: "forgejo-app".into(),
+                        git_host: None,
+                        head_sha: fj_pr.head.sha.clone(),
+                        external_id: ticket_persisted.external_id.clone(),
+                        policy: ticket_persisted.policy,
+                        conclusion: tsf_policy::fault::CheckRunConclusion::Success,
+                        title: "tsf/check passed".into(),
+                        summary: "Same-slug v2 ticket Forgejo check passed".into(),
+                        excerpt: String::new(),
+                        is_base_check: false,
+                        pr_number: Some(fj_pr.number),
+                        issue_number: Some(42),
+                        pinned_status_message: None,
+                        loud_escalation_message: None,
+                        add_labels: Vec::new(),
+                        verified_companions: Vec::new(),
+                    })
+                    .await
+                    .expect("PublishBrake MUST succeed for provider-qualified v2 TICKET ID");
+                assert!(ticket_published.receipt.is_some());
+
+                // Round-14 P1-2 & P2-1:
+                // (a) Preflight companion branch lookup runs STRICTLY BEFORE creating the primary
+                //     GitHub Check Run (so a 403/unresolved branch creates 0 GitHub Check Runs AND
+                //     permanent 403 fails non-retryably!).
+                // (b) Receipt-backed Stage 2 retry invokes primary `create_check_run` AT MOST ONCE!
+                struct CountingIdempotentGitHubSurface {
+                    primary_creates: std::sync::atomic::AtomicUsize,
+                    fail_head_ref_403: bool,
+                }
+                impl tsf_adapters::github::CheckPublishSurface for CountingIdempotentGitHubSurface {
+                    fn create_check_run<'a>(
+                        &'a self,
+                        _owner: &'a str,
+                        _repo: &'a str,
+                        _req: &'a tsf_adapters::github::CreateCheckRunRequest,
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<
+                                        tsf_adapters::github::CheckRunResponse,
+                                        tsf_adapters::github::GitHubError,
+                                    >,
+                                > + Send
+                                + 'a,
+                        >,
+                    > {
+                        let count = self
+                            .primary_creates
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
+                        Box::pin(async move {
+                            Ok(tsf_adapters::github::CheckRunResponse {
+                                id: 700 + count as u64,
+                                html_url: None,
+                            })
+                        })
+                    }
+                    fn upsert_pinned_status_comment<'a>(
+                        &'a self,
+                        _owner: &'a str,
+                        _repo: &'a str,
+                        _issue_number: u64,
+                        _workitem_id: &'a str,
+                        _body: &'a str,
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<u64, tsf_adapters::github::GitHubError>,
+                                > + Send
+                                + 'a,
+                        >,
+                    > {
+                        Box::pin(async { Ok(1) })
+                    }
+                    fn create_escalation_comment<'a>(
+                        &'a self,
+                        _owner: &'a str,
+                        _repo: &'a str,
+                        _issue_number: u64,
+                        _body: &'a str,
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<(), tsf_adapters::github::GitHubError>,
+                                > + Send
+                                + 'a,
+                        >,
+                    > {
+                        Box::pin(async { Ok(()) })
+                    }
+                    fn add_labels<'a>(
+                        &'a self,
+                        _owner: &'a str,
+                        _repo: &'a str,
+                        _issue_number: u64,
+                        _labels: &'a [String],
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<(), tsf_adapters::github::GitHubError>,
+                                > + Send
+                                + 'a,
+                        >,
+                    > {
+                        Box::pin(async { Ok(()) })
+                    }
+                    fn get_pull_request_head_ref<'a>(
+                        &'a self,
+                        _owner: &'a str,
+                        _repo: &'a str,
+                        _pr_number: u64,
+                    ) -> std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<
+                                        Option<String>,
+                                        tsf_adapters::github::GitHubError,
+                                    >,
+                                > + Send
+                                + 'a,
+                        >,
+                    > {
+                        if self.fail_head_ref_403 {
+                            Box::pin(async {
+                                Err(tsf_adapters::github::GitHubError::Api {
+                                    status: 403,
+                                    message: "Resource not accessible by integration".into(),
+                                })
+                            })
+                        } else {
+                            Box::pin(async { Ok(Some("tsf/p4h-idempotent-branch".into())) })
+                        }
+                    }
+                }
+                let surface_403 = Arc::new(CountingIdempotentGitHubSurface {
+                    primary_creates: std::sync::atomic::AtomicUsize::new(0),
+                    fail_head_ref_403: true,
+                });
+                let gh_adv_403 = LiveAdversarialEffectsPublisher::new(
+                    AdversarialPublisherConfig {
+                        ledger: Arc::clone(&ledger),
+                        github: Some(Arc::clone(&surface_403) as Arc<dyn tsf_adapters::github::CheckPublishSurface>),
+                        ops_sink: None,
+                    },
+                )
+                .with_state_dir(gh_comp_dir.path().to_path_buf());
+                let err_403 = gh_adv_403
+                    .publish_adversarial_effects(PublishAdversarialEffectsInput {
+                        run_id: RunId::from_parts(1_700_000_000_204, 95),
+                        workitem_id: "workitem/org/primary/issue/2".into(),
+                        project_id: "gh-comp-proj".into(),
+                        owner: "org".into(),
+                        repo: "primary".into(),
+                        pr_number: 6,
+                        issue_number: Some(2),
+                        head_sha: "cccccccccccccccccccccccccccccccccccccccc".into(),
+                        base_sha: "dddddddddddddddddddddddddddddddddddddddd".into(),
+                        epoch_id: 1,
+                        pool: RunnerPool::LinuxStandard,
+                        contract_sha256: None,
+                        issue_body_sha256: None,
+                        effect: AdversarialEffectKind::Stage2Outcome {
+                            proposal: None,
+                            ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
+                            harness: Some(HarnessKind::Codex),
+                            model: Some("gpt-6.3-astra".into()),
+                            duration_ms: 10,
+                            started_at_ms: 1_700_000_000_204,
+                            finished_at_ms: 1_700_000_000_214,
+                            usage: UsageStats::default(),
+                            conclusion: tsf_policy::fault::CheckRunConclusion::Success,
+                            fault_code: None,
+                            title: "Stage 2".into(),
+                            summary: "Stage 2".into(),
+                            pinned_status_message: None,
+                            loud_escalation_message: None,
+                            add_labels: Vec::new(),
+                            trigger_global_ops: false,
+                        },
+                    })
+                    .await
+                    .expect_err("403 on companion branch preflight MUST fail closed non-retryably");
+                assert_eq!(
+                    surface_403
+                        .primary_creates
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "preflight branch error MUST occur BEFORE creating primary GitHub Check Run"
+                );
+                assert!(
+                    format!("{err_403:?}").contains("non_retryable: true"),
+                    "permanent HTTP 403 lookup error MUST be non-retryable, got {err_403:?}"
+                );
+
+                // Verify idempotency: retrying identical Stage 2 publication with same run_id calls
+                // primary `create_check_run` ONCE and reuses the persisted receipt on retry!
+                let surface_ok = Arc::new(CountingIdempotentGitHubSurface {
+                    primary_creates: std::sync::atomic::AtomicUsize::new(0),
+                    fail_head_ref_403: false,
+                });
+                let gh_adv_idem = LiveAdversarialEffectsPublisher::new(
+                    AdversarialPublisherConfig {
+                        ledger: Arc::clone(&ledger),
+                        github: Some(Arc::clone(&surface_ok) as Arc<dyn tsf_adapters::github::CheckPublishSurface>),
+                        ops_sink: None,
+                    },
+                )
+                .with_state_dir(gh_comp_dir.path().to_path_buf());
+                let idem_run_id = RunId::from_parts(1_700_000_000_205, 96);
+                let make_idem_input = || PublishAdversarialEffectsInput {
+                    run_id: idem_run_id,
+                    workitem_id: "workitem/org/primary/issue/3".into(),
+                    project_id: "gh-comp-proj".into(),
+                    owner: "org".into(),
+                    repo: "primary".into(),
+                    pr_number: 7,
+                    issue_number: Some(3),
+                    head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+                    base_sha: "ffffffffffffffffffffffffffffffffffffffff".into(),
+                    epoch_id: 1,
+                    pool: RunnerPool::LinuxStandard,
+                    contract_sha256: None,
+                    issue_body_sha256: None,
+                    effect: AdversarialEffectKind::Stage2Outcome {
+                        proposal: None,
+                        ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("gpt-6.3-astra".into()),
+                        duration_ms: 10,
+                        started_at_ms: 1_700_000_000_205,
+                        finished_at_ms: 1_700_000_000_215,
+                        usage: UsageStats::default(),
+                        conclusion: tsf_policy::fault::CheckRunConclusion::Success,
+                        fault_code: None,
+                        title: "Stage 2".into(),
+                        summary: "Stage 2".into(),
+                        pinned_status_message: None,
+                        loud_escalation_message: None,
+                        add_labels: Vec::new(),
+                        trigger_global_ops: false,
+                    },
+                };
+                let first_pub = gh_adv_idem
+                    .publish_adversarial_effects(make_idem_input())
+                    .await
+                    .expect("first Stage 2 publication succeeds");
+                let second_pub = gh_adv_idem
+                    .publish_adversarial_effects(make_idem_input())
+                    .await
+                    .expect("retried Stage 2 publication must be idempotent");
+                assert_eq!(first_pub.check_run_id, second_pub.check_run_id);
+                assert_eq!(
+                    surface_ok
+                        .primary_creates
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "receipt-backed retry MUST NOT create duplicate GitHub Check Runs"
+                );
             }
             let pr_statuses = client
                 .list_commit_statuses(

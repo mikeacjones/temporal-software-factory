@@ -133,6 +133,21 @@ pub fn github_error_to_activity_error(context: &str, err: GitHubError) -> Activi
             .next_retry_delay(retry_after)
             .build(),
         )),
+        GitHubError::Api { status, message } if matches!(status, 401 | 403 | 404) => {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "{context}: permanent GitHub API error (HTTP {status}): {message}"
+            ))))
+        }
+        GitHubError::UnknownOwner(owner) => {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "{context}: unknown GitHub App owner '{owner}'"
+            ))))
+        }
+        GitHubError::InvalidRepoSlug(slug) => {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "{context}: invalid GitHub repository slug '{slug}'"
+            ))))
+        }
         other => ActivityError::Application(Box::new(
             ApplicationFailure::builder(format!("{context}: {other}"))
                 .type_name(FaultCode::NetworkBlip.as_str().to_string())

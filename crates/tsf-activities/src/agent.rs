@@ -93,6 +93,7 @@ use crate::runner_common::{
     load_companion_working_repos, make_lease_pgid_updater, resolve_checkout_refspecs,
     resolve_companion_mirror_state_for_host, resolve_public_release_project_context,
     resolve_workitem_repo_git_host_opt, sync_bare_mirror_for_run_with_host,
+    read_reviewed_companion_shas, write_reviewed_companion_shas_atomic,
     write_companion_bundles_atomic, write_initial_active_run_lease,
 };
 
@@ -910,9 +911,27 @@ impl RunnerAgentRunExecutor {
                     &input.repo,
                 )
             };
+            // P1-1 (Round 14): For AutomatedReview / AdversarialVerify, pin companion checkouts to
+            // the exact SHA recorded by context fetching (never silently falling back to `base` on
+            // mirror branch miss) AND persist the actual Runner-evaluated companion SHAs so
+            // publication can NEVER certify a revision the Runner did not evaluate!
+            let verification_snapshot_scope = match input.role {
+                AgentTaskRole::AutomatedReview => Some("review"),
+                AgentTaskRole::AdversarialVerify => Some("adversarial"),
+                _ => None,
+            };
+            let pinned_companion_shas = verification_snapshot_scope.and_then(|scope| {
+                input.workitem_id.as_deref().and_then(|wid| {
+                    read_reviewed_companion_shas(&self.cfg.state_dir, scope, wid, &checkout_sha)
+                })
+            });
+            let mut evaluated_companion_shas: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+
             let mut staged_companions = Vec::with_capacity(comp_entries.len());
             for comp in comp_entries {
                 let comp_git_host = comp.effective_git_host_id();
+                let comp_key = format!("{}/{}/{}", comp_git_host.as_str(), comp.owner, comp.name);
                 if self.cfg.sync_mirror_before_checkout {
                     let sync_res = sync_bare_mirror_for_run_with_host(
                         MirrorRunSyncParams {
@@ -941,9 +960,9 @@ impl RunnerAgentRunExecutor {
                 }
 
                 let CompanionMirrorState {
-                    checkout_sha: comp_checkout_sha,
+                    checkout_sha: mut comp_checkout_sha,
                     base_sha: comp_base_sha,
-                    existing_delivery_tip: comp_existing_tip,
+                    existing_delivery_tip: mut comp_existing_tip,
                     base_branch: comp_base_branch,
                     repo_cfg: comp_cfg,
                 } = match resolve_companion_mirror_state_for_host(
@@ -963,6 +982,35 @@ impl RunnerAgentRunExecutor {
                         ));
                     }
                 };
+                if let Some(pinned_sha) = pinned_companion_shas
+                    .as_ref()
+                    .and_then(|m| m.get(&comp_key))
+                {
+                    if mirrors
+                        .resolve_commit_sha_for_host(
+                            &comp_git_host,
+                            &comp.owner,
+                            &comp.name,
+                            pinned_sha,
+                        )
+                        .is_ok()
+                    {
+                        comp_checkout_sha = pinned_sha.clone();
+                        comp_existing_tip = Some(pinned_sha.clone());
+                    } else {
+                        return Ok(start_failed_output(
+                            input.run_id,
+                            &selected,
+                            format!(
+                                "pinned companion revision '{pinned_sha}' for {comp_key} is missing from bare mirror"
+                            ),
+                            started_at_ms,
+                        ));
+                    }
+                }
+                if comp_existing_tip.is_some() {
+                    evaluated_companion_shas.insert(comp_key.clone(), comp_checkout_sha.clone());
+                }
                 let comp_screen_globs = comp_cfg
                     .as_ref()
                     .and_then(|c| c.evidence.as_ref())
@@ -1021,6 +1069,23 @@ impl RunnerAgentRunExecutor {
                     immutable_globs: Vec::new(),
                     require_pr_screenshots_on_globs: comp_screen_globs,
                 });
+            }
+
+            if let Some(scope) = verification_snapshot_scope
+                && let Some(wid) = input.workitem_id.as_deref()
+            {
+                write_reviewed_companion_shas_atomic(
+                    &self.cfg.state_dir,
+                    scope,
+                    wid,
+                    &checkout_sha,
+                    &evaluated_companion_shas,
+                )
+                .map_err(|err| {
+                    ActivityError::Application(Box::new(ApplicationFailure::new(format!(
+                        "failed to persist Runner-evaluated companion SHA snapshot ({scope}): {err}"
+                    ))))
+                })?;
             }
 
             // Extract authoritative repository instructions strictly from trusted `base_sha`
