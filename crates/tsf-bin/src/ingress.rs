@@ -859,6 +859,14 @@ pub async fn run_ingress_daemon(
         tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
     ))
     .with_app_ids_by_owner(host_cfg.github.app_ids_by_owner())
+    .with_runner_registry(Arc::new(
+        tsf_adapters::runner_backend::RunnerBackendRegistry::from_host_config(
+            &console_host_cfg,
+            None,
+            None,
+            None,
+        ),
+    ))
     .with_host_config(console_host_cfg)
     .with_schedules(Arc::new(TemporalUiScheduleClient::new(
         temporal_client.clone(),

@@ -408,6 +408,28 @@ pub struct CheckRunResponse {
     pub html_url: Option<String>,
 }
 
+/// Detailed response returned by `POST /repos/{owner}/{repo}/check-runs`, including GitHub's
+/// authoritative RFC-3339 `started_at` / `completed_at` timestamps (Round 8 P1-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedCheckRunDetails {
+    pub id: u64,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+/// GitHub App summary attached to an existing Check Run returned by GitHub's REST API
+/// (Round 9 P1-2: used to verify factory ownership during idempotent Check Run rediscovery).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExistingCheckRunAppSummary {
+    pub id: u64,
+    #[serde(default)]
+    pub slug: Option<String>,
+}
+
 /// Summary of an existing GitHub Check Run queried for deterministic `external_id` reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExistingCheckRunSummary {
@@ -421,6 +443,12 @@ pub struct ExistingCheckRunSummary {
     pub status: String,
     #[serde(default)]
     pub conclusion: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub app: Option<ExistingCheckRunAppSummary>,
 }
 
 /// Live GitHub repository metadata returned by `GET /repos/{owner}/{repo}`.
@@ -554,6 +582,14 @@ impl GitHubAppClient {
     pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.api_base_url = base_url.into().trim_end_matches('/').to_string();
         self
+    }
+
+    /// Return the configured GitHub App numeric `app_id` for `owner` (case-insensitive)
+    /// so rediscovered Check Runs can be proven to belong to the Factory GitHub App (Round 9 P1-2).
+    pub fn app_id_for_owner(&self, owner: &str) -> Option<u64> {
+        self.apps
+            .get(&owner.to_ascii_lowercase())
+            .map(|cfg| cfg.app_id)
     }
 
     /// Return a cached or freshly minted downscoped installation token for `owner`.
@@ -2355,6 +2391,59 @@ impl HumanSurface for GitHubAppClient {
     }
 }
 
+impl GitHubAppClient {
+    /// Create a GitHub Check Run via `POST /repos/{owner}/{repo}/check-runs` and return
+    /// full provider response details including GitHub's authoritative `started_at` /
+    /// `completed_at` RFC-3339 timestamps (Round 8 P1-1).
+    pub async fn create_check_run_with_timestamps(
+        &self,
+        owner: &str,
+        repo: &str,
+        req: &CreateCheckRunRequest,
+    ) -> Result<CreatedCheckRunDetails, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("checks", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+
+        let mut output_obj = serde_json::json!({
+            "title": req.output_title,
+            "summary": req.output_summary,
+        });
+        if let Some(text) = &req.output_text {
+            output_obj["text"] = serde_json::Value::String(text.clone());
+        }
+
+        let mut payload = serde_json::json!({
+            "name": req.name,
+            "head_sha": req.head_sha,
+            "status": req.status,
+            "output": output_obj,
+        });
+        if let Some(conclusion) = req.conclusion {
+            payload["conclusion"] = serde_json::Value::String(conclusion.as_str().to_string());
+        }
+        if let Some(ext_id) = &req.external_id {
+            payload["external_id"] = serde_json::Value::String(ext_id.clone());
+        }
+
+        let resp = self
+            .http
+            .post(format!(
+                "{}/repos/{owner}/{repo}/check-runs",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&payload)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let created: CreatedCheckRunDetails = resp.json().await?;
+        Ok(created)
+    }
+}
+
 impl CheckPublishSurface for GitHubAppClient {
     fn create_check_run<'a>(
         &'a self,
@@ -2363,46 +2452,13 @@ impl CheckPublishSurface for GitHubAppClient {
         req: &'a CreateCheckRunRequest,
     ) -> Pin<Box<dyn Future<Output = Result<CheckRunResponse, GitHubError>> + Send + 'a>> {
         Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("checks", "write");
-            let token = self.installation_token(owner, &scope, now_secs).await?;
-
-            let mut output_obj = serde_json::json!({
-                "title": req.output_title,
-                "summary": req.output_summary,
-            });
-            if let Some(text) = &req.output_text {
-                output_obj["text"] = serde_json::Value::String(text.clone());
-            }
-
-            let mut payload = serde_json::json!({
-                "name": req.name,
-                "head_sha": req.head_sha,
-                "status": req.status,
-                "output": output_obj,
-            });
-            if let Some(conclusion) = req.conclusion {
-                payload["conclusion"] = serde_json::Value::String(conclusion.as_str().to_string());
-            }
-            if let Some(ext_id) = &req.external_id {
-                payload["external_id"] = serde_json::Value::String(ext_id.clone());
-            }
-
-            let resp = self
-                .http
-                .post(format!(
-                    "{}/repos/{owner}/{repo}/check-runs",
-                    self.api_base_url
-                ))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .json(&payload)
-                .send()
+            let created = self
+                .create_check_run_with_timestamps(owner, repo, req)
                 .await?;
-            let resp = check_github_response(resp, now_secs).await?;
-            let created: CheckRunResponse = resp.json().await?;
-            Ok(created)
+            Ok(CheckRunResponse {
+                id: created.id,
+                html_url: created.html_url,
+            })
         })
     }
 

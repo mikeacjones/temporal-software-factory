@@ -42,9 +42,10 @@ use tsf_policy::config::{
 use tsf_policy::console_contracts_v2::{
     BrakePublicationState, BrakePublicationStatus, BrakePublicationsV2Response,
     CONSOLE_CONTRACT_VERSION_V2, CiCoverageCountsV2, ConsoleContractManifestV2,
-    ConsoleMetaV2Response, OnboardingCiMigrationPreviewV2Response, PrV2ReferenceBundle,
-    ProjectCiCoverageV2Response, ProjectV2Summary, ProjectsV2Response, RunnerPlatformSummary,
-    RunnerPlatformsV2Response, compute_console_schema_v2_sha256,
+    ConsoleMetaV2Response, OnboardingCiMigrationPrOutcomeV2, OnboardingCiMigrationPrResponseV2,
+    OnboardingCiMigrationPreviewV2Response, PrV2ReferenceBundle, ProjectCiCoverageV2Response,
+    ProjectV2Summary, ProjectsV2Response, RunnerPlatformSummary, RunnerPlatformsV2Response,
+    compute_console_schema_v2_sha256,
 };
 use tsf_policy::execution_plan::{
     CapacityGroupId, PlatformId, RunnerCapability, RunnerIsolationProfile,
@@ -68,11 +69,12 @@ use tsf_policy::console_contracts::{
     DoctorReportResponse, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
     ERROR_CODE_STALE_WRITER_REVISION, FeatureDetailResponse, FeatureSummaryDto,
     FeaturesListResponse, ForbiddenErrorResponse, HumanOnlyBlockerDto, LaunchAgentStatusDto,
-    OnboardingValidateResponse, OpsStatusResponse, ReleaseCandidateDto, ReleasesResponse,
-    RequiredAuthority, ResyncRequiredResponse, SESSION_EVENT_SCHEMA_VERSION, SessionAttachmentDto,
-    SessionEvent, SessionEventKind, SessionExecutionMode, SessionProfile, SessionState,
-    SessionSummaryDto, SessionsListResponse, SkillEntryDto, SkillsResponse, WatchAssessmentDto,
-    WatchCursorDto, WatchesResponse,
+    OnboardingValidateResponse, OpsStatusResponse, ProposalKind, ProposalOrigin,
+    ReleaseCandidateDto, ReleasesResponse, RequiredAuthority, ResyncRequiredResponse,
+    SESSION_EVENT_SCHEMA_VERSION, SessionAttachmentDto, SessionEvent, SessionEventKind,
+    SessionExecutionMode, SessionProfile, SessionProposalDto, SessionState, SessionSummaryDto,
+    SessionsListResponse, SkillEntryDto, SkillsResponse, WatchAssessmentDto, WatchCursorDto,
+    WatchesResponse,
 };
 use tsf_policy::evidence::CiHealthStepSummary;
 use tsf_policy::ui::{
@@ -1947,6 +1949,95 @@ pub fn build_golden_console_v2_fixtures() -> BTreeMap<String, Value> {
             brake_publications: vec![forgejo_pr_brake],
         })
         .expect("serialize pr_refs_forgejo_v2"),
+    );
+
+    // 9. onboarding_ci_migration_pr_v2 (Phase 4G local-only CI retirement approval + outcome DTO)
+    let ci_retire_diff = "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -18,4 +18,0 @@\n-  rust-and-openapi:\n-    name: Rust Tests & OpenAPI Drift\n";
+    let ci_retire_diff_sha = sha256_hex(ci_retire_diff.as_bytes());
+    let ci_retire_payload_sha = sha256_hex(b"{\"repo\":\"mikeacjones/shelfarr\",\"default_branch\":\"main\"}");
+    let ci_retire_ev_sha = sha256_hex(b"ci-migration-pr-evidence:shelfarr:v2");
+    let ci_retire_policy_rev = format!("sha256:{}", sha256_hex(b"ci-migration-pr-policy:shelfarr"));
+    let ci_retire_proposal = SessionProposalDto {
+        proposal_id: "prp_01jcontractv2cimig000001".to_string(),
+        session_id: Some("ses_01jcontractv2cimig000001".to_string()),
+        session_id_audit: "ses_01jcontractv2cimig000001".to_string(),
+        turn_id: None,
+        origin: ProposalOrigin::DeterministicWizard,
+        proposal_kind: ProposalKind::ConfigChange,
+        operation: "onboarding.open_ci_migration_pr".to_string(),
+        target: "ci-migration:mikeacjones/shelfarr@main".to_string(),
+        base_sha: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string()),
+        diff_text: Some(ci_retire_diff.to_string()),
+        diff_sha256: ci_retire_diff_sha.clone(),
+        payload_sha256: ci_retire_payload_sha.clone(),
+        validation_evidence_sha256: Some(ci_retire_ev_sha.clone()),
+        registry_revision: None,
+        policy_revision: Some(ci_retire_policy_rev.clone()),
+        summary: "Open operator-attributed CI retirement PR for 'mikeacjones/shelfarr'".to_string(),
+        created_at_ms: BASE_TS_MS,
+    };
+    let ci_retire_approval = ApprovalManifest {
+        approval_id: "apr_01jcontractv2cimig000001".to_string(),
+        nonce: "nce_01jcontractv2cimig000001".to_string(),
+        authorized_principal: "device:dev_local_uds".to_string(),
+        session_id: "ses_01jcontractv2cimig000001".to_string(),
+        proposal_id: ci_retire_proposal.proposal_id.clone(),
+        operation: "onboarding.open_ci_migration_pr".to_string(),
+        target: "ci-migration:mikeacjones/shelfarr@main".to_string(),
+        base_sha: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string()),
+        diff_sha256: ci_retire_diff_sha.clone(),
+        payload_sha256: ci_retire_payload_sha,
+        validation_evidence_sha256: Some(ci_retire_ev_sha.clone()),
+        registry_revision: None,
+        policy_revision: Some(ci_retire_policy_rev.clone()),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: BASE_TS_MS + APPROVAL_MANIFEST_TTL_MS,
+        status: ApprovalStatus::Executed,
+    };
+    let ci_retire_outcome = OnboardingCiMigrationPrOutcomeV2 {
+        operation_id: "op_01jcontractv2cimig000001".to_string(),
+        repo: "mikeacjones/shelfarr".to_string(),
+        default_branch: "main".to_string(),
+        base_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string(),
+        workflow_scope_verified: true,
+        pr_number: Some(43),
+        pr_url: Some("https://github.com/mikeacjones/shelfarr/pull/43".to_string()),
+        branch_name: Some("tsf/ci-migration-op_01jcontractv2cimig".to_string()),
+        head_sha: Some("5c338888e5ee2fd72d7f995f59752e13c5e232e4".to_string()),
+        fallback_patch_path: None,
+        fallback_patch_sha256: None,
+        fallback_reason: None,
+        retired_jobs: vec![
+            ".github/workflows/ci.yml:rust-and-openapi".to_string(),
+            ".github/workflows/ci.yml:playwright-e2e".to_string(),
+        ],
+        remaining_required_checks: vec!["tsf/check".to_string()],
+    };
+    map.insert(
+        "onboarding_ci_migration_pr_v2".to_string(),
+        serde_json::to_value(OnboardingCiMigrationPrResponseV2 {
+            session_id: "ses_01jcontractv2cimig000001".to_string(),
+            writer_revision: 1,
+            proposal: ci_retire_proposal,
+            approval: ci_retire_approval,
+            diff_sha256: ci_retire_diff_sha,
+            validation_evidence_sha256: ci_retire_ev_sha,
+            policy_revision: ci_retire_policy_rev,
+            repo: "mikeacjones/shelfarr".to_string(),
+            default_branch: "main".to_string(),
+            base_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string(),
+            workflow_scope_verified: true,
+            retired_jobs: vec![
+                ".github/workflows/ci.yml:rust-and-openapi".to_string(),
+                ".github/workflows/ci.yml:playwright-e2e".to_string(),
+            ],
+            remaining_required_checks: vec!["tsf/check".to_string()],
+            fallback_patch_path: None,
+            fallback_patch_sha256: None,
+            fallback_reason: None,
+            outcome: Some(ci_retire_outcome),
+        })
+        .expect("serialize onboarding_ci_migration_pr_v2"),
     );
 
     map

@@ -1841,6 +1841,7 @@ fn codex_p4b_p1_5_and_p2_2_atomic_check_outcome_persistence_rollback_and_idempot
             post_merge_base_break_at_ms: Some(1_780_000_001_500),
             brake_intent: Some(&intent),
             companion_brake_intents: &[],
+            is_base_comparison: false,
         })
         .expect_err("invalid event schema must fail and roll back entire transaction");
     assert!(matches!(rb_err, LedgerError::UnsupportedBlockSchema(_)));
@@ -1879,6 +1880,7 @@ fn codex_p4b_p1_5_and_p2_2_atomic_check_outcome_persistence_rollback_and_idempot
         post_merge_base_break_at_ms: Some(1_780_000_001_500),
         brake_intent: Some(&intent),
         companion_brake_intents: &[],
+        is_base_comparison: false,
     };
     let committed = ledger
         .record_check_outcome_and_publication_intent(&persistence)
@@ -1956,6 +1958,7 @@ fn codex_p4b_p1_5_and_p2_2_atomic_check_outcome_persistence_rollback_and_idempot
             post_merge_base_break_at_ms: None,
             brake_intent: Some(&lo_intent),
             companion_brake_intents: &[],
+            is_base_comparison: false,
         })
         .unwrap()
         .unwrap();

@@ -4698,7 +4698,7 @@ fn extract_matrix_dims_from_runs_on(labels: &[String]) -> BTreeSet<String> {
     dims
 }
 
-fn map_get<'a>(entries: &'a [(String, YamlValue)], key: &str) -> Option<&'a YamlValue> {
+pub(crate) fn map_get<'a>(entries: &'a [(String, YamlValue)], key: &str) -> Option<&'a YamlValue> {
     entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
@@ -4707,7 +4707,7 @@ fn map_get<'a>(entries: &'a [(String, YamlValue)], key: &str) -> Option<&'a Yaml
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum YamlValue {
+pub(crate) enum YamlValue {
     Null,
     Bool(bool),
     Int(i64),
@@ -4717,28 +4717,28 @@ enum YamlValue {
 }
 
 impl YamlValue {
-    fn as_map(&self) -> Option<&[(String, YamlValue)]> {
+    pub(crate) fn as_map(&self) -> Option<&[(String, YamlValue)]> {
         match self {
             Self::Map(m) => Some(m),
             _ => None,
         }
     }
 
-    fn as_seq(&self) -> Option<&[YamlValue]> {
+    pub(crate) fn as_seq(&self) -> Option<&[YamlValue]> {
         match self {
             Self::Seq(s) => Some(s),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_scalar_string(&self) -> Option<String> {
+    pub(crate) fn as_scalar_string(&self) -> Option<String> {
         match self {
             Self::Str(s) => Some(s.clone()),
             Self::Int(n) => Some(n.to_string()),
@@ -4759,7 +4759,7 @@ struct StrictYamlParser<'a> {
     pos: usize,
 }
 
-fn parse_strict_yaml_document(path: &str, text: &str) -> Result<YamlValue, CiWorkflowParseError> {
+pub(crate) fn parse_strict_yaml_document(path: &str, text: &str) -> Result<YamlValue, CiWorkflowParseError> {
     let normalized = text.replace("\r\n", "\n");
     let lines: Vec<RawLine<'_>> = normalized
         .split('\n')
@@ -5635,7 +5635,7 @@ fn is_seq_item_prefix(content: &str) -> bool {
     content == "-" || content.starts_with("- ") || content.starts_with("-\t")
 }
 
-fn is_block_scalar_header(s: &str) -> bool {
+pub(crate) fn is_block_scalar_header(s: &str) -> bool {
     s.starts_with('|') || s.starts_with('>')
 }
 
@@ -5662,7 +5662,7 @@ fn check_forbidden_prefix(
     Ok(())
 }
 
-fn find_mapping_colon(
+pub(crate) fn find_mapping_colon(
     content: &str,
     path: &str,
     line: usize,
@@ -5724,7 +5724,7 @@ fn find_mapping_colon(
     Ok(None)
 }
 
-fn strip_inline_comment<'a>(
+pub(crate) fn strip_inline_comment<'a>(
     raw: &'a str,
     path: &str,
     line: usize,
@@ -5780,7 +5780,7 @@ fn strip_inline_comment<'a>(
     Ok(trimmed.trim())
 }
 
-fn parse_mapping_key(raw: &str, path: &str, line: usize) -> Result<String, CiWorkflowParseError> {
+pub(crate) fn parse_mapping_key(raw: &str, path: &str, line: usize) -> Result<String, CiWorkflowParseError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CiWorkflowParseError::MalformedYaml {

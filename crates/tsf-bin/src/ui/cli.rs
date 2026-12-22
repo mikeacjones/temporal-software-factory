@@ -350,9 +350,15 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
     ));
     if let Some(host_cfg) = parsed_host_cfg {
+        let runner_registry = Arc::new(
+            tsf_adapters::runner_backend::RunnerBackendRegistry::from_host_config(
+                &host_cfg, None, None, None,
+            ),
+        );
         state_builder = state_builder
             .with_app_ids_by_owner(host_cfg.github.app_ids_by_owner())
-            .with_host_config(host_cfg);
+            .with_host_config(host_cfg)
+            .with_runner_registry(runner_registry);
     }
 
     // Best-effort connect live Temporal client so `/local/v1/schedules/reconcile`,

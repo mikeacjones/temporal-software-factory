@@ -315,6 +315,7 @@ fn route_normalized_trigger_dispatches_tickets_prs_reviews_reruns_and_base_pushe
             web_url: None,
         }),
         ticket: None,
+        check_branch: None,
         head_sha: "deadbeef".into(),
         check_context: "tsf/check".into(),
         authority: AuthorityContext::Operator,
@@ -326,6 +327,39 @@ fn route_normalized_trigger_dispatches_tickets_prs_reviews_reruns_and_base_pushe
             assert_eq!(d.workitem_kind, WorkItemKind::PrReview);
         }
         other => panic!("expected rerun Dispatch, got {other:?}"),
+    }
+
+    // 4b. Round 9 P1-3: Base-branch `BrakeRerunRequested` (no PR/ticket) drops when
+    //     `publish_base_checks == false`, and routes to `BaseBranchPush` with unique `rerun_id`
+    //     when `publish_base_checks == true` and `check_branch` is set!
+    let base_rerun = NormalizedTrigger::BrakeRerunRequested {
+        repository: gh_repo("mikeacjones", "demo-primary"),
+        pull_request: None,
+        ticket: None,
+        check_branch: Some("main".into()),
+        head_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".into(),
+        check_context: "tsf/check".into(),
+        authority: AuthorityContext::Operator,
+        delivery: delivery("mikeacjones"),
+    };
+    assert!(matches!(
+        route_normalized_trigger(&base_rerun, &projects),
+        WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::UnroutableCheckEvent
+        }
+    ));
+    let mut projects_base_checks = projects.clone();
+    projects_base_checks.projects[0].ci.publish_base_checks = true;
+    match route_normalized_trigger(&base_rerun, &projects_base_checks) {
+        WebhookRouteDecision::BaseBranchPush(p) => {
+            assert_eq!(p.branch, "main");
+            assert_eq!(
+                p.after_sha.as_deref(),
+                Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")
+            );
+            assert!(p.rerun_id.as_deref().is_some_and(|r| !r.is_empty()));
+        }
+        other => panic!("expected BaseBranchPush for base-branch rerun, got {other:?}"),
     }
 
     // 5. BaseBranchAdvanced routes to BaseBranchPush.

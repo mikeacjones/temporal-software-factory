@@ -42,17 +42,28 @@ use tsf_policy::console_contracts::{
 use tsf_policy::execution_plan::RunnerPlatformDescriptor;
 use tsf_policy::identity::GitHostId;
 
+use crate::ci_workflow_editor::{
+    OpenCiMigrationPrPayload, ReconcileRequiredChecksPayload, apply_verified_ci_migration_edits,
+    canonicalize_open_ci_migration_pr_payload, canonicalize_reconcile_required_checks_payload,
+    compute_ci_migration_pr_policy_revision, compute_ci_migration_pr_validation_evidence,
+    compute_reconcile_required_checks_policy_revision,
+    compute_reconcile_required_checks_validation_evidence,
+    has_verified_live_tsf_check_brake_parity, is_forbidden_tsf_check_context,
+    render_reconcile_required_checks_diff, validate_ci_workflow_edit_path,
+    verify_unambiguous_retiring_ci_check_context,
+};
 use crate::ci_workflow_parser::{
     SharedOnboardingCiPlanOptions, inspect_host_platforms_for_onboarding_blocking,
     inspect_host_platforms_from_registry_blocking, lookup_registered_project_fail_closed,
     plan_onboarding_ci_migration_for_workspace_with_project_and_commit,
+    read_committed_git_blob_bounded_at_commit,
     resolve_effective_publish_base_checks_with_registered,
 };
 use crate::onboarding_receipt::{
     LiveHostPlatformsAndBudgets, VerifyOnboardingDryRunReceiptParams,
     compute_canonical_config_pr_validation_evidence, compute_onboarding_extra_files_sha256,
-    empty_onboarding_extra_files_sha256, resolve_project_primary_git_host,
-    validate_project_repos_github_only, verify_onboarding_dry_run_receipt_shared,
+    empty_onboarding_extra_files_sha256, resolve_project_primary_git_host, validate_project_repos_github_only,
+    verify_onboarding_dry_run_receipt_shared,
 };
 use crate::runner_backend::RunnerBackendRegistry;
 use crate::crypto::sha256_hex;
@@ -62,6 +73,7 @@ use crate::github_inception::{
 };
 use crate::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+    compute_required_checks_snapshot_sha256,
 };
 use crate::host_checks::{
     compute_enrollment_validation_evidence_with_companions, render_toml_unified_diff,
@@ -282,7 +294,12 @@ pub const fn allowed_operations_for_profile(profile: SessionProfile) -> &'static
             "release.import_asc_key",
             "release.configure_project_testflight",
         ],
-        SessionProfile::RepoOnboarding => &["onboarding.open_config_pr", "onboarding.enroll"],
+        SessionProfile::RepoOnboarding => &[
+            "onboarding.open_config_pr",
+            "onboarding.enroll",
+            "onboarding.open_ci_migration_pr",
+            "onboarding.reconcile_required_checks",
+        ],
         SessionProfile::PipelineAuthoring => &["pipeline.open_pr", "projects.settings.patch"],
         SessionProfile::ProjectAssist => &["workitem.create_issue", "workitem.open_pr"],
     }
@@ -428,6 +445,21 @@ pub trait OnboardingRulesetsPreviewProvider: Send + Sync {
         entry: &ProjectEntry,
         app_ids_by_owner: &BTreeMap<String, u64>,
     ) -> Result<Vec<RepoProtectionReport>, String>;
+
+    /// Inspect live default-branch required status checks (pinned to `github.com`) so
+    /// `onboarding.reconcile_required_checks` binds the exact reviewed protection snapshot
+    /// SHA-256 identically in both MCP and the Operator console wizard (P1 #2).
+    fn inspect_required_status_checks(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _default_branch: &str,
+    ) -> Result<tsf_policy::console_contracts_v2::RequiredStatusChecksSnapshot, String> {
+        Err(
+            "required_status_checks inspection is not supported by this rulesets preview provider"
+                .into(),
+        )
+    }
 }
 
 /// Default live rulesets preview provider backed by [`GhCliRulesetClient`] (`dry_run: true`).
@@ -494,6 +526,23 @@ impl OnboardingRulesetsPreviewProvider for DefaultOnboardingRulesetsPreviewProvi
         }
         reports.sort_by(|a, b| a.repo.cmp(&b.repo));
         Ok(reports)
+    }
+
+    fn inspect_required_status_checks(
+        &self,
+        owner: &str,
+        repo: &str,
+        default_branch: &str,
+    ) -> Result<tsf_policy::console_contracts_v2::RequiredStatusChecksSnapshot, String> {
+        let client = match self.gh_bin.as_deref() {
+            Some(bin) => GhCliRulesetClient::for_github_com(bin),
+            None => GhCliRulesetClient::for_github_com(
+                GhCliRulesetClient::resolve_default().gh_bin(),
+            ),
+        };
+        client
+            .inspect_default_branch_required_status_checks(owner, repo, default_branch)
+            .map_err(|e| format!("failed inspecting live default-branch required checks: {e}"))
     }
 }
 
@@ -2159,6 +2208,10 @@ impl McpSessionServer {
             "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr"
         );
         let is_enroll_op = matches!(operation.as_str(), "onboarding.enroll" | "projects.enroll");
+        let is_ci_migration_pr_op = operation == "onboarding.open_ci_migration_pr";
+        let is_reconcile_checks_op = operation == "onboarding.reconcile_required_checks";
+        let mut execution_github_hostname_for_approval: Option<&'static str> = None;
+        let mut explicit_canonical_payload: Option<String> = None;
         if is_config_pr_op
             && let Some(candidate_slug) = self
                 .ctx
@@ -2173,7 +2226,842 @@ impl McpSessionServer {
         }
 
         let mut effective_target = target;
-        if is_config_pr_op || is_enroll_op {
+        if is_ci_migration_pr_op {
+            if scrubbed_payload_val.get("github_hostname").is_some() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_ci_migration_pr_payload",
+                    "agent onboarding.open_ci_migration_pr payload must not specify server-controlled field 'github_hostname'",
+                ));
+            }
+            let payload: OpenCiMigrationPrPayload =
+                serde_json::from_value(scrubbed_payload_val.clone()).map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "invalid_ci_migration_pr_payload",
+                        format!("invalid onboarding.open_ci_migration_pr payload: {e}"),
+                    )
+                })?;
+            if payload.edits.is_empty() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "empty_ci_workflow_edits",
+                    "onboarding.open_ci_migration_pr requires at least one CiWorkflowEdit",
+                ));
+            }
+            for edit in &payload.edits {
+                validate_ci_workflow_edit_path(edit.path()).map_err(|e| {
+                    ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, e.code(), e.to_string())
+                })?;
+            }
+            let parsed_repo = ProjectRepoEntry::parse_slug(&payload.repo, RepoRole::Primary)
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "invalid_repo",
+                        format!("invalid repository slug '{}': {e}", payload.repo),
+                    )
+                })?;
+            if !is_safe_git_branch_name(&payload.default_branch) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_default_branch",
+                    format!("unsafe default_branch '{}'", payload.default_branch),
+                ));
+            }
+            let base_sha = payload.base_sha.trim().to_ascii_lowercase();
+            if base_sha.len() != 40 || !base_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_base_sha",
+                    "base_sha must be a 40-hex commit SHA",
+                ));
+            }
+            let Some(state_dir) = self.ctx.state_dir.as_deref() else {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "missing_state_dir",
+                    "host state_dir is required for onboarding.open_ci_migration_pr",
+                ));
+            };
+            // Round 10/11 P1-1 & P1-2: Acquire `HostConfigFlockGuard -> RegistryFlockGuard ->
+            // DryRunReceiptFlockGuard` in strict global lock order and hold ALL THREE locks across
+            // host.toml load, registry lookup, receipt verification, live platform/capacity check,
+            // AND proposal persistence!
+            let _host_lock = crate::host_checks::HostConfigFlockGuard::acquire(state_dir)
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "host_config_lock_failed",
+                        format!("failed acquiring HostConfigFlockGuard: {e}"),
+                    )
+                })?;
+            let host_cfg = crate::ci_workflow_editor::load_locked_host_config_fail_closed(
+                state_dir,
+                &_host_lock,
+            )
+            .map_err(|(code, msg)| ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, code, msg))?;
+            let _registry_lock = crate::github_inception::RegistryFlockGuard::acquire(state_dir)
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "registry_lock_failed",
+                        format!("failed acquiring RegistryFlockGuard: {e}"),
+                    )
+                })?;
+            let full_slug = parsed_repo.full_name();
+            let registered_project = lookup_registered_project_fail_closed(
+                state_dir,
+                &GitHostId::github(),
+                &full_slug,
+            )
+            .map_err(|e| {
+                ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "projects_registry_unavailable", e)
+            })?
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "project_not_enrolled",
+                    format!(
+                        "repository '{full_slug}' must be enrolled as a primary GitHub project before proposing onboarding.open_ci_migration_pr"
+                    ),
+                )
+            })?;
+            if !registered_project.enabled {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "project_disabled_or_paused",
+                    format!(
+                        "project '{}' is disabled or paused; re-enable it before retiring GitHub Actions CI",
+                        registered_project.project_id
+                    ),
+                ));
+            }
+            if !registered_project.ci.publish_base_checks {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "publish_base_checks_disabled",
+                    format!(
+                        "project '{}' has [projects.ci].publish_base_checks = false; enable base-branch tsf/check publication before retiring GitHub Actions CI",
+                        registered_project.project_id
+                    ),
+                ));
+            }
+            if !state_dir.join("onboarding-dry-run").exists() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "missing_verified_dry_run_receipt_v2",
+                    format!(
+                        "no verified OnboardingDryRunCheckReceiptV2 and CiMigrationPlan found for '{full_slug}@{base_sha}'"
+                    ),
+                ));
+            }
+            let _receipt_lock = crate::onboarding_receipt::DryRunReceiptFlockGuard::acquire_shared(
+                state_dir,
+                &parsed_repo.owner,
+                &parsed_repo.name,
+                &base_sha,
+            )
+            .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "receipt_lock_failed", e))?;
+            let (plan_artifact, receipt_v2) =
+                crate::onboarding_receipt::read_verified_onboarding_receipt_and_plan_v2_locked(
+                    state_dir,
+                    &GitHostId::github(),
+                    &parsed_repo.owner,
+                    &parsed_repo.name,
+                    &base_sha,
+                    &_receipt_lock,
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "receipt_read_failed", e)
+                })?
+                .ok_or_else(|| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "missing_verified_dry_run_receipt_v2",
+                        format!(
+                            "no verified OnboardingDryRunCheckReceiptV2 and CiMigrationPlan found for '{full_slug}@{base_sha}'"
+                        ),
+                    )
+                })?;
+            let pinned_ws = resolve_shared_pinned_onboarding_workspace_for_host(
+                self.ctx.workspace_root.as_deref(),
+                Some(state_dir),
+                &GitHostId::github(),
+                &parsed_repo.owner,
+                &parsed_repo.name,
+                &base_sha,
+                true,
+            )
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "missing_pinned_workspace",
+                    format!(
+                        "cannot locate pinned git workspace containing commit '{base_sha}' for '{full_slug}'"
+                    ),
+                )
+            })?;
+            let empty_extra_sha = empty_onboarding_extra_files_sha256();
+            if !receipt_v2
+                .extra_files_sha256
+                .eq_ignore_ascii_case(&empty_extra_sha)
+            {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "unmerged_extra_files_overlay_in_receipt",
+                    format!(
+                        "dry-run receipt v2 for '{full_slug}@{base_sha}' contains an unmerged extra_files overlay; re-run dry-run against committed files before retiring CI"
+                    ),
+                ));
+            }
+            // P1 #5: Verify committed `.tsf.toml` at `base_sha` matches `receipt_v2.tsf_toml_sha256`!
+            let committed_tsf = read_committed_git_blob_bounded_at_commit(
+                &pinned_ws,
+                &base_sha,
+                ".tsf.toml",
+                Some(crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES),
+            )
+            .map_err(|e| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "tsf_toml_read_failed", e)
+            })?
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_missing",
+                    format!("'.tsf.toml' is not committed at pinned commit '{base_sha}'"),
+                )
+            })?;
+            let committed_tsf_sha = sha256_hex(&committed_tsf);
+            if !committed_tsf_sha.eq_ignore_ascii_case(&receipt_v2.tsf_toml_sha256) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_mismatch",
+                    format!(
+                        "committed '.tsf.toml' SHA-256 ('{committed_tsf_sha}') at '{base_sha}' does not match verified dry-run receipt SHA-256 ('{}')",
+                        receipt_v2.tsf_toml_sha256
+                    ),
+                ));
+            }
+            let committed_tsf_str = std::str::from_utf8(&committed_tsf).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_invalid",
+                    format!("committed '.tsf.toml' is not valid UTF-8: {e}"),
+                )
+            })?;
+            let committed_repo_cfg = RepoConfig::from_toml_str(committed_tsf_str).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_invalid",
+                    format!("committed '.tsf.toml' is invalid: {e}"),
+                )
+            })?;
+            let live_platforms = if let Some(ref static_p) = self.static_platforms_override {
+                static_p.clone()
+            } else if let Some((ref registry, ref capacity_groups)) = self.runner_registry
+                && crate::ci_workflow_editor::attached_registry_matches_host_config(
+                    registry,
+                    &host_cfg,
+                    Some(capacity_groups),
+                )
+            {
+                inspect_host_platforms_from_registry_blocking(registry, capacity_groups.clone())
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "runner_platform_missing_or_drifted",
+                            e,
+                        )
+                    })?
+                    .platforms
+            } else {
+                let budget = tsf_policy::capacity::CapacityBudget::from(&host_cfg);
+                let registry = crate::runner_backend::RunnerBackendRegistry::from_host_config(
+                    &host_cfg,
+                    self.docker_bin_override.clone(),
+                    None,
+                    None,
+                );
+                inspect_host_platforms_from_registry_blocking(&registry, budget.capacity_groups)
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "runner_platform_missing_or_drifted",
+                            e,
+                        )
+                    })?
+                    .platforms
+            };
+            crate::ci_workflow_editor::validate_plan_branch_and_host_platforms(
+                &plan_artifact,
+                &receipt_v2,
+                &payload.default_branch,
+                &host_cfg,
+                &registered_project,
+                &committed_repo_cfg,
+                &live_platforms,
+            )
+            .map_err(|(code, msg)| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, code, msg)
+            })?;
+            let required_check_groups =
+                crate::ci_workflow_editor::collect_required_check_groups_for_edits(
+                    &plan_artifact.plan,
+                    &payload.edits,
+                );
+            let brake_ok = {
+                let guard = self.ledger.lock().map_err(|_| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "ledger_lock_poisoned",
+                        "runs-ledger mutex poisoned",
+                    )
+                })?;
+                has_verified_live_tsf_check_brake_parity(
+                    &guard,
+                    &registered_project.project_id,
+                    &full_slug,
+                    receipt_v2.verified_at_ms,
+                    &base_sha,
+                    &receipt_v2.tsf_toml_sha256,
+                    &required_check_groups,
+                )
+                .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e))?
+            };
+            if !brake_ok {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "missing_live_tsf_check_brake_parity",
+                    format!(
+                        "project '{}' ('{full_slug}') has no verified post-receipt live PR + BaseBranch passing Published 'tsf/check' Brake publication for '{base_sha}'",
+                        registered_project.project_id
+                    ),
+                ));
+            }
+            let mut all_workflow_paths: BTreeSet<String> = payload
+                .edits
+                .iter()
+                .map(|e| e.path().to_string())
+                .collect();
+            for inv in &plan_artifact.plan.inventory {
+                all_workflow_paths.insert(inv.path.clone());
+            }
+            let mut blobs = BTreeMap::new();
+            for wf_path in &all_workflow_paths {
+                let raw = read_committed_git_blob_bounded_at_commit(
+                    &pinned_ws,
+                    &base_sha,
+                    wf_path,
+                    Some(crate::ci_workflow_parser::MAX_CI_WORKFLOW_BYTES as u64),
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "workflow_read_failed", e)
+                })?
+                .ok_or_else(|| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "missing_workflow_blob",
+                        format!("workflow '{wf_path}' not found at pinned commit '{base_sha}'"),
+                    )
+                })?;
+                blobs.insert(wf_path.clone(), raw);
+            }
+            let (canonical_struct, canonical_json) = canonicalize_open_ci_migration_pr_payload(
+                &payload,
+                &plan_artifact.plan.coverage_matrix_sha256,
+                &receipt_v2.dry_run_checks_sha256,
+            )
+            .map_err(|e| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "invalid_ci_migration_pr_payload", e)
+            })?;
+            let outcome = apply_verified_ci_migration_edits(
+                &plan_artifact.plan,
+                &receipt_v2,
+                &blobs,
+                &canonical_struct.edits,
+            )
+            .map_err(|e| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, e.code(), e.to_string())
+            })?;
+
+            effective_target = format!("ci-migration:{full_slug}@{}", canonical_struct.default_branch);
+            effective_base_sha = Some(base_sha.clone());
+            effective_diff_text = Some(outcome.combined_unified_diff.clone());
+            effective_validation_evidence_sha256 = Some(compute_ci_migration_pr_validation_evidence(
+                &full_slug,
+                &canonical_struct.default_branch,
+                &base_sha,
+                &plan_artifact.plan.coverage_matrix_sha256,
+                &receipt_v2.dry_run_checks_sha256,
+                &outcome.combined_diff_sha256,
+            ));
+            effective_policy_revision = Some(compute_ci_migration_pr_policy_revision(
+                &full_slug,
+                &canonical_struct.default_branch,
+            ));
+            explicit_canonical_payload = Some(canonical_json);
+            execution_github_hostname_for_approval = Some("github.com");
+        } else if is_reconcile_checks_op {
+            if scrubbed_payload_val.get("github_hostname").is_some()
+                || scrubbed_payload_val
+                    .get("reviewed_protection_snapshot_sha256")
+                    .is_some()
+            {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_reconcile_required_checks_payload",
+                    "agent onboarding.reconcile_required_checks payload must not specify server-controlled fields 'github_hostname' or 'reviewed_protection_snapshot_sha256'",
+                ));
+            }
+            let payload: ReconcileRequiredChecksPayload =
+                serde_json::from_value(scrubbed_payload_val.clone()).map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "invalid_reconcile_required_checks_payload",
+                        format!("invalid onboarding.reconcile_required_checks payload: {e}"),
+                    )
+                })?;
+            if payload.edits.is_empty() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "empty_ci_workflow_edits",
+                    "onboarding.reconcile_required_checks requires planned CiWorkflowEdit entries proving which CI jobs are retiring",
+                ));
+            }
+            for edit in &payload.edits {
+                validate_ci_workflow_edit_path(edit.path()).map_err(|e| {
+                    ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, e.code(), e.to_string())
+                })?;
+            }
+            let parsed_repo = ProjectRepoEntry::parse_slug(&payload.repo, RepoRole::Primary)
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "invalid_repo",
+                        format!("invalid repository slug '{}': {e}", payload.repo),
+                    )
+                })?;
+            if !is_safe_git_branch_name(&payload.default_branch) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_default_branch",
+                    format!("unsafe default_branch '{}'", payload.default_branch),
+                ));
+            }
+            let base_sha = payload.base_sha.trim().to_ascii_lowercase();
+            if base_sha.len() != 40 || !base_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_base_sha",
+                    "base_sha must be a 40-hex commit SHA",
+                ));
+            }
+            let clean_contexts: Vec<String> = payload
+                .contexts_to_remove
+                .iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if clean_contexts.is_empty() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "empty_contexts_to_remove",
+                    "contexts_to_remove must contain at least one required status check context",
+                ));
+            }
+            if clean_contexts
+                .iter()
+                .any(|c| is_forbidden_tsf_check_context(c))
+            {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "cannot_remove_tsf_check",
+                    "refusing to remove any TSF-owned 'tsf/*' context from required status checks",
+                ));
+            }
+            let Some(state_dir) = self.ctx.state_dir.as_deref() else {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "missing_state_dir",
+                    "host state_dir is required for onboarding.reconcile_required_checks",
+                ));
+            };
+            // Round 10/11 P1-1 & P1-2: Acquire `HostConfigFlockGuard -> RegistryFlockGuard ->
+            // DryRunReceiptFlockGuard` in strict global lock order and hold ALL THREE locks across
+            // host.toml load, registry lookup, receipt verification, live platform/capacity check,
+            // AND proposal persistence!
+            let _host_lock = crate::host_checks::HostConfigFlockGuard::acquire(state_dir)
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "host_config_lock_failed",
+                        format!("failed acquiring HostConfigFlockGuard: {e}"),
+                    )
+                })?;
+            let host_cfg = crate::ci_workflow_editor::load_locked_host_config_fail_closed(
+                state_dir,
+                &_host_lock,
+            )
+            .map_err(|(code, msg)| ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, code, msg))?;
+            let _registry_lock = crate::github_inception::RegistryFlockGuard::acquire(state_dir)
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "registry_lock_failed",
+                        format!("failed acquiring RegistryFlockGuard: {e}"),
+                    )
+                })?;
+            let full_slug = parsed_repo.full_name();
+            let registered_project = lookup_registered_project_fail_closed(
+                state_dir,
+                &GitHostId::github(),
+                &full_slug,
+            )
+            .map_err(|e| {
+                ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "projects_registry_unavailable", e)
+            })?
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "project_not_enrolled",
+                    format!(
+                        "repository '{full_slug}' must be enrolled as a primary GitHub project before reconciling required checks"
+                    ),
+                )
+            })?;
+            if !registered_project.enabled {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "project_disabled_or_paused",
+                    format!(
+                        "project '{}' is disabled or paused; re-enable it before reconciling required checks",
+                        registered_project.project_id
+                    ),
+                ));
+            }
+            if !registered_project.ci.publish_base_checks {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "publish_base_checks_disabled",
+                    format!(
+                        "project '{}' has [projects.ci].publish_base_checks = false; enable base-branch tsf/check publication before reconciling required checks",
+                        registered_project.project_id
+                    ),
+                ));
+            }
+            if !state_dir.join("onboarding-dry-run").exists() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "missing_verified_dry_run_receipt_v2",
+                    format!(
+                        "no verified OnboardingDryRunCheckReceiptV2 and CiMigrationPlan found for '{full_slug}@{base_sha}'"
+                    ),
+                ));
+            }
+            let _receipt_lock = crate::onboarding_receipt::DryRunReceiptFlockGuard::acquire_shared(
+                state_dir,
+                &parsed_repo.owner,
+                &parsed_repo.name,
+                &base_sha,
+            )
+            .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "receipt_lock_failed", e))?;
+            let (plan_artifact, receipt_v2) =
+                crate::onboarding_receipt::read_verified_onboarding_receipt_and_plan_v2_locked(
+                    state_dir,
+                    &GitHostId::github(),
+                    &parsed_repo.owner,
+                    &parsed_repo.name,
+                    &base_sha,
+                    &_receipt_lock,
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "receipt_read_failed", e)
+                })?
+                .ok_or_else(|| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "missing_verified_dry_run_receipt_v2",
+                        format!(
+                            "no verified OnboardingDryRunCheckReceiptV2 and CiMigrationPlan found for '{full_slug}@{base_sha}'"
+                        ),
+                    )
+                })?;
+            let pinned_ws = resolve_shared_pinned_onboarding_workspace_for_host(
+                self.ctx.workspace_root.as_deref(),
+                Some(state_dir),
+                &GitHostId::github(),
+                &parsed_repo.owner,
+                &parsed_repo.name,
+                &base_sha,
+                true,
+            )
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "missing_pinned_workspace",
+                    format!(
+                        "cannot locate pinned git workspace containing commit '{base_sha}' for '{full_slug}'"
+                    ),
+                )
+            })?;
+            let empty_extra_sha = empty_onboarding_extra_files_sha256();
+            if !receipt_v2
+                .extra_files_sha256
+                .eq_ignore_ascii_case(&empty_extra_sha)
+            {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "unmerged_extra_files_overlay_in_receipt",
+                    format!(
+                        "dry-run receipt v2 for '{full_slug}@{base_sha}' contains an unmerged extra_files overlay; re-run dry-run against committed files before reconciling required checks"
+                    ),
+                ));
+            }
+            let committed_tsf = read_committed_git_blob_bounded_at_commit(
+                &pinned_ws,
+                &base_sha,
+                ".tsf.toml",
+                Some(crate::ci_workflow_parser::MAX_ONBOARDING_CONFIG_FILE_BYTES),
+            )
+            .map_err(|e| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "tsf_toml_read_failed", e)
+            })?
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_missing",
+                    format!("'.tsf.toml' is not committed at pinned commit '{base_sha}'"),
+                )
+            })?;
+            let committed_tsf_sha = sha256_hex(&committed_tsf);
+            if !committed_tsf_sha.eq_ignore_ascii_case(&receipt_v2.tsf_toml_sha256) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_mismatch",
+                    format!(
+                        "committed '.tsf.toml' SHA-256 ('{committed_tsf_sha}') at '{base_sha}' does not match verified dry-run receipt SHA-256 ('{}')",
+                        receipt_v2.tsf_toml_sha256
+                    ),
+                ));
+            }
+            let committed_tsf_str = std::str::from_utf8(&committed_tsf).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_invalid",
+                    format!("committed '.tsf.toml' is not valid UTF-8: {e}"),
+                )
+            })?;
+            let committed_repo_cfg = RepoConfig::from_toml_str(committed_tsf_str).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "committed_tsf_toml_invalid",
+                    format!("committed '.tsf.toml' is invalid: {e}"),
+                )
+            })?;
+            let live_platforms = if let Some(ref static_p) = self.static_platforms_override {
+                static_p.clone()
+            } else if let Some((ref registry, ref capacity_groups)) = self.runner_registry
+                && crate::ci_workflow_editor::attached_registry_matches_host_config(
+                    registry,
+                    &host_cfg,
+                    Some(capacity_groups),
+                )
+            {
+                inspect_host_platforms_from_registry_blocking(registry, capacity_groups.clone())
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "runner_platform_missing_or_drifted",
+                            e,
+                        )
+                    })?
+                    .platforms
+            } else {
+                let budget = tsf_policy::capacity::CapacityBudget::from(&host_cfg);
+                let registry = crate::runner_backend::RunnerBackendRegistry::from_host_config(
+                    &host_cfg,
+                    self.docker_bin_override.clone(),
+                    None,
+                    None,
+                );
+                inspect_host_platforms_from_registry_blocking(&registry, budget.capacity_groups)
+                    .map_err(|e| {
+                        ToolCallFailure::new(
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            "runner_platform_missing_or_drifted",
+                            e,
+                        )
+                    })?
+                    .platforms
+            };
+            crate::ci_workflow_editor::validate_plan_branch_and_host_platforms(
+                &plan_artifact,
+                &receipt_v2,
+                &payload.default_branch,
+                &host_cfg,
+                &registered_project,
+                &committed_repo_cfg,
+                &live_platforms,
+            )
+            .map_err(|(code, msg)| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, code, msg)
+            })?;
+            let required_check_groups =
+                crate::ci_workflow_editor::collect_required_check_groups_for_edits(
+                    &plan_artifact.plan,
+                    &payload.edits,
+                );
+            // P1 #3 + Round 3 P1-4 + Round 11 P1-5/P1-6: Require BOTH post-receipt live PR
+            // (bound to verified `.tsf.toml` SHA-256 & required Check groups) AND `BaseBranch`
+            // (zero newer/tied unpublished or published failures!) passing `tsf/check`!
+            let brake_ok = {
+                let guard = self.ledger.lock().map_err(|_| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "ledger_lock_poisoned",
+                        "runs-ledger mutex poisoned",
+                    )
+                })?;
+                has_verified_live_tsf_check_brake_parity(
+                    &guard,
+                    &registered_project.project_id,
+                    &full_slug,
+                    receipt_v2.verified_at_ms,
+                    &base_sha,
+                    &receipt_v2.tsf_toml_sha256,
+                    &required_check_groups,
+                )
+                .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e))?
+            };
+            if !brake_ok {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "missing_live_tsf_check_brake_parity",
+                    format!(
+                        "project '{}' ('{full_slug}') has no verified post-receipt live PR + BaseBranch passing Published 'tsf/check' Brake publication for '{base_sha}'",
+                        registered_project.project_id
+                    ),
+                ));
+            }
+            let mut all_workflow_paths: BTreeSet<String> = payload
+                .edits
+                .iter()
+                .map(|e| e.path().to_string())
+                .collect();
+            for inv in &plan_artifact.plan.inventory {
+                all_workflow_paths.insert(inv.path.clone());
+            }
+            let mut blobs = BTreeMap::new();
+            for wf_path in &all_workflow_paths {
+                let raw = read_committed_git_blob_bounded_at_commit(
+                    &pinned_ws,
+                    &base_sha,
+                    wf_path,
+                    Some(crate::ci_workflow_parser::MAX_CI_WORKFLOW_BYTES as u64),
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, "workflow_read_failed", e)
+                })?
+                .ok_or_else(|| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "missing_workflow_blob",
+                        format!("workflow '{wf_path}' not found at pinned commit '{base_sha}'"),
+                    )
+                })?;
+                blobs.insert(wf_path.clone(), raw);
+            }
+            // P1 #2: Inspect live default-branch protection snapshot and bind its exact SHA-256
+            // into the immutable Approval card payload, diff, and validation evidence!
+            let pre_snap = self
+                .rulesets_preview_provider
+                .inspect_required_status_checks(
+                    &parsed_repo.owner,
+                    &parsed_repo.name,
+                    &payload.default_branch,
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "required_checks_inspection_failed",
+                        e,
+                    )
+                })?;
+            let reviewed_snapshot_sha =
+                compute_required_checks_snapshot_sha256(&pre_snap).map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "required_checks_snapshot_hash_failed",
+                        e.to_string(),
+                    )
+                })?;
+            let (canonical_struct, canonical_json) =
+                canonicalize_reconcile_required_checks_payload(
+                    &payload,
+                    &registered_project.project_id,
+                    &reviewed_snapshot_sha,
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "invalid_reconcile_required_checks_payload",
+                        e,
+                    )
+                })?;
+            let edit_outcome = apply_verified_ci_migration_edits(
+                &plan_artifact.plan,
+                &receipt_v2,
+                &blobs,
+                &canonical_struct.edits,
+            )
+            .map_err(|e| {
+                ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, e.code(), e.to_string())
+            })?;
+            for ctx in &canonical_struct.contexts_to_remove {
+                if let Err((code, msg)) = verify_unambiguous_retiring_ci_check_context(
+                    ctx,
+                    &edit_outcome.retired_job_display_names,
+                    &edit_outcome.surviving_job_display_names,
+                    &edit_outcome.unresolved_dynamic_surviving_jobs,
+                    &edit_outcome.surviving_reusable_workflow_prefixes,
+                ) {
+                    return Err(ToolCallFailure::new(JSONRPC_ERR_INVALID_PARAMS, code, msg));
+                }
+            }
+
+            effective_target = format!(
+                "required-checks:{full_slug}@{}",
+                canonical_struct.default_branch
+            );
+            effective_base_sha = Some(base_sha.clone());
+            effective_diff_text = Some(render_reconcile_required_checks_diff(
+                &full_slug,
+                &canonical_struct.default_branch,
+                &base_sha,
+                &canonical_struct.reviewed_protection_snapshot_sha256,
+                &canonical_struct.contexts_to_remove,
+            ));
+            effective_validation_evidence_sha256 = Some(
+                compute_reconcile_required_checks_validation_evidence(
+                    &full_slug,
+                    &canonical_struct.default_branch,
+                    &base_sha,
+                    &plan_artifact.plan.coverage_matrix_sha256,
+                    &receipt_v2.dry_run_checks_sha256,
+                    &canonical_struct.reviewed_protection_snapshot_sha256,
+                    &canonical_struct.contexts_to_remove,
+                ),
+            );
+            effective_policy_revision = Some(compute_reconcile_required_checks_policy_revision(
+                &full_slug,
+                &canonical_struct.default_branch,
+            ));
+            explicit_canonical_payload = Some(canonical_json);
+            execution_github_hostname_for_approval = Some("github.com");
+        } else if is_config_pr_op || is_enroll_op {
             let session_pinned_sha: Option<String> = {
                 let guard = self.ledger.lock().map_err(|_| {
                     ToolCallFailure::new(
@@ -2268,8 +3156,9 @@ impl McpSessionServer {
             }
         }
 
-        let canonical_payload =
-            serde_json::to_string(&scrubbed_payload_val).unwrap_or_else(|_| "{}".to_string());
+        let canonical_payload = explicit_canonical_payload.unwrap_or_else(|| {
+            serde_json::to_string(&scrubbed_payload_val).unwrap_or_else(|_| "{}".to_string())
+        });
 
         let required_authority =
             required_authority_for_proposal(self.ctx.profile, parsed.proposal_kind, &operation);
@@ -2296,24 +3185,27 @@ impl McpSessionServer {
                 )
             })?;
             guard
-                .create_proposal_with_approval(&CreateProposalAndApprovalParams {
-                    session_id: self.ctx.session_id.clone(),
-                    turn_id: Some(turn_id.to_string()),
-                    origin: ProposalOrigin::AgentTurn,
-                    proposal_kind: parsed.proposal_kind,
-                    operation,
-                    target: effective_target,
-                    base_sha: effective_base_sha,
-                    diff_text: effective_diff_text,
-                    canonical_payload,
-                    validation_evidence_sha256: effective_validation_evidence_sha256,
-                    registry_revision: effective_registry_revision,
-                    policy_revision: effective_policy_revision,
-                    summary: parsed.summary,
-                    authorized_principal,
-                    required_authority,
-                    now_ms,
-                })
+                .create_proposal_with_approval_and_hostname(
+                    &CreateProposalAndApprovalParams {
+                        session_id: self.ctx.session_id.clone(),
+                        turn_id: Some(turn_id.to_string()),
+                        origin: ProposalOrigin::AgentTurn,
+                        proposal_kind: parsed.proposal_kind,
+                        operation,
+                        target: effective_target,
+                        base_sha: effective_base_sha,
+                        diff_text: effective_diff_text,
+                        canonical_payload,
+                        validation_evidence_sha256: effective_validation_evidence_sha256,
+                        registry_revision: effective_registry_revision,
+                        policy_revision: effective_policy_revision,
+                        summary: parsed.summary,
+                        authorized_principal,
+                        required_authority,
+                        now_ms,
+                    },
+                    execution_github_hostname_for_approval,
+                )
                 .map_err(|e| match e {
                     SessionLedgerError::Conflict(msg) | SessionLedgerError::NotFound(msg) => {
                         ToolCallFailure::new(
@@ -2637,6 +3529,10 @@ fn sanitize_propose_action_error(session_id: &str, err: ToolCallFailure) -> Tool
             "project_not_enrolled",
             "project_not_enrolled: repository is not enrolled as a primary project",
         ),
+        "project_ceiling_exceeded" => (
+            "project_ceiling_exceeded",
+            "project_ceiling_exceeded: committed .tsf.toml exceeds registered project ceiling",
+        ),
         "project_already_enrolled" => (
             "project_already_enrolled",
             "project_already_enrolled: project is already enrolled in host registry",
@@ -2700,6 +3596,18 @@ fn sanitize_propose_action_error(session_id: &str, err: ToolCallFailure) -> Tool
         "config_file_too_large" => (
             "config_file_too_large",
             "config_file_too_large: configuration file exceeds maximum allowed size (1 MiB)",
+        ),
+        "project_disabled_or_paused" => (
+            "project_disabled_or_paused",
+            "project_disabled_or_paused: project is disabled or paused; re-enable it before proposing this action",
+        ),
+        "plan_default_branch_mismatch" => (
+            "plan_default_branch_mismatch",
+            "plan_default_branch_mismatch: verified CI migration plan default_branch does not match target default_branch",
+        ),
+        "runner_platform_missing_or_drifted" => (
+            "runner_platform_missing_or_drifted",
+            "runner_platform_missing_or_drifted: verified dry-run runner platform is missing or drifted in host.toml; re-run onboarding dry-run",
         ),
         _ => (
             "proposal_validation_failed",
@@ -2827,6 +3735,17 @@ fn validate_proposal_target_and_payload_scope(
                                 && !branch.chars().any(char::is_whitespace)
                         })
                     || target
+                        .strip_prefix("ci-migration:")
+                        .or_else(|| target.strip_prefix("required-checks:"))
+                        .and_then(|rest| rest.strip_prefix(b))
+                        .and_then(|rest| rest.strip_prefix('@'))
+                        .is_some_and(|branch| {
+                            !branch.is_empty()
+                                && !branch.contains("..")
+                                && !branch.contains('\0')
+                                && !branch.chars().any(char::is_whitespace)
+                        })
+                    || target
                         .strip_suffix(b)
                         .and_then(|prefix| prefix.strip_suffix(':'))
                         .is_some_and(|proj| {
@@ -2871,6 +3790,17 @@ fn validate_proposal_target_and_payload_scope(
                         .is_some_and(|sub| !sub.is_empty() && !sub.contains("..") && !sub.contains('\0'))
                     || target
                         .strip_prefix(b)
+                        .and_then(|rest| rest.strip_prefix('@'))
+                        .is_some_and(|branch| {
+                            !branch.is_empty()
+                                && !branch.contains("..")
+                                && !branch.contains('\0')
+                                && !branch.chars().any(char::is_whitespace)
+                        })
+                    || target
+                        .strip_prefix("ci-migration:")
+                        .or_else(|| target.strip_prefix("required-checks:"))
+                        .and_then(|rest| rest.strip_prefix(b))
                         .and_then(|rest| rest.strip_prefix('@'))
                         .is_some_and(|branch| {
                             !branch.is_empty()

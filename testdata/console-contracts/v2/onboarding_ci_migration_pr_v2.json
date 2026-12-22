@@ -1,0 +1,73 @@
+{
+  "approval": {
+    "approval_id": "apr_01jcontractv2cimig000001",
+    "authorized_principal": "device:dev_local_uds",
+    "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+    "diff_sha256": "7034d6cba196d2fb0f66efd2dc3e1494275fd4f3808eec796f96e056f4e58e29",
+    "expires_at_ms": 1797695900000,
+    "nonce": "nce_01jcontractv2cimig000001",
+    "operation": "onboarding.open_ci_migration_pr",
+    "payload_sha256": "13e0658f307a22487e3e017963c20eef39f1c9e7cdf2eb5d6dad5d2e61a0499f",
+    "policy_revision": "sha256:efc49ab6992a6a7580c329f2a4116967c63c2b371983007f9fad5ba492f4ab56",
+    "proposal_id": "prp_01jcontractv2cimig000001",
+    "registry_revision": null,
+    "required_authority": "local_uds",
+    "session_id": "ses_01jcontractv2cimig000001",
+    "status": "executed",
+    "target": "ci-migration:mikeacjones/shelfarr@main",
+    "validation_evidence_sha256": "2cac74ceaebf722fbdd8fb1b3af1dfa0f0d400841e3b31aa0f968ebaa04d7d3d"
+  },
+  "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "default_branch": "main",
+  "diff_sha256": "7034d6cba196d2fb0f66efd2dc3e1494275fd4f3808eec796f96e056f4e58e29",
+  "outcome": {
+    "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+    "branch_name": "tsf/ci-migration-op_01jcontractv2cimig",
+    "default_branch": "main",
+    "head_sha": "5c338888e5ee2fd72d7f995f59752e13c5e232e4",
+    "operation_id": "op_01jcontractv2cimig000001",
+    "pr_number": 43,
+    "pr_url": "https://github.com/mikeacjones/shelfarr/pull/43",
+    "remaining_required_checks": [
+      "tsf/check"
+    ],
+    "repo": "mikeacjones/shelfarr",
+    "retired_jobs": [
+      ".github/workflows/ci.yml:rust-and-openapi",
+      ".github/workflows/ci.yml:playwright-e2e"
+    ],
+    "workflow_scope_verified": true
+  },
+  "policy_revision": "sha256:efc49ab6992a6a7580c329f2a4116967c63c2b371983007f9fad5ba492f4ab56",
+  "proposal": {
+    "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+    "created_at_ms": 1797695000000,
+    "diff_sha256": "7034d6cba196d2fb0f66efd2dc3e1494275fd4f3808eec796f96e056f4e58e29",
+    "diff_text": "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -18,4 +18,0 @@\n-  rust-and-openapi:\n-    name: Rust Tests & OpenAPI Drift\n",
+    "operation": "onboarding.open_ci_migration_pr",
+    "origin": "deterministic_wizard",
+    "payload_sha256": "13e0658f307a22487e3e017963c20eef39f1c9e7cdf2eb5d6dad5d2e61a0499f",
+    "policy_revision": "sha256:efc49ab6992a6a7580c329f2a4116967c63c2b371983007f9fad5ba492f4ab56",
+    "proposal_id": "prp_01jcontractv2cimig000001",
+    "proposal_kind": "config_change",
+    "registry_revision": null,
+    "session_id": "ses_01jcontractv2cimig000001",
+    "session_id_audit": "ses_01jcontractv2cimig000001",
+    "summary": "Open operator-attributed CI retirement PR for 'mikeacjones/shelfarr'",
+    "target": "ci-migration:mikeacjones/shelfarr@main",
+    "turn_id": null,
+    "validation_evidence_sha256": "2cac74ceaebf722fbdd8fb1b3af1dfa0f0d400841e3b31aa0f968ebaa04d7d3d"
+  },
+  "remaining_required_checks": [
+    "tsf/check"
+  ],
+  "repo": "mikeacjones/shelfarr",
+  "retired_jobs": [
+    ".github/workflows/ci.yml:rust-and-openapi",
+    ".github/workflows/ci.yml:playwright-e2e"
+  ],
+  "session_id": "ses_01jcontractv2cimig000001",
+  "validation_evidence_sha256": "2cac74ceaebf722fbdd8fb1b3af1dfa0f0d400841e3b31aa0f968ebaa04d7d3d",
+  "workflow_scope_verified": true,
+  "writer_revision": 1
+}

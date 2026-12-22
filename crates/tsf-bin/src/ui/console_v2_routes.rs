@@ -97,6 +97,12 @@ use crate::ui::{
 /// container/VM runtimes never stall indefinitely.
 const PLATFORM_INSPECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Extended cold first-time inspection budget for Tart (`tart_linux` and `tart_macos`)
+/// platforms so initial full-file `disk.img` SHA-256 verification completes and populates the
+/// process-wide `DiskHashCacheKey` cache (`< 1ms` on all subsequent calls) without blocking
+/// non-Tart platforms.
+const TART_COLD_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Fast non-blocking probe budget on `GET /meta` so cold Tart disk hashing never stalls
 /// initial contract negotiation (falls back to pending config summaries + async warmup).
 const META_PLATFORM_PROBE_BUDGET: Duration = Duration::from_millis(250);
@@ -440,7 +446,16 @@ async fn inspect_runner_platform_summaries_concurrent(
             let cfg = backend.platform_config().clone();
             let cap_group = CapacityGroupId(cfg.capacity_group.clone());
             let adapter_name = cfg.adapter.as_str().to_string();
-            match tokio::time::timeout(PLATFORM_INSPECT_TIMEOUT, backend.inspect()).await {
+            let inspect_timeout = if matches!(
+                cfg.adapter,
+                tsf_policy::config::RunnerAdapterKind::TartLinux
+                    | tsf_policy::config::RunnerAdapterKind::TartMacos
+            ) {
+                TART_COLD_INSPECT_TIMEOUT
+            } else {
+                PLATFORM_INSPECT_TIMEOUT
+            };
+            match tokio::time::timeout(inspect_timeout, backend.inspect()).await {
                 Ok(Ok(caps)) => RunnerPlatformSummary {
                     platform_id: caps.platform_id,
                     adapter: adapter_name,
@@ -481,7 +496,7 @@ async fn inspect_runner_platform_summaries_concurrent(
                     diagnostics: vec![format!(
                         "platform '{}' inspection timed out after {}s",
                         cfg.id,
-                        PLATFORM_INSPECT_TIMEOUT.as_secs()
+                        inspect_timeout.as_secs()
                     )],
                 },
             }
@@ -2474,6 +2489,8 @@ fn approval_requires_github_com_binding(state: &UiConsoleState, approval_id: &st
             | "pipeline.open_pr"
             | "onboarding.enroll"
             | "projects.enroll"
+            | "onboarding.open_ci_migration_pr"
+            | "onboarding.reconcile_required_checks"
     )
 }
 
@@ -2694,6 +2711,14 @@ fn build_v2_local_privileged_routes() -> Router<Arc<UiConsoleState>> {
         .route(
             "/onboarding/enroll",
             post(handle_onboarding_enroll_v2),
+        )
+        .route(
+            "/onboarding/reconcile-required-checks",
+            post(crate::ui::ci_migration_ops::handle_onboarding_reconcile_required_checks_v2),
+        )
+        .route(
+            "/onboarding/open-ci-migration-pr",
+            post(crate::ui::ci_migration_ops::handle_onboarding_open_ci_migration_pr_v2),
         )
         .route(
             "/onboarding/approvals/{approval_id}",

@@ -2068,3 +2068,151 @@ role = "companion_working"
         assert!(checks[1].0.contains("github/org/a-lib/444444444444"));
     }
 }
+
+/// Round 10 P1-4: When Temporal workflow start fails for a default-branch `check_run.rerequested`
+/// delivery, the error MUST propagate, the delivery GUID claim MUST be released from
+/// `RunsLedger`, and a subsequent redelivery with the exact same GUID MUST succeed!
+#[tokio::test]
+async fn round10_p1_4_base_branch_check_rerun_dispatch_failure_releases_delivery_guid_for_redelivery()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleBaseCheckTrigger {
+        fail_base_check: AtomicBool,
+        base_checks: Mutex<Vec<(String, tsf_workflows::scheduled::ScheduledTriggerInput)>>,
+    }
+
+    impl WebhookTriggerClient for ToggleBaseCheckTrigger {
+        fn signal_with_start_workitem<'a>(
+            &'a self,
+            _input: WorkItemWorkflowInput,
+            _signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_existing_workitem<'a>(
+            &'a self,
+            _workflow_id: String,
+            _signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn start_post_merge_base_check<'a>(
+            &'a self,
+            workflow_id: String,
+            input: tsf_workflows::scheduled::ScheduledTriggerInput,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            if self.fail_base_check.load(Ordering::SeqCst) {
+                return Box::pin(async { Err("temporal unavailable".to_string()) });
+            }
+            self.base_checks.lock().unwrap().push((workflow_id, input));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let projects = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+
+[projects.ci]
+publish_base_checks = true
+
+[[projects.repos]]
+git_host = "github"
+repository = "mikeacjones/shelfarr"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let trigger = Arc::new(ToggleBaseCheckTrigger {
+        fail_base_check: AtomicBool::new(true),
+        base_checks: Mutex::new(Vec::new()),
+    });
+    let processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::new(StaticProjectsProvider::new(projects)),
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_operator_login("mikeacjones");
+
+    let guid = "gh-r10-base-rerun-guid-1";
+    let payload = json!({
+        "action": "rerequested",
+        "check_run": {
+            "name": "tsf/check",
+            "head_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "pull_requests": [],
+            "check_suite": {
+                "head_branch": "main",
+                "head_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+            }
+        },
+        "repository": {
+            "name": "shelfarr",
+            "full_name": "mikeacjones/shelfarr",
+            "default_branch": "main",
+            "owner": { "login": "mikeacjones" }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+
+    // Attempt 1: Temporal fails -> error propagates AND delivery GUID claim is released!
+    let err = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: guid.into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "check_run".into(),
+            payload: payload.clone(),
+            received_at_ms: 1_796_920_050_000,
+        })
+        .await
+        .expect_err("Temporal failure on base-branch check rerun MUST propagate");
+    assert!(
+        err.to_string().contains("temporal unavailable"),
+        "expected temporal error, got: {err}"
+    );
+    assert!(
+        !ledger.lock().unwrap().has_webhook_delivery(guid).unwrap(),
+        "delivery GUID MUST be released on failed base-branch rerun dispatch so redelivery retries!"
+    );
+
+    // Attempt 2: Temporal recovers -> redelivering exact same GUID succeeds!
+    trigger.fail_base_check.store(false, Ordering::SeqCst);
+    let out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: guid.into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "check_run".into(),
+            payload,
+            received_at_ms: 1_796_920_055_000,
+        })
+        .await
+        .expect("redelivery with same GUID after Temporal recovery MUST succeed");
+    assert!(matches!(out, WebhookProcessOutcome::BaseBranchSwept { .. }));
+    let checks = trigger.base_checks.lock().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert!(
+        checks[0].0.contains("/rerun-"),
+        "expected unique /rerun- workflow ID, got: {}",
+        checks[0].0
+    );
+}

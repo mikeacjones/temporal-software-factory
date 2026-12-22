@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod auth;
 pub mod bootstrap_ops;
+pub mod ci_migration_ops;
 pub mod cli;
 pub mod console_routes;
 pub mod console_v2_routes;
@@ -52,6 +53,10 @@ use crate::project::{
 use crate::schedule::{ScheduleCliError, ScheduleReconcileReport, reconcile_project_schedules};
 pub use actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
 pub use auth::{AuthenticatedCaller, DeviceStreamRegistry};
+pub use ci_migration_ops::{
+    LiveGhOnboardingCiMigrationPrOpener, OnboardingCiMigrationPrOpener,
+    OpenCiMigrationPrExecutionRequest, OperatorWorkflowScopeStatus,
+};
 pub use console_routes::{
     ApprovalExecutionContext, ApprovalExecutionFlockGuard, ApprovalExecutionOutcome,
     ApprovalOperationExecutor, ApprovalReconciliationContext, ApprovalReconciliationOutcome,
@@ -260,6 +265,8 @@ pub struct UiConsoleState {
     pub onboarding_capacity_admitter: Option<Arc<dyn OnboardingCapacityAdmitter>>,
     /// Injectable config PR opener for Step 4 (`onboarding.open_config_pr` / `config.open_pr`).
     pub onboarding_pr_opener: Arc<dyn OnboardingPrOpener>,
+    /// Injectable operator-only CI retirement PR opener (`onboarding.open_ci_migration_pr`, Phase 4G).
+    pub onboarding_ci_migration_pr_opener: Arc<dyn OnboardingCiMigrationPrOpener>,
     /// Injectable PR merge-status & post-merge `HEAD` checker for Step 5 (`POST /local/v1/onboarding/pr-status`).
     pub onboarding_pr_status_checker: Arc<dyn OnboardingPrStatusChecker>,
     /// Ingress-owned in-memory 120s single-use pairing challenges (never written to disk, Spec §3.2).
@@ -325,6 +332,9 @@ impl UiConsoleState {
             onboarding_dry_run_executor: Arc::new(LiveDisposableOnboardingDryRunExecutor::default()),
             onboarding_capacity_admitter: None,
             onboarding_pr_opener: Arc::new(LiveGhOnboardingPrOpener::default()),
+            onboarding_ci_migration_pr_opener: Arc::new(
+                LiveGhOnboardingCiMigrationPrOpener::default(),
+            ),
             onboarding_pr_status_checker: Arc::new(LiveGhOnboardingPrStatusChecker::default()),
             pairing_challenges: Arc::new(PairingChallengeStore::new()),
             stream_registry: Arc::new(DeviceStreamRegistry::new()),
@@ -859,6 +869,16 @@ impl UiConsoleState {
         self
     }
 
+    /// Override the Phase 4G operator-only CI retirement PR opener
+    /// (defaults to [`LiveGhOnboardingCiMigrationPrOpener`]).
+    pub fn with_onboarding_ci_migration_pr_opener(
+        mut self,
+        onboarding_ci_migration_pr_opener: Arc<dyn OnboardingCiMigrationPrOpener>,
+    ) -> Self {
+        self.onboarding_ci_migration_pr_opener = onboarding_ci_migration_pr_opener;
+        self
+    }
+
     /// Override the Step 5 PR merge-status checker (defaults to [`LiveGhOnboardingPrStatusChecker`]).
     pub fn with_onboarding_pr_status_checker(
         mut self,
@@ -893,14 +913,19 @@ impl UiConsoleState {
         self
     }
 
-    /// Attach a parsed `host.toml` [`HostConfig`] for Console API v2 provider & platform views.
+    /// Attach a parsed `host.toml` [`HostConfig`] for Console API v2 provider & platform views,
+    /// asynchronously warming configured `tart_linux` and `tart_macos` VM `disk.img` SHA-256
+    /// caches on daemon startup (`tsf-ingress` and `tsf console helper`, Round 7 P2-1).
     pub fn with_host_config(mut self, host_config: HostConfig) -> Self {
+        RunnerBackendRegistry::warm_tart_disk_caches_for_host_config(&host_config);
         self.host_config = Some(host_config);
         self
     }
 
-    /// Attach a [`RunnerBackendRegistry`] for Console API v2 live platform inspection.
+    /// Attach a [`RunnerBackendRegistry`] for Console API v2 live platform inspection,
+    /// asynchronously warming any configured `tart_linux` and `tart_macos` VM `disk.img` SHA-256 caches.
     pub fn with_runner_registry(mut self, runner_registry: Arc<RunnerBackendRegistry>) -> Self {
+        runner_registry.warm_tart_linux_disk_caches();
         self.runner_registry = Some(runner_registry);
         self
     }
@@ -968,6 +993,10 @@ impl UiConsoleState {
                 .onboarding_pr_opener
                 .pinned_to_hostname("github.com")
                 .unwrap_or_else(|| Arc::clone(&self.onboarding_pr_opener)),
+            onboarding_ci_migration_pr_opener: self
+                .onboarding_ci_migration_pr_opener
+                .pinned_to_hostname("github.com")
+                .unwrap_or_else(|| Arc::clone(&self.onboarding_ci_migration_pr_opener)),
             onboarding_pr_status_checker: self
                 .onboarding_pr_status_checker
                 .pinned_to_hostname("github.com")

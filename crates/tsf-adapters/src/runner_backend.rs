@@ -5,7 +5,7 @@
 //! and onboarding dry-runs behind a single immutable `ResolvedExecutionPlan` admission &
 //! live revision-verification boundary.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io::Read as _;
@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 
@@ -2248,6 +2248,64 @@ impl RunnerBackendRegistry {
         self.backends.len()
     }
 
+    /// Spawn background cache-warming tasks for ALL configured Tart platforms (`tart_linux` AND
+    /// `tart_macos`) whose local VM bundle `disk.img` exists on disk, so cold first-time full-file
+    /// SHA-256 verification of multi-GiB VM images completes asynchronously without delaying HTTP
+    /// `/platforms` while preserving full ADR-0021 content-integrity verification!
+    pub fn warm_tart_linux_disk_caches(&self) {
+        Self::warm_tart_disk_caches_for_platforms(
+            self.backends.values().map(|b| b.platform_config()),
+        );
+    }
+
+    /// Spawn background cache-warming tasks directly from a parsed `host.toml` [`HostConfig`]
+    /// on daemon startup (`tsf-ingress` and `tsf console helper`, Round 7 P2-1), warming both
+    /// `tart_linux` and `tart_macos` local `disk.img` SHA-256 caches asynchronously.
+    pub fn warm_tart_disk_caches_for_host_config(host_config: &HostConfig) {
+        let effective = host_config.effective_runner_platforms();
+        Self::warm_tart_disk_caches_for_platforms(effective.iter());
+    }
+
+    fn warm_tart_disk_caches_for_platforms<'a>(
+        platforms: impl IntoIterator<Item = &'a RunnerPlatformConfig>,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let home_vms = std::env::var_os("TART_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("vms"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".tart").join("vms"))
+            });
+        let Some(vms_root) = home_vms else {
+            return;
+        };
+        for cfg in platforms {
+            if !matches!(
+                cfg.adapter,
+                RunnerAdapterKind::TartLinux | RunnerAdapterKind::TartMacos
+            ) {
+                continue;
+            }
+            let Some(raw_base) = cfg.base_image.as_deref() else {
+                continue;
+            };
+            let (base_vm_name, _) = crate::tart_linux_runner::parse_tart_base_image_ref(raw_base);
+            if base_vm_name.is_empty() {
+                continue;
+            }
+            let disk_path = vms_root.join(base_vm_name).join("disk.img");
+            if disk_path.is_file() {
+                handle.spawn_blocking(move || {
+                    let _ = hash_tart_disk_image_cached(&disk_path);
+                });
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.backends.is_empty()
     }
@@ -2908,19 +2966,26 @@ pub(crate) struct TartVmBundleInspection {
     pub(crate) sidecar_capabilities: Option<Result<BTreeSet<String>, String>>,
 }
 
-type TartDiskHashCacheKey = (PathBuf, u64, u128, u128, u64);
+/// Process-wide cache key for Tart VM `disk.img` full-file SHA-256 digests.
+///
+/// Keyed by `(canonical_path, dev, ino, len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)`
+/// so unchanged VM disks verify in `< 1ms` while ANY modification, resize, rename/replacement,
+/// or preserved-mtime edit invalidates the entry immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiskHashCacheKey {
+    pub canonical_path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
 
-static TART_DISK_SHA256_CACHE: OnceLock<Mutex<BTreeMap<TartDiskHashCacheKey, String>>> =
-    OnceLock::new();
+static TART_DISK_SHA256_CACHE: OnceLock<Mutex<HashMap<DiskHashCacheKey, String>>> = OnceLock::new();
 
-/// Compute the FULL streaming SHA-256 of a Tart VM `disk.img` (1 MiB chunks, zero sampling),
-/// cached process-wide by `(canonical_path, len, mtime_nanos, ctime_nanos, inode)` so unchanged
-/// repeated inspections are instantaneous while ANY byte modification anywhere in `disk.img`
-/// (including middle-of-file edits or preserved-mtime rewrites) recomputes cleanly.
-fn hash_tart_disk_image_cached(disk_path: &Path) -> Result<(u64, String), String> {
-    const CHUNK_BYTES: usize = 1024 * 1024;
-    const MAX_CACHE_ENTRIES: usize = 64;
-
+fn build_disk_hash_cache_key(disk_path: &Path) -> Result<(DiskHashCacheKey, PathBuf), String> {
     let canonical = fs::canonicalize(disk_path).unwrap_or_else(|_| disk_path.to_path_buf());
     let meta = fs::metadata(&canonical)
         .map_err(|e| format!("failed statting {}: {e}", canonical.display()))?;
@@ -2930,26 +2995,31 @@ fn hash_tart_disk_image_cached(disk_path: &Path) -> Result<(u64, String), String
             canonical.display()
         ));
     }
-    let len = meta.len();
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or_else(|| {
-            let secs = meta.mtime().max(0) as u128;
-            let nsecs = meta.mtime_nsec().max(0) as u128;
-            secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
-        });
-    let ctime_nanos = {
-        let secs = meta.ctime().max(0) as u128;
-        let nsecs = meta.ctime_nsec().max(0) as u128;
-        secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
+    let key = DiskHashCacheKey {
+        canonical_path: canonical.clone(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
     };
-    let inode = meta.ino();
-    let key: TartDiskHashCacheKey = (canonical.clone(), len, mtime_nanos, ctime_nanos, inode);
+    Ok((key, canonical))
+}
 
-    let cache = TART_DISK_SHA256_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+/// Compute the FULL streaming SHA-256 of a Tart VM `disk.img` (1 MiB chunks, zero sampling),
+/// cached process-wide by [`DiskHashCacheKey`] (`canonical_path, dev, ino, len, mtime, ctime`)
+/// so unchanged repeated inspections complete in `< 1ms` while ANY byte modification anywhere
+/// in `disk.img` invalidates the cache and recomputes cleanly.
+pub fn hash_tart_disk_image_cached(disk_path: &Path) -> Result<(u64, String), String> {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    const MAX_CACHE_ENTRIES: usize = 64;
+
+    let (key, canonical) = build_disk_hash_cache_key(disk_path)?;
+    let len = key.len;
+
+    let cache = TART_DISK_SHA256_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(&key)
     {
@@ -2988,8 +3058,9 @@ fn hash_tart_disk_image_cached(disk_path: &Path) -> Result<(u64, String), String
 
 /// Inspect on-disk Tart VM bundle files (`config.json`, `disk.img`, `nvram.bin`,
 /// `manifest.json`, and optional `tsf-capabilities.json`) into a deterministic full-content
-/// SHA-256 fingerprint so ANY modification anywhere in `disk.img` or `config.json` with
-/// identical `tart get` JSON always changes `image_revision` and triggers `StaleExecutionPlan`.
+/// cached SHA-256 fingerprint for BOTH `tart_linux` AND `tart_macos` so ANY modification
+/// anywhere in `disk.img` or `config.json` always changes `image_revision` and triggers
+/// `StaleExecutionPlan` (ADR-0021).
 ///
 /// Fails closed if either `config.json` or `disk.img` is missing from `vm_dir`.
 pub(crate) fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspection, String> {
@@ -3018,8 +3089,9 @@ pub(crate) fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspec
             disk_path.display()
         ));
     }
-    let (len, disk_sha256) = hash_tart_disk_image_cached(&disk_path)?;
-    hash_parts.push(format!("disk.img:len={len}:sha256={disk_sha256}"));
+    let (len, hex) = hash_tart_disk_image_cached(&disk_path)?;
+    hash_parts.push(format!("disk.img:len={len}:sha256={hex}"));
+    let disk_sha256 = Some(hex);
 
     for extra_file in ["nvram.bin", "manifest.json"] {
         let path = vm_dir.join(extra_file);
@@ -3046,7 +3118,7 @@ pub(crate) fn inspect_tart_vm_bundle(vm_dir: &Path) -> Result<TartVmBundleInspec
 
     Ok(TartVmBundleInspection {
         bundle_fingerprint,
-        disk_sha256: Some(disk_sha256),
+        disk_sha256,
         sidecar_capabilities,
     })
 }

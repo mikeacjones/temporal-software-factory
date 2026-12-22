@@ -1795,6 +1795,7 @@ impl ClimbExecutor for LiveClimbExecutor {
                         post_merge_base_break_at_ms: None,
                         brake_intent: Some(&intent),
                         companion_brake_intents: &[],
+                        is_base_comparison: false,
                     })
                     .map_err(|e| {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(

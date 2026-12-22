@@ -5,6 +5,7 @@
 pub mod app_store_connect;
 pub mod archive_inspect;
 pub mod backup;
+pub mod ci_workflow_editor;
 pub mod ci_workflow_parser;
 pub mod codex_auth;
 pub mod console_auth;

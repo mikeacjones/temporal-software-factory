@@ -5,6 +5,7 @@
 //! promotions, and `/tsf` slash commands strictly via the operator's authenticated host `gh`
 //! session—never `tsf-factory[bot]`—and verifies `gh api user` before mutating GitHub.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -261,6 +262,14 @@ pub trait OperatorGitHubClient: Send + Sync {
         _hostname: &str,
     ) -> Option<std::sync::Arc<dyn OperatorGitHubClient>> {
         None
+    }
+
+    /// Inspect OAuth scopes granted to the operator's GitHub session via `gh api -i /user`
+    /// (`X-OAuth-Scopes` header). Fail-closed default returns an error unless implemented.
+    fn fetch_operator_oauth_scopes(&self) -> Result<BTreeSet<String>, GhOperatorError> {
+        Err(GhOperatorError::Validation(
+            "operator OAuth scope inspection not supported by this client".into(),
+        ))
     }
 }
 
@@ -1511,6 +1520,35 @@ impl OperatorGitHubClient for GhCliOperatorClient {
                 .with_hostname(hostname),
         ))
     }
+
+    fn fetch_operator_oauth_scopes(&self) -> Result<BTreeSet<String>, GhOperatorError> {
+        let _ = self.ensure_verified_operator()?;
+        let raw = self.run_gh_api_raw(&["api", "-i", "/user"], "GET", "/user")?;
+        Ok(parse_x_oauth_scopes_header(&raw))
+    }
+}
+
+/// Parse `X-OAuth-Scopes` header values from raw HTTP response headers (`gh api -i /user`).
+///
+/// Only inspects the HTTP header block (before the first blank line) so body fields can never
+/// spoof OAuth scopes. Returns normalized lowercase scope tokens (empty if header is absent).
+pub fn parse_x_oauth_scopes_header(raw_http_response: &str) -> BTreeSet<String> {
+    let mut scopes = BTreeSet::new();
+    let normalized = raw_http_response.replace("\r\n", "\n");
+    let header_block = normalized.split("\n\n").next().unwrap_or(&normalized);
+    for line in header_block.lines() {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("x-oauth-scopes")
+        {
+            for token in value.split(',') {
+                let clean = token.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    scopes.insert(clean);
+                }
+            }
+        }
+    }
+    scopes
 }
 
 fn parse_operator_issue_summary(

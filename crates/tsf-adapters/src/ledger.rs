@@ -60,6 +60,19 @@ pub struct CheckOutcomePersistence<'a> {
     pub post_merge_base_break_at_ms: Option<i64>,
     pub brake_intent: Option<&'a BrakePublicationIntent>,
     pub companion_brake_intents: &'a [BrakePublicationIntent],
+    /// `true` for internal base-comparison Brakes (Gate 5 / climb baseline), distinguishing them
+    /// from scheduled `PostMergeBaseCheck` runs that may also persist under `policy = 'ledger_only'`
+    /// when `publish_base_checks = false` (Round 12 P1-2).
+    pub is_base_comparison: bool,
+}
+
+/// Latest published `BaseBranch` `tsf/check` Brake publication together with its persisted
+/// `.tsf.toml` SHA-256 and covered Check-group list (Round 14 P1-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedBaseBrakeWithCoverage {
+    pub record: BrakePublicationRecord,
+    pub tsf_toml_sha256: Option<String>,
+    pub covered_check_groups: Option<Vec<String>>,
 }
 
 /// One row of the `runs` table (Spec §1.6).
@@ -939,6 +952,12 @@ impl RunsLedger {
         // 5. Upsert optional primary + companion `brake_publications` intents idempotently on `external_id`.
         let pub_record = if let Some(intent) = payload.brake_intent {
             upsert_brake_publication_intent_conn(&self.conn, intent)?;
+            if payload.is_base_comparison {
+                self.conn.execute(
+                    "UPDATE brake_publications SET is_base_comparison = 1 WHERE external_id = ?1",
+                    params![intent.external_id],
+                )?;
+            }
             Some(
                 self.get_brake_publication_inner(&intent.external_id)?
                     .ok_or_else(|| {
@@ -1194,6 +1213,212 @@ impl RunsLedger {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Return the single latest `Published` `BaseBranch` `tsf/check` Brake publication
+    /// for `(project_id, repository, head_sha)` on `github.com` TOGETHER WITH its persisted
+    /// `(tsf_toml_sha256, covered_check_groups_json)` coverage metadata, filtering and ranking
+    /// directly in SQL before `LIMIT 1` (Round 6 P1-2 + Round 7 P1-2/P2-3 + Round 14 P1-3:
+    /// requires non-NULL `published_at_ms` and explicit `LOWER(context_name) = 'tsf/check'`,
+    /// without pre-filtering coverage so callers can reject stale/incomplete latest rows!).
+    pub fn latest_published_base_brake_for_sha(
+        &self,
+        project_id: &str,
+        repository: &str,
+        head_sha: &str,
+    ) -> Result<Option<PublishedBaseBrakeWithCoverage>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT external_id, project_id, workitem_id, run_id, git_host, repository,
+                    head_sha, policy, conclusion, summary_title, summary_markdown,
+                    status, attempt_count, external_check_id, published_sha, context_name,
+                    published_at_ms, last_error, created_at_ms, updated_at_ms,
+                    pr_number, verification_target,
+                    tsf_toml_sha256, covered_check_groups_json
+             FROM brake_publications
+             WHERE project_id = ?1
+               AND LOWER(git_host) = 'github'
+               AND LOWER(repository) = LOWER(?2)
+               AND status = 'published'
+               AND policy = 'base_branch'
+               AND LOWER(head_sha) = LOWER(?3)
+               AND published_at_ms IS NOT NULL
+               AND LOWER(context_name) = 'tsf/check'
+             ORDER BY published_at_ms DESC,
+                      created_at_ms DESC,
+                      external_id ASC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![project_id, repository, head_sha], |row| {
+            let record = row_to_brake_publication_record(row)?;
+            let tsf_toml_sha256: Option<String> = row.get(22)?;
+            let covered_json: Option<String> = row.get(23)?;
+            let covered_check_groups = covered_json
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok());
+            Ok(PublishedBaseBrakeWithCoverage {
+                record,
+                tsf_toml_sha256,
+                covered_check_groups,
+            })
+        })?;
+        rows.next().transpose().map_err(LedgerError::from)
+    }
+
+    /// Return `true` iff ANY OTHER locally persisted non-`success` `BaseBranch` `tsf/check`
+    /// Brake outcome for `(project_id, repository, head_sha)` on `github.com` is newer than or
+    /// tied with `(latest_created_at_ms, latest_published_at_ms)` — REGARDLESS of publication
+    /// status (`pending`, `exhausted`, `not_required`, or `published`) AND INCLUDING scheduled
+    /// `PostMergeBaseCheck` runs stored under `policy = 'ledger_only'` (while excluding internal
+    /// Gate-5 / climb base-comparison Brakes marked `is_base_comparison = 1`) so an unpublished,
+    /// failed-to-publish, or `ledger_only` newer post-merge failure NEVER lets an older green
+    /// publication pass parity (Round 7/8 P1-2 + Round 11 P1-5 + Round 12 P1-2, ADR-0020).
+    pub fn has_newer_published_base_brake_failure_for_sha(
+        &self,
+        project_id: &str,
+        repository: &str,
+        head_sha: &str,
+        latest_created_at_ms: i64,
+        latest_published_at_ms: i64,
+        latest_external_id: &str,
+    ) -> Result<bool, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT 1
+             FROM brake_publications
+             WHERE project_id = ?1
+               AND LOWER(git_host) = 'github'
+               AND LOWER(repository) = LOWER(?2)
+               AND (
+                     policy = 'base_branch'
+                  OR (
+                        policy = 'ledger_only'
+                    AND verification_target = 'base_branch'
+                    AND is_base_comparison = 0
+                  )
+               )
+               AND LOWER(head_sha) = LOWER(?3)
+               AND LOWER(COALESCE(context_name, 'tsf/check')) = 'tsf/check'
+               AND conclusion != 'success'
+               AND external_id != ?6
+               AND (
+                     created_at_ms >= ?4
+                  OR (published_at_ms IS NOT NULL AND published_at_ms >= ?5)
+                  OR updated_at_ms >= ?5
+               )
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(
+            params![
+                project_id,
+                repository,
+                head_sha,
+                latest_created_at_ms,
+                latest_published_at_ms,
+                latest_external_id
+            ],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(rows.next().transpose()?.is_some())
+    }
+
+    /// Mark whether a persisted `brake_publications` row is an internal base-comparison Brake
+    /// (Gate 5 / climb baseline) rather than a scheduled `PostMergeBaseCheck` (Round 12 P1-2).
+    pub fn mark_brake_publication_base_comparison(
+        &self,
+        external_id: &str,
+        is_base_comparison: bool,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "UPDATE brake_publications SET is_base_comparison = ?2 WHERE external_id = ?1",
+            params![external_id, i64::from(is_base_comparison)],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the exact `.tsf.toml` SHA-256 and sorted unique covered Check group names for a
+    /// Brake publication row (`brake_publications.tsf_toml_sha256`,
+    /// `brake_publications.covered_check_groups_json`, Round 11 P1-6).
+    pub fn record_brake_publication_coverage(
+        &self,
+        external_id: &str,
+        tsf_toml_sha256: Option<&str>,
+        covered_check_groups: &[String],
+    ) -> Result<(), LedgerError> {
+        let norm_sha = tsf_toml_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let groups: std::collections::BTreeSet<String> = covered_check_groups
+            .iter()
+            .filter(|g| !g.is_empty())
+            .cloned()
+            .collect();
+        let groups_vec: Vec<String> = groups.into_iter().collect();
+        let groups_json = serde_json::to_string(&groups_vec)
+            .map_err(|e| LedgerError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        self.conn.execute(
+            "UPDATE brake_publications
+             SET tsf_toml_sha256 = COALESCE(?2, tsf_toml_sha256),
+                 covered_check_groups_json = ?3
+             WHERE external_id = ?1",
+            params![external_id, norm_sha, groups_json],
+        )?;
+        Ok(())
+    }
+
+    /// Return `true` iff at least one fresh `Published` + `Success` `PullRequest`
+    /// (`pr_number IS NOT NULL`) `tsf/check` Brake publication exists for
+    /// `(project_id, repository)` on `github.com` at or after `min_timestamp_ms` that ALSO
+    /// matches `expected_tsf_toml_sha256` AND covered EVERY Check group in
+    /// `required_check_groups` (Round 6 P1-2 + Round 7 P2-3 + Round 11 P1-6: fails closed on
+    /// legacy `NULL` coverage columns or partial Check-group runs!).
+    pub fn has_fresh_published_pr_brake_success(
+        &self,
+        project_id: &str,
+        repository: &str,
+        min_timestamp_ms: i64,
+        expected_tsf_toml_sha256: &str,
+        required_check_groups: &std::collections::BTreeSet<String>,
+    ) -> Result<bool, LedgerError> {
+        let trimmed_sha = expected_tsf_toml_sha256.trim();
+        if trimmed_sha.is_empty() {
+            return Ok(false);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT covered_check_groups_json
+             FROM brake_publications
+             WHERE project_id = ?1
+               AND LOWER(git_host) = 'github'
+               AND LOWER(repository) = LOWER(?2)
+               AND status = 'published'
+               AND policy = 'pull_request'
+               AND conclusion = 'success'
+               AND pr_number IS NOT NULL
+               AND published_at_ms IS NOT NULL
+               AND created_at_ms >= ?3
+               AND published_at_ms >= ?3
+               AND LOWER(context_name) = 'tsf/check'
+               AND tsf_toml_sha256 IS NOT NULL
+               AND LOWER(tsf_toml_sha256) = LOWER(?4)
+               AND covered_check_groups_json IS NOT NULL
+             ORDER BY published_at_ms DESC, created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![project_id, repository, min_timestamp_ms, trimmed_sha],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let json_str = row?;
+            let Ok(covered_vec) = serde_json::from_str::<Vec<String>>(&json_str) else {
+                continue;
+            };
+            let covered_set: std::collections::BTreeSet<String> = covered_vec
+                .into_iter()
+                .filter(|g| !g.is_empty())
+                .collect();
+            if required_check_groups.iter().all(|req| covered_set.contains(req)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// List distinct non-empty `workitem_id` values associated with a pull request across:
@@ -3704,7 +3929,10 @@ CREATE TABLE IF NOT EXISTS brake_publications (
     created_at_ms       INTEGER NOT NULL,
     updated_at_ms       INTEGER NOT NULL,
     pr_number           INTEGER,
-    verification_target TEXT
+    verification_target TEXT,
+    tsf_toml_sha256     TEXT,
+    covered_check_groups_json TEXT,
+    is_base_comparison  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_brake_pub_status ON brake_publications(status, updated_at_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_brake_pub_project ON brake_publications(project_id, created_at_ms DESC);
@@ -4063,7 +4291,10 @@ fn migrate_brake_publications_status_constraint_if_needed(
                  created_at_ms       INTEGER NOT NULL,
                  updated_at_ms       INTEGER NOT NULL,
                  pr_number           INTEGER,
-                 verification_target TEXT
+                 verification_target TEXT,
+                 tsf_toml_sha256     TEXT,
+                 covered_check_groups_json TEXT,
+                 is_base_comparison  INTEGER NOT NULL DEFAULT 0
              );
              INSERT INTO brake_publications (
                  external_id, project_id, workitem_id, run_id, git_host, repository,
@@ -4092,6 +4323,19 @@ fn migrate_brake_publications_status_constraint_if_needed(
         if !sql.contains("verification_target") {
             conn.execute_batch(
                 "ALTER TABLE brake_publications ADD COLUMN verification_target TEXT;",
+            )?;
+        }
+        if !sql.contains("tsf_toml_sha256") {
+            conn.execute_batch("ALTER TABLE brake_publications ADD COLUMN tsf_toml_sha256 TEXT;")?;
+        }
+        if !sql.contains("covered_check_groups_json") {
+            conn.execute_batch(
+                "ALTER TABLE brake_publications ADD COLUMN covered_check_groups_json TEXT;",
+            )?;
+        }
+        if !sql.contains("is_base_comparison") {
+            conn.execute_batch(
+                "ALTER TABLE brake_publications ADD COLUMN is_base_comparison INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
     }

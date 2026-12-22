@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ci_migration::{
     CiCoverageEntry, CiDisposition, CiMigrationOperatorAcknowledgments, CiMigrationPlan,
-    OnboardingDryRunCheckReceiptV2, ReleaseCostAdvisory,
+    CiWorkflowEdit, OnboardingDryRunCheckReceiptV2, ReleaseCostAdvisory,
 };
 use crate::config::{AutonomyMode, ProjectEntry, RunnerPool, ScheduledTicketPolicy};
 use crate::console_contracts::{
@@ -471,6 +471,195 @@ pub struct OnboardingEnrollRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub turn_id: Option<String>,
+}
+
+/// Source of a required status check enforced on a repository's default branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequiredStatusCheckSource {
+    BranchProtection,
+    Ruleset,
+}
+
+/// One required status check entry observed on a repository's default branch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub struct RequiredStatusCheckEntry {
+    pub source: RequiredStatusCheckSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruleset_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruleset_name: Option<String>,
+    pub context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<i64>,
+}
+
+/// Recoverable pre-change snapshot of a single repository ruleset's required status checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RulesetRequiredChecksSnapshot {
+    pub ruleset_id: u64,
+    pub ruleset_name: String,
+    #[serde(default)]
+    pub contexts: Vec<String>,
+    pub raw_ruleset_json: String,
+}
+
+/// Complete live required status checks snapshot for a repository's default branch,
+/// covering both classic branch protection and GitHub Repository Rulesets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RequiredStatusChecksSnapshot {
+    pub repo: String,
+    pub default_branch: String,
+    #[serde(default)]
+    pub checks: Vec<RequiredStatusCheckEntry>,
+    #[serde(default)]
+    pub raw_branch_protection_contexts: Vec<String>,
+    #[serde(default)]
+    pub raw_ruleset_snapshots: Vec<RulesetRequiredChecksSnapshot>,
+}
+
+impl RequiredStatusChecksSnapshot {
+    /// Construct an empty snapshot for `repo` / `default_branch`.
+    pub fn empty(repo: impl Into<String>, default_branch: impl Into<String>) -> Self {
+        Self {
+            repo: repo.into(),
+            default_branch: default_branch.into(),
+            checks: Vec::new(),
+            raw_branch_protection_contexts: Vec::new(),
+            raw_ruleset_snapshots: Vec::new(),
+        }
+    }
+
+    /// Return all unique required status check context names in deterministic sorted order.
+    pub fn all_context_names(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for entry in &self.checks {
+            let trimmed = entry.context.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
+/// Request body for `POST /local/v2/onboarding/reconcile-required-checks` (Local-Mac-UDS-only,
+/// Phase 4G Spec §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OnboardingReconcileRequiredChecksRequestV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    pub base_sha: String,
+    pub edits: Vec<CiWorkflowEdit>,
+    pub contexts_to_remove: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Response body for `POST /local/v2/onboarding/reconcile-required-checks` (Local-Mac-UDS-only,
+/// Phase 4G Spec §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OnboardingReconcileRequiredChecksResponseV2 {
+    pub session_id: String,
+    pub writer_revision: i64,
+    pub proposal: SessionProposalDto,
+    pub approval: ApprovalManifest,
+    pub diff_sha256: String,
+    pub validation_evidence_sha256: String,
+    pub policy_revision: String,
+    pub repo: String,
+    pub default_branch: String,
+    pub base_sha: String,
+    pub reviewed_protection_snapshot_sha256: String,
+    #[serde(default)]
+    pub contexts_to_remove: Vec<String>,
+    #[serde(default)]
+    pub remaining_required_checks: Vec<String>,
+    pub pre_change_snapshot: RequiredStatusChecksSnapshot,
+}
+
+/// Request body for `POST /local/v2/onboarding/open-ci-migration-pr` (Local-Mac-UDS-only,
+/// Phase 4G Spec §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OnboardingOpenCiMigrationPrRequestV2 {
+    pub repo: String,
+    pub default_branch: String,
+    pub base_sha: String,
+    pub edits: Vec<CiWorkflowEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
+/// Durable execution outcome for `onboarding.open_ci_migration_pr` (Phase 4G Spec §4.2),
+/// recording either the operator-attributed PR opened on `github.com` or the fail-closed
+/// `0600` reviewed local `.patch` fallback when the operator lacks the `workflow` scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OnboardingCiMigrationPrOutcomeV2 {
+    pub operation_id: String,
+    pub repo: String,
+    pub default_branch: String,
+    pub base_sha: String,
+    pub workflow_scope_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_patch_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_patch_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub retired_jobs: Vec<String>,
+    #[serde(default)]
+    pub remaining_required_checks: Vec<String>,
+}
+
+/// Response body for `POST /local/v2/onboarding/open-ci-migration-pr` (Local-Mac-UDS-only,
+/// Phase 4G Spec §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OnboardingCiMigrationPrResponseV2 {
+    pub session_id: String,
+    pub writer_revision: i64,
+    pub proposal: SessionProposalDto,
+    pub approval: ApprovalManifest,
+    pub diff_sha256: String,
+    pub validation_evidence_sha256: String,
+    pub policy_revision: String,
+    pub repo: String,
+    pub default_branch: String,
+    pub base_sha: String,
+    pub workflow_scope_verified: bool,
+    #[serde(default)]
+    pub retired_jobs: Vec<String>,
+    #[serde(default)]
+    pub remaining_required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_patch_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_patch_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<OnboardingCiMigrationPrOutcomeV2>,
 }
 
 /// PR review decision submitted by the operator via the Operator console.
@@ -1517,6 +1706,13 @@ pub struct ConsoleApiSchemaBundleV2 {
     pub onboarding_pr_status_request: OnboardingPrStatusRequest,
     pub onboarding_pr_status_result: OnboardingPrStatusResult,
     pub onboarding_enroll_request: OnboardingEnrollRequest,
+    pub required_status_checks_snapshot: RequiredStatusChecksSnapshot,
+    pub onboarding_reconcile_required_checks_request_v2: OnboardingReconcileRequiredChecksRequestV2,
+    pub onboarding_reconcile_required_checks_response_v2:
+        OnboardingReconcileRequiredChecksResponseV2,
+    pub onboarding_open_ci_migration_pr_request_v2: OnboardingOpenCiMigrationPrRequestV2,
+    pub onboarding_ci_migration_pr_outcome_v2: OnboardingCiMigrationPrOutcomeV2,
+    pub onboarding_ci_migration_pr_response_v2: OnboardingCiMigrationPrResponseV2,
     pub approve_feature_stage_request: ApproveFeatureStageRequest,
     pub authorize_inception_enroll_request: AuthorizeInceptionEnrollRequest,
     pub patch_project_settings_request: PatchProjectSettingsRequest,

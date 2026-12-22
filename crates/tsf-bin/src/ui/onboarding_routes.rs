@@ -1337,7 +1337,7 @@ fn ensure_deterministic_onboarding_session(
     Ok((summary.session_id, att.writer_revision))
 }
 
-fn resolve_or_ensure_onboarding_session(
+pub(crate) fn resolve_or_ensure_onboarding_session(
     state: &UiConsoleState,
     caller: &AuthenticatedCaller,
     requested_session_id: Option<&str>,
@@ -8998,6 +8998,8 @@ pub async fn handle_resolve_onboarding_approval(
             | "projects.enroll"
             | "config.open_pr"
             | "pipeline.open_pr"
+            | "onboarding.open_ci_migration_pr"
+            | "onboarding.reconcile_required_checks"
     ) {
         return json_no_store(
             StatusCode::BAD_REQUEST,

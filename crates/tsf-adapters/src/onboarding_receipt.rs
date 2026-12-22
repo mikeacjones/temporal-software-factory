@@ -1282,6 +1282,31 @@ pub fn read_verified_onboarding_receipt_and_plan_v2(
     repo: &str,
     base_sha: &str,
 ) -> Result<Option<(PersistedOnboardingCiPlanArtifact, OnboardingDryRunCheckReceiptV2)>, String> {
+    if !state_dir.join("onboarding-dry-run").exists() {
+        return Ok(None);
+    }
+    let lock = DryRunReceiptFlockGuard::acquire_shared(state_dir, owner, repo, base_sha)?;
+    read_verified_onboarding_receipt_and_plan_v2_locked(
+        state_dir,
+        expected_git_host,
+        owner,
+        repo,
+        base_sha,
+        &lock,
+    )
+}
+
+/// Read and validate the atomic onboarding dry-run v2 receipt + CI migration plan bundle using
+/// an ALREADY-HELD shared [`DryRunReceiptFlockGuard`] so callers can retain the lock across
+/// runner inspection and external mutation without concurrent dry-run invalidation (Round 11 P1-2).
+pub fn read_verified_onboarding_receipt_and_plan_v2_locked(
+    state_dir: &Path,
+    expected_git_host: &GitHostId,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+    _lock: &DryRunReceiptFlockGuard,
+) -> Result<Option<(PersistedOnboardingCiPlanArtifact, OnboardingDryRunCheckReceiptV2)>, String> {
     let v1_path = onboarding_dry_run_receipt_path(state_dir, owner, repo, base_sha)?;
     let receipt_path = onboarding_dry_run_receipt_v2_path(state_dir, owner, repo, base_sha)?;
     let plan_path = onboarding_dry_run_plan_v2_path(state_dir, owner, repo, base_sha)?;
@@ -1290,7 +1315,6 @@ pub fn read_verified_onboarding_receipt_and_plan_v2(
         return Ok(None);
     }
 
-    let _lock = DryRunReceiptFlockGuard::acquire_shared(state_dir, owner, repo, base_sha)?;
     let (Some(v1_raw), Some(slot_gen_raw), Some(receipt_raw), Some(plan_raw)) = (
         read_regular_file_no_follow(&v1_path)?,
         read_regular_file_no_follow(&slot_gen_path)?,

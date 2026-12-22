@@ -4425,7 +4425,7 @@ fn approval_evidence_path(state_dir: &Path, operation_id: &str) -> Result<PathBu
         .join(format!("{trimmed}.json")))
 }
 
-fn write_approval_evidence_atomic(
+pub(crate) fn write_approval_evidence_atomic(
     state_dir: &Path,
     evidence: &ApprovalExecutionEvidence,
 ) -> Result<(), String> {
@@ -5025,7 +5025,11 @@ fn required_console_operation_for_approval(operation: &str) -> Option<ConsoleOpe
         | "config.open_pr"
         | "pipeline.open_pr"
         | "onboarding.enroll"
-        | "projects.enroll" => Some(ConsoleOperation::RepoOnboardingPreEnrollment),
+        | "projects.enroll"
+        | "onboarding.open_ci_migration_pr"
+        | "onboarding.reconcile_required_checks" => {
+            Some(ConsoleOperation::RepoOnboardingPreEnrollment)
+        }
         _ => None,
     }
 }
@@ -5229,6 +5233,27 @@ impl DefaultApprovalOperationExecutor {
         gh_bin_override: Option<&Path>,
         execution_github_hostname: Option<&str>,
     ) -> ApprovalReconciliationOutcome {
+        let is_ci_migration_op = matches!(
+            manifest.operation.as_str(),
+            "onboarding.open_ci_migration_pr" | "onboarding.reconcile_required_checks"
+        );
+        if is_ci_migration_op {
+            let Some(state_dir) = state_dir else {
+                return ApprovalReconciliationOutcome::StillUncertain {
+                    diagnostic:
+                        "host state_dir not configured; cannot probe CI migration approval evidence"
+                            .into(),
+                };
+            };
+            return crate::ui::ci_migration_ops::reconcile_ci_migration_operation_blocking(
+                operation_id,
+                manifest,
+                canonical_payload,
+                state_dir,
+                gh_bin_override,
+                execution_github_hostname,
+            );
+        }
         let is_bootstrap_host_op =
             crate::ui::bootstrap_ops::BootstrapHostOpKind::parse(manifest.operation.as_str())
                 .is_some();
@@ -5886,6 +5911,9 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             .onboarding_capacity_admitter
                             .clone(),
                         onboarding_pr_opener: Arc::clone(&ctx.state.onboarding_pr_opener),
+                        onboarding_ci_migration_pr_opener: Arc::clone(
+                            &ctx.state.onboarding_ci_migration_pr_opener,
+                        ),
                         onboarding_pr_status_checker: Arc::clone(
                             &ctx.state.onboarding_pr_status_checker,
                         ),
@@ -7739,6 +7767,12 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         },
                     }
                 }
+                "onboarding.reconcile_required_checks" => {
+                    crate::ui::ci_migration_ops::execute_reconcile_required_checks(ctx).await
+                }
+                "onboarding.open_ci_migration_pr" => {
+                    crate::ui::ci_migration_ops::execute_open_ci_migration_pr(ctx).await
+                }
                 other
                     if crate::ui::bootstrap_ops::BootstrapHostOpKind::parse(other).is_some() =>
                 {
@@ -9253,6 +9287,11 @@ struct ApprovalDecisionHttpResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config_pr: Option<crate::ui::onboarding_routes::ApprovedConfigPrEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    ci_migration_pr: Option<tsf_policy::console_contracts_v2::OnboardingCiMigrationPrOutcomeV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    required_checks_reconciliation:
+        Option<crate::ui::ci_migration_ops::RequiredChecksReconciliationOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     code: Option<String>,
 }
 
@@ -9273,11 +9312,41 @@ fn approval_decision_json_response(
     } else {
         None
     };
+    let ci_migration_pr =
+        if decision.status == tsf_policy::console_contracts::ApprovalStatus::Executed {
+            state_dir.and_then(|dir| {
+                decision
+                    .operation_id
+                    .as_deref()
+                    .and_then(|op_id| {
+                        crate::ui::ci_migration_ops::read_ci_migration_pr_evidence(dir, op_id)
+                    })
+                    .map(|ev| ev.outcome)
+            })
+        } else {
+            None
+        };
+    let required_checks_reconciliation =
+        if decision.status == tsf_policy::console_contracts::ApprovalStatus::Executed {
+            state_dir.and_then(|dir| {
+                decision
+                    .operation_id
+                    .as_deref()
+                    .and_then(|op_id| {
+                        crate::ui::ci_migration_ops::read_required_checks_evidence(dir, op_id)
+                    })
+                    .map(|ev| ev.reconciliation)
+            })
+        } else {
+            None
+        };
     json_no_store(
         status,
         &ApprovalDecisionHttpResponse {
             decision,
             config_pr,
+            ci_migration_pr,
+            required_checks_reconciliation,
             code,
         },
     )
@@ -9504,6 +9573,8 @@ pub(crate) async fn resolve_approval_core(
                                     resolved_at_ms: uncertain_rec.resolved_at_ms,
                                 },
                                 config_pr: None,
+                                ci_migration_pr: None,
+                                required_checks_reconciliation: None,
                                 code: Some(code),
                             },
                         ),

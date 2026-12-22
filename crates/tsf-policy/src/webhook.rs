@@ -412,7 +412,8 @@ impl RoutedWebhookDispatch {
     }
 }
 
-/// Base-branch push Trigger directive for Evidence blackboard path-staleness sweeping (`#42`).
+/// Base-branch push Trigger directive for Evidence blackboard path-staleness sweeping (`#42`)
+/// and same-SHA base-branch `tsf/check` re-runs (Round 9 P1-3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutedBaseBranchPush {
     pub project_id: String,
@@ -426,6 +427,11 @@ pub struct RoutedBaseBranchPush {
     pub after_sha: Option<String>,
     pub sender: Option<String>,
     pub modified_paths: Vec<String>,
+    /// Optional non-empty rerun identifier for operator-requested same-SHA base-branch check
+    /// re-runs (e.g., GitHub `check_run` `rerequested`), yielding a unique Temporal workflow ID
+    /// without colliding with the initial post-merge base check for `after_sha`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_id: Option<String>,
 }
 
 /// Outcome of pure deterministic trigger/webhook routing.
@@ -776,6 +782,7 @@ pub fn route_normalized_trigger(
             repository: _,
             pull_request,
             ticket,
+            check_branch,
             head_sha,
             check_context,
             authority: _,
@@ -810,6 +817,38 @@ pub fn route_normalized_trigger(
                         pr_num,
                         None,
                     )
+                } else if project.ci.publish_base_checks
+                    && let Some(branch) = check_branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && !head_sha.trim().is_empty()
+                {
+                    let sanitized_delivery: String = delivery
+                        .provider_delivery_id
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .take(36)
+                        .collect();
+                    let rerun_id = if sanitized_delivery.is_empty() {
+                        "rerun".to_string()
+                    } else {
+                        sanitized_delivery
+                    };
+                    return WebhookRouteDecision::BaseBranchPush(Box::new(RoutedBaseBranchPush {
+                        project_id: project.project_id.clone(),
+                        owner: primary_owner,
+                        repo: primary_name,
+                        source_owner,
+                        source_repo_name,
+                        source_repo,
+                        branch: branch.to_string(),
+                        before_sha: None,
+                        after_sha: Some(head_sha.clone()),
+                        sender: delivery.actor.clone(),
+                        modified_paths: Vec::new(),
+                        rerun_id: Some(rerun_id),
+                    }));
                 } else {
                     return WebhookRouteDecision::Drop {
                         reason: WebhookDropReason::UnroutableCheckEvent,
@@ -864,6 +903,7 @@ pub fn route_normalized_trigger(
             after_sha: Some(after_sha.clone()),
             sender: delivery.actor.clone(),
             modified_paths: Vec::new(),
+            rerun_id: None,
         })),
     }
 }

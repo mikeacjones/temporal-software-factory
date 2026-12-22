@@ -1173,9 +1173,15 @@ impl WebhookProcessor {
                         reason: WebhookDropReason::UnenrolledOrPausedRepo,
                     });
                 }
-                let is_human_revert =
-                    is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
-                let stale_discoveries = {
+                let is_rerun = push
+                    .rerun_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let is_human_revert = !is_rerun
+                    && is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
+                let stale_discoveries = if is_rerun {
+                    Vec::new()
+                } else {
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                     if is_human_revert {
                         let _ = guard.record_human_revert(
@@ -1237,13 +1243,22 @@ impl WebhookProcessor {
                             &push.source_repo_name,
                         );
                         let short_sha = &after_sha[..after_sha.len().min(12)];
-                        let wf_id = format!(
-                            "sched/{}/post-merge-base-check-{}/{}/{}/{short_sha}",
-                            push.project_id,
-                            push_git_host.as_str(),
-                            push.source_owner.to_ascii_lowercase(),
-                            push.source_repo_name.to_ascii_lowercase(),
-                        );
+                        let wf_id = match push.rerun_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(rid) => format!(
+                                "sched/{}/post-merge-base-check-{}/{}/{}/{short_sha}/rerun-{rid}",
+                                push.project_id,
+                                push_git_host.as_str(),
+                                push.source_owner.to_ascii_lowercase(),
+                                push.source_repo_name.to_ascii_lowercase(),
+                            ),
+                            None => format!(
+                                "sched/{}/post-merge-base-check-{}/{}/{}/{short_sha}",
+                                push.project_id,
+                                push_git_host.as_str(),
+                                push.source_owner.to_ascii_lowercase(),
+                                push.source_repo_name.to_ascii_lowercase(),
+                            ),
+                        };
                         let chk_input = ScheduledTriggerInput {
                             schedule_name: format!("post-merge-base-check-{short_sha}"),
                             project_id: push.project_id.clone(),
@@ -1260,10 +1275,32 @@ impl WebhookProcessor {
                             ),
                             timing: WorkflowTimingConfig::default(),
                         };
-                        let _ = self
+                        if let Err(message) = self
                             .trigger_client
-                            .start_post_merge_base_check(wf_id, chk_input)
-                            .await;
+                            .start_post_merge_base_check(wf_id.clone(), chk_input)
+                            .await
+                        {
+                            if is_rerun {
+                                // Round 10 P1-4: Release delivery GUID claim on Temporal dispatch
+                                // failure for `check_run.rerequested` base reruns so GitHub
+                                // redelivery with the same GUID can retry cleanly instead of
+                                // being silently dropped as a duplicate!
+                                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                                if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                                    let _ = guard.delete_webhook_delivery(echo_guid);
+                                }
+                                return Err(WebhookProcessError::Dispatch {
+                                    workflow_id: wf_id,
+                                    message,
+                                });
+                            }
+                            tracing::warn!(
+                                workflow_id = %wf_id,
+                                error = %message,
+                                "failed starting post-merge base check workflow"
+                            );
+                        }
                     } else {
                         tracing::warn!(
                             project_id = %push.project_id,
@@ -1272,6 +1309,19 @@ impl WebhookProcessor {
                             repo = %push.source_repo_name,
                             "refusing BaseBranchPush post-merge Check dispatch fail-closed: repository binding unresolved for incoming Git host"
                         );
+                        if is_rerun {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                            if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                                let _ = guard.delete_webhook_delivery(echo_guid);
+                            }
+                            return Err(WebhookProcessError::Dispatch {
+                                workflow_id: format!("sched/{}/post-merge-base-check", push.project_id),
+                                message: format!(
+                                    "repository binding unresolved for incoming Git host '{incoming_git_host_raw}'"
+                                ),
+                            });
+                        }
                     }
                 }
 

@@ -95,7 +95,7 @@
       "verified": true
     }
   ],
-  "schema_sha256": "1ce390e333a66a1e8ffa221dd3bb81653c3222debc6cb875e599e58a7b2ada7c",
+  "schema_sha256": "1e120e8437f36bbb43e061b915fc8ede7b2721a5ff094baa5a1398a11c12e067",
   "ticket_trackers": [
     {
       "adapter": "forgejo",

@@ -2235,6 +2235,8 @@ impl RunsLedger {
                         | "pipeline.open_pr"
                         | "onboarding.enroll"
                         | "projects.enroll"
+                        | "onboarding.open_ci_migration_pr"
+                        | "onboarding.reconcile_required_checks"
                 );
                 let host_clean = execution_github_hostname
                     .map(str::trim)

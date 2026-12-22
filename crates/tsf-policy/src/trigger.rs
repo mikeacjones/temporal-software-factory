@@ -118,6 +118,8 @@ pub enum NormalizedTrigger {
         pull_request: Option<PullRequestRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticket: Option<TicketRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_branch: Option<String>,
         head_sha: String,
         check_context: String,
         authority: AuthorityContext,
@@ -409,6 +411,7 @@ mod tests {
                 repository: repo.clone(),
                 pull_request: Some(pr),
                 ticket: Some(ticket),
+                check_branch: None,
                 head_sha: "deadbeef".into(),
                 check_context: "tsf/check".into(),
                 authority: AuthorityContext::Operator,

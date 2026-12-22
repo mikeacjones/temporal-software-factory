@@ -30,7 +30,7 @@ use crate::git_host::{
     ResolvedVerificationRevision,
 };
 use crate::github::{
-    CheckPublishSurface, CreateCheckRunRequest, CreatePullRequestRequest, GitHubAppClient,
+    CreateCheckRunRequest, CreatePullRequestRequest, ExistingCheckRunSummary, GitHubAppClient,
     GitHubError, HumanSurface,
 };
 use crate::github_automerge::{SquashMergePullRequestOutcome, SquashMergePullRequestRequest};
@@ -380,14 +380,13 @@ impl GitHost for GitHubGitHost {
         req: &'a BrakePublicationRequest,
     ) -> BoxGitHostFuture<'a, PublicationReceipt> {
         Box::pin(async move {
-            let now_ms = current_unix_ms();
             if req.policy == BrakePublicationPolicy::LedgerOnly {
                 return Ok(PublicationReceipt {
                     external_id: req.external_id.clone(),
                     external_check_id: None,
                     published_sha: req.head_sha.clone(),
                     context_name: req.context_name.clone(),
-                    published_at_ms: now_ms,
+                    published_at_ms: current_unix_ms(),
                 });
             }
 
@@ -407,16 +406,27 @@ impl GitHost for GitHubGitHost {
                 .await
                 .map_err(Self::map_github_error)?
             {
+                validate_rediscovered_check_run(
+                    &existing,
+                    req.conclusion,
+                    self.app_client.app_id_for_owner(owner),
+                )?;
+                let published_at_ms = resolve_github_check_run_published_at_ms(
+                    existing.completed_at.as_deref(),
+                    existing.started_at.as_deref(),
+                    current_unix_ms(),
+                );
                 return Ok(PublicationReceipt {
                     external_id: req.external_id.clone(),
                     external_check_id: Some(existing.id.to_string()),
                     published_sha: req.head_sha.clone(),
                     context_name: req.context_name.clone(),
-                    published_at_ms: now_ms,
+                    published_at_ms,
                 });
             }
 
-            // Step 2: Publish completed Check Run via Factory App installation token.
+            // Step 2: Publish completed Check Run via Factory App installation token and preserve
+            // GitHub's authoritative `completed_at` / `started_at` timestamp (Round 8 P1-1).
             let create_req = CreateCheckRunRequest {
                 name: req.context_name.clone(),
                 head_sha: req.head_sha.clone(),
@@ -427,21 +437,23 @@ impl GitHost for GitHubGitHost {
                 output_summary: req.summary_markdown.clone(),
                 output_text: req.details_text.clone(),
             };
-            let created = CheckPublishSurface::create_check_run(
-                self.app_client.as_ref(),
-                owner,
-                repo,
-                &create_req,
-            )
-            .await
-            .map_err(Self::map_github_error)?;
+            let created = self
+                .app_client
+                .create_check_run_with_timestamps(owner, repo, &create_req)
+                .await
+                .map_err(Self::map_github_error)?;
+            let published_at_ms = resolve_github_check_run_published_at_ms(
+                created.completed_at.as_deref(),
+                created.started_at.as_deref(),
+                current_unix_ms(),
+            );
 
             Ok(PublicationReceipt {
                 external_id: req.external_id.clone(),
                 external_check_id: Some(created.id.to_string()),
                 published_sha: req.head_sha.clone(),
                 context_name: req.context_name.clone(),
-                published_at_ms: now_ms,
+                published_at_ms,
             })
         })
     }
@@ -873,4 +885,293 @@ fn parse_github_pr_number(pr_ref: &PullRequestRef) -> Result<u64, GitHostError> 
             pr_ref.pull_request_id
         ))
     })
+}
+
+/// Fail closed unless a rediscovered GitHub Check Run matching `external_id` is:
+/// 1. `status == "completed"`,
+/// 2. `conclusion` matching `expected_conclusion` (case-insensitive), AND
+/// 3. owned by the configured Factory GitHub App (`existing.app.id == expected_app_id`).
+///
+/// Prevents minting a false [`PublicationReceipt`] from an in-progress run, mismatched
+/// verdict, or spoofed third-party Check Run sharing `external_id` (Round 9 P1-2).
+fn validate_rediscovered_check_run(
+    existing: &ExistingCheckRunSummary,
+    expected_conclusion: tsf_policy::fault::CheckRunConclusion,
+    expected_app_id: Option<u64>,
+) -> Result<(), GitHostError> {
+    if !existing.status.trim().eq_ignore_ascii_case("completed") {
+        return Err(GitHostError::Conflict(format!(
+            "rediscovered GitHub check run {} has non-completed status '{}' (expected 'completed')",
+            existing.id, existing.status
+        )));
+    }
+    let expected_conc = expected_conclusion.as_str();
+    let actual_conc = existing.conclusion.as_deref().map(str::trim);
+    if !actual_conc.is_some_and(|c| c.eq_ignore_ascii_case(expected_conc)) {
+        return Err(GitHostError::Conflict(format!(
+            "rediscovered GitHub check run {} has mismatched conclusion {:?} (expected '{}')",
+            existing.id, actual_conc, expected_conc
+        )));
+    }
+    let Some(expected_id) = expected_app_id else {
+        return Err(GitHostError::Conflict(format!(
+            "cannot verify factory GitHub App ownership for rediscovered check run {}: no configured app_id",
+            existing.id
+        )));
+    };
+    let actual_app_id = existing.app.as_ref().map(|a| a.id);
+    if actual_app_id != Some(expected_id) {
+        return Err(GitHostError::Conflict(format!(
+            "rediscovered GitHub check run {} belongs to foreign/unknown GitHub App {:?} (expected factory app_id={})",
+            existing.id, actual_app_id, expected_id
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve the authoritative publication timestamp (Unix milliseconds) for a rediscovered
+/// GitHub Check Run from GitHub's RFC-3339 `completed_at` (falling back to `started_at`,
+/// and only to `fallback_now_ms` if neither provider timestamp is present/valid) so
+/// idempotent retries NEVER overwrite historical timestamps with `now_ms` (Round 7 P1-2).
+fn resolve_github_check_run_published_at_ms(
+    completed_at: Option<&str>,
+    started_at: Option<&str>,
+    fallback_now_ms: i64,
+) -> i64 {
+    completed_at
+        .and_then(crate::time::parse_rfc3339_ms)
+        .or_else(|| started_at.and_then(crate::time::parse_rfc3339_ms))
+        .and_then(|ms| i64::try_from(ms).ok())
+        .unwrap_or(fallback_now_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round7_p1_2_rediscovered_check_run_uses_authoritative_github_timestamps() {
+        let fallback_now_ms = 1_900_000_000_000i64;
+        let completed = "2026-12-22T01:02:03Z";
+        let started = "2026-12-22T01:00:00Z";
+        let expected_completed_ms =
+            i64::try_from(crate::time::parse_rfc3339_ms(completed).unwrap()).unwrap();
+        let expected_started_ms =
+            i64::try_from(crate::time::parse_rfc3339_ms(started).unwrap()).unwrap();
+
+        // Prefers completed_at over started_at and fallback_now_ms.
+        assert_eq!(
+            resolve_github_check_run_published_at_ms(
+                Some(completed),
+                Some(started),
+                fallback_now_ms,
+            ),
+            expected_completed_ms
+        );
+
+        // Falls back to started_at when completed_at is missing.
+        assert_eq!(
+            resolve_github_check_run_published_at_ms(None, Some(started), fallback_now_ms),
+            expected_started_ms
+        );
+
+        // Falls back to fallback_now_ms only when neither provider timestamp is present.
+        assert_eq!(
+            resolve_github_check_run_published_at_ms(None, None, fallback_now_ms),
+            fallback_now_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn round8_p1_1_newly_created_check_run_records_authoritative_github_completed_at() {
+        use std::process::Command;
+
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::json;
+        use tempfile::TempDir;
+        use tokio::net::TcpListener;
+        use tsf_policy::config::GitHubAppConfig;
+        use tsf_policy::fault::CheckRunConclusion;
+        use tsf_policy::identity::{GitHostId, RepositoryRef};
+
+        use crate::keychain::{InMemorySecretStore, SecretStore};
+
+        let tmp = TempDir::new().unwrap();
+        let priv_path = tmp.path().join("app.pem");
+        let status = Command::new("/usr/bin/openssl")
+            .args(["genrsa", "-out", priv_path.to_str().unwrap(), "2048"])
+            .status()
+            .expect("openssl genrsa failed");
+        assert!(status.success());
+        let priv_pem = std::fs::read(&priv_path).unwrap();
+
+        let authoritative_completed_at = "2026-12-22T02:01:05Z";
+        let expected_ms =
+            i64::try_from(crate::time::parse_rfc3339_ms(authoritative_completed_at).unwrap())
+                .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/app/installations",
+                get(|| async {
+                    Json(json!([{
+                        "id": 777,
+                        "account": { "login": "mikeacjones" }
+                    }]))
+                }),
+            )
+            .route(
+                "/app/installations/777/access_tokens",
+                post(|| async {
+                    Json(json!({
+                        "token": "ghs_test_token_round8",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    }))
+                }),
+            )
+            .route(
+                "/repos/mikeacjones/shelfarr/commits/{sha}/check-runs",
+                get(|| async { Json(json!({ "check_runs": [] })) }),
+            )
+            .route(
+                "/repos/mikeacjones/shelfarr/check-runs",
+                post(move || async move {
+                    Json(json!({
+                        "id": 9001,
+                        "html_url": "https://github.com/mikeacjones/shelfarr/runs/9001",
+                        "started_at": "2026-12-22T02:00:00Z",
+                        "completed_at": authoritative_completed_at
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        store
+            .set_secret("github_app_private_key", &priv_pem)
+            .unwrap();
+        let cfg = GitHubAppConfig {
+            app_id: 123_456,
+            app_slug: "tsf-factory".into(),
+            installation_id: 777,
+            private_key_keychain_account: "github_app_private_key".into(),
+            webhook_secret_keychain_account: "github_webhook_secret".into(),
+        };
+        let apps = BTreeMap::from([("mikeacjones".to_string(), cfg)]);
+        let client = Arc::new(
+            GitHubAppClient::new(apps, store)
+                .unwrap()
+                .with_api_base_url(format!("http://{addr}")),
+        );
+        let adapter = GitHubGitHost::new(client);
+
+        let receipt = adapter
+            .publish_brake(&BrakePublicationRequest {
+                external_id: "tsf:shelfarr:wi/base/r8:run-r8".into(),
+                repository: RepositoryRef::new(
+                    GitHostId::github(),
+                    "mikeacjones/shelfarr",
+                    None,
+                )
+                .unwrap(),
+                head_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".into(),
+                policy: BrakePublicationPolicy::BaseBranch,
+                conclusion: CheckRunConclusion::Success,
+                context_name: "tsf/check".into(),
+                summary_title: "tsf/check passed".into(),
+                summary_markdown: "all checks green".into(),
+                details_text: None,
+            })
+            .await
+            .expect("publish_brake on newly created check run should succeed");
+
+        assert_eq!(receipt.external_check_id.as_deref(), Some("9001"));
+        assert_eq!(
+            receipt.published_at_ms, expected_ms,
+            "newly created check run MUST record GitHub's authoritative completed_at timestamp!"
+        );
+
+        srv.abort();
+    }
+
+    #[test]
+    fn round9_p1_2_rediscovered_check_run_requires_completed_matching_conclusion_and_factory_app() {
+        use tsf_policy::fault::CheckRunConclusion;
+
+        use crate::github::ExistingCheckRunAppSummary;
+
+        let base = ExistingCheckRunSummary {
+            id: 4242,
+            name: "tsf/check".into(),
+            external_id: Some("tsf/shelfarr/wi/base/1".into()),
+            head_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            started_at: Some("2026-12-22T01:00:00Z".into()),
+            completed_at: Some("2026-12-22T01:02:00Z".into()),
+            app: Some(ExistingCheckRunAppSummary {
+                id: 123_456,
+                slug: Some("tsf-factory".into()),
+            }),
+        };
+
+        // (d) Matching completed + matching conclusion + matching factory app_id -> accepted!
+        assert!(
+            validate_rediscovered_check_run(&base, CheckRunConclusion::Success, Some(123_456))
+                .is_ok()
+        );
+
+        // (a) Incomplete status = "in_progress" -> rejected!
+        let mut in_progress = base.clone();
+        in_progress.status = "in_progress".into();
+        let err_status = validate_rediscovered_check_run(
+            &in_progress,
+            CheckRunConclusion::Success,
+            Some(123_456),
+        )
+        .expect_err("in_progress check run MUST fail closed");
+        assert!(err_status.to_string().contains("non-completed status"));
+
+        // (b) Mismatched conclusion = "failure" when expecting Success -> rejected!
+        let mut wrong_conclusion = base.clone();
+        wrong_conclusion.conclusion = Some("failure".into());
+        let err_conc = validate_rediscovered_check_run(
+            &wrong_conclusion,
+            CheckRunConclusion::Success,
+            Some(123_456),
+        )
+        .expect_err("mismatched conclusion MUST fail closed");
+        assert!(err_conc.to_string().contains("mismatched conclusion"));
+
+        // (c) Foreign app.id (or missing app) -> rejected!
+        let mut foreign_app = base.clone();
+        foreign_app.app = Some(ExistingCheckRunAppSummary {
+            id: 999_999,
+            slug: Some("third-party-ci".into()),
+        });
+        let err_foreign = validate_rediscovered_check_run(
+            &foreign_app,
+            CheckRunConclusion::Success,
+            Some(123_456),
+        )
+        .expect_err("foreign GitHub App MUST fail closed");
+        assert!(err_foreign.to_string().contains("foreign/unknown GitHub App"));
+
+        let mut missing_app = base;
+        missing_app.app = None;
+        assert!(
+            validate_rediscovered_check_run(
+                &missing_app,
+                CheckRunConclusion::Success,
+                Some(123_456),
+            )
+            .is_err()
+        );
+    }
 }

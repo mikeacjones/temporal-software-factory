@@ -40,6 +40,10 @@ use tsf_policy::public_release::{SemverReleaseTag, workitem_release_workflow_id}
 use tsf_policy::trigger::CheckoutTarget;
 use tsf_policy::webhook::RoutedWebhookDetail;
 use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+use tsf_workflows::scheduled::{
+    ScheduledPostMergeBaseCheckInput, ScheduledTaskKind, ScheduledTriggerInput,
+    ScheduledTriggerWorkflow,
+};
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
 use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -184,6 +188,53 @@ pub enum ProjectCommands {
     /// Trigger the two-step zero-bot `Public Release` pipeline (`workitem/<owner>/<primary>/release/<vX.Y.Z>`)
     /// for an enrolled paired `primary` ↔ `public_release` Project (`#45`).
     PublishPublic(ProjectPublishPublicArgs),
+
+    /// Dispatch a fresh same-SHA `BaseBranch` `tsf/check` verification run on the Project's
+    /// default branch `HEAD` with a unique rerun Temporal workflow ID (Round 9 P1-3).
+    RecheckBase(ProjectRecheckBaseArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectRecheckBaseArgs {
+    /// Logical Project ID in `projects.toml`.
+    pub project_id: String,
+
+    /// Optional explicit 40-hex commit SHA (verified to equal live default-branch HEAD).
+    #[arg(long)]
+    pub sha: Option<String>,
+
+    /// Optional branch override (defaults to live repository `default_branch`).
+    #[arg(long)]
+    pub branch: Option<String>,
+
+    /// Override `gh` CLI executable path (defaults to `/opt/homebrew/bin/gh` or `gh`).
+    #[arg(long)]
+    pub gh_bin: Option<PathBuf>,
+
+    /// Temporal gRPC address override.
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Temporal namespace override.
+    #[arg(long)]
+    pub namespace: Option<String>,
+
+    /// Temporal CLI profile name (default: `default`).
+    #[arg(long, default_value = "default")]
+    pub profile: String,
+
+    /// Emit structured JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecheckBaseReport {
+    pub project_id: String,
+    pub repo: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub workflow_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -446,7 +497,323 @@ pub async fn run_ctl_project(args: ProjectArgs) -> Result<(), ProjectCliError> {
             }
             Ok(())
         }
+        ProjectCommands::RecheckBase(recheck_args) => {
+            let emit_json = recheck_args.json;
+            let report = recheck_base_project(&state_dir, recheck_args).await?;
+            if emit_json {
+                let rendered = serde_json::to_string_pretty(&report)
+                    .map_err(|e| ProjectCliError::Serialize(e.to_string()))?;
+                println!("{rendered}");
+            } else {
+                println!(
+                    "dispatched base-branch tsf/check recheck for project '{}' ({} @ {} {}): {}",
+                    report.project_id,
+                    report.repo,
+                    report.branch,
+                    &report.head_sha[..report.head_sha.len().min(12)],
+                    report.workflow_id
+                );
+            }
+            Ok(())
+        }
     }
+}
+
+/// Validated project & primary repo metadata for `tsf ctl project recheck-base`.
+#[derive(Debug, Clone)]
+pub struct ValidatedRecheckBaseProject {
+    pub project: ProjectEntry,
+    pub primary: ProjectRepoEntry,
+    pub owner: String,
+    pub repo: String,
+}
+
+/// Validate `host.toml` + `projects.toml` before dispatching a same-SHA base-branch recheck
+/// (Round 9 P1-3 + Round 10 P1-3): fails closed unless project exists, `enabled == true`,
+/// `ci.publish_base_checks == true`, primary repo resolves canonical `(owner, repo)` via
+/// `effective_owner_and_name()`, and host is bound to standard `github.com`.
+pub fn validate_recheck_base_project(
+    state_dir: &Path,
+    project_id: &str,
+) -> Result<ValidatedRecheckBaseProject, ProjectCliError> {
+    let trimmed_pid = project_id.trim();
+    if trimmed_pid.is_empty() {
+        return Err(ConfigError::Validation("project_id must not be empty".into()).into());
+    }
+    let _host_lock = HostConfigFlockGuard::acquire(state_dir)
+        .map_err(|e| ConfigError::Validation(format!("failed acquiring host.toml lock: {e}")))?;
+    let host_toml_path = state_dir.join("host.toml");
+    let host_raw = fs::read_to_string(&host_toml_path).map_err(|e| {
+        ConfigError::Validation(format!("failed reading {}: {e}", host_toml_path.display()))
+    })?;
+    let host_cfg = HostConfig::from_toml_str(&host_raw)?;
+
+    let _reg_lock = RegistryFlockGuard::acquire(state_dir)
+        .map_err(|e| ConfigError::Validation(format!("failed acquiring projects.toml lock: {e}")))?;
+    let projects_path = state_dir.join("projects.toml");
+    let projects_raw = fs::read_to_string(&projects_path).map_err(|e| {
+        ConfigError::Validation(format!("failed reading {}: {e}", projects_path.display()))
+    })?;
+    let projects_cfg = ProjectsConfig::from_toml_str(&projects_raw)?;
+    let project = projects_cfg
+        .projects
+        .iter()
+        .find(|p| p.project_id == trimmed_pid)
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "project '{trimmed_pid}' not found in {}",
+                projects_path.display()
+            ))
+        })?
+        .clone();
+    tsf_adapters::onboarding_receipt::validate_project_repos_github_com_configured(
+        &project,
+        Some(&host_cfg),
+    )
+    .map_err(ConfigError::Validation)?;
+    if !project.enabled {
+        return Err(ConfigError::Validation(format!(
+            "project '{}' is disabled/paused; re-enable it before running recheck-base",
+            project.project_id
+        ))
+        .into());
+    }
+    if !project.ci.publish_base_checks {
+        return Err(ConfigError::Validation(format!(
+            "project '{}' has [projects.ci].publish_base_checks = false; enable base-branch checks first",
+            project.project_id
+        ))
+        .into());
+    }
+    let primary = project
+        .primary_repo()
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "project '{}' has no primary repository configured",
+                project.project_id
+            ))
+        })?
+        .clone();
+    if primary.effective_git_host_id() != GitHostId::github() {
+        return Err(ConfigError::Validation(format!(
+            "project '{}' primary repository '{}' is not bound to github.com",
+            project.project_id,
+            primary.full_name()
+        ))
+        .into());
+    }
+    let (owner, repo) = primary
+        .effective_owner_and_name()
+        .map(|(o, r)| (o.to_string(), r.to_string()))
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "project '{}' primary repository '{}' could not resolve canonical owner/name",
+                project.project_id,
+                primary.full_name()
+            ))
+        })?;
+    Ok(ValidatedRecheckBaseProject {
+        project,
+        primary,
+        owner,
+        repo,
+    })
+}
+
+/// Format a unique Temporal workflow ID for a same-SHA base-branch `tsf/check` recheck so
+/// Temporal never rejects an operator rerun with `WorkflowExecutionAlreadyStarted` (Round 9 P1-3).
+pub fn format_recheck_base_workflow_id(
+    project_id: &str,
+    git_host: &str,
+    owner: &str,
+    repo: &str,
+    head_sha: &str,
+    rerun_token: &str,
+) -> String {
+    let short_sha = &head_sha[..head_sha.len().min(12)];
+    let clean_token: String = rerun_token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(36)
+        .collect();
+    let token = if clean_token.is_empty() {
+        "rerun".to_string()
+    } else {
+        clean_token
+    };
+    format!(
+        "sched/{project_id}/post-merge-base-check-{git_host}/{}/{}/{short_sha}/recheck-{token}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase(),
+    )
+}
+
+fn query_live_github_default_branch_and_head(
+    owner: &str,
+    repo: &str,
+    branch_assertion: Option<&str>,
+    gh_bin: Option<&Path>,
+) -> Result<(String, String), ProjectCliError> {
+    let gh = gh_bin.map(PathBuf::from).unwrap_or_else(|| {
+        let homebrew = Path::new("/opt/homebrew/bin/gh");
+        if homebrew.is_file() {
+            homebrew.to_path_buf()
+        } else {
+            PathBuf::from("gh")
+        }
+    });
+    // Round 10 P1-2: ALWAYS fetch the repository's authoritative live default branch from
+    // github.com; treat `--branch` strictly as an assertion against it so a feature branch
+    // can NEVER receive a `BaseBranch` verdict!
+    let out = std::process::Command::new(&gh)
+        .env("GH_HOST", "github.com")
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            &format!("repos/{owner}/{repo}"),
+            "--jq",
+            ".default_branch",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(ConfigError::Validation(format!(
+            "gh api repos/{owner}/{repo} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+        .into());
+    }
+    let default_branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if default_branch.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "empty default_branch returned for '{owner}/{repo}'"
+        ))
+        .into());
+    }
+    if let Some(expected_branch) = branch_assertion.map(str::trim).filter(|s| !s.is_empty())
+        && expected_branch != default_branch
+    {
+        return Err(ConfigError::Validation(format!(
+            "--branch '{expected_branch}' does not match authoritative default_branch '{default_branch}' for '{owner}/{repo}'; refusing to run BaseBranch check on a non-default branch"
+        ))
+        .into());
+    }
+    let head_out = std::process::Command::new(&gh)
+        .env("GH_HOST", "github.com")
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            &format!("repos/{owner}/{repo}/git/ref/heads/{default_branch}"),
+            "--jq",
+            ".object.sha",
+        ])
+        .output()?;
+    if !head_out.status.success() {
+        return Err(ConfigError::Validation(format!(
+            "gh api repos/{owner}/{repo}/git/ref/heads/{default_branch} failed: {}",
+            String::from_utf8_lossy(&head_out.stderr).trim()
+        ))
+        .into());
+    }
+    let head_sha = String::from_utf8_lossy(&head_out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ConfigError::Validation(format!(
+            "unexpected non-40-hex HEAD SHA '{head_sha}' for '{owner}/{repo}@{default_branch}'"
+        ))
+        .into());
+    }
+    Ok((default_branch, head_sha))
+}
+
+/// Execute `tsf ctl project recheck-base <PROJECT_ID>` (Round 9 P1-3 + Round 10 P1-2/P1-3):
+/// validates the enrolled project, resolves canonical `(owner, repo)` via
+/// `effective_owner_and_name()`, queries live `github.com` authoritative default-branch `HEAD`,
+/// and starts a fresh `ScheduledTriggerWorkflow` (`PostMergeBaseCheck`) with a unique rerun
+/// workflow ID so a fresh `BaseBranch` `tsf/check` Brake publication is recorded on that `HEAD`.
+pub async fn recheck_base_project(
+    state_dir: &Path,
+    args: ProjectRecheckBaseArgs,
+) -> Result<RecheckBaseReport, ProjectCliError> {
+    let validated = validate_recheck_base_project(state_dir, &args.project_id)?;
+    let owner = validated.owner.clone();
+    let repo = validated.repo.clone();
+    let branch_assertion = args.branch.clone();
+    let gh_bin = args.gh_bin.clone();
+
+    let (branch, live_head_sha) = tokio::task::spawn_blocking(move || {
+        query_live_github_default_branch_and_head(
+            &owner,
+            &repo,
+            branch_assertion.as_deref(),
+            gh_bin.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ProjectCliError::Temporal(format!("github head lookup task failed: {e}")))??;
+
+    if let Some(ref requested_sha) = args.sha {
+        let req_norm = requested_sha.trim().to_ascii_lowercase();
+        if req_norm != live_head_sha {
+            return Err(ConfigError::Validation(format!(
+                "requested --sha '{req_norm}' does not match live '{}/{}@{branch}' HEAD '{live_head_sha}'",
+                validated.owner, validated.repo
+            ))
+            .into());
+        }
+    }
+
+    let rerun_token = format!("{}-{}", current_unix_ms(), std::process::id());
+    let workflow_id = format_recheck_base_workflow_id(
+        &validated.project.project_id,
+        "github",
+        &validated.owner,
+        &validated.repo,
+        &live_head_sha,
+        &rerun_token,
+    );
+    let short_sha = &live_head_sha[..live_head_sha.len().min(12)];
+    let input = ScheduledTriggerInput {
+        schedule_name: format!("recheck-base-{short_sha}-{rerun_token}"),
+        project_id: validated.project.project_id.clone(),
+        task_kind: ScheduledTaskKind::PostMergeBaseCheck(ScheduledPostMergeBaseCheckInput {
+            owner: validated.owner.clone(),
+            repo: validated.repo.clone(),
+            git_host: Some("github".to_string()),
+            base_sha: live_head_sha.clone(),
+            pool: RunnerPool::LinuxStandard,
+            autonomy_mode: validated.project.autonomy_mode,
+            publish_base_checks: Some(true),
+        }),
+        timing: WorkflowTimingConfig::default(),
+    };
+
+    let client = connect_temporal_client(
+        args.address.as_deref(),
+        args.namespace.as_deref(),
+        &args.profile,
+    )
+    .await
+    .map_err(|e| ProjectCliError::Temporal(e.to_string()))?;
+
+    client
+        .start_workflow(
+            ScheduledTriggerWorkflow::run,
+            input,
+            WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &workflow_id).build(),
+        )
+        .await
+        .map_err(|e| ProjectCliError::Temporal(e.to_string()))?;
+
+    Ok(RecheckBaseReport {
+        project_id: validated.project.project_id,
+        repo: validated.primary.full_name(),
+        branch,
+        head_sha: live_head_sha,
+        workflow_id,
+    })
 }
 
 /// Validate enrolled paired `primary` ↔ `public_release` configuration + SemVer `<vX.Y.Z>` tag and
@@ -1448,5 +1815,210 @@ esac
                 "HTTPS fetch auth fallback must pin GH_HOST=github.com and --hostname github.com, got: {line}"
             );
         }
+    }
+
+    #[test]
+    fn round9_p1_3_recheck_base_cli_validation_and_unique_workflow_id() {
+        use clap::Parser as _;
+
+        #[derive(Debug, clap::Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            project: ProjectArgs,
+        }
+
+        let parsed = TestCli::try_parse_from([
+            "tsf",
+            "recheck-base",
+            "shelfarr",
+            "--sha",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "--json",
+        ])
+        .expect("recheck-base CLI args should parse cleanly");
+        match parsed.project.command {
+            ProjectCommands::RecheckBase(args) => {
+                assert_eq!(args.project_id, "shelfarr");
+                assert_eq!(
+                    args.sha.as_deref(),
+                    Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")
+                );
+                assert!(args.json);
+            }
+            other => panic!("expected RecheckBase, got {other:?}"),
+        }
+
+        let wf_a = format_recheck_base_workflow_id(
+            "shelfarr",
+            "github",
+            "MikeAcJones",
+            "Shelfarr",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "1766000001-1",
+        );
+        let wf_b = format_recheck_base_workflow_id(
+            "shelfarr",
+            "github",
+            "MikeAcJones",
+            "Shelfarr",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            "1766000002-2",
+        );
+        assert_eq!(
+            wf_a,
+            "sched/shelfarr/post-merge-base-check-github/mikeacjones/shelfarr/9f86d081884c/recheck-1766000001-1"
+        );
+        assert_ne!(wf_a, wf_b, "same-SHA reruns MUST produce unique workflow IDs");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path();
+        fs::write(
+            state_dir.join("host.toml"),
+            r#"
+version = 1
+[temporal]
+profile = "tsf"
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 2
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 60
+run_archive_ceiling_gib = 40
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 1
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 15
+reserve_pct_agy_3p = 15
+reserve_pct_codex_chatgpt = 15
+[signing]
+committer_name = "tsf-factory[bot]"
+committer_email = "tsf-factory@example.com"
+ssh_signing_keychain_account = "tsf-ssh-sign"
+codesign_cert_sha1 = "0123456789abcdef0123456789abcdef01234567"
+[github]
+[observability]
+ops_repo = "mikeacjones/tsf-ops"
+desktop_notifications = false
+[git_hosts.github]
+adapter = "github"
+[ticket_trackers.github]
+adapter = "github"
+"#,
+        )
+        .unwrap();
+
+        let mk_projects = |enabled: bool, publish_base_checks: bool| {
+            format!(
+                r#"
+version = 1
+[[projects]]
+project_id = "shelfarr"
+enabled = {enabled}
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+[projects.ci]
+publish_base_checks = {publish_base_checks}
+[[projects.repos]]
+git_host = "github"
+repository = "mikeacjones/shelfarr"
+role = "primary"
+"#
+            )
+        };
+
+        // Disabled project -> fails closed.
+        fs::write(state_dir.join("projects.toml"), mk_projects(false, true)).unwrap();
+        assert!(validate_recheck_base_project(state_dir, "shelfarr").is_err());
+
+        // publish_base_checks = false -> fails closed.
+        fs::write(state_dir.join("projects.toml"), mk_projects(true, false)).unwrap();
+        assert!(validate_recheck_base_project(state_dir, "shelfarr").is_err());
+
+        // Enabled + publish_base_checks = true with ONLY canonical `repository = "mikeacjones/shelfarr"`
+        // (no legacy owner/name fields!) -> resolves canonical owner/repo cleanly (Round 10 P1-3)!
+        fs::write(state_dir.join("projects.toml"), mk_projects(true, true)).unwrap();
+        let validated = validate_recheck_base_project(state_dir, "shelfarr").unwrap();
+        assert_eq!(validated.project.project_id, "shelfarr");
+        assert_eq!(validated.owner, "mikeacjones");
+        assert_eq!(validated.repo, "shelfarr");
+        assert_eq!(validated.primary.full_name(), "mikeacjones/shelfarr");
+
+        // Round 10 P1-2 & P1-3: Mock `gh` script verifying:
+        // 1. Canonical owner/repo (`repos/mikeacjones/shelfarr`) is queried (never `repos//`),
+        // 2. `--branch feature/not-default` fails closed against authoritative `main`,
+        // 3. `--branch main` or `None` succeeds and resolves live `HEAD` SHA!
+        let gh_log = tmp.path().join("gh-recheck.log");
+        let mock_gh = tmp.path().join("mock-gh-recheck.sh");
+        let gh_script = format!(
+            r#"#!/bin/sh
+set -eu
+printf 'GH_HOST=%s | ARGS=%s\n' "${{GH_HOST:-}}" "$*" >> "{log}"
+case "$*" in
+  "api --hostname github.com repos/mikeacjones/shelfarr --jq .default_branch")
+    echo main
+    ;;
+  "api --hostname github.com repos/mikeacjones/shelfarr/git/ref/heads/main --jq .object.sha")
+    echo 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b
+    ;;
+  *)
+    printf 'unexpected gh call: %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = gh_log.display(),
+        );
+        fs::write(&mock_gh, gh_script).unwrap();
+        fs::set_permissions(&mock_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err_feature = query_live_github_default_branch_and_head(
+            &validated.owner,
+            &validated.repo,
+            Some("feature/not-default"),
+            Some(&mock_gh),
+        )
+        .expect_err("--branch feature/not-default MUST fail closed against authoritative default_branch");
+        assert!(
+            err_feature
+                .to_string()
+                .contains("does not match authoritative default_branch 'main'"),
+            "unexpected error: {err_feature}"
+        );
+
+        let (resolved_branch, resolved_sha) = query_live_github_default_branch_and_head(
+            &validated.owner,
+            &validated.repo,
+            Some("main"),
+            Some(&mock_gh),
+        )
+        .expect("matching --branch main should resolve live HEAD");
+        assert_eq!(resolved_branch, "main");
+        assert_eq!(resolved_sha, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b");
+
+        let logged = fs::read_to_string(&gh_log).unwrap();
+        assert!(
+            logged.contains("GH_HOST=github.com | ARGS=api --hostname github.com repos/mikeacjones/shelfarr --jq .default_branch"),
+            "expected canonical repos/mikeacjones/shelfarr lookup, got:\n{logged}"
+        );
+        assert!(
+            !logged.contains("feature/not-default"),
+            "feature branch ref MUST NEVER be queried:\n{logged}"
+        );
     }
 }

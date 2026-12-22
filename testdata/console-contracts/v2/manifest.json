@@ -1,10 +1,11 @@
 {
   "contract_version": 2,
-  "schema_sha256": "1ce390e333a66a1e8ffa221dd3bb81653c3222debc6cb875e599e58a7b2ada7c",
+  "schema_sha256": "1e120e8437f36bbb43e061b915fc8ede7b2721a5ff094baa5a1398a11c12e067",
   "session_event_schema_version": 1,
   "fixtures": {
     "brake_publications_v2.json": "853b267d5e0bf235e53bcfb02347e6d340a7f6451ce7a469f2913211fc756897",
-    "meta_v2.json": "8026c2cb7f6978b1d99605133ced53c012e0dfe041c5db7c4f05ef21c9b9e580",
+    "meta_v2.json": "bf1cf9826fc4bab1f379120f0a9d7f1cca7a77440d8f2e80dd26236eacd93c98",
+    "onboarding_ci_migration_pr_v2.json": "f81fe23d0264f6367b5bf2860256d9c05a086ce4b0ed5794b7f8b441621d9dcb",
     "onboarding_ci_migration_preview_v2.json": "f81a6c5a2dd889861355c7c116f83bad3ba8f6480278111cddfea2e8b5d1b99a",
     "platforms_v2.json": "a21a61b1130f9d71db789fccefe424018e7be04024d65839305ee9e8704366b3",
     "pr_refs_forgejo_v2.json": "64305f37c9103e2b5fc7a7738ed8cf6667e19272827fd89bceda726005b30ded",

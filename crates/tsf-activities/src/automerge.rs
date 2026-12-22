@@ -13,8 +13,10 @@ use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::gh_rulesets::{
-    GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+    GhCliRulesetClient, ReconcileRepoProtectionsRequest, ReconcileRequiredChecksOutcome,
+    RepoProtectionReport,
 };
+use tsf_policy::console_contracts_v2::RequiredStatusChecksSnapshot;
 use tsf_adapters::git_host::{ConditionalMergeRequest, GitHost};
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{HumanSurface, OpsFaultReport};
@@ -57,6 +59,33 @@ pub trait RulesetProtectionReconciler: Send + Sync {
     fn pinned_to_hostname(&self, _hostname: &str) -> Option<Arc<dyn RulesetProtectionReconciler>> {
         None
     }
+
+    /// Inspect live default-branch required status checks across classic branch protection and
+    /// GitHub Repository Rulesets. Fail-closed default returns an error unless implemented.
+    fn inspect_required_status_checks(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _default_branch: &str,
+    ) -> Result<RequiredStatusChecksSnapshot, String> {
+        Err("required status check inspection is not supported by this reconciler".to_string())
+    }
+
+    /// Remove explicitly authorized retired CI check contexts from default-branch protections
+    /// while preserving `tsf/*` and returning a recoverable pre-change snapshot. When
+    /// `expected_pre_snapshot` is provided, fails closed on concurrent drift and verifies live
+    /// post-write state.
+    fn remove_required_status_checks(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _default_branch: &str,
+        _expected_head_sha: &str,
+        _contexts_to_remove: &[String],
+        _expected_pre_snapshot: Option<&RequiredStatusChecksSnapshot>,
+    ) -> Result<ReconcileRequiredChecksOutcome, String> {
+        Err("required status check reconciliation is not supported by this reconciler".to_string())
+    }
 }
 
 /// Production [`RulesetProtectionReconciler`] backed by [`GhCliRulesetClient`].
@@ -93,6 +122,38 @@ impl RulesetProtectionReconciler for LiveGhRulesetProtectionReconciler {
         Some(Arc::new(LiveGhRulesetProtectionReconciler::new(
             self.client.clone().with_hostname(hostname),
         )))
+    }
+
+    fn inspect_required_status_checks(
+        &self,
+        owner: &str,
+        repo: &str,
+        default_branch: &str,
+    ) -> Result<RequiredStatusChecksSnapshot, String> {
+        self.client
+            .inspect_default_branch_required_status_checks(owner, repo, default_branch)
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove_required_status_checks(
+        &self,
+        owner: &str,
+        repo: &str,
+        default_branch: &str,
+        expected_head_sha: &str,
+        contexts_to_remove: &[String],
+        expected_pre_snapshot: Option<&RequiredStatusChecksSnapshot>,
+    ) -> Result<ReconcileRequiredChecksOutcome, String> {
+        self.client
+            .remove_default_branch_required_status_checks(
+                owner,
+                repo,
+                default_branch,
+                expected_head_sha,
+                contexts_to_remove,
+                expected_pre_snapshot,
+            )
+            .map_err(|e| e.to_string())
     }
 }
 

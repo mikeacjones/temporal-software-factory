@@ -436,11 +436,19 @@ pub fn decode_github_webhook(
                 web_url: Some(format!("{base_web}/{repo_slug}/issues/{num}")),
             });
 
+            let repo_default_branch =
+                str_at(payload, &["repository", "default_branch"]).unwrap_or("main");
+            let check_branch = head_branch
+                .map(str::trim)
+                .filter(|b| !b.is_empty() && *b == repo_default_branch)
+                .map(str::to_string);
+
             Ok(GitHubWebhookDecoded::Trigger(Box::new(
                 NormalizedTrigger::BrakeRerunRequested {
                     repository,
                     pull_request,
                     ticket,
+                    check_branch,
                     head_sha,
                     check_context,
                     authority: AuthorityContext::Operator,

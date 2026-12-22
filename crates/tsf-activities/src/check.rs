@@ -4182,6 +4182,7 @@ impl LiveCheckEffectsPublisher {
         now_ms: i64,
         brake_intent: Option<&BrakePublicationIntent>,
         companion_brake_intents: &[BrakePublicationIntent],
+        is_base_comparison: bool,
     ) -> Result<(bool, Option<tsf_policy::trigger::BrakePublicationRecord>), ActivityError> {
         let record = RunRecord {
             run_ulid: input.run_id.to_string(),
@@ -4353,8 +4354,33 @@ impl LiveCheckEffectsPublisher {
                 post_merge_base_break_at_ms,
                 brake_intent,
                 companion_brake_intents,
+                is_base_comparison,
             })
             .map_err(|e| ledger_activity_err("record_check_outcome_and_publication_intent", e))?;
+
+        // Round 11 P1-6 + Round 12 P1-1: Persist `.tsf.toml` SHA-256 and ACTUALLY EXECUTED,
+        // PASSING Check group names on the `brake_publications` row ONLY when:
+        // 1. The aggregate run succeeded and EVERY recorded step in `step_results` passed,
+        // 2. Head `.tsf.toml` matches `input.check_config_sha`,
+        // 3. For PR runs (`!is_base_check`), `evaluate_base_anchored_repo_config` against
+        //    `base_sha` `.tsf.toml` proves ZERO base-anchored policy-floor substitution/downgrade
+        //    occurred (so `human_merge` keeping an older base command NEVER credits the new
+        //    head `.tsf.toml` SHA/groups!), AND
+        // 4. Every declared check step of each credited Check group actually appeared as
+        //    `passed == true` in `input.step_results`!
+        if let Some(intent) = brake_intent
+            && let Some(ref sd) = self.state_dir
+            && let Some((verified_sha, covered_groups)) =
+                derive_verified_brake_coverage(sd, input, is_base_comparison)
+        {
+            guard
+                .record_brake_publication_coverage(
+                    &intent.external_id,
+                    Some(&verified_sha),
+                    &covered_groups,
+                )
+                .map_err(|e| ledger_activity_err("record_brake_publication_coverage", e))?;
+        }
 
         Ok((base_check_cache.is_some(), pub_record))
     }
@@ -4559,7 +4585,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
 
             // 2. Persist `runs` (+ `runs_fts`), `ci_health`, `base_check_cache`, and `events` in `runs-ledger.db`.
             let (base_cache_written, _) =
-                self.persist_check_ledger_rows(&input, &repo_slug, now_ms, None, &[])?;
+                self.persist_check_ledger_rows(&input, &repo_slug, now_ms, None, &[], false)?;
 
             // 3. Circuit-breaker & global `tsf:ops` alert when triggered.
             self.trigger_post_persist_alerts(&input, &repo_slug).await;
@@ -4731,6 +4757,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                 now_ms,
                 Some(&intent),
                 &companion_intents,
+                input.is_base_comparison,
             )?;
 
             let effects_run_id = effects.run_id.to_string();
@@ -5965,9 +5992,201 @@ pub fn prefix_repo_relative_artifact_glob(repo_dir: &str, glob: &str) -> String 
     format!("{repo_prefix}{rel}")
 }
 
+/// Derive `(verified_tsf_toml_sha256, covered_check_groups)` STRICTLY from actually executed,
+/// passing Check group steps AND effective configuration parity without base-anchored policy-floor
+/// substitution (Round 12 P1-1).
+///
+/// Fails closed (`None`) whenever:
+/// - `input.conclusion != Success` or `is_base_comparison == true` or `check_config_sha` is empty,
+/// - `input.step_results` is empty or contains any non-passing step,
+/// - head `.tsf.toml` cannot be read from the repo's bare mirror or its SHA-256 != `check_config_sha`,
+/// - for PR runs (`!input.is_base_check`): `base_sha` is absent/unreadable OR
+///   `evaluate_base_anchored_repo_config(Some(&base_cfg), &head_cfg, HumanMerge)` detects ANY
+///   policy-floor relaxation or effective Check-group command/requirement divergence from `head_cfg`
+///   (e.g. `human_merge` kept an older base command when the PR edited a check step!), OR
+/// - zero Check groups in `head_cfg.effective_check_groups()` had EVERY declared check step
+///   actually execute and pass in `input.step_results`.
+pub fn derive_verified_brake_coverage(
+    state_dir: &Path,
+    input: &PublishCheckEffectsInput,
+    is_base_comparison: bool,
+) -> Option<(String, Vec<String>)> {
+    if is_base_comparison || input.conclusion != CheckRunConclusion::Success {
+        return None;
+    }
+    let cfg_sha = input.check_config_sha.trim();
+    if cfg_sha.is_empty()
+        || input.step_results.is_empty()
+        || input.step_results.iter().any(|s| !s.passed)
+    {
+        return None;
+    }
+
+    let mirrors = BareMirrorStore::in_state_dir(state_dir);
+    let mirror_path = mirrors.repo_mirror_path(&input.owner, &input.repo).ok()?;
+    if !mirror_path.exists() {
+        return None;
+    }
+
+    // Round 13 P1-1: Use `read_blob_at_verified_commit_from_git_dir` for BOTH head and base
+    // `.tsf.toml` reads so missing/unreadable commits fail closed (`None`), permitting absent
+    // `.tsf.toml` ONLY when the commit and its tree are verified!
+    let head_bytes = tsf_adapters::git_mirror::read_blob_at_verified_commit_from_git_dir(
+        &mirror_path,
+        &input.head_sha,
+        ".tsf.toml",
+    )
+    .ok()??;
+    if !tsf_adapters::crypto::sha256_hex(&head_bytes).eq_ignore_ascii_case(cfg_sha) {
+        return None;
+    }
+    let head_str = std::str::from_utf8(&head_bytes).ok()?;
+    let head_cfg = RepoConfig::from_toml_str(head_str).ok()?;
+    let head_groups = head_cfg.effective_check_groups();
+    if head_groups.is_empty() {
+        return None;
+    }
+
+    // For PR runs (`!is_base_check`), prove that base-anchored policy floor did NOT substitute or
+    // preserve older base commands/requirements under `human_merge`!
+    if !input.is_base_check {
+        let base_sha = input
+            .base_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let base_bytes_opt = tsf_adapters::git_mirror::read_blob_at_verified_commit_from_git_dir(
+            &mirror_path,
+            base_sha,
+            ".tsf.toml",
+        )
+        .ok()?;
+        if let Some(base_bytes) = base_bytes_opt {
+            let base_str = std::str::from_utf8(&base_bytes).ok()?;
+            let base_cfg = RepoConfig::from_toml_str(base_str).ok()?;
+            let floor = evaluate_base_anchored_repo_config(
+                Some(&base_cfg),
+                &head_cfg,
+                AutonomyMode::HumanMerge,
+            );
+            if !floor.relaxations.is_empty() {
+                return None;
+            }
+            // Independently verify every effective group's commands, prep commands, and
+            // requirements match `head_cfg` 1-to-1 (never crediting substituted config!).
+            if floor.effective_check_groups.len() != head_groups.len() {
+                return None;
+            }
+            for head_grp in &head_groups {
+                let eff_grp = floor
+                    .effective_check_groups
+                    .iter()
+                    .find(|g| g.name == head_grp.name)?;
+                if eff_grp.effective_requirements(&head_cfg.runner)
+                    != head_grp.effective_requirements(&head_cfg.runner)
+                    || eff_grp.prep_commands != head_grp.prep_commands
+                    || eff_grp.checks.len() != head_grp.checks.len()
+                {
+                    return None;
+                }
+                for (eff_step, head_step) in eff_grp.checks.iter().zip(head_grp.checks.iter()) {
+                    if eff_step.name != head_step.name
+                        || eff_step.cmd != head_step.cmd
+                        || eff_step.tier != head_step.tier
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Round 13 P1-2 + Round 14 P1-1: Match ONLY the exact untrimmed canonical step-name
+    // representation emitted by the workflow (single-group: exact `chk.name`; multi-group: exact
+    // `format!("{}/{}", group.name, chk.name)` from `aggregate_check_group_outcomes`).
+    // Pre-scan EVERY declared `(group, check)` across `head_groups` BEFORE assigning any coverage
+    // and refuse to credit ANY group involved in a canonical-name collision (e.g. group `ci`
+    // declaring `test/unit` colliding with group `ci/test` declaring `unit` on `ci/test/unit`)!
+    let single_group = head_groups.len() == 1;
+    let mut canonical_claim_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut group_canonical_names: Vec<(&str, Vec<String>)> = Vec::with_capacity(head_groups.len());
+    for group in &head_groups {
+        let mut names = Vec::with_capacity(group.checks.len());
+        for chk in &group.checks {
+            let canonical_name = if single_group {
+                chk.name.clone()
+            } else {
+                format!("{}/{}", group.name, chk.name)
+            };
+            *canonical_claim_counts
+                .entry(canonical_name.clone())
+                .or_insert(0) += 1;
+            names.push(canonical_name);
+        }
+        group_canonical_names.push((group.name.as_str(), names));
+    }
+    let ambiguous_canonical_names: BTreeSet<String> = canonical_claim_counts
+        .into_iter()
+        .filter_map(|(name, count)| (count > 1).then_some(name))
+        .collect();
+
+    let mut passing_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for step in &input.step_results {
+        if step.passed {
+            *passing_counts.entry(step.name.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut covered_groups: BTreeSet<String> = BTreeSet::new();
+    for (group_name, canonical_names) in group_canonical_names {
+        if canonical_names.is_empty() {
+            continue;
+        }
+        if canonical_names
+            .iter()
+            .any(|name| ambiguous_canonical_names.contains(name))
+        {
+            continue;
+        }
+        let all_distinct_steps_passed = canonical_names
+            .iter()
+            .all(|name| passing_counts.get(name).copied().unwrap_or(0) >= 1);
+        if all_distinct_steps_passed {
+            for name in canonical_names {
+                if let Some(rem) = passing_counts.get_mut(&name) {
+                    *rem = rem.saturating_sub(1);
+                }
+            }
+            covered_groups.insert(group_name.to_string());
+        }
+    }
+
+    if covered_groups.is_empty() {
+        return None;
+    }
+    Some((
+        cfg_sha.to_ascii_lowercase(),
+        covered_groups.into_iter().collect(),
+    ))
+}
+
 #[cfg(test)]
 mod artifact_glob_prefix_tests {
-    use super::prefix_repo_relative_artifact_glob;
+    use super::{
+        CheckEffectsPublisher, LiveCheckEffectsPublisher, derive_verified_brake_coverage,
+        prefix_repo_relative_artifact_glob,
+    };
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::git_mirror::BareMirrorStore;
+    use tsf_adapters::ledger::RunsLedger;
+    use tsf_policy::config::{RepoRole, RunnerPool};
+    use tsf_policy::fault::CheckRunConclusion;
+    use tsf_policy::id::RunId;
+    use tsf_policy::trigger::PublicationReceipt;
+    use tsf_workflows::activities::{
+        CheckStepResult, CiHealthKind, PersistBrakeOutcomeInput, PublishCheckEffectsInput,
+    };
 
     #[test]
     fn round15_p1_8_prefix_never_skips_repo_dir_when_glob_starts_with_repo_name() {
@@ -5983,5 +6202,711 @@ mod artifact_glob_prefix_tests {
             prefix_repo_relative_artifact_glob("shelfarr", "web/test-results/**"),
             "shelfarr/web/test-results/**"
         );
+    }
+
+    fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn round12_p1_1_pr_coverage_rejects_base_floor_downgrade_and_credits_only_executed_groups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Build a real git bare mirror under `<state_dir>/mirrors/...` with 3 commits:
+        // - base_sha: 2 Check groups (`rust-and-web` with `cargo test --old`, `playwright-e2e` with `npm test`)
+        // - head_altered_sha: edits `rust-and-web` check command to `cargo test --new` (triggering `human_merge` policy floor!)
+        // - head_clean_sha: identical commands + adds 3rd group `container-verify` (ZERO policy floor relaxation!)
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git_ok(&work, &["init", "-b", "main"]);
+        git_ok(&work, &["config", "user.name", "Test"]);
+        git_ok(&work, &["config", "user.email", "test@example.com"]);
+        git_ok(&work, &["config", "commit.gpgsign", "false"]);
+
+        let base_toml = r#"version = 2
+[runner]
+os = "linux"
+arch = "arm64"
+resources = "standard"
+timeout_minutes = 15
+
+[[check_groups]]
+name = "rust-and-web"
+[[check_groups.checks]]
+name = "rust-tests"
+tier = "hermetic"
+cmd = "cargo test --old"
+
+[[check_groups]]
+name = "playwright-e2e"
+[[check_groups.checks]]
+name = "e2e"
+tier = "host"
+cmd = "npm test"
+"#;
+        assert!(
+            tsf_policy::config::RepoConfig::from_toml_str(base_toml).is_ok(),
+            "base_toml must parse cleanly"
+        );
+        std::fs::write(work.join(".tsf.toml"), base_toml).unwrap();
+        git_ok(&work, &["add", ".tsf.toml"]);
+        git_ok(&work, &["commit", "-m", "base"]);
+        let base_sha = git_ok(&work, &["rev-parse", "HEAD"]);
+
+        // Branch A: PR edits existing check command -> `human_merge` policy floor preserves `--old`!
+        git_ok(&work, &["checkout", "-b", "pr-altered"]);
+        let altered_toml = base_toml.replace("cargo test --old", "cargo test --new");
+        let altered_sha_hash = sha256_hex(altered_toml.as_bytes());
+        std::fs::write(work.join(".tsf.toml"), &altered_toml).unwrap();
+        git_ok(&work, &["add", ".tsf.toml"]);
+        git_ok(&work, &["commit", "-m", "alter cmd"]);
+        let head_altered_sha = git_ok(&work, &["rev-parse", "HEAD"]);
+
+        // Branch B: PR keeps existing commands untouched and adds `container-verify` (zero relaxation!)
+        git_ok(&work, &["checkout", "main"]);
+        git_ok(&work, &["checkout", "-b", "pr-clean"]);
+        let clean_toml = format!(
+            "{base_toml}\n[[check_groups]]\nname = \"container-verify\"\n[[check_groups.checks]]\nname = \"docker-verify\"\ntier = \"host\"\ncmd = \"docker build .\"\n"
+        );
+        let clean_sha_hash = sha256_hex(clean_toml.as_bytes());
+        std::fs::write(work.join(".tsf.toml"), &clean_toml).unwrap();
+        git_ok(&work, &["add", ".tsf.toml"]);
+        git_ok(&work, &["commit", "-m", "add container group"]);
+        let head_clean_sha = git_ok(&work, &["rev-parse", "HEAD"]);
+
+        let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+        let mirror_path = mirrors.repo_mirror_path("mikeacjones", "shelfarr").unwrap();
+        std::fs::create_dir_all(mirror_path.parent().unwrap()).unwrap();
+        git_ok(
+            tmp.path(),
+            &[
+                "clone",
+                "--bare",
+                work.to_str().unwrap(),
+                mirror_path.to_str().unwrap(),
+            ],
+        );
+
+        std::fs::write(
+            state_dir.join("projects.toml"),
+            r#"version = 1
+
+[[projects]]
+project_id = "shelfarr"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+ticket_tracker = "github"
+
+[projects.ci]
+publish_base_checks = true
+
+[[projects.repos]]
+repository = "mikeacjones/shelfarr"
+git_host = "github"
+role = "primary"
+"#,
+        )
+        .unwrap();
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+        ));
+        let publisher = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+            .with_state_dir(state_dir.clone());
+
+        let mk_input = |seq: u128, head_sha: &str, cfg_sha: &str, steps: Vec<CheckStepResult>| {
+            PublishCheckEffectsInput {
+                run_id: RunId::from_parts(1_766_000_010_000, seq),
+                workitem_id: "wi-r12-p1-1".into(),
+                project_id: "shelfarr".into(),
+                owner: "mikeacjones".into(),
+                repo: "shelfarr".into(),
+                git_host: Some("github".into()),
+                pr_number: Some(77),
+                issue_number: None,
+                head_sha: head_sha.into(),
+                base_sha: Some(base_sha.clone()),
+                epoch_id: 1,
+                pool: RunnerPool::LinuxStandard,
+                check_config_sha: cfg_sha.into(),
+                is_base_check: false,
+                publish_github_check: true,
+                conclusion: CheckRunConclusion::Success,
+                ci_health_kind: CiHealthKind::Pass,
+                fault_code: None,
+                failing_step: None,
+                failure_sig_hash: None,
+                title: "tsf/check passed".into(),
+                summary: "ok".into(),
+                excerpt: String::new(),
+                duration_ms: 1000,
+                started_at_ms: 1_766_000_010_000,
+                finished_at_ms: 1_766_000_011_000,
+                pinned_status_message: None,
+                loud_escalation_message: None,
+                add_labels: Vec::new(),
+                trigger_global_ops: false,
+                step_results: steps,
+                verified_companions: Vec::new(),
+            }
+        };
+
+        // Case (a): `human_merge` policy floor substituted `--old` for `--new` -> MUST NOT credit!
+        let altered_input = mk_input(
+            1,
+            &head_altered_sha,
+            &altered_sha_hash,
+            vec![
+                CheckStepResult {
+                    name: "rust-and-web/rust-tests".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+                CheckStepResult {
+                    name: "playwright-e2e/e2e".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+            ],
+        );
+        assert!(
+            derive_verified_brake_coverage(&state_dir, &altered_input, false).is_none(),
+            "human_merge policy floor substitution MUST NOT credit head .tsf.toml SHA/groups"
+        );
+        let out_a = publisher
+            .persist_brake_outcome(PersistBrakeOutcomeInput {
+                effects: altered_input,
+                is_base_comparison: false,
+                repo_role: Some(RepoRole::Primary),
+                publish_base_checks_override: Some(true),
+            })
+            .await
+            .unwrap();
+        {
+            let guard = ledger.lock().unwrap();
+            guard
+                .record_brake_publication_attempt_result(
+                    &out_a.external_id,
+                    Ok(&PublicationReceipt {
+                        external_id: out_a.external_id.clone(),
+                        external_check_id: Some("gh-r12-a".into()),
+                        published_sha: head_altered_sha.clone(),
+                        context_name: "tsf/check".into(),
+                        published_at_ms: 1_766_000_012_000,
+                    }),
+                    1_766_000_012_000,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                !guard
+                    .has_fresh_published_pr_brake_success(
+                        "shelfarr",
+                        "mikeacjones/shelfarr",
+                        1_766_000_000_000,
+                        &altered_sha_hash,
+                        &std::collections::BTreeSet::from(["rust-and-web".to_string()]),
+                    )
+                    .unwrap(),
+                "persisted row for base-floor-substituted run MUST fail closed on PR parity"
+            );
+        }
+
+        // Case (b): Clean `.tsf.toml`, but ONLY 2 of 3 groups actually executed in `step_results`
+        // -> ONLY those 2 groups are credited; `container-verify` MUST NOT be credited!
+        let partial_input = mk_input(
+            2,
+            &head_clean_sha,
+            &clean_sha_hash,
+            vec![
+                CheckStepResult {
+                    name: "rust-and-web/rust-tests".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+                CheckStepResult {
+                    name: "playwright-e2e/e2e".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+            ],
+        );
+        let (sha_b, groups_b) =
+            derive_verified_brake_coverage(&state_dir, &partial_input, false).unwrap();
+        assert_eq!(sha_b, clean_sha_hash);
+        assert_eq!(
+            groups_b,
+            vec!["playwright-e2e".to_string(), "rust-and-web".to_string()],
+            "unexecuted container-verify MUST NOT be credited"
+        );
+
+        // Case (c): Clean `.tsf.toml` with ALL 3 groups actually executed & passing -> persisted
+        // coverage credits all 3 groups and satisfies `has_fresh_published_pr_brake_success`!
+        let full_input = mk_input(
+            3,
+            &head_clean_sha,
+            &clean_sha_hash,
+            vec![
+                CheckStepResult {
+                    name: "rust-and-web/rust-tests".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+                CheckStepResult {
+                    name: "playwright-e2e/e2e".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+                CheckStepResult {
+                    name: "container-verify/docker-verify".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+            ],
+        );
+        let out_c = publisher
+            .persist_brake_outcome(PersistBrakeOutcomeInput {
+                effects: full_input,
+                is_base_comparison: false,
+                repo_role: Some(RepoRole::Primary),
+                publish_base_checks_override: Some(true),
+            })
+            .await
+            .unwrap();
+        {
+            let guard = ledger.lock().unwrap();
+            guard
+                .record_brake_publication_attempt_result(
+                    &out_c.external_id,
+                    Ok(&PublicationReceipt {
+                        external_id: out_c.external_id.clone(),
+                        external_check_id: Some("gh-r12-c".into()),
+                        published_sha: head_clean_sha,
+                        context_name: "tsf/check".into(),
+                        published_at_ms: 1_766_000_015_000,
+                    }),
+                    1_766_000_015_000,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                guard
+                    .has_fresh_published_pr_brake_success(
+                        "shelfarr",
+                        "mikeacjones/shelfarr",
+                        1_766_000_000_000,
+                        &clean_sha_hash,
+                        &std::collections::BTreeSet::from([
+                            "rust-and-web".to_string(),
+                            "playwright-e2e".to_string(),
+                            "container-verify".to_string(),
+                        ]),
+                    )
+                    .unwrap(),
+                "full passing non-downgraded PR run MUST satisfy PR Brake parity for all 3 groups"
+            );
+        }
+
+        // Case (d) — Round 13 P1-1: Missing base commit SHA in the bare mirror MUST fail closed
+        // (`None` coverage), NEVER silently skipping policy-floor comparison!
+        let mut missing_base_input = mk_input(
+            4,
+            &head_altered_sha,
+            &altered_sha_hash,
+            vec![
+                CheckStepResult {
+                    name: "rust-and-web/rust-tests".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+                CheckStepResult {
+                    name: "playwright-e2e/e2e".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 100,
+                },
+            ],
+        );
+        missing_base_input.base_sha = Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into());
+        assert!(
+            derive_verified_brake_coverage(&state_dir, &missing_base_input, false).is_none(),
+            "missing base_sha commit in bare mirror MUST fail closed instead of skipping policy-floor check"
+        );
+
+        // Case (e) — Round 13 P1-2: Single group `ci` declaring BOTH `test` and `ci/test` with
+        // ONLY `ci/test` passing MUST NOT credit group `ci` through `persist_brake_outcome`!
+        let single_grp_toml = r#"version = 2
+[runner]
+os = "linux"
+arch = "arm64"
+resources = "standard"
+timeout_minutes = 15
+
+[[check_groups]]
+name = "ci"
+[[check_groups.checks]]
+name = "test"
+tier = "hermetic"
+cmd = "cargo test"
+[[check_groups.checks]]
+name = "ci/test"
+tier = "hermetic"
+cmd = "cargo test --doc"
+"#;
+        let single_grp_sha_hash = sha256_hex(single_grp_toml.as_bytes());
+        git_ok(&work, &["checkout", "--orphan", "single-grp-branch"]);
+        std::fs::write(work.join(".tsf.toml"), single_grp_toml).unwrap();
+        git_ok(&work, &["add", ".tsf.toml"]);
+        git_ok(&work, &["commit", "-m", "single group with test and ci/test"]);
+        let single_grp_commit = git_ok(&work, &["rev-parse", "HEAD"]);
+        // Refresh bare mirror so `single_grp_commit` is present.
+        git_ok(
+            &mirror_path,
+            &["fetch", work.to_str().unwrap(), "single-grp-branch:refs/heads/single-grp-branch"],
+        );
+
+        let mut single_partial = mk_input(
+            5,
+            &single_grp_commit,
+            &single_grp_sha_hash,
+            vec![CheckStepResult {
+                name: "ci/test".into(),
+                passed: true,
+                exit_code: Some(0),
+                duration_ms: 50,
+            }],
+        );
+        single_partial.base_sha = Some(single_grp_commit.clone());
+        assert!(
+            derive_verified_brake_coverage(&state_dir, &single_partial, false).is_none(),
+            "single group declaring `test` and `ci/test` with only `ci/test` passing MUST NOT credit `ci`"
+        );
+        let out_e = publisher
+            .persist_brake_outcome(PersistBrakeOutcomeInput {
+                effects: single_partial,
+                is_base_comparison: false,
+                repo_role: Some(RepoRole::Primary),
+                publish_base_checks_override: Some(true),
+            })
+            .await
+            .unwrap();
+        {
+            let guard = ledger.lock().unwrap();
+            guard
+                .record_brake_publication_attempt_result(
+                    &out_e.external_id,
+                    Ok(&PublicationReceipt {
+                        external_id: out_e.external_id.clone(),
+                        external_check_id: Some("gh-r13-e".into()),
+                        published_sha: single_grp_commit.clone(),
+                        context_name: "tsf/check".into(),
+                        published_at_ms: 1_766_000_016_000,
+                    }),
+                    1_766_000_016_000,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                !guard
+                    .has_fresh_published_pr_brake_success(
+                        "shelfarr",
+                        "mikeacjones/shelfarr",
+                        1_766_000_000_000,
+                        &single_grp_sha_hash,
+                        &std::collections::BTreeSet::from(["ci".to_string()]),
+                    )
+                    .unwrap(),
+                "ambiguous single-group step result MUST fail closed on PR parity"
+            );
+        }
+
+        // Providing BOTH distinct canonical steps (`test` AND `ci/test`) DOES credit `ci`!
+        let mut single_complete = mk_input(
+            6,
+            &single_grp_commit,
+            &single_grp_sha_hash,
+            vec![
+                CheckStepResult {
+                    name: "test".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 50,
+                },
+                CheckStepResult {
+                    name: "ci/test".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 50,
+                },
+            ],
+        );
+        single_complete.base_sha = Some(single_grp_commit);
+        let (sha_f, groups_f) =
+            derive_verified_brake_coverage(&state_dir, &single_complete, false).unwrap();
+        assert_eq!(sha_f, single_grp_sha_hash);
+        assert_eq!(groups_f, vec!["ci".to_string()]);
+
+        // Case (f) — Round 14 P1-1 + Round 15 P1: Group `ci` declaring `test/unit` and group
+        // `ci/test` declaring `unit` both produce canonical step name `ci/test/unit` -> canonical
+        // collision MUST prevent crediting EITHER group (for both 1 and 2 `ci/test/unit` step
+        // results), AND a third group `"ci "` running `smoke` MUST NOT satisfy excluded `"ci"` on
+        // EITHER PR or BaseBranch parity (exact untrimmed group names everywhere!).
+        let colliding_toml = r#"version = 2
+[runner]
+os = "linux"
+arch = "arm64"
+resources = "standard"
+timeout_minutes = 15
+
+[[check_groups]]
+name = "ci"
+[[check_groups.checks]]
+name = "test/unit"
+tier = "hermetic"
+cmd = "cargo test --lib"
+
+[[check_groups]]
+name = "ci/test"
+[[check_groups.checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test --tests"
+
+[[check_groups]]
+name = "ci "
+[[check_groups.checks]]
+name = "smoke"
+tier = "hermetic"
+cmd = "echo smoke"
+"#;
+        let colliding_sha_hash = sha256_hex(colliding_toml.as_bytes());
+        git_ok(&work, &["checkout", "--orphan", "colliding-grp-branch"]);
+        std::fs::write(work.join(".tsf.toml"), colliding_toml).unwrap();
+        git_ok(&work, &["add", ".tsf.toml"]);
+        git_ok(&work, &["commit", "-m", "colliding canonical step names"]);
+        let colliding_commit = git_ok(&work, &["rev-parse", "HEAD"]);
+        git_ok(
+            &mirror_path,
+            &[
+                "fetch",
+                work.to_str().unwrap(),
+                "colliding-grp-branch:refs/heads/colliding-grp-branch",
+            ],
+        );
+
+        let mut colliding_input = mk_input(
+            7,
+            &colliding_commit,
+            &colliding_sha_hash,
+            vec![CheckStepResult {
+                name: "ci/test/unit".into(),
+                passed: true,
+                exit_code: Some(0),
+                duration_ms: 50,
+            }],
+        );
+        colliding_input.base_sha = Some(colliding_commit.clone());
+        assert!(
+            derive_verified_brake_coverage(&state_dir, &colliding_input, false).is_none(),
+            "colliding canonical step name `ci/test/unit` across groups `ci` and `ci/test` MUST NOT credit either group"
+        );
+        let mut colliding_two = mk_input(
+            8,
+            &colliding_commit,
+            &colliding_sha_hash,
+            vec![
+                CheckStepResult {
+                    name: "ci/test/unit".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 50,
+                },
+                CheckStepResult {
+                    name: "ci/test/unit".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 50,
+                },
+            ],
+        );
+        colliding_two.base_sha = Some(colliding_commit.clone());
+        assert!(
+            derive_verified_brake_coverage(&state_dir, &colliding_two, false).is_none(),
+            "ambiguous canonical step names MUST remain uncredited even with two passing results"
+        );
+
+        // Third group `"ci "` running `smoke` alongside colliding `ci/test/unit` credits ONLY
+        // `"ci "` (never `"ci"` or `"ci/test"`) and MUST NOT satisfy required `"ci"` on EITHER
+        // PR or BaseBranch parity!
+        let mut trailing_space_pr = mk_input(
+            9,
+            &colliding_commit,
+            &colliding_sha_hash,
+            vec![
+                CheckStepResult {
+                    name: "ci/test/unit".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 50,
+                },
+                CheckStepResult {
+                    name: "ci /smoke".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    duration_ms: 50,
+                },
+            ],
+        );
+        trailing_space_pr.base_sha = Some(colliding_commit.clone());
+        let (sha_ts, groups_ts) =
+            derive_verified_brake_coverage(&state_dir, &trailing_space_pr, false).unwrap();
+        assert_eq!(sha_ts, colliding_sha_hash);
+        assert_eq!(groups_ts, vec!["ci ".to_string()]);
+
+        let mut trailing_space_base = trailing_space_pr.clone();
+        trailing_space_base.run_id = RunId::from_parts(1_766_000_010_000, 10);
+        trailing_space_base.is_base_check = true;
+        trailing_space_base.pr_number = None;
+        trailing_space_base.base_sha = None;
+
+        let out_ts_pr = publisher
+            .persist_brake_outcome(PersistBrakeOutcomeInput {
+                effects: trailing_space_pr,
+                is_base_comparison: false,
+                repo_role: Some(RepoRole::Primary),
+                publish_base_checks_override: Some(true),
+            })
+            .await
+            .unwrap();
+        let out_ts_base = publisher
+            .persist_brake_outcome(PersistBrakeOutcomeInput {
+                effects: trailing_space_base,
+                is_base_comparison: false,
+                repo_role: Some(RepoRole::Primary),
+                publish_base_checks_override: Some(true),
+            })
+            .await
+            .unwrap();
+        {
+            let guard = ledger.lock().unwrap();
+            guard
+                .record_brake_publication_attempt_result(
+                    &out_ts_pr.external_id,
+                    Ok(&PublicationReceipt {
+                        external_id: out_ts_pr.external_id.clone(),
+                        external_check_id: Some("gh-r15-pr".into()),
+                        published_sha: colliding_commit.clone(),
+                        context_name: "tsf/check".into(),
+                        published_at_ms: 1_766_000_017_000,
+                    }),
+                    1_766_000_017_000,
+                    false,
+                )
+                .unwrap();
+            guard
+                .record_brake_publication_attempt_result(
+                    &out_ts_base.external_id,
+                    Ok(&PublicationReceipt {
+                        external_id: out_ts_base.external_id.clone(),
+                        external_check_id: Some("gh-r15-base".into()),
+                        published_sha: colliding_commit.clone(),
+                        context_name: "tsf/check".into(),
+                        published_at_ms: 1_766_000_017_500,
+                    }),
+                    1_766_000_017_500,
+                    false,
+                )
+                .unwrap();
+
+            // Neither PR parity NOR combined PR+BaseBranch parity may match `"ci "` against `"ci"`!
+            let req_ci = std::collections::BTreeSet::from(["ci".to_string()]);
+            assert!(
+                !guard
+                    .has_fresh_published_pr_brake_success(
+                        "shelfarr",
+                        "mikeacjones/shelfarr",
+                        1_766_000_000_000,
+                        &colliding_sha_hash,
+                        &req_ci,
+                    )
+                    .unwrap(),
+                "PR parity MUST NOT trim `\"ci \"` into excluded `\"ci\"`"
+            );
+            assert!(
+                !tsf_adapters::ci_workflow_editor::has_verified_live_tsf_check_brake_parity(
+                    &guard,
+                    "shelfarr",
+                    "mikeacjones/shelfarr",
+                    1_766_000_000_000,
+                    &colliding_commit,
+                    &colliding_sha_hash,
+                    &req_ci,
+                )
+                .unwrap(),
+                "combined PR+BaseBranch parity MUST NOT trim `\"ci \"` into excluded `\"ci\"`"
+            );
+            // Also verify BaseBranch parity explicitly fails for `"ci"` even if PR had `"ci"`:
+            guard
+                .record_brake_publication_coverage(
+                    &out_ts_pr.external_id,
+                    Some(&colliding_sha_hash),
+                    &["ci".to_string(), "ci ".to_string()],
+                )
+                .unwrap();
+            assert!(
+                !tsf_adapters::ci_workflow_editor::has_verified_live_tsf_check_brake_parity(
+                    &guard,
+                    "shelfarr",
+                    "mikeacjones/shelfarr",
+                    1_766_000_000_000,
+                    &colliding_commit,
+                    &colliding_sha_hash,
+                    &req_ci,
+                )
+                .unwrap(),
+                "BaseBranch parity MUST NOT trim `\"ci \"` into excluded `\"ci\"`"
+            );
+            // Exact untrimmed group `"ci "` DOES pass!
+            let req_ci_space = std::collections::BTreeSet::from(["ci ".to_string()]);
+            assert!(
+                tsf_adapters::ci_workflow_editor::has_verified_live_tsf_check_brake_parity(
+                    &guard,
+                    "shelfarr",
+                    "mikeacjones/shelfarr",
+                    1_766_000_000_000,
+                    &colliding_commit,
+                    &colliding_sha_hash,
+                    &req_ci_space,
+                )
+                .unwrap(),
+                "exact untrimmed group `\"ci \"` MUST pass PR+BaseBranch parity"
+            );
+        }
     }
 }
