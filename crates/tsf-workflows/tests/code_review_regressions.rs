@@ -1935,10 +1935,10 @@ impl FallbackAgentActivities {
                     coded_by: ModelFamily::Claude | ModelFamily::OpenAi,
                     ..
                 } => HarnessKind::Agy,
-                _ if t.agy_exhausted => HarnessKind::Codex,
+                _ if t.agy_exhausted => HarnessKind::Claude,
                 _ => HarnessKind::Agy,
             };
-            if harness == HarnessKind::Codex {
+            if harness == HarnessKind::Claude {
                 t.active_claude += 1;
                 t.max_active_claude = t.max_active_claude.max(t.active_claude);
             }
@@ -1951,7 +1951,7 @@ impl FallbackAgentActivities {
             self.release_gated.notified().await;
         }
 
-        if executed_harness == HarnessKind::Codex {
+        if executed_harness == HarnessKind::Claude {
             self.tracker.lock().unwrap().active_claude -= 1;
         }
 
@@ -1960,7 +1960,7 @@ impl FallbackAgentActivities {
             succeeded: true,
             harness: Some(executed_harness),
             model: Some(match executed_harness {
-                HarnessKind::Claude => "opus".into(),
+                HarnessKind::Claude => "claude-opus-5-6".into(),
                 HarnessKind::Agy => "gemini-4-neon-high".into(),
                 HarnessKind::Codex => "gpt-6.3-astra".into(),
             }),
@@ -2132,16 +2132,16 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
                 )
                 .await
                 .unwrap();
-            assert_eq!(status_r2.used_codex_slots, 1);
+            assert_eq!(status_r2.used_claude_slots, 1);
             assert_eq!(status_r2.used_agy_slots, 0);
             assert_eq!(
                 status_r2.active_leases.get(&run_2).and_then(|l| l.cli_slot),
-                Some(CliSlotKind::Codex),
-                "fallback Run must hold a codex CLI slot on CapacityCoordinatorWorkflow"
+                Some(CliSlotKind::Claude),
+                "fallback Run must hold a claude CLI slot on CapacityCoordinatorWorkflow"
             );
             assert_eq!(
                 status_r2.active_cli_fallbacks.get(&CliSlotKind::Agy),
-                Some(&CliSlotKind::Codex)
+                Some(&CliSlotKind::Claude)
             );
 
             // 3. Run 3 (Standard, prefers Agy) MUST queue behind `max_concurrent_claude = 1`!
@@ -2169,7 +2169,7 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
                     )
                     .await
                     .unwrap();
-                if st.used_codex_slots == 1
+                if st.used_claude_slots == 1
                     && st.used_agy_slots == 0
                     && st.queued_run_ids.contains(&run_3)
                 {
@@ -2226,14 +2226,14 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
                 );
                 assert!(
                     t.seen_granted_slots
-                        .contains(&(run_2, Some(CliSlotKind::Codex))),
-                    "Run 2 must receive granted_cli_slot=Some(Codex), got {:?}",
+                        .contains(&(run_2, Some(CliSlotKind::Claude))),
+                    "Run 2 must receive granted_cli_slot=Some(Claude), got {:?}",
                     t.seen_granted_slots
                 );
                 assert!(
                     t.seen_granted_slots
-                        .contains(&(run_3, Some(CliSlotKind::Codex))),
-                    "Run 3 must receive granted_cli_slot=Some(Codex), got {:?}",
+                        .contains(&(run_3, Some(CliSlotKind::Claude))),
+                    "Run 3 must receive granted_cli_slot=Some(Claude), got {:?}",
                     t.seen_granted_slots
                 );
             }
@@ -2382,18 +2382,18 @@ impl NeonAstraV2RebindActivities {
         drop(calls);
 
         if first_attempt {
-            // Simulate AgyGemini exhaustion preflight requesting an atomic slot rebind to Codex.
+            // Simulate AgyGemini exhaustion preflight requesting an atomic slot rebind to Claude.
             return Ok(ExecuteAgentRunOutput {
                 run_id: input.run_id,
                 succeeded: false,
                 harness: None,
                 model: None,
                 observed_model_family: None,
-                rebind_cli_slot: Some(CliSlotKind::Codex),
+                rebind_cli_slot: Some(CliSlotKind::Claude),
                 proposal: None,
                 failure_bucket: None,
                 fault_code: None,
-                error_detail: Some("rebind Agy -> Codex".into()),
+                error_detail: Some("rebind Agy -> Claude".into()),
                 quota_exhausted_reset_ms: None,
                 runner_failure: None,
                 disk_floor_refused: None,
@@ -2415,9 +2415,9 @@ impl NeonAstraV2RebindActivities {
         Ok(ExecuteAgentRunOutput {
             run_id: input.run_id,
             succeeded: true,
-            harness: Some(HarnessKind::Codex),
-            model: Some("gpt-6.3-astra".into()),
-            observed_model_family: Some(ModelFamily::OpenAi),
+            harness: Some(HarnessKind::Claude),
+            model: Some("claude-opus-5-6".into()),
+            observed_model_family: Some(ModelFamily::Claude),
             rebind_cli_slot: None,
             proposal: None,
             failure_bucket: None,
@@ -2561,13 +2561,13 @@ async fn run_workflow_selects_neon_astra_high_v2_and_rebinds_slot_to_codex() {
             assert!(out.succeeded && out.lease_released);
             assert_eq!(
                 out.agent_outcome.as_ref().and_then(|a| a.harness),
-                Some(HarnessKind::Codex)
+                Some(HarnessKind::Claude)
             );
             assert_eq!(
                 out.agent_outcome
                     .as_ref()
                     .and_then(|a| a.model.as_deref()),
-                Some("gpt-6.3-astra")
+                Some("claude-opus-5-6")
             );
 
             let calls = observed_calls.lock().unwrap().clone();
@@ -2575,12 +2575,12 @@ async fn run_workflow_selects_neon_astra_high_v2_and_rebinds_slot_to_codex() {
                 calls,
                 vec![
                     (
-                        RoutingPolicyVersion::NeonAstraHighV2,
+                        RoutingPolicyVersion::NeonClaudeOpus56MediumV3,
                         Some(CliSlotKind::Agy)
                     ),
                     (
-                        RoutingPolicyVersion::NeonAstraHighV2,
-                        Some(CliSlotKind::Codex)
+                        RoutingPolicyVersion::NeonClaudeOpus56MediumV3,
+                        Some(CliSlotKind::Claude)
                     ),
                 ]
             );

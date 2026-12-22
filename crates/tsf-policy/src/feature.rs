@@ -789,30 +789,46 @@ pub fn validate_arbiter_cross_family(
                 "DecisionArbiter routing policy violation: NeonAstraHighV2 requires Gemini Neon High proposer and Codex Astra 6.3 High (OpenAi) challenger, got proposer={proposer_family:?}, challenger={challenger_family:?}"
             ));
         }
+    } else if policy == RoutingPolicyVersion::NeonClaudeOpus56MediumV3 {
+        if proposer_family == ModelFamily::OpenAi || challenger_family == ModelFamily::OpenAi {
+            return Err(
+                "DecisionArbiter routing policy violation: Codex (OpenAi) is forbidden under NeonClaudeOpus56MediumV3"
+                    .into(),
+            );
+        }
+        if proposer_family != ModelFamily::Gemini || challenger_family != ModelFamily::Claude {
+            return Err(format!(
+                "DecisionArbiter routing policy violation: NeonClaudeOpus56MediumV3 requires Gemini Neon High proposer and Claude Opus 5.6 Medium (Claude) challenger, got proposer={proposer_family:?}, challenger={challenger_family:?}"
+            ));
+        }
     }
     Ok(())
 }
 
 /// Verify exact primary proposer identity for `DecisionArbiter` under `policy` (Spec §8.4, ADR-0019):
-/// under `NeonAstraHighV2`, the proposer MUST execute strictly on Gemini Neon High
-/// (`HarnessKind::Agy`, `ModelFamily::Gemini`, model `"gemini-4-neon-high"` or `"gemini-4-neon"`).
+/// under `NeonAstraHighV2` and `NeonClaudeOpus56MediumV3`, the proposer MUST execute strictly on
+/// Gemini Neon High (`HarnessKind::Agy`, `ModelFamily::Gemini`, model `"gemini-4-neon-high"` or
+/// `"gemini-4-neon"`).
 pub fn validate_arbiter_proposer_identity(
     harness: Option<HarnessKind>,
     model: Option<&str>,
     family: ModelFamily,
     policy: RoutingPolicyVersion,
 ) -> Result<(), String> {
-    if policy != RoutingPolicyVersion::NeonAstraHighV2 {
+    if !matches!(
+        policy,
+        RoutingPolicyVersion::NeonAstraHighV2 | RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+    ) {
         return Ok(());
     }
     if family != ModelFamily::Gemini {
         return Err(format!(
-            "DecisionArbiter proposer policy violation: NeonAstraHighV2 requires ModelFamily::Gemini (Gemini Neon High), got {family:?}"
+            "DecisionArbiter proposer policy violation: {policy:?} requires ModelFamily::Gemini (Gemini Neon High), got {family:?}"
         ));
     }
     if harness != Some(HarnessKind::Agy) {
         return Err(format!(
-            "DecisionArbiter proposer policy violation: NeonAstraHighV2 requires HarnessKind::Agy, got {harness:?}"
+            "DecisionArbiter proposer policy violation: {policy:?} requires HarnessKind::Agy, got {harness:?}"
         ));
     }
     let normalized_model = model.map(str::trim).unwrap_or("");
@@ -820,41 +836,67 @@ pub fn validate_arbiter_proposer_identity(
         && !normalized_model.eq_ignore_ascii_case("gemini-4-neon")
     {
         return Err(format!(
-            "DecisionArbiter proposer policy violation: NeonAstraHighV2 requires Gemini Neon High ('gemini-4-neon-high' / 'gemini-4-neon'), got '{normalized_model}'"
+            "DecisionArbiter proposer policy violation: {policy:?} requires Gemini Neon High ('gemini-4-neon-high' / 'gemini-4-neon'), got '{normalized_model}'"
         ));
     }
     Ok(())
 }
 
 /// Verify exact independent challenger identity for `AgentTaskRole::DecisionArbiter` under `policy`
-/// (Spec §8.4, ADR-0019): under `NeonAstraHighV2`, the challenger MUST execute strictly on
-/// Codex Astra 6.3 High (`HarnessKind::Codex`, `ModelFamily::OpenAi`, model `"gpt-6.3-astra"`).
+/// (Spec §8.4, ADR-0019):
+/// - under `NeonAstraHighV2`: Codex Astra 6.3 High (`HarnessKind::Codex`, `ModelFamily::OpenAi`,
+///   model `"gpt-6.3-astra"`).
+/// - under `NeonClaudeOpus56MediumV3`: Claude Opus 5.6 Medium (`HarnessKind::Claude`,
+///   `ModelFamily::Claude`, model `"claude-opus-5-6"` or dated `"claude-opus-5-6-*"`).
 pub fn validate_arbiter_challenger_identity(
     harness: Option<HarnessKind>,
     model: Option<&str>,
     family: ModelFamily,
     policy: RoutingPolicyVersion,
 ) -> Result<(), String> {
-    if policy != RoutingPolicyVersion::NeonAstraHighV2 {
-        return Ok(());
+    match policy {
+        RoutingPolicyVersion::NeonAstraHighV2 => {
+            if family != ModelFamily::OpenAi {
+                return Err(format!(
+                    "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires ModelFamily::OpenAi (Codex Astra 6.3 High), got {family:?}"
+                ));
+            }
+            if harness != Some(HarnessKind::Codex) {
+                return Err(format!(
+                    "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires HarnessKind::Codex, got {harness:?}"
+                ));
+            }
+            let normalized_model = model.map(str::trim).unwrap_or("");
+            if !normalized_model.eq_ignore_ascii_case("gpt-6.3-astra") {
+                return Err(format!(
+                    "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires Codex Astra 6.3 High ('gpt-6.3-astra'), got '{normalized_model}'"
+                ));
+            }
+            Ok(())
+        }
+        RoutingPolicyVersion::NeonClaudeOpus56MediumV3 => {
+            if family != ModelFamily::Claude {
+                return Err(format!(
+                    "DecisionArbiter challenger policy violation: NeonClaudeOpus56MediumV3 requires ModelFamily::Claude (Claude Opus 5.6 Medium), got {family:?}"
+                ));
+            }
+            if harness != Some(HarnessKind::Claude) {
+                return Err(format!(
+                    "DecisionArbiter challenger policy violation: NeonClaudeOpus56MediumV3 requires HarnessKind::Claude, got {harness:?}"
+                ));
+            }
+            let normalized_model = model.map(str::trim).unwrap_or("").to_ascii_lowercase();
+            if normalized_model != "claude-opus-5-6"
+                && !normalized_model.starts_with("claude-opus-5-6-")
+            {
+                return Err(format!(
+                    "DecisionArbiter challenger policy violation: NeonClaudeOpus56MediumV3 requires Claude Opus 5.6 Medium ('claude-opus-5-6'), got '{normalized_model}'"
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    if family != ModelFamily::OpenAi {
-        return Err(format!(
-            "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires ModelFamily::OpenAi (Codex Astra 6.3 High), got {family:?}"
-        ));
-    }
-    if harness != Some(HarnessKind::Codex) {
-        return Err(format!(
-            "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires HarnessKind::Codex, got {harness:?}"
-        ));
-    }
-    let normalized_model = model.map(str::trim).unwrap_or("");
-    if !normalized_model.eq_ignore_ascii_case("gpt-6.3-astra") {
-        return Err(format!(
-            "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires Codex Astra 6.3 High ('gpt-6.3-astra'), got '{normalized_model}'"
-        ));
-    }
-    Ok(())
 }
 
 /// Build deterministic `(system_prompt, user_prompt)` for the primary proposer Run

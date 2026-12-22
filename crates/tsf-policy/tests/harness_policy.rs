@@ -960,5 +960,211 @@ fn neon_astra_high_v2_routing_uses_neon_high_and_astra_high_without_claude() {
     ));
 }
 
+#[test]
+fn neon_claude_opus_5_6_medium_v3_uses_neon_high_and_claude_opus_5_6_medium_without_codex() {
+    use tsf_policy::capacity::CliSlotKind;
+    use tsf_policy::feature::{
+        validate_arbiter_challenger_identity, validate_arbiter_cross_family,
+        validate_arbiter_proposer_identity,
+    };
+    use tsf_policy::harness::{
+        RoutingPolicyVersion, SlotSelectionOutcome, fallback_cli_slot_for_policy,
+        preferred_cli_slot_for_policy, select_harness_for_granted_slot, select_harness_for_policy,
+        tier_candidates_for_policy,
+    };
+
+    let policy = RoutingPolicyVersion::NeonClaudeOpus56MediumV3;
+    assert!(!policy.uses_codex_slot_routing());
+    assert!(policy.uses_slot_aware_rebind_routing());
+
+    let expected_standard_and_heavy = vec![
+        (
+            HarnessKind::Agy,
+            "gemini-4-neon-high",
+            ReasoningEffort::High,
+            ModelFamily::Gemini,
+            QuotaPool::AgyGemini,
+        ),
+        (
+            HarnessKind::Claude,
+            "claude-opus-5-6",
+            ReasoningEffort::Medium,
+            ModelFamily::Claude,
+            QuotaPool::ClaudeMax,
+        ),
+    ];
+
+    for tier in [RoutingTier::Standard, RoutingTier::Heavy] {
+        let cands = tier_candidates_for_policy(tier, policy);
+        assert_eq!(
+            cands
+                .iter()
+                .map(|c| (c.harness, c.model.as_str(), c.effort, c.family, c.pool))
+                .collect::<Vec<_>>(),
+            expected_standard_and_heavy
+        );
+        assert_eq!(preferred_cli_slot_for_policy(tier, policy), CliSlotKind::Agy);
+        assert_eq!(
+            fallback_cli_slot_for_policy(tier, policy, CliSlotKind::Agy),
+            Some(CliSlotKind::Claude)
+        );
+    }
+
+    // DecisionProposer strictly pinned to Gemini Neon High with zero fallback
+    let prop = tier_candidates_for_policy(RoutingTier::DecisionProposer, policy);
+    assert_eq!(prop.len(), 1);
+    assert_eq!(prop[0].harness, HarnessKind::Agy);
+    assert_eq!(prop[0].model, "gemini-4-neon-high");
+    assert_eq!(prop[0].effort, ReasoningEffort::High);
+
+    // CrossFamilyBrake for Gemini work -> Claude Opus 5.6 Medium (no 5.5, no Codex)
+    for heavy_origin in [false, true] {
+        let brake = tier_candidates_for_policy(
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Gemini,
+                heavy_origin,
+            },
+            policy,
+        );
+        assert_eq!(brake.len(), 1);
+        assert_eq!(brake[0].harness, HarnessKind::Claude);
+        assert_eq!(brake[0].model, "claude-opus-5-6");
+        assert_eq!(brake[0].effort, ReasoningEffort::Medium);
+        assert_eq!(brake[0].family, ModelFamily::Claude);
+        assert_eq!(brake[0].pool, QuotaPool::ClaudeMax);
+    }
+
+    // CrossFamilyBrake for Claude or OpenAI work -> Gemini Neon High
+    for coded_by in [ModelFamily::Claude, ModelFamily::OpenAi] {
+        let brake = tier_candidates_for_policy(
+            RoutingTier::CrossFamilyBrake {
+                coded_by,
+                heavy_origin: true,
+            },
+            policy,
+        );
+        assert_eq!(brake.len(), 1);
+        assert_eq!(brake[0].harness, HarnessKind::Agy);
+        assert_eq!(brake[0].model, "gemini-4-neon-high");
+        assert_eq!(brake[0].effort, ReasoningEffort::High);
+    }
+
+    // Zero Codex or Agy3p candidates anywhere in NeonClaudeOpus56MediumV3
+    for tier in [
+        RoutingTier::Standard,
+        RoutingTier::Heavy,
+        RoutingTier::DecisionProposer,
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: false,
+        },
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: true,
+        },
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Claude,
+            heavy_origin: true,
+        },
+    ] {
+        for cand in tier_candidates_for_policy(tier, policy) {
+            assert_ne!(cand.harness, HarnessKind::Codex);
+            assert_ne!(cand.family, ModelFamily::OpenAi);
+            assert_ne!(cand.pool, QuotaPool::CodexChatgpt);
+            assert_ne!(cand.pool, QuotaPool::Agy3p);
+            assert!(!cand.model.contains("5-5"));
+        }
+    }
+
+    // Slot-aware fallback: exhausting AgyGemini requests RebindSlot(Claude) at Medium effort
+    let mut avail = healthy_availability();
+    let observed_ms = avail.quotas[&QuotaPool::AgyGemini].observed_at_ms;
+    avail.quotas.get_mut(&QuotaPool::AgyGemini).unwrap().rejected = true;
+    avail
+        .quotas
+        .get_mut(&QuotaPool::AgyGemini)
+        .unwrap()
+        .resets_at_ms = Some(observed_ms + 500_000);
+
+    for tier in [RoutingTier::Standard, RoutingTier::Heavy] {
+        let sel = select_harness_for_granted_slot(
+            tier,
+            &avail,
+            policy,
+            Some(CliSlotKind::Agy),
+            Some(observed_ms + 100_000),
+        )
+        .expect("fallback should request Claude slot rebind");
+        match sel {
+            SlotSelectionOutcome::RebindSlot {
+                target_slot,
+                candidate,
+            } => {
+                assert_eq!(target_slot, CliSlotKind::Claude);
+                assert_eq!(candidate.harness, HarnessKind::Claude);
+                assert_eq!(candidate.model, "claude-opus-5-6");
+                assert_eq!(candidate.effort, ReasoningEffort::Medium);
+            }
+            other => panic!("expected RebindSlot(Claude), got {other:?}"),
+        }
+
+        let direct = select_harness_for_policy(tier, &avail, policy, Some(observed_ms + 100_000))
+            .expect("direct fallback should select Claude Opus 5.6 Medium");
+        assert_eq!(direct.harness, HarnessKind::Claude);
+        assert_eq!(direct.model, "claude-opus-5-6");
+        assert_eq!(direct.effort, ReasoningEffort::Medium);
+    }
+
+    // DecisionArbiter identity enforcement under NeonClaudeOpus56MediumV3
+    assert!(validate_arbiter_cross_family(ModelFamily::Gemini, ModelFamily::Claude, policy).is_ok());
+    assert!(validate_arbiter_cross_family(ModelFamily::Gemini, ModelFamily::OpenAi, policy).is_err());
+    assert!(validate_arbiter_cross_family(ModelFamily::Claude, ModelFamily::Gemini, policy).is_err());
+    assert!(
+        validate_arbiter_proposer_identity(
+            Some(HarnessKind::Agy),
+            Some("gemini-4-neon-high"),
+            ModelFamily::Gemini,
+            policy,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_arbiter_challenger_identity(
+            Some(HarnessKind::Claude),
+            Some("claude-opus-5-6"),
+            ModelFamily::Claude,
+            policy,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_arbiter_challenger_identity(
+            Some(HarnessKind::Claude),
+            Some("claude-opus-5-6-20261201"),
+            ModelFamily::Claude,
+            policy,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_arbiter_challenger_identity(
+            Some(HarnessKind::Claude),
+            Some("claude-opus-5-5"),
+            ModelFamily::Claude,
+            policy,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_arbiter_challenger_identity(
+            Some(HarnessKind::Codex),
+            Some("gpt-6.3-astra"),
+            ModelFamily::OpenAi,
+            policy,
+        )
+        .is_err()
+    );
+}
+
 
 

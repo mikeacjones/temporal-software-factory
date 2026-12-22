@@ -14,12 +14,12 @@ use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_GH_BIN, DEFAULT_SECURITY_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB,
     DEFAULT_TART_BIN, HostCheckResult, HostReadinessSummary, check_agy_credentials,
-    check_codex_credentials, check_codex_quota_live, check_free_ssd_floor, check_gh_auth_status,
-    check_github_app_health, check_keychain_read, check_orbstack_runtime,
-    check_release_staging_asc_live, check_release_staging_readiness_with_state_dir,
-    check_softnet_suid, check_swag_webhook_reachability, check_tart_base_image,
-    check_temporal_endpoint, check_temporal_sqlite_wal, evaluate_host_readiness_summary,
-    resolve_temporal_profile_endpoint,
+    check_claude_credentials, check_codex_credentials, check_codex_quota_live,
+    check_free_ssd_floor, check_gh_auth_status, check_github_app_health, check_keychain_read,
+    check_orbstack_runtime, check_release_staging_asc_live,
+    check_release_staging_readiness_with_state_dir, check_softnet_suid,
+    check_swag_webhook_reachability, check_tart_base_image, check_temporal_endpoint,
+    check_temporal_sqlite_wal, evaluate_host_readiness_summary, resolve_temporal_profile_endpoint,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
@@ -259,12 +259,15 @@ pub async fn collect_host_checks_with_sudo_policy(
         });
     let ingress_health_check = check_local_ingress_health(host_cfg.as_ref()).await;
 
+    let claude_check = check_claude_credentials(&kc);
+
     let mut results = vec![
         check_keychain_read(&kc, ssh_account),
         check_softnet_suid(&softnet_path),
         check_tart_base_image(&tart_bin, tart_base_image),
         check_free_ssd_floor(ssd_probe_path, ssd_floor_gib),
         agy_check,
+        claude_check,
         codex_check,
         check_gh_auth_status(&gh_bin),
         check_temporal_sqlite_wal(&state_dir.join("temporal.db")),

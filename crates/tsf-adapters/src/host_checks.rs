@@ -100,6 +100,12 @@ pub fn evaluate_host_readiness_summary(checks: &[HostCheckResult]) -> HostReadin
     }
     if checks
         .iter()
+        .any(|c| c.name == "claude_credentials" && c.status == CheckStatus::Pass)
+    {
+        active_providers.push("claude".to_string());
+    }
+    if checks
+        .iter()
         .any(|c| c.name == "codex_credentials" && c.status == CheckStatus::Pass)
     {
         active_providers.push("codex".to_string());
@@ -959,6 +965,48 @@ pub fn check_keychain_read(kc: &FactoryKeychain, account: &str) -> HostCheckResu
             name: "keychain_read".into(),
             status: CheckStatus::Fail,
             detail: format!("headless read of '{account}' failed: {err}"),
+        },
+    }
+}
+
+/// Verify that `CLAUDE_CODE_OAUTH_TOKEN` (`claude-code-oauth-token`) is stored and headlessly
+/// readable in `tsf.keychain-db` for `NeonClaudeOpus56MediumV3` (`claude-opus-5-6` `medium`).
+/// Emits `Warn` (non-blocking) on hosts that have not imported Claude credentials yet.
+pub fn check_claude_credentials(kc: &FactoryKeychain) -> HostCheckResult {
+    let account = crate::stage_home::CLAUDE_OAUTH_KEYCHAIN_ACCOUNT;
+    if !kc.keychain_path().exists() {
+        return HostCheckResult {
+            name: "claude_credentials".into(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "factory Keychain '{}' missing; run `tsf auth bootstrap --import-claude-token` to enable Claude",
+                kc.keychain_path().display()
+            ),
+        };
+    }
+    match kc.read_generic_password(account) {
+        Ok(bytes) if !bytes.is_empty() => HostCheckResult {
+            name: "claude_credentials".into(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "factory Claude OAuth token present in '{}' (account '{account}', {} bytes)",
+                kc.keychain_path().display(),
+                bytes.len()
+            ),
+        },
+        Ok(_) => HostCheckResult {
+            name: "claude_credentials".into(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "keychain account '{account}' is empty; run `tsf auth bootstrap --import-claude-token`"
+            ),
+        },
+        Err(err) => HostCheckResult {
+            name: "claude_credentials".into(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "optional CLI provider claude not configured in factory Keychain (account '{account}'): {err}"
+            ),
         },
     }
 }

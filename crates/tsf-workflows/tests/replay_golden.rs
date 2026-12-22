@@ -879,9 +879,7 @@ mod compat_20406fa_feature_fixture {
         CheckpointTicketNode, DecisionVerdict, DecisionVerdictProposal, FeatureInvolvement,
         FeaturePlanningLimits, FeatureRequest, PlanAuthorization, compute_feature_plan_sha256,
     };
-    use tsf_policy::harness::{
-        HarnessKind, ModelFamily, RoutingTier, UsageStats, preferred_cli_slot,
-    };
+    use tsf_policy::harness::{HarnessKind, ModelFamily, RoutingTier, UsageStats};
     use tsf_policy::id::RunId;
     use tsf_policy::mcp::{
         AgentTaskRole, ChildSpec, DecomposePlanProposal, RunProposal, WayfinderAction,
@@ -978,7 +976,10 @@ mod compat_20406fa_feature_fixture {
                         max_screenshots: None,
                         agy_in_flight: 0,
                         claude_in_flight: 0,
-                        cli_slot: Some(preferred_cli_slot(tier)),
+                        cli_slot: Some(tsf_policy::harness::preferred_cli_slot_for_policy(
+                            tier,
+                            tsf_policy::harness::RoutingPolicyVersion::NeonAstraHighV2,
+                        )),
                         broker_context: Box::new(BrokerContextSnapshot::default()),
                         priority: LeasePriority::P3,
                         max_project_workitems: input.max_project_workitems,
@@ -1786,9 +1787,7 @@ mod compat_d3fef61_feature_fixture {
         FeatureInvolvement, FeaturePlanningLimits, FeatureRequest, HumanOnlyBlockerKind,
         PlanAuthorization, build_cap_exceeded_blocker, compute_feature_plan_sha256,
     };
-    use tsf_policy::harness::{
-        HarnessKind, ModelFamily, RoutingTier, UsageStats, preferred_cli_slot,
-    };
+    use tsf_policy::harness::{HarnessKind, ModelFamily, RoutingTier, UsageStats};
     use tsf_policy::id::RunId;
     use tsf_policy::mcp::{
         AgentTaskRole, ChildSpec, DecomposePlanProposal, RunProposal, WayfinderAction,
@@ -1888,7 +1887,10 @@ mod compat_d3fef61_feature_fixture {
                         max_screenshots: None,
                         agy_in_flight: 0,
                         claude_in_flight: 0,
-                        cli_slot: Some(preferred_cli_slot(tier)),
+                        cli_slot: Some(tsf_policy::harness::preferred_cli_slot_for_policy(
+                            tier,
+                            tsf_policy::harness::RoutingPolicyVersion::NeonAstraHighV2,
+                        )),
                         broker_context: Box::new(BrokerContextSnapshot::default()),
                         priority: LeasePriority::P3,
                         max_project_workitems: input.max_project_workitems,

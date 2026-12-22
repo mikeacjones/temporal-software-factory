@@ -574,7 +574,11 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         Some(context.head_sha.clone()),
     ));
     let routing_policy = if ctx.patched(crate::run::CODEX_ASTRA_HIGH_ROUTING_PATCH) {
-        RoutingPolicyVersion::NeonAstraHighV2
+        if ctx.patched(crate::run::NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH) {
+            RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+        } else {
+            RoutingPolicyVersion::NeonAstraHighV2
+        }
     } else if ctx.patched("codex-astra-routing-v1") {
         RoutingPolicyVersion::CodexAstraMediumV1
     } else {
@@ -805,6 +809,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     routing_policy,
                                     RoutingPolicyVersion::CodexAstraMediumV1
                                         | RoutingPolicyVersion::NeonAstraHighV2
+                                        | RoutingPolicyVersion::NeonClaudeOpus56MediumV3
                                 ) {
                                     agent_out.observed_model_family.unwrap_or_else(|| {
                                         if agent_out.harness.is_some() || agent_out.model.is_some()
@@ -814,9 +819,13 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                 agent_out.model.as_deref(),
                                             )
                                         } else {
-                                            match coded_by {
-                                                ModelFamily::Gemini => ModelFamily::OpenAi,
-                                                ModelFamily::OpenAi | ModelFamily::Claude => {
+                                            match (routing_policy, coded_by) {
+                                                (
+                                                    RoutingPolicyVersion::NeonClaudeOpus56MediumV3,
+                                                    ModelFamily::Gemini,
+                                                ) => ModelFamily::Claude,
+                                                (_, ModelFamily::Gemini) => ModelFamily::OpenAi,
+                                                (_, ModelFamily::OpenAi | ModelFamily::Claude) => {
                                                     ModelFamily::Gemini
                                                 }
                                             }

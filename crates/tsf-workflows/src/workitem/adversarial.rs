@@ -1078,7 +1078,11 @@ pub(crate) async fn run_adversarial_stage2_task(
         Some(stage2_ctx.head_sha.clone()),
     ));
     let routing_policy = if ctx.patched(crate::run::CODEX_ASTRA_HIGH_ROUTING_PATCH) {
-        RoutingPolicyVersion::NeonAstraHighV2
+        if ctx.patched(crate::run::NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH) {
+            RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+        } else {
+            RoutingPolicyVersion::NeonAstraHighV2
+        }
     } else if ctx.patched("codex-astra-routing-v1") {
         RoutingPolicyVersion::CodexAstraMediumV1
     } else {

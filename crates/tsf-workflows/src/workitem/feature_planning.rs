@@ -38,7 +38,9 @@ use crate::activities::{
     SyncFeatureLedgerStateInput, SyncFeatureLedgerStateOutput, VerifyHumanBlockerInput,
     VerifyHumanBlockerOutput,
 };
-use crate::run::{CODEX_ASTRA_HIGH_ROUTING_PATCH, RunAgentTaskInput};
+use crate::run::{
+    CODEX_ASTRA_HIGH_ROUTING_PATCH, NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH, RunAgentTaskInput,
+};
 
 use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::decompose::{approve_decompose_plan, fetch_decompose_context, publish_decompose_effects};
@@ -735,7 +737,11 @@ async fn run_decision_arbiter_rounds_internal(
 ) -> WorkflowResult<ArbiterRoundsOutcome> {
     let capped_max_rounds = clamp_decision_rounds(max_rounds);
     let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
-        RoutingPolicyVersion::NeonAstraHighV2
+        if ctx.patched(NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH) {
+            RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+        } else {
+            RoutingPolicyVersion::NeonAstraHighV2
+        }
     } else {
         RoutingPolicyVersion::CodexAstraMediumV1
     };
@@ -765,7 +771,10 @@ async fn run_decision_arbiter_rounds_internal(
     let mut last_challenger_model = rounds
         .last()
         .map(|r| r.challenger_model.clone())
-        .unwrap_or_else(|| "gpt-6.3-astra".to_string());
+        .unwrap_or_else(|| match routing_policy {
+            RoutingPolicyVersion::NeonClaudeOpus56MediumV3 => "claude-opus-5-6".to_string(),
+            _ => "gpt-6.3-astra".to_string(),
+        });
 
     for round in start_round..=capped_max_rounds {
         if persist_in_workflow_state {
@@ -2455,7 +2464,11 @@ async fn execute_feature_wayfinder_stage(
     });
 
     let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
-        RoutingPolicyVersion::NeonAstraHighV2
+        if ctx.patched(NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH) {
+            RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+        } else {
+            RoutingPolicyVersion::NeonAstraHighV2
+        }
     } else {
         RoutingPolicyVersion::CodexAstraMediumV1
     };
@@ -2769,7 +2782,11 @@ async fn execute_feature_spec_stage(
     });
 
     let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
-        RoutingPolicyVersion::NeonAstraHighV2
+        if ctx.patched(NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH) {
+            RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+        } else {
+            RoutingPolicyVersion::NeonAstraHighV2
+        }
     } else {
         RoutingPolicyVersion::CodexAstraMediumV1
     };
@@ -2955,7 +2972,11 @@ async fn execute_feature_decompose_stage(
     });
 
     let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
-        RoutingPolicyVersion::NeonAstraHighV2
+        if ctx.patched(NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH) {
+            RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+        } else {
+            RoutingPolicyVersion::NeonAstraHighV2
+        }
     } else {
         RoutingPolicyVersion::CodexAstraMediumV1
     };

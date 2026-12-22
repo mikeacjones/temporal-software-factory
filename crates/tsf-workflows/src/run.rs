@@ -50,6 +50,13 @@ use crate::{
 /// `codex-astra-routing-v1` and legacy dual-CLI histories replay-safe.
 pub const CODEX_ASTRA_HIGH_ROUTING_PATCH: &str = "codex-astra-high-routing-v2";
 
+/// Temporal patch ID activating `RoutingPolicyVersion::NeonClaudeOpus56MediumV3` (Gemini 4 Neon
+/// High + Claude Opus 5.6 Medium, switching off Codex back to Claude) while keeping
+/// `codex-astra-high-routing-v2`, `codex-astra-routing-v1`, and legacy dual-CLI histories
+/// 100% replay-safe.
+pub const NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH: &str =
+    "neon-claude-opus-5-6-medium-routing-v3";
+
 /// Temporal patch ID activating Phase 4C `ResolveExecutionPlan` recording before capacity
 /// admission, resource-group admission, and bounded `StaleExecutionPlan` re-admission
 /// (Spec §3.3, ADR-0021).
@@ -1386,7 +1393,14 @@ impl RunWorkflow {
 
             RunTaskKind::Agent(req) => {
                 let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
-                    RoutingPolicyVersion::NeonAstraHighV2
+                    if ctx.patched(NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH)
+                        && !(req.role == AgentTaskRole::DecisionArbiter
+                            && req.cli_slot == Some(CliSlotKind::Codex))
+                    {
+                        RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+                    } else {
+                        RoutingPolicyVersion::NeonAstraHighV2
+                    }
                 } else if ctx.patched("codex-astra-routing-v1") {
                     RoutingPolicyVersion::CodexAstraMediumV1
                 } else {
@@ -1569,11 +1583,8 @@ impl RunWorkflow {
                             .await
                         };
 
-                        if matches!(
-                            routing_policy,
-                            RoutingPolicyVersion::CodexAstraMediumV1
-                                | RoutingPolicyVersion::NeonAstraHighV2
-                        ) && let Ok(ref out) = agent_res
+                        if routing_policy.uses_slot_aware_rebind_routing()
+                            && let Ok(ref out) = agent_res
                             && let Some(target_slot) = out.rebind_cli_slot
                             && target_slot != granted_cli_slot
                             && let Some(coord_id) = input.coordinator_workflow_id.as_deref()
@@ -2027,10 +2038,7 @@ impl RunWorkflow {
                         .await
                 };
 
-                if matches!(
-                    routing_policy,
-                    RoutingPolicyVersion::CodexAstraMediumV1 | RoutingPolicyVersion::NeonAstraHighV2
-                )
+                if routing_policy.uses_slot_aware_rebind_routing()
                     && let Ok(ref out) = agent_res
                     && let Some(target_slot) = out.rebind_cli_slot
                     && target_slot != granted_cli_slot

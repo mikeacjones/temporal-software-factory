@@ -107,6 +107,7 @@ impl QuotaPool {
 /// - `LegacyDualCli`: pre-upgrade dual-CLI (`agy` + `claude`).
 /// - `CodexAstraMediumV1`: `ctx.patched("codex-astra-routing-v1")` (`gpt-6.3-astra` `medium` + Carbon Heavy).
 /// - `NeonAstraHighV2`: `ctx.patched("codex-astra-high-routing-v2")` (Gemini 4 Neon High + Codex Astra 6.3 High, zero Claude).
+/// - `NeonClaudeOpus56MediumV3`: `ctx.patched("neon-claude-opus-5-6-medium-routing-v3")` (Gemini 4 Neon High + Claude Opus 5.6 Medium, zero Codex).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingPolicyVersion {
@@ -114,6 +115,7 @@ pub enum RoutingPolicyVersion {
     LegacyDualCli,
     CodexAstraMediumV1,
     NeonAstraHighV2,
+    NeonClaudeOpus56MediumV3,
 }
 
 impl RoutingPolicyVersion {
@@ -122,6 +124,16 @@ impl RoutingPolicyVersion {
     /// cross-family pairing.
     pub const fn uses_codex_slot_routing(self) -> bool {
         matches!(self, Self::CodexAstraMediumV1 | Self::NeonAstraHighV2)
+    }
+
+    /// Returns true for routing policies that enforce coordinator-authoritative slot-aware
+    /// fallback rebind preflight (`CodexAstraMediumV1`, `NeonAstraHighV2`, and
+    /// `NeonClaudeOpus56MediumV3`).
+    pub const fn uses_slot_aware_rebind_routing(self) -> bool {
+        matches!(
+            self,
+            Self::CodexAstraMediumV1 | Self::NeonAstraHighV2 | Self::NeonClaudeOpus56MediumV3
+        )
     }
 }
 
@@ -568,6 +580,51 @@ pub fn tier_candidates_for_policy(
             )],
             RoutingTier::CrossFamilyBrake {
                 coded_by: ModelFamily::OpenAi | ModelFamily::Claude,
+                heavy_origin: _,
+            } => vec![HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-neon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            )],
+        },
+        RoutingPolicyVersion::NeonClaudeOpus56MediumV3 => match tier {
+            RoutingTier::Standard | RoutingTier::Heavy => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "gemini-4-neon-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Gemini,
+                    QuotaPool::AgyGemini,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Claude,
+                    "claude-opus-5-6",
+                    ReasoningEffort::Medium,
+                    ModelFamily::Claude,
+                    QuotaPool::ClaudeMax,
+                ),
+            ],
+            RoutingTier::DecisionProposer => vec![HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-neon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            )],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Gemini,
+                heavy_origin: _,
+            } => vec![HarnessCandidate::new(
+                HarnessKind::Claude,
+                "claude-opus-5-6",
+                ReasoningEffort::Medium,
+                ModelFamily::Claude,
+                QuotaPool::ClaudeMax,
+            )],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Claude | ModelFamily::OpenAi,
                 heavy_origin: _,
             } => vec![HarnessCandidate::new(
                 HarnessKind::Agy,

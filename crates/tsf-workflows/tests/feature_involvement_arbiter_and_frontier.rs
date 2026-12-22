@@ -377,9 +377,9 @@ impl FeatureTestActivities {
                     | ArbiterScriptMode::SpoofCodexProposer => {
                         if arbiter_round == 1 {
                             (
-                                HarnessKind::Codex,
-                                "gpt-6.3-astra",
-                                ModelFamily::OpenAi,
+                                HarnessKind::Claude,
+                                "claude-opus-5-6",
+                                ModelFamily::Claude,
                                 DecisionVerdictProposal {
                                     summary: "Missing replay patch guard on state machine".into(),
                                     evidence: vec!["crates/tsf-workflows/src/workitem/mod.rs".into()],
@@ -397,9 +397,9 @@ impl FeatureTestActivities {
                             )
                         } else {
                             (
-                                HarnessKind::Codex,
-                                "gpt-6.3-astra",
-                                ModelFamily::OpenAi,
+                                HarnessKind::Claude,
+                                "claude-opus-5-6",
+                                ModelFamily::Claude,
                                 DecisionVerdictProposal {
                                     summary: "Replay patch guard added; architecture accepted"
                                         .into(),
@@ -412,9 +412,9 @@ impl FeatureTestActivities {
                     ArbiterScriptMode::QuotaPauseRound2ChallengerThenAccept => {
                         if arbiter_round == 1 {
                             (
-                                HarnessKind::Codex,
-                                "gpt-6.3-astra",
-                                ModelFamily::OpenAi,
+                                HarnessKind::Claude,
+                                "claude-opus-5-6",
+                                ModelFamily::Claude,
                                 DecisionVerdictProposal {
                                     summary: "Round 1 revise before round 2 quota pause".into(),
                                     evidence: vec!["ADR-0019".into()],
@@ -432,9 +432,9 @@ impl FeatureTestActivities {
                         } else {
                             // arbiter_round == 3 (the resumed round 2 challenger call)
                             (
-                                HarnessKind::Codex,
-                                "gpt-6.3-astra",
-                                ModelFamily::OpenAi,
+                                HarnessKind::Claude,
+                                "claude-opus-5-6",
+                                ModelFamily::Claude,
                                 DecisionVerdictProposal {
                                     summary: "Resumed round 2 accepted cleanly".into(),
                                     evidence: vec!["ADR-0019".into()],
@@ -446,9 +446,9 @@ impl FeatureTestActivities {
                     ArbiterScriptMode::BlockerTopic1ThenAcceptTopic2 => {
                         if arbiter_round == 1 {
                             (
-                                HarnessKind::Codex,
-                                "gpt-6.3-astra",
-                                ModelFamily::OpenAi,
+                                HarnessKind::Claude,
+                                "claude-opus-5-6",
+                                ModelFamily::Claude,
                                 DecisionVerdictProposal {
                                     summary: "Topic 1 needs host Keychain credential".into(),
                                     evidence: vec!["tsf doctor".into()],
@@ -474,9 +474,9 @@ impl FeatureTestActivities {
                             )
                         } else {
                             (
-                                HarnessKind::Codex,
-                                "gpt-6.3-astra",
-                                ModelFamily::OpenAi,
+                                HarnessKind::Claude,
+                                "claude-opus-5-6",
+                                ModelFamily::Claude,
                                 DecisionVerdictProposal {
                                     summary: "Topic 2 accepted after Topic 1 blocker resolved"
                                         .into(),
@@ -487,9 +487,9 @@ impl FeatureTestActivities {
                         }
                     }
                     ArbiterScriptMode::SpoofCapOverrideWithCommandProbe => (
-                        HarnessKind::Codex,
-                        "gpt-6.3-astra",
-                        ModelFamily::OpenAi,
+                        HarnessKind::Claude,
+                        "claude-opus-5-6",
+                        ModelFamily::Claude,
                         DecisionVerdictProposal {
                             summary: "Attempted cap escalation via passing CommandProbe".into(),
                             evidence: vec!["agent-spoof".into()],
@@ -512,9 +512,9 @@ impl FeatureTestActivities {
                         },
                     ),
                     ArbiterScriptMode::AlwaysReviseImpasse => (
-                        HarnessKind::Codex,
-                        "gpt-6.3-astra",
-                        ModelFamily::OpenAi,
+                        HarnessKind::Claude,
+                        "claude-opus-5-6",
+                        ModelFamily::Claude,
                         DecisionVerdictProposal {
                             summary: format!("Round {arbiter_round} unresolved architectural trade-off"),
                             evidence: vec!["ADR-0019".into()],
@@ -541,9 +541,9 @@ impl FeatureTestActivities {
                         },
                     ),
                     ArbiterScriptMode::RaiseMissingCredentialBlocker => (
-                        HarnessKind::Codex,
-                        "gpt-6.3-astra",
-                        ModelFamily::OpenAi,
+                        HarnessKind::Claude,
+                        "claude-opus-5-6",
+                        ModelFamily::Claude,
                         DecisionVerdictProposal {
                             summary: "External Stripe webhook secret missing in Keychain".into(),
                             evidence: vec!["tsf doctor".into()],
@@ -1105,7 +1105,7 @@ async fn checkpoint_mode_cross_model_arbiter_replan_loop_and_frontier_reconcilia
         let arb = &cp_status.arbiter_summaries[0];
         assert_eq!(arb.rounds_used, 2);
         assert_eq!(arb.proposer_model, "gemini-4-neon-high");
-        assert_eq!(arb.challenger_model, "gpt-6.3-astra");
+        assert_eq!(arb.challenger_model, "claude-opus-5-6");
         assert_eq!(arb.outcome, DecisionArbiterOutcome::Converged);
 
         let pkg_v1 = cp_status
@@ -1115,7 +1115,7 @@ async fn checkpoint_mode_cross_model_arbiter_replan_loop_and_frontier_reconcilia
         assert_eq!(pkg_v1.planning_revision, 1);
         assert_eq!(pkg_v1.ticket_dag.len(), 2);
 
-        // Verify NeonAstraHighV2 routing, cross-family DecisionArbiter, and ZERO Claude calls!
+        // Verify NeonClaudeOpus56MediumV3 routing, cross-family DecisionArbiter, and ZERO Codex calls!
         {
             let st = state.lock().unwrap();
             let arbiter_runs: Vec<&ExecuteAgentRunInput> = st
@@ -1125,7 +1125,10 @@ async fn checkpoint_mode_cross_model_arbiter_replan_loop_and_frontier_reconcilia
                 .collect();
             assert_eq!(arbiter_runs.len(), 2);
             for ar in &arbiter_runs {
-                assert_eq!(ar.routing_policy_version, RoutingPolicyVersion::NeonAstraHighV2);
+                assert_eq!(
+                    ar.routing_policy_version,
+                    RoutingPolicyVersion::NeonClaudeOpus56MediumV3
+                );
                 assert_eq!(
                     ar.tier,
                     RoutingTier::CrossFamilyBrake {
@@ -1137,8 +1140,8 @@ async fn checkpoint_mode_cross_model_arbiter_replan_loop_and_frontier_reconcilia
             for run in &st.agent_inputs {
                 assert_ne!(
                     run.granted_cli_slot,
-                    Some(tsf_policy::capacity::CliSlotKind::Claude),
-                    "zero Claude calls allowed under NeonAstraHighV2"
+                    Some(tsf_policy::capacity::CliSlotKind::Codex),
+                    "zero Codex calls allowed under NeonClaudeOpus56MediumV3"
                 );
             }
         }

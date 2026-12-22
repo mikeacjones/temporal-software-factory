@@ -493,7 +493,9 @@ impl RunnerAgentRunExecutor {
         let availability = self
             .build_harness_availability(&input, started_at_ms as u64)
             .await;
-        let selected = if input.routing_policy_version.uses_codex_slot_routing()
+        let selected = if input
+            .routing_policy_version
+            .uses_slot_aware_rebind_routing()
             && input.granted_cli_slot.is_some()
         {
             match select_harness_for_granted_slot(
