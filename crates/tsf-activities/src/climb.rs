@@ -467,12 +467,10 @@ impl LiveClimbExecutor {
             harness: agent_out.and_then(|a| a.harness.map(|h| h.as_str().to_string())),
             model: agent_out.and_then(|a| a.model.clone()),
             effort: Some(
-                if agent_out.and_then(|a| a.harness) == Some(tsf_policy::harness::HarnessKind::Codex)
-                {
-                    "medium"
-                } else {
-                    "high"
-                }
+                tsf_policy::harness::infer_ledger_effort(
+                    agent_out.and_then(|a| a.harness),
+                    agent_out.and_then(|a| a.model.as_deref()),
+                )
                 .into(),
             ),
             epoch_id: 1,

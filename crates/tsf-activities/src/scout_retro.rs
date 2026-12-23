@@ -556,11 +556,10 @@ impl LiveScoutRetroExecutor {
             harness: agent_out.harness.map(|h| h.as_str().to_string()),
             model: agent_out.model.clone(),
             effort: Some(
-                if agent_out.harness == Some(tsf_policy::harness::HarnessKind::Codex) {
-                    "medium"
-                } else {
-                    "high"
-                }
+                tsf_policy::harness::infer_ledger_effort(
+                    agent_out.harness,
+                    agent_out.model.as_deref(),
+                )
                 .into(),
             ),
             epoch_id: 1,

@@ -170,6 +170,26 @@ impl fmt::Display for ReasoningEffort {
     }
 }
 
+/// Infer the reasoning effort label persisted in `runs.effort` from `(harness, model)`.
+///
+/// - `Claude` running `claude-opus-5-6` (or dated `claude-opus-5-6-*`) -> `"medium"`.
+/// - `Codex` -> `"medium"`.
+/// - All other candidates (`Agy` Gemini 4 Neon High, legacy Claude `opus`/`fable`) -> `"high"`.
+pub fn infer_ledger_effort(harness: Option<HarnessKind>, model: Option<&str>) -> &'static str {
+    match harness {
+        Some(HarnessKind::Claude) => {
+            let m = model.map(str::trim).unwrap_or("").to_ascii_lowercase();
+            if m == "claude-opus-5-6" || m.starts_with("claude-opus-5-6-") {
+                "medium"
+            } else {
+                "high"
+            }
+        }
+        Some(HarnessKind::Codex) => "medium",
+        _ => "high",
+    }
+}
+
 /// Vendor-neutral capability tier declared by a factory Task (spec §1.5, ADR-0006).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

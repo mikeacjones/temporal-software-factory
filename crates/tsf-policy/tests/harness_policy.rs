@@ -1164,6 +1164,33 @@ fn neon_claude_opus_5_6_medium_v3_uses_neon_high_and_claude_opus_5_6_medium_with
         )
         .is_err()
     );
+
+    // Ledger effort telemetry helper matches actual execution effort for Claude Opus 5.6 Medium
+    assert_eq!(
+        tsf_policy::harness::infer_ledger_effort(
+            Some(HarnessKind::Claude),
+            Some("claude-opus-5-6")
+        ),
+        "medium"
+    );
+    assert_eq!(
+        tsf_policy::harness::infer_ledger_effort(
+            Some(HarnessKind::Claude),
+            Some("claude-opus-5-6-20261201")
+        ),
+        "medium"
+    );
+    assert_eq!(
+        tsf_policy::harness::infer_ledger_effort(Some(HarnessKind::Claude), Some("opus")),
+        "high"
+    );
+    assert_eq!(
+        tsf_policy::harness::infer_ledger_effort(
+            Some(HarnessKind::Agy),
+            Some("gemini-4-neon-high")
+        ),
+        "high"
+    );
 }
 
 

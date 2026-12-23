@@ -3120,11 +3120,10 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                             harness: harness.map(|h| h.as_str().to_string()),
                             model: model.clone(),
                             effort: Some(
-                                if *harness == Some(tsf_policy::harness::HarnessKind::Codex) {
-                                    "medium"
-                                } else {
-                                    "high"
-                                }
+                                tsf_policy::harness::infer_ledger_effort(
+                                    *harness,
+                                    model.as_deref(),
+                                )
                                 .into(),
                             ),
                             epoch_id: i64::from(input.epoch_id),

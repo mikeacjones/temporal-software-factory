@@ -1229,12 +1229,8 @@ impl LiveImplementEffectsPublisher {
             harness: input.harness.map(|h| h.as_str().to_string()),
             model: input.model.clone(),
             effort: Some(
-                if input.harness == Some(tsf_policy::harness::HarnessKind::Codex) {
-                    "medium"
-                } else {
-                    "high"
-                }
-                .into(),
+                tsf_policy::harness::infer_ledger_effort(input.harness, input.model.as_deref())
+                    .into(),
             ),
             epoch_id: i64::from(input.epoch_id),
             base_sha: entry.base_sha,
