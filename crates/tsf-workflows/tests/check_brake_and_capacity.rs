@@ -643,6 +643,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                 tokio::time::sleep(Duration::from_millis(25)).await;
             };
             assert!(snap.halted);
+            assert_eq!(snap.phase_label, "halted");
             assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::ActionRequired));
             assert_eq!(snap.last_fault_code, Some(FaultCode::CiRefused));
 
@@ -692,6 +693,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                 tokio::time::sleep(Duration::from_millis(25)).await;
             };
             assert!(snap.halted);
+            assert_eq!(snap.phase_label, "halted");
             assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::ActionRequired));
             assert_eq!(snap.last_fault_code, Some(FaultCode::BaseBranchBroken));
             assert!(

@@ -1189,6 +1189,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
 
             ctx.state_mut(|s| {
                 s.halted = true;
+                s.phase_label = "halted".into();
                 s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
                 s.last_fault_code = Some(FaultCode::DiskFloorRefused);
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
@@ -1754,6 +1755,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
 
                 ctx.state_mut(|s| {
                     s.halted = true;
+                    s.phase_label = "halted".into();
                     s.last_check_conclusion = Some(conclusion);
                     s.last_fault_code = Some(fault);
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
