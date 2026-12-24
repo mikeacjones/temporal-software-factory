@@ -425,9 +425,53 @@ pub(crate) async fn handle_coding_agent_failure(
             autonomy_mode: input.autonomy_mode,
         },
     );
+    let role_label = match task_role {
+        AgentTaskRole::Rework => "Rework",
+        _ => "Implement",
+    };
+    let raw_detail = agent_out
+        .error_detail
+        .clone()
+        .unwrap_or_else(|| format!("{role_label} failed with {}", fault_code.as_str()));
+
     if policy.bucket == FailureBucket::RunnerFault
         && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
     {
+        if ctx.patched(super::P4H_RECORD_CODING_RETRY_LEDGER_PATCH) {
+            let retry_message = format!(
+                "{role_label} hit {} (retrying on fresh runner): {raw_detail}",
+                fault_code.as_str()
+            );
+            publish_implement_effects(
+                ctx,
+                PublishImplementEffectsInput {
+                    run_id: agent_out.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    issue_number: effective_issue_number,
+                    epoch_id,
+                    pool: input.default_pool,
+                    task_role: Some(task_role),
+                    harness: agent_out.harness,
+                    model: agent_out.model,
+                    duration_ms: agent_out.duration_ms,
+                    started_at_ms: agent_out.started_at_ms,
+                    finished_at_ms: agent_out.finished_at_ms,
+                    usage: agent_out.usage,
+                    effect: ImplementEffectKind::Fault {
+                        fault_code,
+                        message: retry_message,
+                        loud_escalation: false,
+                        operator_login,
+                        add_labels: vec![],
+                        trigger_global_ops: false,
+                    },
+                },
+            )
+            .await?;
+        }
         ctx.state_mut(|s| {
             s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
             if !s.paused {
@@ -449,6 +493,44 @@ pub(crate) async fn handle_coding_agent_failure(
         && matches!(policy.retry_action, RetryAction::WakeRework)
         && !ctx.state(|s| s.paused)
     {
+        if ctx.patched(super::P4H_RECORD_CODING_RETRY_LEDGER_PATCH) {
+            let next_attempt = ctx
+                .state(|s| s.rework_attempts_in_epoch)
+                .saturating_add(1);
+            let retry_message = format!(
+                "{role_label} attempt {next_attempt}/{MAX_REWORK_ATTEMPTS_PER_EPOCH} failed with {} (retrying in epoch): {raw_detail}",
+                fault_code.as_str()
+            );
+            publish_implement_effects(
+                ctx,
+                PublishImplementEffectsInput {
+                    run_id: agent_out.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    issue_number: effective_issue_number,
+                    epoch_id,
+                    pool: input.default_pool,
+                    task_role: Some(task_role),
+                    harness: agent_out.harness,
+                    model: agent_out.model,
+                    duration_ms: agent_out.duration_ms,
+                    started_at_ms: agent_out.started_at_ms,
+                    finished_at_ms: agent_out.finished_at_ms,
+                    usage: agent_out.usage,
+                    effect: ImplementEffectKind::Fault {
+                        fault_code,
+                        message: retry_message,
+                        loud_escalation: false,
+                        operator_login,
+                        add_labels: vec![],
+                        trigger_global_ops: false,
+                    },
+                },
+            )
+            .await?;
+        }
         let trigger = pending.trigger.clone();
         let allow_rebase = pending.allow_force_with_lease_rebase;
         ctx.state_mut(|s| {
@@ -458,13 +540,6 @@ pub(crate) async fn handle_coding_agent_failure(
     }
 
     let p2_implement_retry_and_loud_halt = ctx.patched("p2-implement-retry-and-loud-halt");
-    let role_label = match task_role {
-        AgentTaskRole::Rework => "Rework",
-        _ => "Implement",
-    };
-    let raw_detail = agent_out
-        .error_detail
-        .unwrap_or_else(|| format!("{role_label} failed with {}", fault_code.as_str()));
 
     if p2_implement_retry_and_loud_halt
         && let CodingRetryTarget::Implement { issue_number } = retry_target

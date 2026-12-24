@@ -134,6 +134,12 @@ pub(crate) const P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH: &str =
 /// never terminates active `WorkItemWorkflow` executions with `WorkflowExecutionFailed`.
 pub(crate) const P4H_PROJECT_PAUSE_SUSPEND_PATCH: &str = "p4h-project-pause-suspend-v1";
 
+/// ADR-0008 replay patch ID gating ledger recording (`publish_implement_effects` with quiet
+/// `ImplementEffectKind::Fault`) on retried `Rework` and `FreshRunnerRetryOnce` coding attempts
+/// so failed/timed-out attempts never vanish from `runs-ledger.db`, token accounting, or leave
+/// dangling `discoveries.source_run_ulid` references.
+pub(crate) const P4H_RECORD_CODING_RETRY_LEDGER_PATCH: &str = "p4h-record-coding-retry-ledger-v1";
+
 pub(crate) fn is_project_disabled_activity_error(err: &ActivityExecutionError) -> bool {
     let mut current = err.cause();
     while let Some(incoming) = current {
