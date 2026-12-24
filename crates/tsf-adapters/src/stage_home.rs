@@ -954,9 +954,12 @@ pub fn build_agy_workspace_mcp_json_for_stage2(
 }
 
 /// Build `<workspace>/<repo>/.agents/hooks.json` for `agy` implementing:
-/// - `SessionStart`: injects the task system prompt via `systemMessage` + logs to `/run/hooks.ndjson`.
-/// - `PreInvocation`: enforces `T - 3m` wrap-up reminder and `T - 30s` `{"decision":"terminate","terminationBehavior":"terminate"}` yield.
-/// - `Stop`: logs terminal hook payload to `/run/hooks.ndjson`.
+/// - `SessionStart`: injects the task system prompt via `injectSteps[].systemMessage.systemMessage` + logs to `/run/hooks.ndjson`.
+/// - `PreInvocation`: enforces `T - 3m` wrap-up reminder and `T - 30s` `{"injectSteps":[{"errorMessage":{"userMessage":"..."}}],"terminationBehavior":"terminate"}` yield.
+/// - `Stop`: logs terminal hook payload to `/run/hooks.ndjson` and returns `{}`.
+///
+/// Uses `agy`'s flat handler list format for non-tool events (`SessionStart`, `PreInvocation`, `Stop`)
+/// and strict camelCase protojson outputs per `agy-customizations/docs/hooks.md`.
 pub fn build_agy_workspace_hooks_json(system_prompt: &str) -> String {
     build_agy_workspace_hooks_json_for_hooks_path(system_prompt, GUEST_HOOKS_NDJSON_PATH)
 }
@@ -967,49 +970,43 @@ pub fn build_agy_workspace_hooks_json_for_hooks_path(
     hooks_path: &str,
 ) -> String {
     let encoded_prompt = serde_json::to_string(&json!({
-        "systemMessage": system_prompt
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": system_prompt
+                }
+            }
+        ]
     }))
     .expect("system prompt JSON");
     let escaped_prompt = encoded_prompt.replace('\'', "'\\''");
 
     let session_start_cmd = format!(
-        "bash -c 'payload=$(cat); printf \"{{\"event\":\"SessionStart\",\"payload\":%s}}\\n\" \"${{payload:-{{}}}}\" >> {hooks}; printf \"%s\\n\" '\\''{msg}'\\'''",
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"SessionStart\",\"payload\":%s}}\n" "$payload" >> {hooks}; printf "%s\n" '\''{msg}'\'''"#,
         hooks = hooks_path,
         msg = escaped_prompt,
     );
 
     let pre_invocation_cmd = format!(
-        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PreInvocation\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 30 ]; then printf "{{\"decision\":\"terminate\",\"terminationBehavior\":\"terminate\",\"errorMessage\":\"Run deadline reached (T-30s); terminating cleanly.\"}}\n"; elif [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"PreInvocation\",\"payload\":%s}}\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 30 ]; then printf "{{\"injectSteps\":[{{\"errorMessage\":{{\"userMessage\":\"Run deadline reached (T-30s); terminating cleanly.\"}}}}],\"terminationBehavior\":\"terminate\"}}\n"; exit 0; elif [ "$rem" -le 180 ]; then printf "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}}}]}}\n" "$rem"; exit 0; fi; fi; printf "{{}}\n"'"#,
         hooks = hooks_path,
     );
 
     let stop_cmd = format!(
-        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"Stop\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}'"#,
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"Stop\",\"payload\":%s}}\n" "$payload" >> {hooks}; printf "{{}}\n"'"#,
         hooks = hooks_path,
     );
 
     serde_json::to_string_pretty(&json!({
         "hooks": {
             "SessionStart": [
-                {
-                    "hooks": [
-                        { "type": "command", "command": session_start_cmd }
-                    ]
-                }
+                { "type": "command", "command": session_start_cmd }
             ],
             "PreInvocation": [
-                {
-                    "hooks": [
-                        { "type": "command", "command": pre_invocation_cmd }
-                    ]
-                }
+                { "type": "command", "command": pre_invocation_cmd }
             ],
             "Stop": [
-                {
-                    "hooks": [
-                        { "type": "command", "command": stop_cmd }
-                    ]
-                }
+                { "type": "command", "command": stop_cmd }
             ]
         }
     }))
@@ -1206,19 +1203,19 @@ default_tools_approval_mode = "approve"
 ///   `mcp__tsf__submit_proposal` has not yet been called, and `rem > 45s`.
 pub fn build_codex_hooks_json_for_hooks_path(hooks_path: &str) -> String {
     let pre_tool_cmd = format!(
-        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PreToolUse\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"additionalContext\":\"DEADLINE WARNING: %ss remaining. Immediately commit cleanly and call mcp__tsf__submit_proposal now.\"}}}}\n" "$rem"; fi; fi'"#,
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"PreToolUse\",\"payload\":%s}}\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"additionalContext\":\"DEADLINE WARNING: %ss remaining. Immediately commit cleanly and call mcp__tsf__submit_proposal now.\"}}}}\n" "$rem"; fi; fi'"#,
         hooks = hooks_path,
     );
     let post_tool_cmd = format!(
-        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PostToolUse\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}'"#,
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"PostToolUse\",\"payload\":%s}}\n" "$payload" >> {hooks}'"#,
         hooks = hooks_path,
     );
     let post_model_cmd = format!(
-        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PostModelRequest\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}'"#,
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"PostModelRequest\",\"payload\":%s}}\n" "$payload" >> {hooks}'"#,
         hooks = hooks_path,
     );
     let stop_cmd = format!(
-        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"Stop\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}; if [ "${{TSF_REQUIRE_SUBMIT_PROPOSAL:-0}}" != "1" ]; then exit 0; fi; if printf "%s" "$payload" | grep -Fq "\"stop_hook_active\":true" 2>/dev/null; then exit 0; fi; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 45 ]; then exit 0; fi; fi; if [ -f "{hooks}" ] && grep -Fq "submit_proposal" "{hooks}" 2>/dev/null; then exit 0; fi; printf "{{\"decision\":\"block\",\"reason\":\"You have not called mcp__tsf__submit_proposal yet. Commit verified changes cleanly and call mcp__tsf__submit_proposal before stopping.\"}}\n"'"#,
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"Stop\",\"payload\":%s}}\n" "$payload" >> {hooks}; if [ "${{TSF_REQUIRE_SUBMIT_PROPOSAL:-0}}" != "1" ]; then exit 0; fi; if printf "%s" "$payload" | grep -Fq "\"stop_hook_active\":true" 2>/dev/null; then exit 0; fi; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 45 ]; then exit 0; fi; fi; if [ -f "{hooks}" ] && grep -Fq "submit_proposal" "{hooks}" 2>/dev/null; then exit 0; fi; printf "{{\"decision\":\"block\",\"reason\":\"You have not called mcp__tsf__submit_proposal yet. Commit verified changes cleanly and call mcp__tsf__submit_proposal before stopping.\"}}\n"'"#,
         hooks = hooks_path,
     );
 

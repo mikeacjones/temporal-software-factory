@@ -422,9 +422,126 @@ async fn stage_runner_home_agy_auth_serialization_quota_reserves_and_workspace_c
 
     let hooks_raw = build_agy_workspace_hooks_json("Implement feature X.");
     let hooks: Value = serde_json::from_str(&hooks_raw).unwrap();
-    assert!(hooks["hooks"]["SessionStart"].is_array());
-    assert!(hooks["hooks"]["PreInvocation"].is_array());
-    assert!(hooks["hooks"]["Stop"].is_array());
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        let handlers = hooks["hooks"][event]
+            .as_array()
+            .unwrap_or_else(|| panic!("{event} must be an array"));
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0]["type"], "command");
+        assert!(
+            handlers[0]["command"].as_str().is_some_and(|c| !c.is_empty()),
+            "{event}[0] must directly specify a flat 'command' string (not nested under 'hooks')"
+        );
+        assert!(
+            handlers[0].get("hooks").is_none(),
+            "{event}[0] must use agy's flat handler schema"
+        );
+    }
+}
+
+#[test]
+fn agy_workspace_hooks_execute_and_emit_valid_protojson_outputs() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let tmp = TempDir::new().unwrap();
+    let hooks_path = tmp.path().join("hooks.ndjson");
+    let hooks_raw = tsf_adapters::stage_home::build_agy_workspace_hooks_json_for_hooks_path(
+        "Implement feature X.",
+        hooks_path.to_str().unwrap(),
+    );
+    let hooks: Value = serde_json::from_str(&hooks_raw).unwrap();
+
+    let run_hook = |cmd: &str, stdin_json: &str, deadline_epoch: Option<u64>| -> Value {
+        let mut child_cmd = Command::new("sh");
+        child_cmd
+            .args(["-c", cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dl) = deadline_epoch {
+            child_cmd.env("TSF_RUN_DEADLINE_EPOCH", dl.to_string());
+        } else {
+            child_cmd.env_remove("TSF_RUN_DEADLINE_EPOCH");
+        }
+        let mut child = child_cmd.spawn().expect("spawn hook command");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_json.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "hook exited non-zero: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON stdout `{stdout}`: {e}"))
+    };
+
+    // 1. SessionStart emits injectSteps[].systemMessage.systemMessage
+    let ss_cmd = hooks["hooks"]["SessionStart"][0]["command"]
+        .as_str()
+        .unwrap();
+    let ss_out = run_hook(ss_cmd, r#"{"conversationId":"c-1"}"#, None);
+    assert_eq!(
+        ss_out["injectSteps"][0]["systemMessage"]["systemMessage"],
+        "Implement feature X."
+    );
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pre_cmd = hooks["hooks"]["PreInvocation"][0]["command"]
+        .as_str()
+        .unwrap();
+
+    // 2. PreInvocation well before deadline -> empty object {}
+    let pre_ok = run_hook(pre_cmd, r#"{"invocationNum":0}"#, Some(now + 900));
+    assert_eq!(pre_ok, serde_json::json!({}));
+
+    // 3. PreInvocation within T-180s -> injectSteps[].systemMessage.systemMessage warning
+    let pre_warn = run_hook(pre_cmd, r#"{"invocationNum":1}"#, Some(now + 120));
+    let warn_text = pre_warn["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("deadline warning must use injectSteps[].systemMessage.systemMessage");
+    assert!(warn_text.contains("DEADLINE WARNING"));
+
+    // 4. PreInvocation within T-30s -> injectSteps[].errorMessage.userMessage + terminationBehavior=terminate
+    let pre_term = run_hook(pre_cmd, r#"{"invocationNum":2}"#, Some(now + 15));
+    assert_eq!(pre_term["terminationBehavior"], "terminate");
+    assert!(
+        pre_term["injectSteps"][0]["errorMessage"]["userMessage"]
+            .as_str()
+            .is_some_and(|s| s.contains("Run deadline reached")),
+        "terminate must use injectSteps[].errorMessage.userMessage: {pre_term}"
+    );
+    assert!(
+        pre_term.get("decision").is_none(),
+        "PreInvocation output must not include unknown protojson key 'decision'"
+    );
+
+    // 5. Stop emits {} and appends Stop event to hooks.ndjson
+    let stop_cmd = hooks["hooks"]["Stop"][0]["command"].as_str().unwrap();
+    let stop_out = run_hook(stop_cmd, r#"{"terminationReason":"NO_TOOL_CALL"}"#, None);
+    assert_eq!(stop_out, serde_json::json!({}));
+
+    let ndjson = fs::read_to_string(&hooks_path).unwrap();
+    let parsed_records = tsf_adapters::harness::agy::parse_agy_hooks(&ndjson)
+        .expect("written hooks.ndjson must parse cleanly with parse_agy_hooks");
+    assert_eq!(parsed_records.len(), 5);
+    assert_eq!(parsed_records[0].event, "SessionStart");
+    assert_eq!(parsed_records[1].event, "PreInvocation");
+    assert_eq!(parsed_records[4].event, "Stop");
+    assert_eq!(
+        parsed_records[4].termination_reason.as_deref(),
+        Some("NO_TOOL_CALL")
+    );
 }
 
 #[test]
