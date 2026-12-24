@@ -290,6 +290,69 @@ impl RunnerCheckRunExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn persist_executed_test_count_cache(
+        &self,
+        owner: &str,
+        repo: &str,
+        head_sha: &str,
+        run_id: tsf_policy::id::RunId,
+        finished_at_ms: i64,
+        effective_checks: &[CheckStepConfig],
+        effective_stage1_checks: &[String],
+        step_test_counts: &[(String, Option<u64>)],
+        truncated_steps: &BTreeSet<String>,
+    ) -> Option<u64> {
+        let compute_subset_count = |subset: &[CheckStepConfig]| -> Option<u64> {
+            // R7 P2-3: Suppress caching executed_tests if ANY step in the subset had truncated
+            // output so an incomplete prefix can never poison the base-check test count cache.
+            if subset.iter().any(|s| truncated_steps.contains(&s.name)) {
+                return None;
+            }
+            let mut sum = 0u64;
+            let mut saw_any = false;
+            for s in subset {
+                if let Some((_, Some(n))) = step_test_counts.iter().find(|(name, _)| name == &s.name)
+                {
+                    sum = sum.saturating_add(*n);
+                    saw_any = true;
+                }
+            }
+            saw_any.then_some(sum)
+        };
+
+        let repo_slug = format!("{owner}/{repo}");
+        let full_hash = stage1_checks_hash(effective_checks);
+        let full_count = compute_subset_count(effective_checks);
+        if let Some(count) = full_count {
+            self.store_executed_test_count(&ExecutedTestCountCacheRow {
+                repo: repo_slug.clone(),
+                sha: head_sha.to_string(),
+                checks_hash: full_hash.clone(),
+                executed_tests: count as i64,
+                run_ulid: run_id.to_string(),
+                recorded_at_ms: finished_at_ms,
+            });
+        }
+        if !effective_stage1_checks.is_empty() {
+            let stage1_subset = select_stage1_checks(effective_checks, effective_stage1_checks);
+            let stage1_hash = stage1_checks_hash(&stage1_subset);
+            if stage1_hash != full_hash
+                && let Some(sub_count) = compute_subset_count(&stage1_subset)
+            {
+                self.store_executed_test_count(&ExecutedTestCountCacheRow {
+                    repo: repo_slug,
+                    sha: head_sha.to_string(),
+                    checks_hash: stage1_hash,
+                    executed_tests: sub_count as i64,
+                    run_ulid: run_id.to_string(),
+                    recorded_at_ms: finished_at_ms,
+                });
+            }
+        }
+        full_count
+    }
+
     /// Execute a clean-room `Check` Brake Run directly (used by both Temporal `CheckRunExecutor`
     /// and deterministic host integration tests).
     pub async fn run_without_temporal_ctx(
@@ -1730,22 +1793,32 @@ impl RunnerCheckRunExecutor {
                             duration_ms: 0,
                         })
                         .collect();
-                    let any_check_step_truncated =
-                        is_captured_output_truncated(&outcome.combined_output)
-                            || outcome
-                                .steps
-                                .iter()
-                                .filter(|s| s.phase == "check")
-                                .any(|s| is_captured_output_truncated(&s.output));
-                    let executed_tests = if any_check_step_truncated {
-                        None
+                    let final_passed = outcome.passed && runner_failure.is_none();
+                    let combined_truncated =
+                        is_captured_output_truncated(&outcome.combined_output);
+                    let mut truncated_steps: BTreeSet<String> = BTreeSet::new();
+                    let mut step_test_counts: Vec<(String, Option<u64>)> = Vec::new();
+                    for s in outcome.steps.iter().filter(|s| s.phase == "check") {
+                        if combined_truncated || is_captured_output_truncated(&s.output) {
+                            truncated_steps.insert(s.name.clone());
+                        }
+                        step_test_counts
+                            .push((s.name.clone(), parse_executed_test_count(&s.output)));
+                    }
+                    let executed_tests = if final_passed {
+                        self.persist_executed_test_count_cache(
+                            &input.owner,
+                            &input.repo,
+                            &input.head_sha,
+                            input.run_id,
+                            finished_at_ms,
+                            &effective_checks,
+                            &effective_stage1_checks,
+                            &step_test_counts,
+                            &truncated_steps,
+                        )
                     } else {
-                        outcome
-                            .steps
-                            .iter()
-                            .filter(|s| s.phase == "check")
-                            .filter_map(|s| parse_executed_test_count(&s.output))
-                            .reduce(u64::saturating_add)
+                        None
                     };
                     let failure_artifact_paths = persist_captured_failure_artifacts(
                         &self.cfg.state_dir,
@@ -2091,55 +2164,18 @@ impl RunnerCheckRunExecutor {
         //     configured `[adversarial].stage1_checks` subset so Stage-1 `AdversarialVerify` can
         //     reuse `head_sha` and `base_sha` counts at 0 re-run cost (`#84`).
         let truncated_steps = state.truncated_test_steps;
-        let compute_subset_count = |subset: &[CheckStepConfig]| -> Option<u64> {
-            // R7 P2-3: Suppress caching executed_tests if ANY step in the subset had truncated
-            // output so an incomplete prefix can never poison the base-check test count cache.
-            if subset.iter().any(|s| truncated_steps.contains(&s.name)) {
-                return None;
-            }
-            let mut sum = 0u64;
-            let mut saw_any = false;
-            for s in subset {
-                if let Some((_, Some(n))) = step_test_counts.iter().find(|(name, _)| name == &s.name)
-                {
-                    sum = sum.saturating_add(*n);
-                    saw_any = true;
-                }
-            }
-            saw_any.then_some(sum)
-        };
         let executed_tests = if passed {
-            let repo_slug = format!("{}/{}", input.owner, input.repo);
-            let full_hash = stage1_checks_hash(effective_checks);
-            let full_count = compute_subset_count(effective_checks);
-            if let Some(count) = full_count {
-                self.store_executed_test_count(&ExecutedTestCountCacheRow {
-                    repo: repo_slug.clone(),
-                    sha: input.head_sha.clone(),
-                    checks_hash: full_hash.clone(),
-                    executed_tests: count as i64,
-                    run_ulid: input.run_id.to_string(),
-                    recorded_at_ms: finished_at_ms,
-                });
-            }
-            if !effective_stage1_checks.is_empty() {
-                let stage1_subset =
-                    select_stage1_checks(effective_checks, &effective_stage1_checks);
-                let stage1_hash = stage1_checks_hash(&stage1_subset);
-                if stage1_hash != full_hash
-                    && let Some(sub_count) = compute_subset_count(&stage1_subset)
-                {
-                    self.store_executed_test_count(&ExecutedTestCountCacheRow {
-                        repo: repo_slug,
-                        sha: input.head_sha.clone(),
-                        checks_hash: stage1_hash,
-                        executed_tests: sub_count as i64,
-                        run_ulid: input.run_id.to_string(),
-                        recorded_at_ms: finished_at_ms,
-                    });
-                }
-            }
-            full_count
+            self.persist_executed_test_count_cache(
+                &input.owner,
+                &input.repo,
+                &input.head_sha,
+                input.run_id,
+                finished_at_ms,
+                effective_checks,
+                &effective_stage1_checks,
+                &step_test_counts,
+                &truncated_steps,
+            )
         } else {
             None
         };
@@ -7144,6 +7180,116 @@ desktop_notifications = false
             pub_impl.lookup_base_check_cache(lookup).await.unwrap(),
             None,
             "base_check_cache entry older than 24h TTL must expire"
+        );
+    }
+
+    #[test]
+    fn persist_executed_test_count_cache_stores_full_and_stage1_and_skips_truncated() {
+        use std::collections::BTreeSet;
+        use crate::check::{RunnerCheckRunConfig, RunnerCheckRunExecutor};
+        use tsf_adapters::ledger::RunsLedger;
+        use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig};
+        use tsf_policy::adversarial::{select_stage1_checks, stage1_checks_hash};
+        use tsf_policy::config::{CheckStepConfig, CheckTier};
+        use tsf_policy::id::RunId;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+        ));
+        let mut cfg = RunnerCheckRunConfig::new(
+            state_dir.clone(),
+            state_dir.join("cache"),
+            DockerRunner::new(DockerRunnerConfig::default()),
+        );
+        cfg.ledger = Some(Arc::clone(&ledger));
+        let exec = RunnerCheckRunExecutor::new(cfg);
+
+        let checks = vec![
+            CheckStepConfig {
+                name: "unit-debug".into(),
+                cmd: "zig build test".into(),
+                tier: CheckTier::Hermetic,
+            },
+            CheckStepConfig {
+                name: "unit-release".into(),
+                cmd: "zig build test -Doptimize=ReleaseSafe".into(),
+                tier: CheckTier::Hermetic,
+            },
+        ];
+        let stage1_names = vec!["unit-debug".to_string()];
+        let counts = vec![
+            ("unit-debug".to_string(), Some(2108)),
+            ("unit-release".to_string(), Some(2004)),
+        ];
+        let run_id: RunId = "01MAN4BZ3ET4BST4MPBADG0YAD".parse().unwrap();
+
+        let total = exec.persist_executed_test_count_cache(
+            "mikeacjones",
+            "temporal-sdk-zig",
+            "797967302caf",
+            run_id,
+            1_798_155_000_000,
+            &checks,
+            &stage1_names,
+            &counts,
+            &BTreeSet::new(),
+        );
+        assert_eq!(total, Some(4112));
+
+        let full_hash = stage1_checks_hash(&checks);
+        let s1_hash = stage1_checks_hash(&select_stage1_checks(&checks, &stage1_names));
+        assert_eq!(
+            ledger
+                .lock()
+                .unwrap()
+                .get_executed_test_count("mikeacjones/temporal-sdk-zig", "797967302caf", &full_hash)
+                .unwrap()
+                .map(|r| r.executed_tests),
+            Some(4112)
+        );
+        assert_eq!(
+            ledger
+                .lock()
+                .unwrap()
+                .get_executed_test_count("mikeacjones/temporal-sdk-zig", "797967302caf", &s1_hash)
+                .unwrap()
+                .map(|r| r.executed_tests),
+            Some(2108)
+        );
+
+        // Truncated release step suppresses full count but still allows untruncated stage1 subset.
+        let mut trunc = BTreeSet::new();
+        trunc.insert("unit-release".to_string());
+        let total_trunc = exec.persist_executed_test_count_cache(
+            "mikeacjones",
+            "temporal-sdk-zig",
+            "aaaa1111bbbb",
+            run_id,
+            1_798_155_000_000,
+            &checks,
+            &stage1_names,
+            &counts,
+            &trunc,
+        );
+        assert_eq!(total_trunc, None);
+        assert_eq!(
+            ledger
+                .lock()
+                .unwrap()
+                .get_executed_test_count("mikeacjones/temporal-sdk-zig", "aaaa1111bbbb", &full_hash)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            ledger
+                .lock()
+                .unwrap()
+                .get_executed_test_count("mikeacjones/temporal-sdk-zig", "aaaa1111bbbb", &s1_hash)
+                .unwrap()
+                .map(|r| r.executed_tests),
+            Some(2108)
         );
     }
 }
