@@ -663,9 +663,24 @@ pub async fn run_worker_supervisor_with_telemetry(
         false
     };
 
-    // 1b. Reconcile OrbStack `DOCKER-USER` `tsf-egress-guard` on startup (ADR-0005).
+    // 1b. Reconcile OrbStack `DOCKER-USER` `tsf-egress-guard` on startup (ADR-0005),
+    //     preferring the first configured Docker `[[runner_platforms]]` image in `host.toml`
+    //     rather than hardcoding `DEFAULT_LINUX_RUNNER_IMAGE` (`tsf-linux-runner:spike`).
     if cfg.reconcile_egress_guard_on_startup {
-        let docker = DockerRunner::new(DockerRunnerConfig::default());
+        let mut docker_cfg = DockerRunnerConfig::default();
+        if let Ok(raw) = std::fs::read_to_string(cfg.state_dir.join("host.toml"))
+            && let Ok(host_cfg) = tsf_policy::config::HostConfig::from_toml_str(&raw)
+            && let Some(image) = host_cfg
+                .runner_platforms
+                .iter()
+                .find(|p| p.adapter == tsf_policy::config::RunnerAdapterKind::Docker)
+                .and_then(|p| p.image.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            docker_cfg.image = image.to_string();
+        }
+        let docker = DockerRunner::new(docker_cfg);
         if let Err(err) = docker.reconcile_egress_guard().await {
             tracing::warn!(
                 error = %err,

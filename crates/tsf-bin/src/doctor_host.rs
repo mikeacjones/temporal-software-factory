@@ -285,6 +285,74 @@ pub async fn collect_host_checks_with_sudo_policy(
         Some(&state_dir),
     ));
 
+    // Verify every host-configured `[[runner_platforms]]` image is actually present locally so
+    // `tsf doctor` cannot report `infrastructure_ready=true` when configured runner images are missing.
+    if let Some(ref cfg) = host_cfg {
+        let docker_bin = tsf_adapters::host_checks::resolve_docker_bin();
+        for plat in &cfg.runner_platforms {
+            let check_name = format!("runner_platform:{}", plat.id);
+            match plat.adapter {
+                tsf_policy::config::RunnerAdapterKind::Docker => {
+                    if let Some(image) = plat.image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let docker_bin = docker_bin.clone();
+                        let image_owned = image.to_string();
+                        let res = tokio::task::spawn_blocking(move || {
+                            match tsf_adapters::session_runtime::run_command_with_timeout(
+                                &docker_bin,
+                                &["image", "inspect", "--format", "{{.Id}}", &image_owned],
+                                Duration::from_secs(5),
+                            ) {
+                                Ok(out) if out.status.success() => HostCheckResult {
+                                    name: check_name,
+                                    status: CheckStatus::Pass,
+                                    detail: format!("Docker image '{image_owned}' is present locally"),
+                                },
+                                Ok(out) => {
+                                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                    HostCheckResult {
+                                        name: check_name,
+                                        status: CheckStatus::Fail,
+                                        detail: format!(
+                                            "Docker image '{image_owned}' missing locally ({stderr})"
+                                        ),
+                                    }
+                                }
+                                Err(err) => HostCheckResult {
+                                    name: check_name,
+                                    status: CheckStatus::Fail,
+                                    detail: format!(
+                                        "failed to inspect Docker image '{image_owned}': {err}"
+                                    ),
+                                },
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|_| HostCheckResult {
+                            name: format!("runner_platform:{}", plat.id),
+                            status: CheckStatus::Fail,
+                            detail: "runner platform image probe task failed".into(),
+                        });
+                        results.push(res);
+                    }
+                }
+                tsf_policy::config::RunnerAdapterKind::TartLinux
+                | tsf_policy::config::RunnerAdapterKind::TartMacos => {
+                    if let Some(base_ref) = plat
+                        .base_image
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let base_name = base_ref.split('@').next().unwrap_or(base_ref);
+                        let mut res = check_tart_base_image(&tart_bin, base_name);
+                        res.name = check_name;
+                        results.push(res);
+                    }
+                }
+            }
+        }
+    }
+
     if args.verify_live {
         let active_owners = collect_active_github_owners(host_cfg.as_ref(), projects_cfg.as_ref());
 
