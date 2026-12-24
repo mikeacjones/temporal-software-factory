@@ -2676,9 +2676,12 @@ impl LiveDecomposeExecutor {
             };
             if !project.enabled {
                 return Err(ActivityError::Application(Box::new(
-                    ApplicationFailure::non_retryable(format!(
+                    ApplicationFailure::builder(format!(
                         "Decompose project '{project_id}' is disabled (`enabled = false`); refusing TicketTracker reconciliation"
-                    )),
+                    ))
+                    .type_name(tsf_policy::fault::PROJECT_DISABLED_ERROR_TYPE.to_string())
+                    .non_retryable(true)
+                    .build(),
                 )));
             }
             let repo_entry = match project.resolve_repo_for_host(None, owner, repo) {
@@ -2799,9 +2802,12 @@ impl LiveDecomposeExecutor {
             {
                 if !project.enabled {
                     return Err(ActivityError::Application(Box::new(
-                        ApplicationFailure::non_retryable(format!(
+                        ApplicationFailure::builder(format!(
                             "Decompose project '{project_id}' is disabled (`enabled = false`); refusing Decompose execution"
-                        )),
+                        ))
+                        .type_name(tsf_policy::fault::PROJECT_DISABLED_ERROR_TYPE.to_string())
+                        .non_retryable(true)
+                        .build(),
                     )));
                 }
                 let repo_entry = match project.resolve_repo_for_host(None, owner, repo) {

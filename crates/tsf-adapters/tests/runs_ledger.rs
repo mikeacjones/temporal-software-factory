@@ -191,6 +191,7 @@ fn ledger_persists_all_auxiliary_control_plane_and_blackboard_tables() {
             failure_sig_hash: Some("deadbeef".into()),
             run_ulid: "01JFA000000000000000000002".into(),
             recorded_at_ms: 2000,
+            platform_fingerprint: None,
         })
         .expect("put_base_check_cache");
     let cached = ledger

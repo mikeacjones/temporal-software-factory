@@ -156,10 +156,13 @@ pub(crate) fn resolve_project_provider_bindings(
             })?;
         if !project.enabled {
             return Err(ActivityError::Application(Box::new(
-                ApplicationFailure::non_retryable(format!(
+                ApplicationFailure::builder(format!(
                     "project '{project_id}' is disabled in '{}'",
                     projects_path.display()
-                )),
+                ))
+                .type_name(tsf_policy::fault::PROJECT_DISABLED_ERROR_TYPE.to_string())
+                .non_retryable(true)
+                .build(),
             )));
         }
         let tracker_id = project.effective_ticket_tracker_id();

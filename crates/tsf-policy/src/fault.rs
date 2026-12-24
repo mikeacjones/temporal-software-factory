@@ -20,6 +20,14 @@ pub const MAX_QUOTA_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
 /// Threshold at which persistent `TransientInfra` failures open a deduplicated `tsf:ops` ticket (`30m`).
 pub const PERSISTENT_TRANSIENT_OPS_THRESHOLD_MS: u64 = 30 * 60 * 1000;
 
+/// Canonical Temporal `ApplicationFailure` `type_name` returned by external-effect activities
+/// when a Project is paused/disabled (`enabled = false` in `projects.toml`).
+///
+/// Activities MUST still fail closed (non-retryable) so zero external side effects occur while a
+/// Project is paused, while `WorkItemWorkflow` catches this typed failure and suspends cleanly
+/// (`paused_project`) instead of terminating with `WorkflowExecutionFailed`.
+pub const PROJECT_DISABLED_ERROR_TYPE: &str = "ProjectDisabled";
+
 /// Error returned when parsing an unknown `FailureBucket` or `FaultCode` string.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("unknown {kind} '{value}'")]

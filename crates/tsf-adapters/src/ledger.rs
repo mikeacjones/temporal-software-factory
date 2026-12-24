@@ -123,6 +123,10 @@ pub struct BaseCheckCacheRow {
     pub failure_sig_hash: Option<String>,
     pub run_ulid: String,
     pub recorded_at_ms: i64,
+    /// SHA-256 fingerprint of host `[[runner_platforms]]` images/capabilities when this base check
+    /// was recorded, so runner image rebuilds or platform edits invalidate stale cache entries.
+    #[serde(default)]
+    pub platform_fingerprint: Option<String>,
 }
 
 /// One row of `executed_test_count_cache` (`#84`).
@@ -607,6 +611,7 @@ impl RunsLedger {
         self.conn.execute_batch(SCHEMA_FORGEJO_ISSUE_LABELS_SQL)?;
         self.conn.execute_batch(SCHEMA_RUNNER_VM_OWNERSHIP_SQL)?;
         migrate_brake_publications_status_constraint_if_needed(&self.conn)?;
+        migrate_base_check_cache_table_if_needed(&self.conn)?;
         crate::ledger_sessions::migrate_checkpoint_and_blocker_schemas_if_present(&self.conn)?;
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {LEDGER_SCHEMA_VERSION};"))?;
@@ -918,8 +923,8 @@ impl RunsLedger {
         if let Some(cache) = payload.base_check_cache {
             self.conn.execute(
                 "INSERT OR REPLACE INTO base_check_cache
-                 (repo, base_sha, check_config_sha, passed, failing_step, failure_sig_hash, run_ulid, recorded_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (repo, base_sha, check_config_sha, passed, failing_step, failure_sig_hash, run_ulid, recorded_at_ms, platform_fingerprint)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     cache.repo,
                     cache.base_sha,
@@ -929,6 +934,7 @@ impl RunsLedger {
                     cache.failure_sig_hash,
                     cache.run_ulid,
                     cache.recorded_at_ms,
+                    cache.platform_fingerprint,
                 ],
             )?;
         }
@@ -1880,8 +1886,8 @@ impl RunsLedger {
     pub fn put_base_check_cache(&self, row: &BaseCheckCacheRow) -> Result<(), LedgerError> {
         self.conn.execute(
             "INSERT OR REPLACE INTO base_check_cache
-             (repo, base_sha, check_config_sha, passed, failing_step, failure_sig_hash, run_ulid, recorded_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (repo, base_sha, check_config_sha, passed, failing_step, failure_sig_hash, run_ulid, recorded_at_ms, platform_fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 row.repo,
                 row.base_sha,
@@ -1891,6 +1897,7 @@ impl RunsLedger {
                 row.failure_sig_hash,
                 row.run_ulid,
                 row.recorded_at_ms,
+                row.platform_fingerprint,
             ],
         )?;
         Ok(())
@@ -1904,7 +1911,7 @@ impl RunsLedger {
     ) -> Result<Option<BaseCheckCacheRow>, LedgerError> {
         self.conn
             .query_row(
-                "SELECT repo, base_sha, check_config_sha, passed, failing_step, failure_sig_hash, run_ulid, recorded_at_ms
+                "SELECT repo, base_sha, check_config_sha, passed, failing_step, failure_sig_hash, run_ulid, recorded_at_ms, platform_fingerprint
                  FROM base_check_cache
                  WHERE repo = ?1 AND base_sha = ?2 AND check_config_sha = ?3",
                 params![repo, base_sha, check_config_sha],
@@ -1918,6 +1925,7 @@ impl RunsLedger {
                         failure_sig_hash: row.get(5)?,
                         run_ulid: row.get(6)?,
                         recorded_at_ms: row.get(7)?,
+                        platform_fingerprint: row.get(8)?,
                     })
                 },
             )
@@ -3451,6 +3459,7 @@ CREATE TABLE IF NOT EXISTS base_check_cache (
     failure_sig_hash TEXT,
     run_ulid TEXT NOT NULL,
     recorded_at_ms INTEGER NOT NULL,
+    platform_fingerprint TEXT,
     PRIMARY KEY (repo, base_sha, check_config_sha)
 );
 
@@ -4249,6 +4258,24 @@ fn upsert_brake_publication_intent_conn(
                 ],
             )?;
         }
+    }
+    Ok(())
+}
+
+fn migrate_base_check_cache_table_if_needed(conn: &Connection) -> Result<(), LedgerError> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'base_check_cache'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(sql) = table_sql
+        && !sql.contains("platform_fingerprint")
+    {
+        conn.execute_batch(
+            "ALTER TABLE base_check_cache ADD COLUMN platform_fingerprint TEXT;",
+        )?;
     }
     Ok(())
 }

@@ -1312,6 +1312,7 @@ ingest_public_issues = false
                 failure_sig_hash: Some("cafebabe".into()),
                 run_ulid: "01BASEFAIL".into(),
                 recorded_at_ms: 1_796_920_000_000,
+                platform_fingerprint: None,
             })
             .unwrap();
         let base_err = inspect_primary_mirror(&state_dir, "mikeacjones", "demo-ios")

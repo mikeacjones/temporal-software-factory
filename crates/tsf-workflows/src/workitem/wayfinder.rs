@@ -47,9 +47,12 @@ async fn fetch_wayfinder_context(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::fetch_wayfinder_context, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::fetch_wayfinder_context,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 
@@ -62,9 +65,12 @@ pub(crate) async fn publish_wayfinder_effects(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(180))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::publish_wayfinder_effects, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::publish_wayfinder_effects,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 

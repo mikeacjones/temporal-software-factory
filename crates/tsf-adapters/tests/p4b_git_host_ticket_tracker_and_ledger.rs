@@ -1798,6 +1798,7 @@ fn codex_p4b_p1_5_and_p2_2_atomic_check_outcome_persistence_rollback_and_idempot
         failure_sig_hash: Some("sig-123".into()),
         run_ulid: run_id.into(),
         recorded_at_ms: 1_780_000_001_500,
+        platform_fingerprint: None,
     };
     let intent = BrakePublicationIntent {
         external_id: ext_id.clone(),

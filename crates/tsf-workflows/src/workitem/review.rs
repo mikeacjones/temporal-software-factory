@@ -367,9 +367,12 @@ async fn fetch_review_context(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::fetch_review_context, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::fetch_review_context,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 
@@ -380,9 +383,12 @@ pub(crate) async fn publish_review_effects(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::publish_review_effects, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::publish_review_effects,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 
@@ -394,9 +400,13 @@ async fn try_fetch_open_review_threads(
         .retry_policy(RetryPolicy::builder().maximum_attempts(2).build())
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    ctx.execute_activity(OrchestratorActivities::fetch_open_review_threads, req, opts)
-        .await
-        .map_err(Box::new)
+    crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::fetch_open_review_threads,
+        req,
+        opts
+    )
+    .map_err(Box::new)
 }
 
 async fn try_apply_judgement_call_dispositions(
@@ -407,12 +417,12 @@ async fn try_apply_judgement_call_dispositions(
         .retry_policy(RetryPolicy::builder().maximum_attempts(2).build())
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    ctx.execute_activity(
+    crate::workitem::execute_project_guarded_activity!(
+        ctx,
         OrchestratorActivities::apply_judgement_call_dispositions,
         req,
-        opts,
+        opts
     )
-    .await
     .map_err(Box::new)
 }
 

@@ -157,9 +157,12 @@ impl LiveClimbExecutor {
         };
         if !project.enabled {
             return Err(ActivityError::Application(Box::new(
-                ApplicationFailure::non_retryable(format!(
+                ApplicationFailure::builder(format!(
                     "Climb project '{project_id}' is disabled (`enabled = false`); refusing external Climb operations for '{repo_slug}'"
-                )),
+                ))
+                .type_name(tsf_policy::fault::PROJECT_DISABLED_ERROR_TYPE.to_string())
+                .non_retryable(true)
+                .build(),
             )));
         }
         let repo_entry = match project.resolve_repo_for_host(None, owner, repo) {

@@ -28,15 +28,17 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
+use temporalio_workflow::common::error::IncomingError;
 use temporalio_workflow::{
-    ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
+    ActivityExecutionError, ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext,
+    WorkflowContextView, WorkflowResult,
 };
 use tsf_policy::adversarial::adversarial_idempotency_key;
 use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::explore::ExploreTriggerMode;
-use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::fault::{CheckRunConclusion, FaultCode, PROJECT_DISABLED_ERROR_TYPE};
 use tsf_policy::feature::{FeatureInvolvement, FeaturePlanningStage};
 use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
@@ -126,6 +128,78 @@ pub(crate) const P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH: &str =
 /// `pending_implement` when `Explore` halts on fault.
 pub(crate) const P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH: &str =
     "p4h-dedupe-ready-burst-and-explore-halt-v1";
+
+/// ADR-0008 replay patch ID gating clean `paused_project` suspension when an activity fails
+/// closed with `ProjectDisabled` (`enabled = false` in `projects.toml`) so pausing a Project
+/// never terminates active `WorkItemWorkflow` executions with `WorkflowExecutionFailed`.
+pub(crate) const P4H_PROJECT_PAUSE_SUSPEND_PATCH: &str = "p4h-project-pause-suspend-v1";
+
+pub(crate) fn is_project_disabled_activity_error(err: &ActivityExecutionError) -> bool {
+    let mut current = err.cause();
+    while let Some(incoming) = current {
+        if let IncomingError::Application(app_err) = incoming {
+            if app_err.type_name() == Some(PROJECT_DISABLED_ERROR_TYPE) {
+                return true;
+            }
+            let msg = app_err.to_string();
+            if msg.contains("is disabled")
+                && (msg.contains("projects.toml") || msg.contains("enabled = false"))
+            {
+                return true;
+            }
+        }
+        current = incoming.cause();
+    }
+    false
+}
+
+/// Suspend in-place while the parent Project is paused (`project_paused == true`).
+/// Returns `Ok(false)` if the Work item closed while suspended.
+pub(crate) async fn wait_while_project_paused(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+) -> WorkflowResult<bool> {
+    if ctx.state(|s| s.project_paused && !s.closed) {
+        ctx.wait_condition(|s| !s.project_paused || s.closed).await?;
+    }
+    Ok(!ctx.state(|s| s.closed))
+}
+
+macro_rules! execute_project_guarded_activity {
+    ($ctx:expr, $activity:path, $req:expr, $opts:expr) => {{
+        let __req = $req;
+        let __opts = $opts;
+        loop {
+            if $ctx.state(|s| s.project_paused && !s.closed) {
+                let _ = $ctx.wait_condition(|s| !s.project_paused || s.closed).await;
+            }
+            match $ctx
+                .execute_activity($activity, __req.clone(), __opts.clone())
+                .await
+            {
+                Ok(val) => break Ok(val),
+                Err(err)
+                    if crate::workitem::is_project_disabled_activity_error(&err)
+                        && $ctx.patched(crate::workitem::P4H_PROJECT_PAUSE_SUSPEND_PATCH) =>
+                {
+                    $ctx.state_mut(|s| {
+                        s.project_paused = true;
+                        s.phase_label = "paused_project".into();
+                    });
+                    if $ctx
+                        .wait_condition(|s| !s.project_paused || s.closed)
+                        .await
+                        .is_err()
+                        || $ctx.state(|s| s.closed)
+                    {
+                        break Err(err);
+                    }
+                }
+                Err(err) => break Err(err),
+            }
+        }
+    }};
+}
+pub(crate) use execute_project_guarded_activity;
 
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
@@ -309,6 +383,8 @@ pub struct WorkItemCarryOverState {
     pub cancelled_review_runs: u64,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub project_paused: bool,
     #[serde(default)]
     pub completed_rework_runs: u64,
     #[serde(default)]
@@ -617,6 +693,8 @@ pub struct WorkItemWorkflowSnapshot {
     pub cancelled_review_runs: u64,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub project_paused: bool,
     #[serde(default)]
     pub completed_rework_runs: u64,
     #[serde(default)]
@@ -1038,6 +1116,7 @@ pub struct WorkItemWorkflow {
     pub(crate) cancelled_review_runs: u64,
     // Epoch-bounded Rework, operator pause, & conflict state (#33)
     pub(crate) paused: bool,
+    pub(crate) project_paused: bool,
     pub(crate) completed_rework_runs: u64,
     pub(crate) cancelled_rework_runs: u64,
     pub(crate) conflict_rework_attempts_in_epoch: u8,
@@ -1196,6 +1275,7 @@ impl WorkItemWorkflow {
         self.completed_review_runs = carried.completed_review_runs;
         self.cancelled_review_runs = carried.cancelled_review_runs;
         self.paused = carried.paused;
+        self.project_paused = carried.project_paused;
         self.completed_rework_runs = carried.completed_rework_runs;
         self.cancelled_rework_runs = carried.cancelled_rework_runs;
         self.conflict_rework_attempts_in_epoch = carried.conflict_rework_attempts_in_epoch;
@@ -1319,6 +1399,7 @@ impl WorkItemWorkflow {
             completed_review_runs: self.completed_review_runs,
             cancelled_review_runs: self.cancelled_review_runs,
             paused: self.paused,
+            project_paused: self.project_paused,
             completed_rework_runs: self.completed_rework_runs,
             cancelled_rework_runs: self.cancelled_rework_runs,
             conflict_rework_attempts_in_epoch: self.conflict_rework_attempts_in_epoch,
@@ -1909,6 +1990,7 @@ impl WorkItemWorkflow {
             completed_review_runs: self.completed_review_runs,
             cancelled_review_runs: self.cancelled_review_runs,
             paused: self.paused,
+            project_paused: self.project_paused,
             completed_rework_runs: self.completed_rework_runs,
             cancelled_rework_runs: self.cancelled_rework_runs,
             inception: self.inception_state.clone(),
@@ -1996,6 +2078,10 @@ impl WorkItemWorkflow {
                 return Err(ctx
                     .continue_as_new(next_input, ContinueAsNewOptions::default())
                     .unwrap_err());
+            }
+
+            if !wait_while_project_paused(ctx).await? {
+                break;
             }
 
             let has_immediate_work = ctx.state(Self::has_immediate_work);
@@ -3228,6 +3314,24 @@ impl WorkItemWorkflow {
         self.received_signals = self.received_signals.saturating_add(1);
         if let Some(fp) = &mut self.feature_planning {
             fp.pending_child_merges.push(signal);
+        }
+    }
+
+    /// Suspend or resume this Work item when its parent Project is paused/resumed via
+    /// `tsf ctl project pause/resume` or the Operator Console. Preserves all pending work
+    /// queues and emits zero external tracker writes while the Project has `enabled = false`.
+    #[signal(name = "set_project_paused")]
+    pub fn set_project_paused(&mut self, _ctx: &mut SyncWorkflowContext<Self>, paused: bool) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        self.project_paused = paused;
+        if paused {
+            self.phase_label = "paused_project".into();
+        } else if self.phase_label == "paused_project" {
+            self.phase_label = if self.paused {
+                "paused_by_operator".into()
+            } else {
+                "idle".into()
+            };
         }
     }
 

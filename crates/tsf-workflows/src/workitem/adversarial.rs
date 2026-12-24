@@ -198,13 +198,12 @@ async fn publish_adversarial_effects(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(
-            OrchestratorActivities::publish_adversarial_effects,
-            req,
-            opts,
-        )
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::publish_adversarial_effects,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 

@@ -35,7 +35,7 @@ use tsf_policy::config::{
     ProjectsConfig, PublicSanitizationConfig, RepoConfig, RepoRole, RunnerPool,
     ScheduledTicketPolicy,
 };
-use tsf_policy::identity::{GitHostId, RepositoryRef};
+use tsf_policy::identity::{GitHostId, RepositoryRef, WorkItemIdentity};
 use tsf_policy::public_release::{SemverReleaseTag, workitem_release_workflow_id};
 use tsf_policy::trigger::CheckoutTarget;
 use tsf_policy::webhook::RoutedWebhookDetail;
@@ -466,11 +466,13 @@ pub async fn run_ctl_project(args: ProjectArgs) -> Result<(), ProjectCliError> {
         }
         ProjectCommands::Pause(toggle_args) => {
             let report = toggle_project(&state_dir, &toggle_args.project_id, false)?;
-            emit_toggle_report(&report, toggle_args.json)
+            let sync = sync_project_pause_with_live_temporal(&state_dir, &toggle_args.project_id, false).await;
+            emit_toggle_report_with_sync(&report, sync.as_ref(), toggle_args.json)
         }
         ProjectCommands::Resume(toggle_args) => {
             let report = toggle_project(&state_dir, &toggle_args.project_id, true)?;
-            emit_toggle_report(&report, toggle_args.json)
+            let sync = sync_project_pause_with_live_temporal(&state_dir, &toggle_args.project_id, true).await;
+            emit_toggle_report_with_sync(&report, sync.as_ref(), toggle_args.json)
         }
         ProjectCommands::Readiness(readiness_args) => {
             run_ctl_project_readiness(&state_dir, readiness_args)
@@ -1685,7 +1687,166 @@ fn print_onboard_report(report: &OnboardProjectReport) {
     }
 }
 
-fn emit_toggle_report(report: &ToggleProjectReport, json: bool) -> Result<(), ProjectCliError> {
+/// Summary of live Temporal synchronization performed when pausing or resuming a Project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ProjectTemporalSyncSummary {
+    pub schedules_paused: usize,
+    pub workitems_signaled: usize,
+}
+
+/// Return `true` when `workflow_id` belongs to an active `WorkItemWorkflow` for any repository
+/// enrolled under `project`.
+pub(crate) fn workitem_belongs_to_project(workflow_id: &str, project: &ProjectEntry) -> bool {
+    if let Ok(identity) = WorkItemIdentity::from_workflow_id(workflow_id) {
+        let repo_ref = identity.repository();
+        return project.repos.iter().any(|r| {
+            r.effective_git_host_id() == repo_ref.git_host
+                && r.canonical_repository()
+                    .eq_ignore_ascii_case(repo_ref.repository.trim())
+        });
+    }
+    if let Some(rest) = workflow_id.strip_prefix("workitem/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 4 && parts[2] == "release" {
+            let slug = format!("{}/{}", parts[0], parts[1]);
+            return project.repos.iter().any(|r| {
+                r.effective_git_host_id() == GitHostId::github()
+                    && r.canonical_repository().eq_ignore_ascii_case(&slug)
+            });
+        }
+    }
+    false
+}
+
+/// Signal every running `WorkItemWorkflow` belonging to `project` with `set_project_paused(!enabled)`
+/// so pausing a Project cleanly suspends active Work items (and resuming wakes them) without ever
+/// causing terminal `WorkflowExecutionFailed` crashes.
+pub(crate) async fn sync_project_workitems_pause_state(
+    client: &temporalio_client::Client,
+    project: &ProjectEntry,
+    enabled: bool,
+) -> Result<usize, String> {
+    use futures::StreamExt as _;
+    use temporalio_client::{WorkflowListOptions, WorkflowSignalOptions};
+
+    let mut stream = client.list_workflows(
+        "WorkflowType = 'WorkItemWorkflow' AND ExecutionStatus = 'Running'",
+        WorkflowListOptions::default(),
+    );
+    let mut signaled = 0usize;
+    while let Some(item) = stream.next().await {
+        let info = item.map_err(|e| format!("failed listing running WorkItemWorkflows: {e}"))?;
+        let wf_id = info.id().to_string();
+        if !workitem_belongs_to_project(&wf_id, project) {
+            continue;
+        }
+        let handle = client.get_workflow_handle::<WorkItemWorkflow>(wf_id.clone());
+        match handle
+            .signal(
+                WorkItemWorkflow::set_project_paused,
+                !enabled,
+                WorkflowSignalOptions::default(),
+            )
+            .await
+        {
+            Ok(()) => signaled += 1,
+            Err(err) => {
+                tracing::warn!(
+                    workflow_id = %wf_id,
+                    project_id = %project.project_id,
+                    enabled,
+                    error = %err,
+                    "failed signaling WorkItemWorkflow set_project_paused during project toggle"
+                );
+            }
+        }
+    }
+    Ok(signaled)
+}
+
+/// Best-effort live Temporal synchronization (schedules + running `WorkItemWorkflow`s) invoked by
+/// `tsf ctl project pause` / `tsf ctl project resume`. Returns `None` if `host.toml` is absent or
+/// Temporal is not running (e.g. offline CLI invocation before daemon bootstrap).
+async fn sync_project_pause_with_live_temporal(
+    state_dir: &Path,
+    project_id: &str,
+    enabled: bool,
+) -> Option<ProjectTemporalSyncSummary> {
+    let host_path = state_dir.join("host.toml");
+    let profile = fs::read_to_string(&host_path)
+        .ok()
+        .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
+        .map(|cfg| cfg.temporal.profile)
+        .unwrap_or_else(|| "factory".to_string());
+
+    let client = match connect_temporal_client(None, None, &profile).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(
+                project_id,
+                enabled,
+                error = %err,
+                "skipping live Temporal pause/resume sync (Temporal unreachable)"
+            );
+            return None;
+        }
+    };
+
+    let mut summary = ProjectTemporalSyncSummary::default();
+    if let Err(err) =
+        crate::schedule::reconcile_project_schedules(&client, state_dir, Some(project_id)).await
+    {
+        tracing::warn!(
+            project_id,
+            enabled,
+            error = %err,
+            "failed reconciling project schedules during project toggle"
+        );
+    }
+    if !enabled
+        && let Ok(entries) =
+            crate::schedule::list_schedules_entries(&client, Some(project_id)).await
+    {
+        for entry in entries {
+            if !entry.paused
+                && client
+                    .get_schedule_handle(&entry.schedule_id)
+                    .pause(
+                        Some("Paused via `tsf ctl project pause`"),
+                        Default::default(),
+                    )
+                    .await
+                    .is_ok()
+            {
+                summary.schedules_paused += 1;
+            }
+        }
+    }
+
+    if let Ok(cfg) = load_projects_config_or_empty(state_dir)
+        && let Some(project) = cfg.projects.iter().find(|p| p.project_id == project_id)
+    {
+        match sync_project_workitems_pause_state(&client, project, enabled).await {
+            Ok(n) => summary.workitems_signaled = n,
+            Err(err) => {
+                tracing::warn!(
+                    project_id,
+                    enabled,
+                    error = %err,
+                    "failed signaling running WorkItemWorkflows during project toggle"
+                );
+            }
+        }
+    }
+
+    Some(summary)
+}
+
+fn emit_toggle_report_with_sync(
+    report: &ToggleProjectReport,
+    sync: Option<&ProjectTemporalSyncSummary>,
+    json: bool,
+) -> Result<(), ProjectCliError> {
     if json {
         let rendered = serde_json::to_string_pretty(report)
             .map_err(|e| ProjectCliError::Serialize(e.to_string()))?;
@@ -1693,6 +1854,15 @@ fn emit_toggle_report(report: &ToggleProjectReport, json: bool) -> Result<(), Pr
     } else {
         let state = if report.enabled { "enabled" } else { "paused" };
         println!("project '{}' is now {state}", report.project_id);
+        if let Some(s) = sync
+            && (s.schedules_paused > 0 || s.workitems_signaled > 0)
+        {
+            let verb = if report.enabled { "resumed" } else { "paused" };
+            println!(
+                "  temporal sync: {verb} {} running workitem(s), paused {} schedule(s)",
+                s.workitems_signaled, s.schedules_paused
+            );
+        }
     }
     Ok(())
 }
@@ -1700,6 +1870,53 @@ fn emit_toggle_report(report: &ToggleProjectReport, json: bool) -> Result<(), Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workitem_belongs_to_project_matches_legacy_v2_and_release_ids() {
+        let project = ProjectEntry {
+            project_id: "temporal-sdk-zig".into(),
+            enabled: true,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            max_timeout_minutes: 35,
+            max_concurrent_workitems: 2,
+            explore_auto_ready: false,
+            schedules_enabled: false,
+            max_scheduled_runs_per_day: 4,
+            scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+            ticket_tracker: None,
+            ticket_tracker_repository: None,
+            ci: Default::default(),
+            public_sanitization: None,
+            testflight: None,
+            feature_planning: Default::default(),
+            operator_acknowledged_protection_limitations: false,
+            repos: vec![
+                ProjectRepoEntry::parse_slug("mikeacjones/temporal-sdk-zig", RepoRole::Primary)
+                    .unwrap(),
+            ],
+        };
+
+        assert!(workitem_belongs_to_project(
+            "workitem/mikeacjones/temporal-sdk-zig/issue/794",
+            &project
+        ));
+        assert!(workitem_belongs_to_project(
+            "workitem/mikeacjones/temporal-sdk-zig/pr/795",
+            &project
+        ));
+        assert!(workitem_belongs_to_project(
+            "workitem/mikeacjones/temporal-sdk-zig/release/v0.2.0",
+            &project
+        ));
+        assert!(!workitem_belongs_to_project(
+            "workitem/mikeacjones/other-repo/issue/1",
+            &project
+        ));
+        assert!(!workitem_belongs_to_project(
+            "workitem/inception/01TEST",
+            &project
+        ));
+    }
 
     #[test]
     fn resolve_onboard_git_auth_uses_gh_auth_token_for_https_and_none_for_local() {

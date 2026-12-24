@@ -1532,6 +1532,7 @@ build_number_floor = 10
             failure_sig_hash: Some("deadbeef".into()),
             run_ulid: "01TESTRUN".into(),
             recorded_at_ms: 1_796_910_006_000,
+            platform_fingerprint: None,
         })
         .unwrap();
 

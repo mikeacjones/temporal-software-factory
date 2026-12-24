@@ -25,9 +25,12 @@ async fn execute_autonomous_merge_activity(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::execute_autonomous_merge, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::execute_autonomous_merge,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 

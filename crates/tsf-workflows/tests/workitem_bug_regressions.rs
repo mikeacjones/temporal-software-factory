@@ -57,6 +57,7 @@ enum PublishCodeChangeBehavior {
     Succeed { head_sha: String, pr_number: u64 },
     NonRetryableError { message: String },
     AlwaysRetryableNetworkBlip { message: String },
+    ProjectDisabledOnceThenSucceed { head_sha: String, pr_number: u64 },
 }
 
 #[derive(Default)]
@@ -441,6 +442,43 @@ impl ScriptedRegressionActivities {
                                 .next_retry_delay(Duration::from_millis(10))
                                 .build(),
                         )));
+                    }
+                    PublishCodeChangeBehavior::ProjectDisabledOnceThenSucceed {
+                        head_sha,
+                        pr_number,
+                    } => {
+                        if st.publish_code_change_attempts == 1 {
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::builder(
+                                    "project 'demo' is disabled in '/tmp/projects.toml'",
+                                )
+                                .type_name(
+                                    tsf_policy::fault::PROJECT_DISABLED_ERROR_TYPE.to_string(),
+                                )
+                                .non_retryable(true)
+                                .build(),
+                            )));
+                        }
+                        st.pr_head_sha = head_sha.clone();
+                        st.pr_number = pr_number;
+                        st.published_implement_effects.push(input.clone());
+                        return Ok(PublishImplementEffectsOutput {
+                            run_id: input.run_id,
+                            published_pr: true,
+                            pr_number: Some(pr_number),
+                            pr_url: Some(format!(
+                                "https://github.com/mikeacjones/demo/pull/{pr_number}"
+                            )),
+                            head_sha: Some(head_sha),
+                            base_sha: Some(st.pr_base_sha.clone()),
+                            branch_name: Some(format!("tsf/issue-{}-fix", input.issue_number)),
+                            pinned_comment_id: Some(77),
+                            fault_code: None,
+                            fault_detail: None,
+                            observed_remote_head_sha: None,
+                            published_repos: Vec::new(),
+                            force_human_merge: false,
+                        });
                     }
                 }
             }
@@ -1626,6 +1664,160 @@ async fn issue_98_brake_retry_skips_redundant_check_when_sha_and_contract_unchan
                 1,
                 "Brake-only /tsf retry on unchanged green (head_sha, contract_sha256) must NOT re-run tsf/check"
             );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+/// Regression: when a Project is paused (`enabled = false` in `projects.toml`) while a
+/// `WorkItemWorkflow` is in flight, external-effect activities fail closed with
+/// `ProjectDisabled` (`non_retryable`). `WorkItemWorkflow` MUST NOT crash with
+/// `WorkflowExecutionFailed`; it must suspend cleanly in `paused_project` (`project_paused = true`)
+/// and resume automatically when `set_project_paused(false)` is signaled.
+#[tokio::test]
+async fn project_disabled_activity_suspends_workitem_cleanly_until_resumed() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+
+    let head_sha = "dddd4444dddd4444dddd4444dddd4444dddd4444".to_string();
+    let state = Arc::new(Mutex::new(RegressionTestState {
+        implement_proposals: VecDeque::from([RunProposal::CodeChange(CodeChangeProposal {
+            pr_title: "fix: survives project pause".into(),
+            summary_md: "Fix.".into(),
+            evidence_md: "Tested.".into(),
+            merge_danger_md: "Low.".into(),
+            change_kind: ChangeKind::Bugfix,
+            review_replies: vec![],
+        })]),
+        publish_code_change_behavior: Some(
+            PublishCodeChangeBehavior::ProjectDisabledOnceThenSucceed {
+                head_sha: head_sha.clone(),
+                pr_number: 799,
+            },
+        ),
+        check_outcomes: VecDeque::from([(true, None)]),
+        ..Default::default()
+    }));
+
+    let (mut orch_w, mut runner_w, orch_sd, runner_sd) = spawn_workers(
+        &env,
+        ScriptedRegressionActivities {
+            state: Arc::clone(&state),
+        },
+    );
+    let client = env.client().clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 799);
+            let mut ready = make_signal("d-799-ready", "issues", "labeled", Some(799), None);
+            ready.label = Some("tsf:ready".into());
+            ready.has_tsf_ready_label = Some(true);
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wf_id),
+                    WorkItemWorkflow::on_trigger,
+                    ready,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Wait until `publish_implement_effects` hits `ProjectDisabled` and suspends cleanly.
+            let mut suspended = false;
+            for _ in 0..120 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.project_paused && snap.phase_label == "paused_project" {
+                    suspended = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                suspended,
+                "WorkItemWorkflow must suspend in paused_project instead of failing when ProjectDisabled occurs"
+            );
+            assert_eq!(state.lock().unwrap().publish_code_change_attempts, 1);
+
+            // 2. Resume the project (`tsf ctl project resume`) -> workflow retries publish and completes Check!
+            handle
+                .signal(
+                    WorkItemWorkflow::set_project_paused,
+                    false,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut completed_after_resume = false;
+            for _ in 0..120 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if !snap.project_paused
+                    && snap.pr_number == Some(799)
+                    && snap.completed_check_runs >= 1
+                {
+                    completed_after_resume = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                completed_after_resume,
+                "WorkItemWorkflow must resume and complete publish + Check after set_project_paused(false)"
+            );
+            assert_eq!(state.lock().unwrap().publish_code_change_attempts, 2);
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

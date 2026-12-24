@@ -66,9 +66,12 @@ async fn fetch_explore_context(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::fetch_explore_context, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::fetch_explore_context,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 
@@ -79,9 +82,12 @@ pub(crate) async fn publish_explore_effects(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::publish_explore_effects, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::publish_explore_effects,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 

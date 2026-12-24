@@ -223,6 +223,9 @@ async fn execute_child_check_run(
     input: &WorkItemWorkflowInput,
     req: ChildCheckRequest<'_>,
 ) -> WorkflowResult<ChildCheckResult> {
+    if !crate::workitem::wait_while_project_paused(ctx).await? {
+        return Ok(ChildCheckResult::Cancelled);
+    }
     let run_id = allocate_deterministic_run_id(ctx);
     let child_wf_id = run_id.workflow_id();
     let child_token = WorkflowCancellationToken::new();
@@ -366,27 +369,29 @@ async fn publish_check_effects(
         let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
             .task_queue(ORCHESTRATOR_TASK_QUEUE)
             .build();
-        let _ = ctx
-            .execute_activity(OrchestratorActivities::publish_check_effects, req, opts)
-            .await?;
+        let _ = crate::workitem::execute_project_guarded_activity!(
+            ctx,
+            OrchestratorActivities::publish_check_effects,
+            req,
+            opts
+        )?;
         return Ok(());
     }
 
     let persist_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let persisted = ctx
-        .execute_activity(
-            OrchestratorActivities::persist_brake_outcome,
-            PersistBrakeOutcomeInput {
-                effects: req.clone(),
-                is_base_comparison,
-                repo_role: None,
-                publish_base_checks_override: None,
-            },
-            persist_opts,
-        )
-        .await?;
+    let persisted = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::persist_brake_outcome,
+        PersistBrakeOutcomeInput {
+            effects: req.clone(),
+            is_base_comparison,
+            repo_role: None,
+            publish_base_checks_override: None,
+        },
+        persist_opts
+    )?;
 
     if persisted.policy == BrakePublicationPolicy::LedgerOnly || persisted.already_published {
         return Ok(());
@@ -418,10 +423,12 @@ async fn publish_check_effects(
         add_labels: req.add_labels.clone(),
         verified_companions: req.verified_companions.clone(),
     };
-    if let Err(err) = ctx
-        .execute_activity(OrchestratorActivities::publish_brake, publish_req, pub_opts)
-        .await
-    {
+    if let Err(err) = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::publish_brake,
+        publish_req,
+        pub_opts
+    ) {
         let exhaust_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
             .task_queue(ORCHESTRATOR_TASK_QUEUE)
             .retry_policy(exhaust_brake_alert_retry_policy(timing))

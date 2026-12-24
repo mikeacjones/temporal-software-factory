@@ -1647,8 +1647,13 @@ impl LiveReleaseStagingExecutor {
                 ))
             })?;
         if !project.enabled {
-            return Err(non_retryable(format!(
-                "project '{project_id}' is disabled in projects.toml"
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::builder(format!(
+                    "project '{project_id}' is disabled in projects.toml"
+                ))
+                .type_name(tsf_policy::fault::PROJECT_DISABLED_ERROR_TYPE.to_string())
+                .non_retryable(true)
+                .build(),
             )));
         }
         let tf = project.testflight.as_ref().ok_or_else(|| {

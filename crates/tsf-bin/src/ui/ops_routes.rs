@@ -343,6 +343,23 @@ impl UiScheduleClient for TemporalUiScheduleClient {
                     }
                 }
             }
+            if let Ok(raw) = std::fs::read_to_string(self.state_dir.join("projects.toml"))
+                && let Ok(cfg) = ProjectsConfig::from_toml_str(&raw)
+                && let Some(project) = cfg.projects.iter().find(|p| p.project_id == project_id)
+                && let Err(err) = crate::project::sync_project_workitems_pause_state(
+                    &self.client,
+                    project,
+                    enabled,
+                )
+                .await
+            {
+                tracing::warn!(
+                    project_id = %project_id,
+                    enabled,
+                    error = %err,
+                    "failed signaling running WorkItemWorkflows during Operator console project toggle"
+                );
+            }
             Ok(())
         })
     }

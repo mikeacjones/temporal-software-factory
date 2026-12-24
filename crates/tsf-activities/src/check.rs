@@ -3990,9 +3990,14 @@ impl LiveCheckEffectsPublisher {
                 )));
             };
             if !project.enabled {
-                return Err(non_retryable(format!(
-                    "project '{project_id}' is disabled (`enabled = false`) in '{}' (failing closed for '{owner}/{repo}')",
-                    projects_path.display()
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!(
+                        "project '{project_id}' is disabled (`enabled = false`) in '{}' (failing closed for '{owner}/{repo}')",
+                        projects_path.display()
+                    ))
+                    .type_name(tsf_policy::fault::PROJECT_DISABLED_ERROR_TYPE.to_string())
+                    .non_retryable(true)
+                    .build(),
                 )));
             }
             let repo_entry = match project.resolve_repo_for_host(
@@ -4289,6 +4294,8 @@ impl LiveCheckEffectsPublisher {
             }
         }
 
+        let platform_fingerprint =
+            compute_host_runner_platforms_fingerprint(self.state_dir.as_deref());
         let base_check_cache = input.is_base_check.then(|| BaseCheckCacheRow {
             repo: repo_slug.to_string(),
             base_sha: input.head_sha.clone(),
@@ -4298,6 +4305,7 @@ impl LiveCheckEffectsPublisher {
             failure_sig_hash: input.failure_sig_hash.clone(),
             run_ulid: input.run_id.to_string(),
             recorded_at_ms: now_ms,
+            platform_fingerprint,
         });
 
         let event = if matches!(
@@ -4422,6 +4430,42 @@ impl LiveCheckEffectsPublisher {
     }
 }
 
+/// Maximum age (24 hours) for reusing a cached Gate-5 `base_check_cache` result.
+/// External dev servers, host-tier checks, and upstream dependencies can drift even when
+/// `(repo, base_sha, check_config_sha)` is unchanged; expiring after 24h prevents falsely blaming
+/// unrelated PRs on a broken default branch.
+pub const BASE_CHECK_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Compute a deterministic SHA-256 fingerprint of host `[[runner_platforms]]` definitions from
+/// `<state_dir>/host.toml` (covering id, adapter, image, base_image, and capabilities) so
+/// rebuilding runner images or updating host platforms invalidates stale `base_check_cache` rows.
+pub fn compute_host_runner_platforms_fingerprint(state_dir: Option<&Path>) -> Option<String> {
+    let sd = state_dir?;
+    let raw = std::fs::read_to_string(sd.join("host.toml")).ok()?;
+    let host_cfg = tsf_policy::config::HostConfig::from_toml_str(&raw).ok()?;
+    if host_cfg.runner_platforms.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<String> = host_cfg
+        .runner_platforms
+        .iter()
+        .map(|p| {
+            let mut caps: Vec<&str> = p.capabilities.iter().map(String::as_str).collect();
+            caps.sort_unstable();
+            format!(
+                "id={}|adapter={}|image={}|base_image={}|caps={}",
+                p.id,
+                p.adapter.as_str(),
+                p.image.as_deref().unwrap_or(""),
+                p.base_image.as_deref().unwrap_or(""),
+                caps.join(","),
+            )
+        })
+        .collect();
+    entries.sort();
+    Some(sha256_hex(entries.join("\n").as_bytes()))
+}
+
 impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
     fn lookup_base_check_cache<'a>(
         &'a self,
@@ -4429,6 +4473,9 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
     ) -> Pin<Box<dyn Future<Output = Result<Option<BaseCheckResult>, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let expected_fp =
+                compute_host_runner_platforms_fingerprint(self.state_dir.as_deref());
+            let now_ms = current_unix_ms();
             let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
             let row = guard
                 .get_base_check_cache(&input.repo, &input.base_sha, &input.check_config_sha)
@@ -4437,14 +4484,35 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         format!("base_check_cache lookup failed: {e}"),
                     )))
                 })?;
-            Ok(row.map(|r| {
-                if r.passed {
-                    BaseCheckResult::Passed
-                } else {
-                    BaseCheckResult::Failed {
-                        failing_step: r.failing_step,
-                        failure_sig_hash: r.failure_sig_hash,
-                    }
+            let Some(r) = row else {
+                return Ok(None);
+            };
+            if expected_fp.is_some() && r.platform_fingerprint != expected_fp {
+                tracing::info!(
+                    repo = %input.repo,
+                    base_sha = %input.base_sha,
+                    cached_fp = ?r.platform_fingerprint,
+                    current_fp = ?expected_fp,
+                    "ignoring stale base_check_cache entry due to runner platform fingerprint change"
+                );
+                return Ok(None);
+            }
+            if r.recorded_at_ms > 0 && now_ms.saturating_sub(r.recorded_at_ms) > BASE_CHECK_CACHE_TTL_MS {
+                tracing::info!(
+                    repo = %input.repo,
+                    base_sha = %input.base_sha,
+                    age_ms = now_ms.saturating_sub(r.recorded_at_ms),
+                    ttl_ms = BASE_CHECK_CACHE_TTL_MS,
+                    "ignoring expired base_check_cache entry older than TTL"
+                );
+                return Ok(None);
+            }
+            Ok(Some(if r.passed {
+                BaseCheckResult::Passed
+            } else {
+                BaseCheckResult::Failed {
+                    failing_step: r.failing_step,
+                    failure_sig_hash: r.failure_sig_hash,
                 }
             }))
         })
@@ -6908,5 +6976,174 @@ cmd = "echo smoke"
                 "exact untrimmed group `\"ci \"` MUST pass PR+BaseBranch parity"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn base_check_cache_invalidates_on_platform_fingerprint_drift_and_ttl_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+        let ledger_path = state_dir.join("runs-ledger.db");
+        let ledger = Arc::new(Mutex::new(RunsLedger::open(&ledger_path).unwrap()));
+
+        let write_host_toml = |image_digest: &str| {
+            let toml = format!(
+                r#"
+version = 1
+[temporal]
+profile = "factory"
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 1
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+[[capacity_groups]]
+id = "studio-linux"
+memory_mib = 49152
+max_concurrent_runs = 6
+[[runner_platforms]]
+id = "studio-linux-base"
+adapter = "docker"
+image = "tsf-linux-runner@sha256:{image_digest}"
+capacity_group = "studio-linux"
+os = "linux"
+arch = "arm64"
+isolation = "container_egress_guarded"
+capabilities = ["linux", "arm64", "zig"]
+[signing]
+committer_name = "Bot"
+committer_email = "bot@example.com"
+ssh_signing_keychain_account = "ssh"
+codesign_cert_sha1 = ""
+[github]
+[observability]
+ops_repo = "acme/ops"
+desktop_notifications = false
+"#
+            );
+            std::fs::write(state_dir.join("host.toml"), toml).unwrap();
+        };
+
+        use crate::check::{
+            BASE_CHECK_CACHE_TTL_MS, compute_host_runner_platforms_fingerprint,
+        };
+        use tsf_adapters::ledger::BaseCheckCacheRow;
+        use tsf_policy::triage::BaseCheckResult;
+        use tsf_workflows::activities::LookupBaseCheckCacheInput;
+
+        let digest_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let digest_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        write_host_toml(digest_v1);
+        let fp_v1 = compute_host_runner_platforms_fingerprint(Some(&state_dir)).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        let pub_impl = LiveCheckEffectsPublisher::new(Arc::clone(&ledger), None, None)
+            .with_state_dir(state_dir.clone());
+        let lookup = LookupBaseCheckCacheInput {
+            repo: "mikeacjones/temporal-sdk-zig".into(),
+            base_sha: "166f79ec33ca".into(),
+            check_config_sha: "cfg-1".into(),
+        };
+
+        // 1. Fresh row with matching platform fingerprint hits cache.
+        ledger
+            .lock()
+            .unwrap()
+            .put_base_check_cache(&BaseCheckCacheRow {
+                repo: lookup.repo.clone(),
+                base_sha: lookup.base_sha.clone(),
+                check_config_sha: lookup.check_config_sha.clone(),
+                passed: true,
+                failing_step: None,
+                failure_sig_hash: None,
+                run_ulid: "01FRESH".into(),
+                recorded_at_ms: now_ms,
+                platform_fingerprint: Some(fp_v1.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            pub_impl
+                .lookup_base_check_cache(lookup.clone())
+                .await
+                .unwrap(),
+            Some(BaseCheckResult::Passed)
+        );
+
+        // 2. Rebuilding the runner image (host.toml digest v1 -> v2) invalidates cache.
+        write_host_toml(digest_v2);
+        assert_eq!(
+            pub_impl
+                .lookup_base_check_cache(lookup.clone())
+                .await
+                .unwrap(),
+            None,
+            "runner image digest change must invalidate stale base_check_cache entry"
+        );
+
+        // 3. Legacy row with `platform_fingerprint: None` is also invalidated when host.toml has platforms.
+        write_host_toml(digest_v1);
+        ledger
+            .lock()
+            .unwrap()
+            .put_base_check_cache(&BaseCheckCacheRow {
+                repo: lookup.repo.clone(),
+                base_sha: lookup.base_sha.clone(),
+                check_config_sha: lookup.check_config_sha.clone(),
+                passed: true,
+                failing_step: None,
+                failure_sig_hash: None,
+                run_ulid: "01LEGACY".into(),
+                recorded_at_ms: now_ms,
+                platform_fingerprint: None,
+            })
+            .unwrap();
+        assert_eq!(
+            pub_impl
+                .lookup_base_check_cache(lookup.clone())
+                .await
+                .unwrap(),
+            None,
+            "legacy base_check_cache row without platform_fingerprint must be refreshed"
+        );
+
+        // 4. Matching fingerprint but older than 24h TTL expires cleanly.
+        ledger
+            .lock()
+            .unwrap()
+            .put_base_check_cache(&BaseCheckCacheRow {
+                repo: lookup.repo.clone(),
+                base_sha: lookup.base_sha.clone(),
+                check_config_sha: lookup.check_config_sha.clone(),
+                passed: true,
+                failing_step: None,
+                failure_sig_hash: None,
+                run_ulid: "01EXPIRED".into(),
+                recorded_at_ms: now_ms - BASE_CHECK_CACHE_TTL_MS - 60_000,
+                platform_fingerprint: Some(fp_v1),
+            })
+            .unwrap();
+        assert_eq!(
+            pub_impl.lookup_base_check_cache(lookup).await.unwrap(),
+            None,
+            "base_check_cache entry older than 24h TTL must expire"
+        );
     }
 }

@@ -35,9 +35,12 @@ pub(crate) async fn fetch_decompose_context(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::fetch_decompose_context, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::fetch_decompose_context,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 
@@ -50,9 +53,12 @@ pub(crate) async fn publish_decompose_effects(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(180))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::publish_decompose_effects, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::publish_decompose_effects,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 
@@ -63,9 +69,12 @@ pub(crate) async fn approve_decompose_plan(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(180))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::approve_decompose_plan, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::approve_decompose_plan,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 

@@ -44,9 +44,12 @@ pub(crate) async fn fetch_workitem_context(
     let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::fetch_workitem_context, req, opts)
-        .await?;
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::fetch_workitem_context,
+        req,
+        opts
+    )?;
     Ok(res)
 }
 
@@ -68,12 +71,12 @@ pub(crate) async fn try_publish_implement_effects(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     req: PublishImplementEffectsInput,
 ) -> Result<PublishImplementEffectsOutput, Box<ActivityExecutionError>> {
-    ctx.execute_activity(
+    crate::workitem::execute_project_guarded_activity!(
+        ctx,
         OrchestratorActivities::publish_implement_effects,
         req,
-        publish_implement_effects_options(),
+        publish_implement_effects_options()
     )
-    .await
     .map_err(Box::new)
 }
 
