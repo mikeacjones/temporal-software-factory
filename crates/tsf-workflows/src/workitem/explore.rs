@@ -572,10 +572,15 @@ async fn execute_explore_core(
         },
     )
     .await?;
+    let clear_pending_implement = ctx.state(|s| s.pending_implement.is_some())
+        && ctx.patched(super::P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH);
     ctx.state_mut(|s| {
         s.halted = true;
         s.phase_label = "halted".into();
         s.last_fault_code = Some(fault_code);
+        if clear_pending_implement {
+            s.pending_implement = None;
+        }
     });
     Ok(ExploreRunOutcome::HaltedOrParked)
 }

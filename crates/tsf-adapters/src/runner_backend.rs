@@ -682,7 +682,7 @@ impl DockerRunnerBackend {
             .clone()
             .unwrap_or_else(|| DockerRunnerConfig::default().image);
         let config = DockerRunnerConfig {
-            docker_bin: docker_bin.unwrap_or_else(|| PathBuf::from("docker")),
+            docker_bin: docker_bin.unwrap_or_else(crate::host_checks::resolve_docker_bin),
             image,
         };
         Self {
@@ -2327,30 +2327,48 @@ impl RunnerBackendRegistry {
             let cfg = backend.platform_config();
             let cap_group = CapacityGroupId(cfg.capacity_group.clone());
             match backend.inspect().await {
-                Ok(caps) => descriptors.push(RunnerPlatformDescriptor {
-                    id: caps.platform_id,
-                    adapter: cfg.adapter.as_str().to_string(),
-                    capacity_group: cap_group,
-                    os: caps.os,
-                    arch: caps.arch,
-                    isolation: caps.isolation,
-                    capabilities: caps.capabilities,
-                    platform_revision: caps.platform_revision,
-                    image_revision: caps.image_revision,
-                    verified: caps.verified,
-                }),
-                Err(_) => descriptors.push(RunnerPlatformDescriptor {
-                    id: cfg.id.clone(),
-                    adapter: cfg.adapter.as_str().to_string(),
-                    capacity_group: cap_group,
-                    os: cfg.os.as_str().to_string(),
-                    arch: cfg.arch.as_str().to_string(),
-                    isolation: cfg.isolation,
-                    capabilities: BTreeSet::new(),
-                    platform_revision: String::new(),
-                    image_revision: String::new(),
-                    verified: false,
-                }),
+                Ok(caps) => {
+                    if !caps.verified {
+                        tracing::warn!(
+                            platform_id = %caps.platform_id,
+                            adapter = %cfg.adapter.as_str(),
+                            diagnostics = ?caps.diagnostics,
+                            "runner platform inspected as unverified; excluded from execution admission"
+                        );
+                    }
+                    descriptors.push(RunnerPlatformDescriptor {
+                        id: caps.platform_id,
+                        adapter: cfg.adapter.as_str().to_string(),
+                        capacity_group: cap_group,
+                        os: caps.os,
+                        arch: caps.arch,
+                        isolation: caps.isolation,
+                        capabilities: caps.capabilities,
+                        platform_revision: caps.platform_revision,
+                        image_revision: caps.image_revision,
+                        verified: caps.verified,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        platform_id = %cfg.id,
+                        adapter = %cfg.adapter.as_str(),
+                        error = %err,
+                        "runner platform inspection failed; marking unverified"
+                    );
+                    descriptors.push(RunnerPlatformDescriptor {
+                        id: cfg.id.clone(),
+                        adapter: cfg.adapter.as_str().to_string(),
+                        capacity_group: cap_group,
+                        os: cfg.os.as_str().to_string(),
+                        arch: cfg.arch.as_str().to_string(),
+                        isolation: cfg.isolation,
+                        capabilities: BTreeSet::new(),
+                        platform_revision: String::new(),
+                        image_revision: String::new(),
+                        verified: false,
+                    });
+                }
             }
         }
         descriptors

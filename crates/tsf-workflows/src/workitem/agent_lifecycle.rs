@@ -141,14 +141,18 @@ pub(crate) async fn execute_child_agent_run(
                 ) && ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
                 let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                let dedupe_ready_burst = ctx
+                    .state(|s| s.mailbox_has_ready_label_burst_while_exploring(active_run))
+                    && ctx.patched(super::P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH);
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework_opts(
+                    s.process_mailbox_with_rework_opts_v2(
                         checks_enabled,
                         input.enable_implement_execution,
                         input.enable_rework_execution,
                         active_run,
                         provider_qualified_cancel,
                         companion_queues,
+                        dedupe_ready_burst,
                     )
                 });
                 if should_cancel {
@@ -1164,5 +1168,67 @@ mod round19_replay_tests {
             ),
             "current SHA2 Review without duplicate queued entry is NOT superseded"
         );
+    }
+
+    #[test]
+    fn ready_label_creation_burst_while_exploring_does_not_queue_duplicate_implement() {
+        let mut wf = WorkItemWorkflow {
+            workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue/794".into(),
+            primary_owner: "mikeacjones".into(),
+            primary_repo: "temporal-sdk-zig".into(),
+            kind: Some(WorkItemKind::Delivery),
+            last_issue_number: Some(794),
+            has_tsf_ready_label: true,
+            explore_enabled: true,
+            ..Default::default()
+        };
+
+        let burst_labeled = crate::workitem::WorkItemSignal {
+            delivery_id: "d-burst-labeled".into(),
+            event_type: "issues".into(),
+            action: Some("labeled".into()),
+            sender: Some("mikeacjones".into()),
+            issue_number: Some(794),
+            label: Some("tsf:ready".into()),
+            has_tsf_ready_label: Some(true),
+            by_human: Some(true),
+            ..Default::default()
+        };
+
+        // 1. Creation-burst `issues.labeled (tsf:ready)` arriving while pre-code `Explore` is
+        //    already active MUST NOT queue a duplicate `pending_implement` when patched.
+        wf.mailbox.push(burst_labeled.clone());
+        assert!(wf.mailbox_has_ready_label_burst_while_exploring(ActiveChildRun::Explore));
+        let cancel = wf.process_mailbox_with_rework_opts_v2(
+            true,
+            true,
+            true,
+            ActiveChildRun::Explore,
+            true,
+            true,
+            true,
+        );
+        assert!(!cancel);
+        assert_eq!(
+            wf.pending_implement, None,
+            "redundant creation-burst labeled(tsf:ready) during Explore must not queue duplicate implement"
+        );
+
+        // 2. After a halt, an explicit operator re-application of `tsf:ready` MUST still reset
+        //    the epoch and queue `pending_implement`.
+        wf.halted = true;
+        wf.mailbox.push(burst_labeled);
+        assert!(!wf.mailbox_has_ready_label_burst_while_exploring(ActiveChildRun::None));
+        let _ = wf.process_mailbox_with_rework_opts_v2(
+            true,
+            true,
+            true,
+            ActiveChildRun::None,
+            true,
+            true,
+            true,
+        );
+        assert!(!wf.halted);
+        assert_eq!(wf.pending_implement, Some(794));
     }
 }

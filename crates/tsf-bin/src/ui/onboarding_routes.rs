@@ -3528,7 +3528,7 @@ impl std::fmt::Debug for LiveDisposableOnboardingDryRunExecutor {
 impl Default for LiveDisposableOnboardingDryRunExecutor {
     fn default() -> Self {
         Self {
-            docker_bin: PathBuf::from("docker"),
+            docker_bin: tsf_adapters::host_checks::resolve_docker_bin(),
             linux_image: DEFAULT_LINUX_RUNNER_IMAGE.to_string(),
             tart_bin: PathBuf::from("tart"),
             tart_base_image: DEFAULT_ONBOARDING_TART_BASE_IMAGE.to_string(),

@@ -2545,14 +2545,100 @@ pub fn check_orbstack_runtime_with_bins(orb_bin: &Path, docker_bin: &Path) -> Ho
     }
 }
 
-/// Default OrbStack / Docker daemon health check using `TSF_ORB_BIN`/`orb` and `TSF_DOCKER_BIN`/`docker` (#12).
+/// Well-known directories where OrbStack / Homebrew / system `docker` and `orb` CLIs live on
+/// macOS even when running under a stripped `launchd` `PATH` that omits `$HOME/.orbstack/bin`.
+const WELL_KNOWN_CONTAINER_BIN_DIRS: &[&str] = &[
+    "/Applications/OrbStack.app/Contents/MacOS/xbin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+];
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Pure, testable binary resolver honoring `env_override` -> `PATH` -> `$HOME/.orbstack/bin` ->
+/// well-known OrbStack/Homebrew/system directories -> bare `bin_name`.
+pub fn resolve_host_binary_with(
+    env_override: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+    bin_name: &str,
+) -> PathBuf {
+    if let Some(raw) = env_override {
+        let trimmed = raw.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            return PathBuf::from(trimmed.trim());
+        }
+    }
+    if let Some(path_val) = path_env {
+        for dir in std::env::split_paths(path_val) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        let orbstack_bin = home.join(".orbstack/bin").join(bin_name);
+        if is_executable_file(&orbstack_bin) {
+            return orbstack_bin;
+        }
+    }
+    for dir in WELL_KNOWN_CONTAINER_BIN_DIRS {
+        let candidate = Path::new(dir).join(bin_name);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+/// Resolve the host `docker` binary reliably under both interactive shells and `launchd`
+/// (`TSF_DOCKER_BIN` -> `PATH` -> `$HOME/.orbstack/bin/docker` -> OrbStack/Homebrew -> `"docker"`).
+pub fn resolve_docker_bin() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_host_binary_with(
+        std::env::var_os("TSF_DOCKER_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        "docker",
+    )
+}
+
+/// Resolve the host `orb` binary reliably under both interactive shells and `launchd`
+/// (`TSF_ORB_BIN` -> `PATH` -> `$HOME/.orbstack/bin/orb` -> OrbStack/Homebrew -> `"orb"`).
+pub fn resolve_orb_bin() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_host_binary_with(
+        std::env::var_os("TSF_ORB_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        "orb",
+    )
+}
+
+/// Default OrbStack / Docker daemon health check using resolved `orb` and `docker` binaries (#12).
 pub fn check_orbstack_runtime() -> HostCheckResult {
-    let orb_bin = std::env::var_os("TSF_ORB_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("orb"));
-    let docker_bin = std::env::var_os("TSF_DOCKER_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("docker"));
+    let orb_bin = resolve_orb_bin();
+    let docker_bin = resolve_docker_bin();
     check_orbstack_runtime_with_bins(&orb_bin, &docker_bin)
 }
 

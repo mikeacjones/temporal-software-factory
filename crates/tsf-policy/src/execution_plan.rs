@@ -471,12 +471,20 @@ impl ResolvedExecutionPlan {
     }
 }
 
+/// Host-verified container-runtime capabilities that justify selecting a scarce `tart_linux`
+/// disposable VM platform (`studio-linux-container-vm`). General-purpose Linux workloads that do
+/// not require one of these capabilities must run on container platforms (`docker`) and fail closed
+/// if no container platform is verified rather than silently falling back to a `tart_linux` VM.
+const TART_LINUX_VM_ONLY_CAPABILITIES: &[&str] =
+    &["docker-build", "docker-run", "container-verify"];
+
 /// Pure deterministic execution plan resolver (Spec §3.3, ADR-0021).
 ///
 /// Matches portable repository [`RunnerRequirements`] against verified host-owned
 /// [`RunnerPlatformDescriptor`]s and configured [`CapacityGroupBudget`] ceilings,
+/// preferring container platforms over disposable VMs for general Linux workloads and
 /// picking the narrowest matching platform (fewest extra capabilities first, tie-broken
-/// lexicographically by [`PlatformId`]) and clamping the run timeout to
+/// lexicographically by [`PlatformId`]), clamping the run timeout to
 /// `min(project_max_timeout_minutes, HOST_MAX_TIMEOUT_MINUTES)`.
 pub fn resolve_execution_plan(
     req: &RunnerRequirements,
@@ -529,6 +537,19 @@ pub fn resolve_execution_plan(
             continue;
         };
         if desc_arch != target_arch {
+            continue;
+        }
+        if desc.adapter == "tart_linux"
+            && !req
+                .requires
+                .iter()
+                .any(|c| TART_LINUX_VM_ONLY_CAPABILITIES.contains(&c.as_str()))
+        {
+            rejection_notes.push(format!(
+                "{}: tart_linux VM requires an explicit container-runtime capability ({})",
+                desc.id,
+                TART_LINUX_VM_ONLY_CAPABILITIES.join(", ")
+            ));
             continue;
         }
         if !req.requires.is_subset(&desc.capabilities) {
@@ -590,11 +611,21 @@ pub fn resolve_execution_plan(
         });
     }
 
-    // Deterministic ranking: fewest extra capabilities first (prefer narrower platforms such as
-    // `studio-linux-base` over `studio-linux-web`), tie-broken lexicographically by `PlatformId`.
+    // Deterministic ranking: on Linux, prefer container platforms (`ContainerEgressGuarded`)
+    // over disposable VMs (`DisposableVmSoftnet`) before comparing extra capabilities, then
+    // fewest extra capabilities first (prefer narrower platforms such as `studio-linux-base`
+    // over `studio-linux-web`), tie-broken lexicographically by `PlatformId`.
+    let isolation_rank = |iso: RunnerIsolationProfile| -> u8 {
+        match iso {
+            RunnerIsolationProfile::ContainerEgressGuarded => 0,
+            RunnerIsolationProfile::DisposableVmSoftnet => 1,
+            RunnerIsolationProfile::ExternalRemote => 2,
+        }
+    };
     candidates.sort_by(|(a_desc, _, a_extra), (b_desc, _, b_extra)| {
-        a_extra
-            .cmp(b_extra)
+        isolation_rank(a_desc.isolation)
+            .cmp(&isolation_rank(b_desc.isolation))
+            .then_with(|| a_extra.cmp(b_extra))
             .then_with(|| a_desc.id.as_str().cmp(b_desc.id.as_str()))
     });
 
@@ -1095,5 +1126,97 @@ mod tests {
         assert_eq!(plan_mac.platform_id.as_str(), "studio-macos-xcode");
         assert_eq!(plan_mac.task_queue, "runner-macos");
         assert_eq!(plan_mac.allocation.memory_mib, 24576);
+    }
+
+    #[test]
+    fn resolve_execution_plan_never_falls_back_to_tart_linux_for_general_linux_workloads() {
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            "studio-linux".into(),
+            CapacityGroupBudget {
+                memory_mib: 48 * 1024,
+                max_concurrent_runs: 6,
+                is_macos_guest: false,
+            },
+        );
+        groups.insert(
+            "studio-linux-vm".into(),
+            CapacityGroupBudget {
+                memory_mib: 12 * 1024,
+                max_concurrent_runs: 1,
+                is_macos_guest: false,
+            },
+        );
+
+        let base_unverified = RunnerPlatformDescriptor {
+            id: PlatformId::new("studio-linux-base").unwrap(),
+            adapter: "docker".into(),
+            capacity_group: CapacityGroupId::new("studio-linux").unwrap(),
+            os: "linux".into(),
+            arch: "arm64".into(),
+            isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+            capabilities: BTreeSet::from([
+                RunnerCapability::new("linux").unwrap(),
+                RunnerCapability::new("arm64").unwrap(),
+                RunnerCapability::new("rust").unwrap(),
+                RunnerCapability::new("zig").unwrap(),
+                RunnerCapability::new("python3").unwrap(),
+                RunnerCapability::new("go").unwrap(),
+            ]),
+            platform_revision: String::new(),
+            image_revision: String::new(),
+            verified: false,
+        };
+        let tart_vm = RunnerPlatformDescriptor {
+            id: PlatformId::new("studio-linux-container-vm").unwrap(),
+            adapter: "tart_linux".into(),
+            capacity_group: CapacityGroupId::new("studio-linux-vm").unwrap(),
+            os: "linux".into(),
+            arch: "arm64".into(),
+            isolation: RunnerIsolationProfile::DisposableVmSoftnet,
+            capabilities: BTreeSet::from([
+                RunnerCapability::new("linux").unwrap(),
+                RunnerCapability::new("arm64").unwrap(),
+                RunnerCapability::new("docker-build").unwrap(),
+                RunnerCapability::new("docker-run").unwrap(),
+                RunnerCapability::new("container-verify").unwrap(),
+            ]),
+            platform_revision: "sha256:vm-rev".into(),
+            image_revision: "sha256:vm-img".into(),
+            verified: true,
+        };
+
+        // 1. When Docker is unverified, a plain `linux-heavy` workload MUST fail closed rather
+        //    than silently routing to `studio-linux-container-vm` (which lacks zig/rust).
+        let linux_heavy = portable_requirements_from_v1_pool(RunnerPool::LinuxHeavy);
+        let err = resolve_execution_plan(
+            &linux_heavy,
+            &[base_unverified.clone(), tart_vm.clone()],
+            &groups,
+            40,
+            None,
+        )
+        .expect_err("general linux workload must fail closed when Docker platforms are unverified");
+        let msg = err.to_string();
+        assert!(msg.contains("studio-linux-base: unverified"), "{msg}");
+        assert!(msg.contains("tart_linux VM requires"), "{msg}");
+
+        // 2. When Docker IS verified—even with MORE capabilities than `studio-linux-container-vm`—
+        //    a plain `linux-heavy` workload selects `studio-linux-base`.
+        let mut base_verified = base_unverified;
+        base_verified.verified = true;
+        base_verified.platform_revision = "sha256:base-rev".into();
+        base_verified.image_revision = "sha256:base-img".into();
+        let plan = resolve_execution_plan(
+            &linux_heavy,
+            &[base_verified, tart_vm],
+            &groups,
+            40,
+            None,
+        )
+        .expect("verified docker platform should match linux-heavy");
+        assert_eq!(plan.platform_id.as_str(), "studio-linux-base");
+        assert_eq!(plan.capacity_group.as_str(), "studio-linux");
+        assert_eq!(plan.allocation.memory_mib, 16 * 1024);
     }
 }

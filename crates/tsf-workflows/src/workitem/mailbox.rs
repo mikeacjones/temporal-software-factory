@@ -342,6 +342,25 @@ impl WorkItemWorkflow {
         )
     }
 
+    /// Returns `true` when draining `self.mailbox` during an active `Explore` run will encounter
+    /// a redundant `issues.labeled (tsf:ready)` creation-burst signal while `has_tsf_ready_label`
+    /// is already `true` (so we can lazily gate `P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH`).
+    pub(crate) fn mailbox_has_ready_label_burst_while_exploring(
+        &self,
+        active_run: ActiveChildRun<'_>,
+    ) -> bool {
+        matches!(active_run, ActiveChildRun::Explore)
+            && self.has_tsf_ready_label
+            && !self.halted
+            && !self.paused
+            && self.mailbox.iter().any(|sig| {
+                self.companion_source(sig).is_none()
+                    && sig.event_type == "issues"
+                    && sig.action.as_deref() == Some("labeled")
+                    && sig.label.as_deref() == Some("tsf:ready")
+            })
+    }
+
     pub(crate) fn process_mailbox_with_rework_opts(
         &mut self,
         checks_enabled: bool,
@@ -350,6 +369,28 @@ impl WorkItemWorkflow {
         active_run: ActiveChildRun<'_>,
         provider_qualified_cancel: bool,
         companion_downstream_queues: bool,
+    ) -> bool {
+        self.process_mailbox_with_rework_opts_v2(
+            checks_enabled,
+            implement_enabled,
+            rework_enabled,
+            active_run,
+            provider_qualified_cancel,
+            companion_downstream_queues,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_mailbox_with_rework_opts_v2(
+        &mut self,
+        checks_enabled: bool,
+        implement_enabled: bool,
+        rework_enabled: bool,
+        active_run: ActiveChildRun<'_>,
+        provider_qualified_cancel: bool,
+        companion_downstream_queues: bool,
+        dedupe_ready_burst_while_exploring: bool,
     ) -> bool {
         let drained = std::mem::take(&mut self.mailbox);
         let mut cancel_active = false;
@@ -663,6 +704,7 @@ impl WorkItemWorkflow {
             {
                 match sig.event_type.as_str() {
                     "issues" if companion.is_none() => {
+                        let was_already_ready = self.has_tsf_ready_label;
                         if action == "unlabeled" && sig.label.as_deref() == Some("tsf:ready") {
                             self.has_tsf_ready_label = false;
                         } else if let Some(ready) = sig.has_tsf_ready_label {
@@ -849,7 +891,17 @@ impl WorkItemWorkflow {
                                     && !self.halted
                                     && !self.awaiting_clarification
                                     && !is_reapplied_ready;
+                                let redundant_explore_ready_burst =
+                                    dedupe_ready_burst_while_exploring
+                                        && running_explore
+                                        && was_already_ready
+                                        && action == "labeled"
+                                        && sig.label.as_deref() == Some("tsf:ready")
+                                        && !self.halted
+                                        && !self.paused
+                                        && !is_reapplied_ready;
                                 if !running_coding
+                                    && !redundant_explore_ready_burst
                                     && !already_landed
                                     && !(self.awaiting_clarification && !is_human_ready)
                                     && let Some(issue_num) =

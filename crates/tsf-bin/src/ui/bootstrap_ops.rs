@@ -1118,8 +1118,9 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 });
             }
 
+            let docker_bin = tsf_adapters::host_checks::resolve_docker_bin();
             if req.pull_if_missing {
-                let pull = Command::new("docker")
+                let pull = Command::new(&docker_bin)
                     .args(["pull", &req.image_ref])
                     .output()
                     .map_err(|e| {
@@ -1136,7 +1137,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 }
             }
 
-            let inspect = Command::new("docker")
+            let inspect = Command::new(&docker_bin)
                 .args([
                     "image",
                     "inspect",

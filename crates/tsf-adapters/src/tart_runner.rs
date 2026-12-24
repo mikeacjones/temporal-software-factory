@@ -36,7 +36,7 @@ use crate::process::{
 use crate::runner::{
     ContainerExecOutput, DEFAULT_RUNNER_FILE_IO_TIMEOUT, DEFAULT_RUNNER_TAR_IO_TIMEOUT,
     DockerOomInspect, EgressGuardStatus, Runner, RunnerCliExecRequest, RunnerContainerSpec,
-    RunnerError, run_child_with_timeout,
+    RunnerError, run_child_with_timeout, stream_tart_exec_file, stream_tart_exec_tar,
 };
 
 /// Default pre-migrated golden Tart VM base image (`macOS 27.2` + `Xcode 27.2` + `iOS 27.2` + `AXe` + `MobileBuildMCP`).
@@ -591,51 +591,18 @@ impl TartRunner {
         owner: Option<&str>,
     ) -> Result<(), RunnerError> {
         let translated = self.translate_guest_path(guest_path);
-        let quoted_path = shell_single_quote(&translated);
         let needs_sudo = translated.starts_with("/usr/local/");
-        let owner_cmd = match owner {
-            Some(own) if needs_sudo => format!(" && chown {own} {quoted_path}"),
-            _ => String::new(),
-        };
-
-        let mut cmd = TokioCommand::new(&self.config.tart_bin);
-        let (stdin_bytes, op) = if bytes.is_empty() {
-            let script = format!(
-                "mkdir -p \"$(dirname {quoted_path})\" && : > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
-            );
-            cmd.args(["exec", container_name]);
-            if needs_sudo {
-                cmd.arg("sudo");
-            }
-            cmd.args(["sh", "-ec", &script]);
-            (
-                None,
-                format!("exec {container_name} create_empty_file {translated}"),
-            )
-        } else {
-            let script = format!(
-                "mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
-            );
-            cmd.args(["exec", "-i", container_name]);
-            if needs_sudo {
-                cmd.arg("sudo");
-            }
-            cmd.args(["sh", "-ec", &script]);
-            (
-                Some(bytes),
-                format!("exec -i {container_name} stream_file {translated}"),
-            )
-        };
-
-        let output =
-            run_child_with_timeout(cmd, stdin_bytes, self.file_io_timeout, op.clone()).await?;
-        if !output.status.success() {
-            return Err(RunnerError::TartCommandFailed {
-                args: op,
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
-        }
-        Ok(())
+        stream_tart_exec_file(
+            &self.config.tart_bin,
+            container_name,
+            &translated,
+            bytes,
+            mode,
+            owner,
+            needs_sudo,
+            self.file_io_timeout,
+        )
+        .await
     }
 
     pub async fn stream_tar_to_path(
@@ -646,21 +613,14 @@ impl TartRunner {
         _owner: Option<&str>,
     ) -> Result<(), RunnerError> {
         let translated_dir = self.translate_guest_path(target_dir);
-        let quoted_dir = shell_single_quote(&translated_dir);
-        let script = format!("mkdir -p {quoted_dir} && tar -xf - -C {quoted_dir}");
-
-        let mut cmd = TokioCommand::new(&self.config.tart_bin);
-        cmd.args(["exec", "-i", container_name, "sh", "-ec", &script]);
-        let op = format!("exec -i {container_name} tar -xf - -C {translated_dir}");
-        let output =
-            run_child_with_timeout(cmd, Some(tar_bytes), self.tar_io_timeout, op.clone()).await?;
-        if !output.status.success() {
-            return Err(RunnerError::TartCommandFailed {
-                args: op,
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
-        }
-        Ok(())
+        stream_tart_exec_tar(
+            &self.config.tart_bin,
+            container_name,
+            &translated_dir,
+            tar_bytes,
+            self.tar_io_timeout,
+        )
+        .await
     }
 
     pub async fn read_file_from_guest(

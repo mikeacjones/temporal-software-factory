@@ -1310,3 +1310,50 @@ fn round8_p1_3_isolated_signing_account_and_keychain_path_enforcement() {
         );
     }
 }
+
+#[test]
+fn resolve_host_binary_finds_orbstack_docker_under_stripped_launchd_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+    use tsf_adapters::host_checks::resolve_host_binary_with;
+
+    let tmp = TempDir::new().unwrap();
+    let orb_bin_dir = tmp.path().join(".orbstack/bin");
+    fs::create_dir_all(&orb_bin_dir).unwrap();
+    let orb_docker = orb_bin_dir.join("docker");
+    fs::write(&orb_docker, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&orb_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Under a stripped launchd PATH (`/usr/bin:/bin`), finds `$HOME/.orbstack/bin/docker`.
+    let resolved = resolve_host_binary_with(
+        None,
+        Some(OsStr::new("/usr/bin:/bin")),
+        Some(tmp.path()),
+        "docker",
+    );
+    assert_eq!(resolved, orb_docker);
+
+    // 2. Explicit env override takes precedence over everything.
+    let override_path = tmp.path().join("custom-docker");
+    let resolved_override = resolve_host_binary_with(
+        Some(override_path.as_os_str()),
+        Some(OsStr::new("/usr/bin:/bin")),
+        Some(tmp.path()),
+        "docker",
+    );
+    assert_eq!(resolved_override, override_path);
+
+    // 3. Executable on PATH takes precedence over `$HOME/.orbstack/bin`.
+    let path_dir = tmp.path().join("path-bin");
+    fs::create_dir_all(&path_dir).unwrap();
+    let path_docker = path_dir.join("docker");
+    fs::write(&path_docker, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&path_docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let resolved_path = resolve_host_binary_with(
+        None,
+        Some(path_dir.as_os_str()),
+        Some(tmp.path()),
+        "docker",
+    );
+    assert_eq!(resolved_path, path_docker);
+}

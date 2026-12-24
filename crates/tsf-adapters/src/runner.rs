@@ -133,7 +133,7 @@ impl Default for DockerRunnerConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_LINUX_RUNNER_IMAGE.to_string());
         Self {
-            docker_bin: PathBuf::from("docker"),
+            docker_bin: crate::host_checks::resolve_docker_bin(),
             image,
         }
     }
@@ -1123,6 +1123,209 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+/// Maximum single `tart exec -i` stdin payload size before splitting into chunked guest appends.
+///
+/// `tart exec -i` over `AF_VSOCK` (`grpc-swift` -> `tart-guest-agent`) drops the transport with
+/// `Error: unavailable (14): Transport became inactive` on single stdin streams exceeding ~32 MiB.
+/// Chunking at 8 MiB stays 4x below that cliff while keeping small payloads (`<= 8 MiB`) single-shot.
+pub const TART_EXEC_STDIN_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+static TART_STREAM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Stream `tar_bytes` into `translated_dir` inside a Tart VM (`tart_linux` or `tart_macos`),
+/// chunking payloads larger than [`TART_EXEC_STDIN_CHUNK_BYTES`] across bounded `tart exec -i`
+/// appends to avoid `tart`'s per-stream `AF_VSOCK` transport limit.
+pub(crate) async fn stream_tart_exec_tar(
+    tart_bin: &Path,
+    vm_name: &str,
+    translated_dir: &str,
+    tar_bytes: &[u8],
+    timeout: Duration,
+) -> Result<(), RunnerError> {
+    let quoted_dir = shell_single_quote(translated_dir);
+    if tar_bytes.len() <= TART_EXEC_STDIN_CHUNK_BYTES {
+        let script = format!("mkdir -p {quoted_dir} && tar -xf - -C {quoted_dir}");
+        let mut cmd = TokioCommand::new(tart_bin);
+        cmd.args(["exec", "-i", vm_name, "sh", "-ec", &script]);
+        let op = format!("exec -i {vm_name} tar -xf - -C {translated_dir}");
+        let output = run_child_with_timeout(cmd, Some(tar_bytes), timeout, op.clone()).await?;
+        if !output.status.success() {
+            return Err(RunnerError::TartCommandFailed {
+                args: op,
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    let seq = TART_STREAM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = format!("/tmp/tsf-stream-{}-{seq}.tar", std::process::id());
+    let quoted_tmp = shell_single_quote(&tmp_path);
+
+    let total_chunks = tar_bytes.len().div_ceil(TART_EXEC_STDIN_CHUNK_BYTES);
+    for (idx, chunk) in tar_bytes.chunks(TART_EXEC_STDIN_CHUNK_BYTES).enumerate() {
+        let redir = if idx == 0 { ">" } else { ">>" };
+        let script = format!("cat {redir} {quoted_tmp}");
+        let mut cmd = TokioCommand::new(tart_bin);
+        cmd.args(["exec", "-i", vm_name, "sh", "-ec", &script]);
+        let op = format!(
+            "exec -i {vm_name} tar-chunk {}/{total_chunks} -> {tmp_path}",
+            idx + 1
+        );
+        let res = run_child_with_timeout(cmd, Some(chunk), timeout, op.clone()).await;
+        match res {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let mut rm_cmd = TokioCommand::new(tart_bin);
+                rm_cmd.args(["exec", vm_name, "rm", "-f", &tmp_path]);
+                let _ = run_child_with_timeout(
+                    rm_cmd,
+                    None,
+                    Duration::from_secs(10),
+                    format!("exec {vm_name} rm -f {tmp_path}"),
+                )
+                .await;
+                return Err(RunnerError::TartCommandFailed {
+                    args: op,
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                });
+            }
+            Err(err) => {
+                let mut rm_cmd = TokioCommand::new(tart_bin);
+                rm_cmd.args(["exec", vm_name, "rm", "-f", &tmp_path]);
+                let _ = run_child_with_timeout(
+                    rm_cmd,
+                    None,
+                    Duration::from_secs(10),
+                    format!("exec {vm_name} rm -f {tmp_path}"),
+                )
+                .await;
+                return Err(err);
+            }
+        }
+    }
+
+    let extract_script = format!(
+        "mkdir -p {quoted_dir} && tar -xf {quoted_tmp} -C {quoted_dir}; rc=$?; rm -f {quoted_tmp}; exit $rc"
+    );
+    let mut cmd = TokioCommand::new(tart_bin);
+    cmd.args(["exec", vm_name, "sh", "-ec", &extract_script]);
+    let op = format!("exec {vm_name} tar -xf {tmp_path} -C {translated_dir}");
+    let output = run_child_with_timeout(cmd, None, timeout, op.clone()).await?;
+    if !output.status.success() {
+        return Err(RunnerError::TartCommandFailed {
+            args: op,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Stream a single file into `translated_path` inside a Tart VM (`tart_linux` or `tart_macos`),
+/// chunking payloads larger than [`TART_EXEC_STDIN_CHUNK_BYTES`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_tart_exec_file(
+    tart_bin: &Path,
+    vm_name: &str,
+    translated_path: &str,
+    bytes: &[u8],
+    mode: &str,
+    owner: Option<&str>,
+    needs_sudo: bool,
+    timeout: Duration,
+) -> Result<(), RunnerError> {
+    let quoted_path = shell_single_quote(translated_path);
+    let owner_cmd = match owner {
+        Some(own) if needs_sudo => format!(" && chown {own} {quoted_path}"),
+        _ => String::new(),
+    };
+
+    if bytes.is_empty() {
+        let script = format!(
+            "mkdir -p \"$(dirname {quoted_path})\" && : > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
+        );
+        let mut cmd = TokioCommand::new(tart_bin);
+        cmd.args(["exec", vm_name]);
+        if needs_sudo {
+            cmd.arg("sudo");
+        }
+        cmd.args(["sh", "-ec", &script]);
+        let op = format!("exec {vm_name} create_empty_file {translated_path}");
+        let output = run_child_with_timeout(cmd, None, timeout, op.clone()).await?;
+        if !output.status.success() {
+            return Err(RunnerError::TartCommandFailed {
+                args: op,
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    if bytes.len() <= TART_EXEC_STDIN_CHUNK_BYTES {
+        let script = format!(
+            "mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
+        );
+        let mut cmd = TokioCommand::new(tart_bin);
+        cmd.args(["exec", "-i", vm_name]);
+        if needs_sudo {
+            cmd.arg("sudo");
+        }
+        cmd.args(["sh", "-ec", &script]);
+        let op = format!("exec -i {vm_name} stream_file {translated_path}");
+        let output = run_child_with_timeout(cmd, Some(bytes), timeout, op.clone()).await?;
+        if !output.status.success() {
+            return Err(RunnerError::TartCommandFailed {
+                args: op,
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    let total_chunks = bytes.len().div_ceil(TART_EXEC_STDIN_CHUNK_BYTES);
+    for (idx, chunk) in bytes.chunks(TART_EXEC_STDIN_CHUNK_BYTES).enumerate() {
+        let script = if idx == 0 {
+            format!("mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path}")
+        } else {
+            format!("cat >> {quoted_path}")
+        };
+        let mut cmd = TokioCommand::new(tart_bin);
+        cmd.args(["exec", "-i", vm_name]);
+        if needs_sudo {
+            cmd.arg("sudo");
+        }
+        cmd.args(["sh", "-ec", &script]);
+        let op = format!(
+            "exec -i {vm_name} stream_file {translated_path} chunk {}/{total_chunks}",
+            idx + 1
+        );
+        let output = run_child_with_timeout(cmd, Some(chunk), timeout, op.clone()).await?;
+        if !output.status.success() {
+            return Err(RunnerError::TartCommandFailed {
+                args: op,
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+    }
+
+    let finalize_script = format!("chmod {mode} {quoted_path}{owner_cmd}");
+    let mut cmd = TokioCommand::new(tart_bin);
+    cmd.args(["exec", vm_name]);
+    if needs_sudo {
+        cmd.arg("sudo");
+    }
+    cmd.args(["sh", "-ec", &finalize_script]);
+    let op = format!("exec {vm_name} chmod {translated_path}");
+    let output = run_child_with_timeout(cmd, None, timeout, op.clone()).await?;
+    if !output.status.success() {
+        return Err(RunnerError::TartCommandFailed {
+            args: op,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Spawn `cmd` with optional stdin bytes and bounded `timeout`, concurrently draining stdout/stderr
 /// and killing + reaping the child process if the timeout expires (`#69`).
 pub(crate) async fn run_child_with_timeout(
@@ -1342,4 +1545,147 @@ fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     }
     fs::rename(&tmp, dest)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tart_chunked_streaming_tests {
+    use super::*;
+
+    fn write_fake_tart_with_stdin_cap(dir: &Path, max_stdin_bytes: usize) -> PathBuf {
+        let script_path = dir.join("fake-tart");
+        let log_path = dir.join("invocations.log");
+        let guest_root = dir.join("guest");
+        fs::create_dir_all(guest_root.join("tmp")).unwrap();
+        fs::create_dir_all(guest_root.join("workspace")).unwrap();
+
+        // Fake `tart`: enforces `max_stdin_bytes` on every `exec -i` invocation (simulating
+        // `tart`'s AF_VSOCK transport cliff) and executes the guest shell command rewriting
+        // `/tmp` and `/workspace` into `guest_root`.
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+GUEST_ROOT="{guest_root}"
+MAX_BYTES={max_stdin_bytes}
+LOG_FILE="{log_path}"
+
+if [ "$1" = "exec" ]; then
+  shift
+  HAS_STDIN=0
+  if [ "$1" = "-i" ]; then
+    HAS_STDIN=1
+    shift
+  fi
+  VM="$1"
+  shift
+  if [ "$1" = "sh" ] && [ "$2" = "-ec" ]; then
+    CMD="$3"
+    CMD="${{CMD//\/tmp/$GUEST_ROOT/tmp}}"
+    CMD="${{CMD//\/workspace/$GUEST_ROOT/workspace}}"
+    if [ "$HAS_STDIN" -eq 1 ]; then
+      TMP_IN="$(mktemp)"
+      cat > "$TMP_IN"
+      SZ=$(wc -c < "$TMP_IN" | tr -d ' ')
+      echo "exec-i $VM bytes=$SZ" >> "$LOG_FILE"
+      if [ "$SZ" -gt "$MAX_BYTES" ]; then
+        rm -f "$TMP_IN"
+        echo "Error: unavailable (14): Transport became inactive" >&2
+        exit 1
+      fi
+      sh -ec "$CMD" < "$TMP_IN"
+      RC=$?
+      rm -f "$TMP_IN"
+      exit $RC
+    else
+      echo "exec $VM" >> "$LOG_FILE"
+      exec sh -ec "$CMD"
+    fi
+  else
+    ARGS=()
+    for a in "$@"; do
+      a="${{a//\/tmp/$GUEST_ROOT/tmp}}"
+      a="${{a//\/workspace/$GUEST_ROOT/workspace}}"
+      ARGS+=("$a")
+    done
+    echo "exec-direct $VM ${{ARGS[*]}}" >> "$LOG_FILE"
+    exec "${{ARGS[@]}}"
+  fi
+fi
+exit 2
+"#,
+            guest_root = guest_root.display(),
+            log_path = log_path.display(),
+        );
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        script_path
+    }
+
+    #[tokio::test]
+    async fn stream_tart_exec_tar_and_file_chunk_large_payloads_under_vsock_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_tart = write_fake_tart_with_stdin_cap(tmp.path(), TART_EXEC_STDIN_CHUNK_BYTES);
+
+        // Build a >16 MiB tar (3 chunks at 8 MiB) containing a large payload file.
+        let payload_len = (TART_EXEC_STDIN_CHUNK_BYTES * 2) + 123_456;
+        let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(src_dir.join("big-repo")).unwrap();
+        fs::write(src_dir.join("big-repo/blob.bin"), &payload).unwrap();
+        let tar_out = std::process::Command::new("tar")
+            .args(["-cf", "-", "-C"])
+            .arg(&src_dir)
+            .arg("big-repo")
+            .output()
+            .unwrap();
+        assert!(tar_out.status.success(), "tar create failed");
+        let tar_buf = tar_out.stdout;
+        assert!(tar_buf.len() > TART_EXEC_STDIN_CHUNK_BYTES * 2);
+
+        stream_tart_exec_tar(
+            &fake_tart,
+            "tsf-test-vm",
+            "/workspace",
+            &tar_buf,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("chunked tar stream should succeed within 8 MiB per-invocation cap");
+
+        let extracted = fs::read(tmp.path().join("guest/workspace/big-repo/blob.bin")).unwrap();
+        assert_eq!(extracted, payload);
+
+        // Verify temporary guest staging tar was cleaned up.
+        let leftover: Vec<_> = fs::read_dir(tmp.path().join("guest/tmp"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "temporary tar staging file must be deleted after extraction: {leftover:?}"
+        );
+
+        // Also test `stream_tart_exec_file` with >16 MiB payload.
+        stream_tart_exec_file(
+            &fake_tart,
+            "tsf-test-vm",
+            "/workspace/large-file.bin",
+            &payload,
+            "0644",
+            None,
+            false,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("chunked file stream should succeed within 8 MiB per-invocation cap");
+
+        let written = fs::read(tmp.path().join("guest/workspace/large-file.bin")).unwrap();
+        assert_eq!(written, payload);
+
+        let log = fs::read_to_string(tmp.path().join("invocations.log")).unwrap();
+        let exec_i_count = log.lines().filter(|l| l.starts_with("exec-i ")).count();
+        assert_eq!(
+            exec_i_count, 6,
+            "expected 3 tar chunks + 3 file chunks, got log:\n{log}"
+        );
+    }
 }

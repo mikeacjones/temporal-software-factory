@@ -140,7 +140,9 @@ impl HostRunnerCacheBackend {
     pub fn new(cache_dir: &Path) -> Self {
         Self {
             fs_backend: FilesystemRunnerCacheBackend::new(cache_dir.join("runner-caches")),
-            docker_bin: "docker".into(),
+            docker_bin: crate::host_checks::resolve_docker_bin()
+                .display()
+                .to_string(),
         }
     }
 

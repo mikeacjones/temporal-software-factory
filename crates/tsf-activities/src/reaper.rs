@@ -434,7 +434,7 @@ impl LiveOrphanReconcileExecutor {
     ) -> Self {
         let fence = Arc::new(TemporalWorkflowFence::new(client.clone(), namespace));
         let backend = Arc::new(HostOrphanResourceBackend::new(
-            PathBuf::from("docker"),
+            tsf_adapters::host_checks::resolve_docker_bin(),
             state_dir,
             cache_dir,
             client,

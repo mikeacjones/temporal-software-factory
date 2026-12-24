@@ -121,6 +121,12 @@ pub(crate) const P4H_PROVIDER_QUALIFIED_CANCEL_PATCH: &str =
 pub(crate) const P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH: &str =
     "p4h-companion-downstream-queues-v1";
 
+/// ADR-0008 replay patch ID gating deduplication of redundant `issues.labeled (tsf:ready)`
+/// creation-burst webhooks arriving during pre-code `Explore` and clearing stale
+/// `pending_implement` when `Explore` halts on fault.
+pub(crate) const P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH: &str =
+    "p4h-dedupe-ready-burst-and-explore-halt-v1";
+
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

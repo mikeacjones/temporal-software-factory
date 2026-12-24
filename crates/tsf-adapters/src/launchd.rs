@@ -91,6 +91,7 @@ fn default_daemon_env(temporal_config_file: Option<&Path>) -> BTreeMap<String, S
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = PathBuf::from(home);
         path_parts.push(home_path.join(".local/bin").display().to_string());
+        path_parts.push(home_path.join(".orbstack/bin").display().to_string());
     }
     // P2 #8: Honor single unified precedence (`explicit_override` > `TEMPORAL_CONFIG_FILE` >
     // `$HOME/.config/temporalio/temporal.toml`) via `resolve_temporal_config_file_path`.

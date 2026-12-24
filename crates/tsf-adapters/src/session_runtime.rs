@@ -8768,7 +8768,7 @@ impl Default for DockerSessionContainerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Self {
-            docker_bin: PathBuf::from("docker"),
+            docker_bin: crate::host_checks::resolve_docker_bin(),
             bootstrap_image,
             bootstrap_user: DEFAULT_BOOTSTRAP_CONTAINER_USER.to_string(),
             runner_image,
