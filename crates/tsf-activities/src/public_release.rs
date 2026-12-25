@@ -2458,7 +2458,14 @@ fn delete_git_ref(mirror_path: &Path, ref_name: &str) -> Result<(), ActivityErro
 }
 
 fn configure_zero_bot_git_auth(cmd: &mut Command, auth: &GitAuth, is_local: bool) {
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "20")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
     if is_local {
         cmd.env("GIT_ALLOW_PROTOCOL", "file");
     }

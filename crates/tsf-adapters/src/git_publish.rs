@@ -869,7 +869,22 @@ fn write_tree_to_git_dir(git_dir: &Path, mktree_entries: &[u8]) -> Result<String
 
 fn git_cmd(auth: &GitAuth, allow_file_protocol: bool) -> Command {
     let mut cmd = Command::new("git");
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "20")
+        // Isolate factory git operations from user/system ~/.gitconfig (e.g.
+        // `url.git@github.com:.insteadOf=https://github.com/`) so HTTPS GitHub App
+        // bearer-token pushes never silently rewrite to personal SSH port 22.
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
     if allow_file_protocol {
         cmd.args(["-c", "protocol.file.allow=always"]);
     }
@@ -1194,4 +1209,33 @@ pub fn publish_signed_file_commit_on_base(
         branch_name: req.branch_name.clone(),
         pushed: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn git_cmd_isolates_global_and_system_gitconfig_from_host_ssh_rewrites() {
+        let cmd = git_cmd(&GitAuth::None, false);
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_GLOBAL")).copied(),
+            Some(Some(OsStr::new("/dev/null")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_NOSYSTEM")).copied(),
+            Some(Some(OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_TERMINAL_PROMPT")).copied(),
+            Some(Some(OsStr::new("0")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG")).copied(),
+            Some(None),
+            "GIT_CONFIG must be explicitly cleared"
+        );
+    }
 }

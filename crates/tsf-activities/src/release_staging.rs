@@ -3306,7 +3306,14 @@ fn push_ref_cas_primary(
     let refspec = format!("{local_sha}:{target_ref}");
 
     let mut cmd = Command::new("git");
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "20")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
     if is_local {
         cmd.env("GIT_ALLOW_PROTOCOL", "file")
             .args(["-c", "protocol.file.allow=always"]);
