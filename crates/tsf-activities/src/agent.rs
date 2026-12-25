@@ -3012,22 +3012,21 @@ impl RunnerAgentRunExecutor {
             .model
             .or_else(|| Some(selected.model.clone()));
 
-        if input.role == AgentTaskRole::Inception {
-            record_inception_stage1_ledger(InceptionStage1LedgerParams {
-                ledger: &self.cfg.ledger,
-                input,
-                selected,
-                resolved_model: resolved_model.as_deref(),
-                proposal: accepted_proposal.as_ref(),
-                failure_bucket,
-                fault_code,
-                usage: &harness_result.usage,
-                num_turns: harness_result.num_turns,
-                duration_ms,
-                started_at_ms,
-                finished_at_ms,
-            });
-        }
+        record_agent_run_ledger(AgentRunLedgerParams {
+            ledger: &self.cfg.ledger,
+            input,
+            selected,
+            resolved_model: resolved_model.as_deref(),
+            proposal: accepted_proposal.as_ref(),
+            failure_bucket,
+            fault_code,
+            error_detail: error_detail.as_deref(),
+            usage: &harness_result.usage,
+            num_turns: harness_result.num_turns,
+            duration_ms,
+            started_at_ms,
+            finished_at_ms,
+        });
 
         Ok(ExecuteAgentRunOutput {
             run_id: input.run_id,
@@ -3365,7 +3364,7 @@ impl GuestProposalValidator for FailClosedInceptionValidator {
     }
 }
 
-struct InceptionStage1LedgerParams<'a> {
+struct AgentRunLedgerParams<'a> {
     ledger: &'a Arc<Mutex<RunsLedger>>,
     input: &'a ExecuteAgentRunInput,
     selected: &'a HarnessCandidate,
@@ -3373,6 +3372,7 @@ struct InceptionStage1LedgerParams<'a> {
     proposal: Option<&'a RunProposal>,
     failure_bucket: Option<FailureBucket>,
     fault_code: Option<FaultCode>,
+    error_detail: Option<&'a str>,
     usage: &'a UsageStats,
     num_turns: u32,
     duration_ms: u64,
@@ -3380,8 +3380,97 @@ struct InceptionStage1LedgerParams<'a> {
     finished_at_ms: i64,
 }
 
-fn record_inception_stage1_ledger(params: InceptionStage1LedgerParams<'_>) {
-    let InceptionStage1LedgerParams {
+const fn routing_tier_ledger_label(tier: tsf_policy::harness::RoutingTier) -> &'static str {
+    match tier {
+        tsf_policy::harness::RoutingTier::Standard => "standard",
+        tsf_policy::harness::RoutingTier::Heavy => "heavy",
+        tsf_policy::harness::RoutingTier::DecisionProposer => "decision-proposer",
+        tsf_policy::harness::RoutingTier::CrossFamilyBrake { .. } => "cross-family-brake",
+    }
+}
+
+fn baseline_agent_run_fts(
+    proposal: Option<&RunProposal>,
+    fault_code: Option<FaultCode>,
+    error_detail: Option<&str>,
+) -> Option<RunFtsEntry> {
+    match proposal {
+        Some(RunProposal::InceptionSlugs(slugs)) => {
+            let candidates_text = slugs
+                .candidates
+                .iter()
+                .map(|c| format!("{}: {}", c.slug, c.rationale))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(RunFtsEntry {
+                summary_text: slugs.summary_md.clone(),
+                findings_text: candidates_text,
+                check_excerpt: String::new(),
+                tool_signatures: "submit_proposal(inception_slugs)".into(),
+            })
+        }
+        Some(RunProposal::JudgementCallDispositions(disp)) => {
+            let replies = disp
+                .dispositions
+                .iter()
+                .map(|d| format!("{}: {}", d.thread_id, d.reply))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(RunFtsEntry {
+                summary_text: disp.summary.clone(),
+                findings_text: replies,
+                check_excerpt: String::new(),
+                tool_signatures: "submit_proposal(judgement_call_dispositions)".into(),
+            })
+        }
+        Some(RunProposal::SimplifyOutcome(outcome)) => Some(RunFtsEntry {
+            summary_text: outcome.summary.clone(),
+            findings_text: outcome.changes_made.join("\n"),
+            check_excerpt: String::new(),
+            tool_signatures: "submit_proposal(simplify_outcome)".into(),
+        }),
+        Some(RunProposal::OptimizeOutcome(outcome)) => Some(RunFtsEntry {
+            summary_text: outcome.summary.clone(),
+            findings_text: outcome.changes_made.join("\n"),
+            check_excerpt: String::new(),
+            tool_signatures: "submit_proposal(optimize_outcome)".into(),
+        }),
+        Some(RunProposal::CodeChange(change)) => Some(RunFtsEntry {
+            summary_text: change.summary_md.clone(),
+            findings_text: change.pr_title.clone(),
+            check_excerpt: String::new(),
+            tool_signatures: "submit_proposal(code_change)".into(),
+        }),
+        Some(other) => Some(RunFtsEntry {
+            summary_text: format!("submitted proposal {}", other.variant_name()),
+            findings_text: String::new(),
+            check_excerpt: String::new(),
+            tool_signatures: format!("submit_proposal({})", other.variant_name()),
+        }),
+        None => {
+            let detail = error_detail.unwrap_or_default();
+            let fault_str = fault_code.map(|c| c.as_str()).unwrap_or_default();
+            if detail.is_empty() && fault_str.is_empty() {
+                None
+            } else {
+                Some(RunFtsEntry {
+                    summary_text: detail.to_string(),
+                    findings_text: fault_str.to_string(),
+                    check_excerpt: String::new(),
+                    tool_signatures: String::new(),
+                })
+            }
+        }
+    }
+}
+
+/// Record a baseline `runs` row in `RunsLedger` for every archived agent run so no
+/// `AgentTaskRole` (including `JudgementCallArbiter`, no-op/failed `Simplify`/`Optimize`,
+/// `PublicRelease`, and superseded/retried runs) can ever leave an unindexed orphan archive.
+/// Downstream `publish_*_effects` activities idempotently enrich the same `run_ulid` row via
+/// `RunsLedger::upsert_run`.
+fn record_agent_run_ledger(params: AgentRunLedgerParams<'_>) {
+    let AgentRunLedgerParams {
         ledger,
         input,
         selected,
@@ -3389,31 +3478,33 @@ fn record_inception_stage1_ledger(params: InceptionStage1LedgerParams<'_>) {
         proposal,
         failure_bucket,
         fault_code,
+        error_detail,
         usage,
         num_turns,
         duration_ms,
         started_at_ms,
         finished_at_ms,
     } = params;
+    let role_str = input.role.as_str();
     let workitem_id = input
         .workitem_id
         .clone()
-        .unwrap_or_else(|| format!("workitem/inception/{}", input.run_id));
+        .unwrap_or_else(|| format!("workitem/{role_str}/{}", input.run_id));
     let pool_str = input.pool.as_str();
     let record = RunRecord {
         run_ulid: input.run_id.to_string(),
         workitem_id: workitem_id.clone(),
         project_id: input.project_id.clone(),
         repo: format!("{}/{}", input.owner, input.repo),
-        task: "inception".into(),
-        tier: "standard".into(),
+        task: role_str.into(),
+        tier: routing_tier_ledger_label(input.tier).into(),
         runner_pool: pool_str.into(),
         harness: Some(selected.harness.as_str().to_string()),
         model: resolved_model.map(str::to_string),
         effort: Some(selected.effort.as_str().to_string()),
         epoch_id: 1,
-        base_sha: None,
-        head_sha: None,
+        base_sha: (!input.base_sha.is_empty()).then(|| input.base_sha.clone()),
+        head_sha: input.head_sha.clone(),
         failure_bucket: failure_bucket.map(|b| b.as_str().to_string()),
         fault_code: fault_code.map(|c| c.as_str().to_string()),
         failure_sig_hash: None,
@@ -3429,27 +3520,12 @@ fn record_inception_stage1_ledger(params: InceptionStage1LedgerParams<'_>) {
         finished_at_ms: Some(finished_at_ms),
     };
 
-    let fts = match proposal {
-        Some(RunProposal::InceptionSlugs(slugs)) => {
-            let candidates_text = slugs
-                .candidates
-                .iter()
-                .map(|c| format!("{}: {}", c.slug, c.rationale))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Some(RunFtsEntry {
-                summary_text: slugs.summary_md.clone(),
-                findings_text: candidates_text,
-                check_excerpt: String::new(),
-                tool_signatures: "submit_proposal(inception_slugs)".into(),
-            })
-        }
-        _ => None,
-    };
+    let fts = baseline_agent_run_fts(proposal, fault_code, error_detail);
 
     if let Ok(guard) = ledger.lock() {
         let _ = guard.upsert_run(&record, fts.as_ref());
-        if let Some(RunProposal::InceptionSlugs(slugs)) = proposal
+        if input.role == AgentTaskRole::Inception
+            && let Some(RunProposal::InceptionSlugs(slugs)) = proposal
             && let Ok(payload_json) = serde_json::to_string(slugs)
         {
             let _ = guard.append_event(&EventInsert {
@@ -4037,5 +4113,144 @@ allowed = ["rust-analyzer-lsp"]
         // Malformed host.toml fails closed with empty allowlist
         std::fs::write(tmp.path().join("host.toml"), "not valid toml [[[").unwrap();
         assert!(load_host_lsp_plugins_allowlist(tmp.path()).allowed.is_empty());
+    }
+
+    #[test]
+    fn record_agent_run_ledger_persists_judgement_call_arbiter_and_noop_simplify_runs() {
+        use tsf_policy::harness::{
+            HarnessCandidate, HarnessKind, ModelFamily, QuotaPool, ReasoningEffort, RoutingTier,
+        };
+        use tsf_policy::id::RunId;
+        use tsf_policy::mcp::{
+            AgentTaskRole, JudgementCallAction, JudgementCallDisposition,
+            JudgementCallDispositionsProposal, RunProposal, SimplifyOutcomeProposal,
+        };
+
+        let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+        let arbiter_id = RunId::from_parts(1_798_000_000_000, 1);
+        let simplify_id = RunId::from_parts(1_798_000_050_000, 2);
+        let selected = HarnessCandidate {
+            harness: HarnessKind::Agy,
+            model: "gemini-4-neon-high".into(),
+            effort: ReasoningEffort::High,
+            family: ModelFamily::Gemini,
+            pool: QuotaPool::AgyGemini,
+        };
+        let usage = UsageStats {
+            input_tokens: 12_345,
+            output_tokens: 2_345,
+            cache_read_tokens: 8_000,
+            thinking_tokens: 900,
+            ..UsageStats::default()
+        };
+
+        let arbiter_input = ExecuteAgentRunInput {
+            run_id: arbiter_id,
+            workitem_id: Some("workitem/acme/demo/issue/42".into()),
+            project_id: "demo".into(),
+            owner: "acme".into(),
+            repo: "demo".into(),
+            git_host: None,
+            role: AgentTaskRole::JudgementCallArbiter,
+            tier: RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Claude,
+                heavy_origin: false,
+            },
+            base_sha: "base111".into(),
+            head_sha: Some("head222".into()),
+            system_prompt: String::new(),
+            prompt: String::new(),
+            context_markdown: None,
+            pool: tsf_policy::config::RunnerPool::LinuxStandard,
+            timeout_minutes: None,
+            extra_refspecs: Vec::new(),
+            checkout_target: None,
+            immutable_globs: Vec::new(),
+            max_screenshots: None,
+            agy_in_flight: 0,
+            claude_in_flight: 0,
+            codex_in_flight: 0,
+            granted_cli_slot: None,
+            routing_policy_version: Default::default(),
+            broker_context: Default::default(),
+            verification_contract: None,
+            contract_sha256: None,
+            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+            resolved_plan: None,
+        };
+        let arbiter_prop = RunProposal::JudgementCallDispositions(
+            JudgementCallDispositionsProposal {
+                summary: "Accepted trivial style nit".into(),
+                dispositions: vec![JudgementCallDisposition {
+                    thread_id: "PRRT_123".into(),
+                    action: JudgementCallAction::Accept,
+                    reply: "No public API change warranted".into(),
+                    rework_instruction: None,
+                }],
+            },
+        );
+        record_agent_run_ledger(AgentRunLedgerParams {
+            ledger: &ledger,
+            input: &arbiter_input,
+            selected: &selected,
+            resolved_model: Some("gemini-4-neon-high"),
+            proposal: Some(&arbiter_prop),
+            failure_bucket: None,
+            fault_code: None,
+            error_detail: None,
+            usage: &usage,
+            num_turns: 7,
+            duration_ms: 42_000,
+            started_at_ms: 1_798_000_000_000,
+            finished_at_ms: 1_798_000_042_000,
+        });
+
+        let mut simplify_input = arbiter_input.clone();
+        simplify_input.run_id = simplify_id;
+        simplify_input.role = AgentTaskRole::Simplify;
+        simplify_input.tier = RoutingTier::Standard;
+        let simplify_prop = RunProposal::SimplifyOutcome(SimplifyOutcomeProposal {
+            changed: false,
+            summary: "No net-less-code simplification available".into(),
+            changes_made: Vec::new(),
+        });
+        record_agent_run_ledger(AgentRunLedgerParams {
+            ledger: &ledger,
+            input: &simplify_input,
+            selected: &selected,
+            resolved_model: Some("gemini-4-neon-high"),
+            proposal: Some(&simplify_prop),
+            failure_bucket: None,
+            fault_code: None,
+            error_detail: None,
+            usage: &usage,
+            num_turns: 4,
+            duration_ms: 18_500,
+            started_at_ms: 1_798_000_050_000,
+            finished_at_ms: 1_798_000_068_500,
+        });
+
+        let guard = ledger.lock().unwrap();
+        let arbiter_row = guard
+            .get_run(&arbiter_id.to_string())
+            .unwrap()
+            .expect("judgement_call_arbiter run must be indexed")
+            .run;
+        assert_eq!(arbiter_row.task, "judgement_call_arbiter");
+        assert_eq!(arbiter_row.tier, "cross-family-brake");
+        assert_eq!(arbiter_row.turns, Some(7));
+        assert_eq!(arbiter_row.input_tokens, Some(12_345));
+        assert_eq!(arbiter_row.output_tokens, Some(2_345));
+        assert_eq!(arbiter_row.effort.as_deref(), Some("high"));
+
+        let simplify_row = guard
+            .get_run(&simplify_id.to_string())
+            .unwrap()
+            .expect("no-op simplify run must be indexed")
+            .run;
+        assert_eq!(simplify_row.task, "simplify");
+        assert_eq!(simplify_row.tier, "standard");
+        assert_eq!(simplify_row.turns, Some(4));
+        assert_eq!(simplify_row.duration_ms, Some(18_500));
     }
 }

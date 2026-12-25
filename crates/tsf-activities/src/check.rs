@@ -290,6 +290,91 @@ impl RunnerCheckRunExecutor {
         }
     }
 
+    /// Persist a Check Brake archive to `<state_dir>/runs/<run_id>/` and record a matching
+    /// baseline row in `runs-ledger.db` (when configured) so superseded, retried, or
+    /// un-published check runs never leave unindexed orphan archives.
+    ///
+    /// Downstream `PublishCheckEffects` (`record_check_outcome_and_publication_intent`)
+    /// idempotently enriches the same `run_ulid` row with authoritative post-triage
+    /// classification, `epoch_id`, `failure_sig_hash`, `ci_health`, and `brake_publications`.
+    fn archive_and_record_check_run(
+        &self,
+        input: &ExecuteCheckRunInput,
+        log_bytes: &[u8],
+        manifest: &RunArchiveManifest,
+        excerpt_for_fts: Option<&str>,
+    ) -> Option<String> {
+        let archive_path = write_check_archive_zst(
+            &self.cfg.state_dir,
+            input.run_id,
+            log_bytes,
+            manifest,
+        )
+        .ok()
+        .map(|p| p.check_log_zst.display().to_string());
+
+        if let Some(ref ledger) = self.cfg.ledger
+            && let Ok(guard) = ledger.lock()
+        {
+            let parsed_fault = manifest
+                .fault_code
+                .as_deref()
+                .and_then(|s| s.parse::<FaultCode>().ok())
+                .or_else(|| (!manifest.passed).then_some(FaultCode::CheckFailed));
+            let workitem_id = manifest
+                .workitem_id
+                .clone()
+                .unwrap_or_else(|| format!("workitem/{}/{}", manifest.task, manifest.run_id));
+            let record = RunRecord {
+                run_ulid: manifest.run_id.clone(),
+                workitem_id,
+                project_id: manifest.project_id.clone(),
+                repo: format!("{}/{}", input.owner, input.repo),
+                task: manifest.task.clone(),
+                tier: "0-token".into(),
+                runner_pool: input.pool.as_str().into(),
+                harness: None,
+                model: None,
+                effort: None,
+                epoch_id: 1,
+                base_sha: manifest.base_sha.clone(),
+                head_sha: manifest.head_sha.clone(),
+                failure_bucket: parsed_fault.map(|f| f.bucket().as_str().to_string()),
+                fault_code: parsed_fault.map(|f| f.as_str().to_string()),
+                failure_sig_hash: None,
+                duration_ms: Some(manifest.duration_ms as i64),
+                turns: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                thinking_tokens: None,
+                landed_at_ms: None,
+                archive_pruned_stage: 0,
+                started_at_ms: manifest.started_at_ms,
+                finished_at_ms: Some(manifest.finished_at_ms),
+            };
+            let fts = excerpt_for_fts.filter(|s| !s.is_empty()).map(|excerpt| RunFtsEntry {
+                summary_text: if manifest.passed {
+                    format!("{} passed", manifest.task)
+                } else {
+                    format!(
+                        "{} failed ({})",
+                        manifest.task,
+                        parsed_fault.map(|f| f.as_str()).unwrap_or("CheckFailed")
+                    )
+                },
+                findings_text: parsed_fault
+                    .map(|f| f.as_str().to_string())
+                    .unwrap_or_default(),
+                check_excerpt: excerpt.to_string(),
+                tool_signatures: String::new(),
+            });
+            let _ = guard.upsert_run(&record, fts.as_ref());
+        }
+
+        archive_path
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn persist_executed_test_count_cache(
         &self,
@@ -796,14 +881,12 @@ impl RunnerCheckRunExecutor {
                     started_at_ms,
                     finished_at_ms,
                 };
-                let archive_path = write_check_archive_zst(
-                    &self.cfg.state_dir,
-                    input.run_id,
+                let archive_path = self.archive_and_record_check_run(
+                    &input,
                     formatted.as_bytes(),
                     &manifest,
-                )
-                .ok()
-                .map(|p| p.check_log_zst.display().to_string());
+                    Some(&formatted),
+                );
                 return Ok(ExecuteCheckRunOutput {
                     run_id: input.run_id,
                     passed: false,
@@ -1027,14 +1110,12 @@ impl RunnerCheckRunExecutor {
                     started_at_ms,
                     finished_at_ms,
                 };
-                let archive_path = write_check_archive_zst(
-                    &self.cfg.state_dir,
-                    input.run_id,
+                let archive_path = self.archive_and_record_check_run(
+                    &input,
                     formatted.as_bytes(),
                     &manifest,
-                )
-                .ok()
-                .map(|p| p.check_log_zst.display().to_string());
+                    Some(&formatted),
+                );
                 return Ok(ExecuteCheckRunOutput {
                     run_id: input.run_id,
                     passed: false,
@@ -1114,14 +1195,12 @@ impl RunnerCheckRunExecutor {
                         started_at_ms,
                         finished_at_ms,
                     };
-                    let archive_path = write_check_archive_zst(
-                        &self.cfg.state_dir,
-                        input.run_id,
+                    let archive_path = self.archive_and_record_check_run(
+                        &input,
                         formatted.as_bytes(),
                         &manifest,
-                    )
-                    .ok()
-                    .map(|p| p.check_log_zst.display().to_string());
+                        Some(&formatted),
+                    );
                     return Ok(ExecuteCheckRunOutput {
                         run_id: input.run_id,
                         passed: false,
@@ -1187,14 +1266,12 @@ impl RunnerCheckRunExecutor {
                     started_at_ms,
                     finished_at_ms,
                 };
-                let archive_path = write_check_archive_zst(
-                    &self.cfg.state_dir,
-                    input.run_id,
+                let archive_path = self.archive_and_record_check_run(
+                    &input,
                     formatted.as_bytes(),
                     &manifest,
-                )
-                .ok()
-                .map(|p| p.check_log_zst.display().to_string());
+                    Some(&formatted),
+                );
                 return Ok(ExecuteCheckRunOutput {
                     run_id: input.run_id,
                     passed: false,
@@ -1296,14 +1373,12 @@ impl RunnerCheckRunExecutor {
                     started_at_ms,
                     finished_at_ms,
                 };
-                let archive_path = write_check_archive_zst(
-                    &self.cfg.state_dir,
-                    input.run_id,
+                let archive_path = self.archive_and_record_check_run(
+                    &input,
                     formatted.as_bytes(),
                     &manifest,
-                )
-                .ok()
-                .map(|p| p.check_log_zst.display().to_string());
+                    Some(&formatted),
+                );
                 return Ok(ExecuteCheckRunOutput {
                     run_id: input.run_id,
                     passed: false,
@@ -1842,15 +1917,13 @@ impl RunnerCheckRunExecutor {
                         started_at_ms,
                         finished_at_ms,
                     };
-                    let archive_path = write_check_archive_zst(
-                        &self.cfg.state_dir,
-                        input.run_id,
+                    let raw_excerpt = truncate_tail(&outcome.combined_output, MAX_EXCERPT_BYTES);
+                    let archive_path = self.archive_and_record_check_run(
+                        &input,
                         outcome.combined_output.as_bytes(),
                         &manifest,
-                    )
-                    .ok()
-                    .map(|p| p.check_log_zst.display().to_string());
-                    let raw_excerpt = truncate_tail(&outcome.combined_output, MAX_EXCERPT_BYTES);
+                        (!manifest.passed).then_some(raw_excerpt.as_str()),
+                    );
 
                     return Ok(ExecuteCheckRunOutput {
                         run_id: input.run_id,
@@ -2229,14 +2302,12 @@ impl RunnerCheckRunExecutor {
             started_at_ms,
             finished_at_ms,
         };
-        let archive_path = write_check_archive_zst(
-            &self.cfg.state_dir,
-            input.run_id,
+        let archive_path = self.archive_and_record_check_run(
+            input,
             archive_log.as_bytes(),
             &manifest,
-        )
-        .ok()
-        .map(|p| p.check_log_zst.display().to_string());
+            (!passed).then_some(raw_excerpt.as_str()),
+        );
 
         let perf_evidence = if !effective_perf_guards.is_empty()
             && !input.is_base_check
@@ -7291,5 +7362,97 @@ desktop_notifications = false
                 .map(|r| r.executed_tests),
             Some(2108)
         );
+    }
+
+    #[test]
+    fn archive_and_record_check_run_persists_baseline_row_and_allows_downstream_enrichment() {
+        use super::{
+            AutonomyMode, ExecuteCheckRunInput, RunArchiveManifest, RunnerCheckRunConfig,
+            RunnerCheckRunExecutor,
+        };
+        use tsf_adapters::ledger::RunsLedger;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+        let mut cfg = RunnerCheckRunConfig::new(
+            tmp.path().join("state"),
+            tmp.path().join("cache"),
+            tsf_adapters::runner::DockerRunner::new(Default::default()),
+        );
+        cfg.ledger = Some(Arc::clone(&ledger));
+        let exec = RunnerCheckRunExecutor::new(cfg);
+
+        let run_id = tsf_policy::id::RunId::from_parts(1_798_000_000_000, 99);
+        let input = ExecuteCheckRunInput {
+            run_id,
+            workitem_id: Some("workitem/acme/demo/issue/99".into()),
+            project_id: "demo".into(),
+            owner: "acme".into(),
+            repo: "demo".into(),
+            git_host: None,
+            head_sha: "head999".into(),
+            base_sha: Some("base888".into()),
+            pr_number: Some(99),
+            is_base_check: false,
+            pool: tsf_policy::config::RunnerPool::LinuxStandard,
+            timeout_minutes: None,
+            extra_refspecs: Vec::new(),
+            checkout_target: None,
+            verification_contract: None,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            climb_name: None,
+            check_group_name: None,
+            resolved_plan: None,
+        };
+        let manifest = RunArchiveManifest {
+            run_id: run_id.to_string(),
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            task: "check".into(),
+            head_sha: Some("head999".into()),
+            base_sha: Some("base888".into()),
+            passed: false,
+            fault_code: None,
+            duration_ms: 12_345,
+            started_at_ms: 1_798_000_000_000,
+            finished_at_ms: 1_798_000_012_345,
+        };
+
+        let archive_path = exec
+            .archive_and_record_check_run(&input, b"FAIL: test_foo\n", &manifest, Some("FAIL: test_foo"))
+            .expect("archive path written");
+        assert!(std::path::Path::new(&archive_path).exists());
+
+        let baseline = ledger
+            .lock()
+            .unwrap()
+            .get_run(&run_id.to_string())
+            .unwrap()
+            .expect("baseline check row indexed")
+            .run;
+        assert_eq!(baseline.task, "check");
+        assert_eq!(baseline.fault_code.as_deref(), Some("CheckFailed"));
+        assert_eq!(baseline.failure_bucket.as_deref(), Some("TaskFailure"));
+        assert_eq!(baseline.duration_ms, Some(12_345));
+
+        // Downstream triage enrichment updates authoritative fault_code/epoch_id/sig_hash.
+        let mut enriched = baseline;
+        enriched.epoch_id = 3;
+        enriched.fault_code = Some("Flake".into());
+        enriched.failure_bucket = Some("Flake".into());
+        enriched.failure_sig_hash = Some("sig-abc".into());
+        ledger.lock().unwrap().upsert_run(&enriched, None).unwrap();
+
+        let after = ledger
+            .lock()
+            .unwrap()
+            .get_run(&run_id.to_string())
+            .unwrap()
+            .unwrap()
+            .run;
+        assert_eq!(after.epoch_id, 3);
+        assert_eq!(after.fault_code.as_deref(), Some("Flake"));
+        assert_eq!(after.failure_sig_hash.as_deref(), Some("sig-abc"));
+        assert_eq!(after.duration_ms, Some(12_345));
     }
 }

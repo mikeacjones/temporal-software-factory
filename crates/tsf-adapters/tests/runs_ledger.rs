@@ -757,3 +757,85 @@ fn schema_v2_release_staging_build_allocator_and_records_work() {
     assert_eq!(fetched.state, "staged");
     assert_eq!(fetched.asc_build_id.as_deref(), Some("asc-build-888"));
 }
+
+#[test]
+fn upsert_run_enrichment_preserves_non_null_telemetry_and_monotonic_pruned_stage() {
+    let ledger = RunsLedger::open_in_memory().expect("open in-memory ledger");
+    let baseline = RunRecord {
+        run_ulid: "01JFA000000000000000000999".into(),
+        workitem_id: "workitem/acme/demo/issue/7".into(),
+        project_id: "demo".into(),
+        repo: "acme/demo".into(),
+        task: "rework".into(),
+        tier: "standard".into(),
+        runner_pool: "linux-standard".into(),
+        harness: Some("agy".into()),
+        model: Some("gemini-4-neon-high".into()),
+        effort: Some("high".into()),
+        epoch_id: 1,
+        base_sha: Some("base111".into()),
+        head_sha: Some("head111".into()),
+        failure_bucket: None,
+        fault_code: None,
+        failure_sig_hash: None,
+        duration_ms: Some(45_000),
+        turns: Some(14),
+        input_tokens: Some(100_000),
+        output_tokens: Some(9_000),
+        cache_read_tokens: Some(80_000),
+        thinking_tokens: Some(5_000),
+        landed_at_ms: None,
+        archive_pruned_stage: 1,
+        started_at_ms: 1_798_000_000_000,
+        finished_at_ms: Some(1_798_000_045_000),
+    };
+    ledger.upsert_run(&baseline, None).expect("insert baseline");
+
+    // Downstream publish enrichment omits `turns` and passes archive_pruned_stage=0,
+    // while updating epoch_id, head_sha, landed_at_ms, and fault_code.
+    let enrichment = RunRecord {
+        turns: None,
+        epoch_id: 3,
+        head_sha: Some("head222".into()),
+        landed_at_ms: Some(1_798_000_046_000),
+        archive_pruned_stage: 0,
+        failure_bucket: Some("Flake".into()),
+        fault_code: Some("Flake".into()),
+        ..baseline.clone()
+    };
+    ledger
+        .upsert_run(&enrichment, None)
+        .expect("enrich run record");
+
+    let after = ledger
+        .get_run(&baseline.run_ulid)
+        .expect("get enriched")
+        .expect("exists")
+        .run;
+    assert_eq!(after.turns, Some(14), "COALESCE must preserve turns");
+    assert_eq!(after.effort.as_deref(), Some("high"));
+    assert_eq!(
+        after.archive_pruned_stage, 1,
+        "archive_pruned_stage must never regress"
+    );
+    assert_eq!(after.epoch_id, 3);
+    assert_eq!(after.head_sha.as_deref(), Some("head222"));
+    assert_eq!(after.landed_at_ms, Some(1_798_000_046_000));
+    assert_eq!(after.fault_code.as_deref(), Some("Flake"));
+
+    // Authoritative clearance of fault_code/failure_bucket must still clear them.
+    let cleared = RunRecord {
+        failure_bucket: None,
+        fault_code: None,
+        ..enrichment
+    };
+    ledger.upsert_run(&cleared, None).expect("clear fault");
+    let final_row = ledger
+        .get_run(&baseline.run_ulid)
+        .expect("get cleared")
+        .expect("exists")
+        .run;
+    assert_eq!(final_row.fault_code, None);
+    assert_eq!(final_row.failure_bucket, None);
+    assert_eq!(final_row.turns, Some(14));
+}

@@ -757,106 +757,19 @@ impl RunsLedger {
     }
 
     /// Insert or update a Run record and (optionally) its `<= 64 KiB` FTS5 search index row.
+    ///
+    /// On conflict for an existing `run_ulid`, downstream enrichment upserts preserve non-null
+    /// execution telemetry (`harness`, `model`, `effort`, `base_sha`, `head_sha`, `duration_ms`,
+    /// `turns`, token counts, `landed_at_ms`, `finished_at_ms`) and monotonic `archive_pruned_stage`
+    /// while updating authoritative workflow/triage fields (`epoch_id`, `failure_bucket`,
+    /// `fault_code`, `failure_sig_hash`).
     pub fn upsert_run(
         &self,
         record: &RunRecord,
         fts: Option<&RunFtsEntry>,
     ) -> Result<(), LedgerError> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO runs (
-                run_ulid, workitem_id, project_id, repo, task, tier, runner_pool,
-                harness, model, effort, epoch_id, base_sha, head_sha,
-                failure_bucket, fault_code, failure_sig_hash, duration_ms, turns,
-                input_tokens, output_tokens, cache_read_tokens, thinking_tokens,
-                landed_at_ms, archive_pruned_stage, started_at_ms, finished_at_ms
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22,
-                ?23, ?24, ?25, ?26
-            )
-            ON CONFLICT(run_ulid) DO UPDATE SET
-                workitem_id = excluded.workitem_id,
-                project_id = excluded.project_id,
-                repo = excluded.repo,
-                task = excluded.task,
-                tier = excluded.tier,
-                runner_pool = excluded.runner_pool,
-                harness = excluded.harness,
-                model = excluded.model,
-                effort = excluded.effort,
-                epoch_id = excluded.epoch_id,
-                base_sha = excluded.base_sha,
-                head_sha = excluded.head_sha,
-                failure_bucket = excluded.failure_bucket,
-                fault_code = excluded.fault_code,
-                failure_sig_hash = excluded.failure_sig_hash,
-                duration_ms = excluded.duration_ms,
-                turns = excluded.turns,
-                input_tokens = excluded.input_tokens,
-                output_tokens = excluded.output_tokens,
-                cache_read_tokens = excluded.cache_read_tokens,
-                thinking_tokens = excluded.thinking_tokens,
-                landed_at_ms = excluded.landed_at_ms,
-                archive_pruned_stage = excluded.archive_pruned_stage,
-                started_at_ms = excluded.started_at_ms,
-                finished_at_ms = excluded.finished_at_ms",
-            params![
-                record.run_ulid,
-                record.workitem_id,
-                record.project_id,
-                record.repo,
-                record.task,
-                record.tier,
-                record.runner_pool,
-                record.harness,
-                record.model,
-                record.effort,
-                record.epoch_id,
-                record.base_sha,
-                record.head_sha,
-                record.failure_bucket,
-                record.fault_code,
-                record.failure_sig_hash,
-                record.duration_ms,
-                record.turns,
-                record.input_tokens,
-                record.output_tokens,
-                record.cache_read_tokens,
-                record.thinking_tokens,
-                record.landed_at_ms,
-                record.archive_pruned_stage,
-                record.started_at_ms,
-                record.finished_at_ms,
-            ],
-        )?;
-
-        if let Some(entry) = fts {
-            let capped = cap_fts_entry(entry, MAX_RUN_FTS_BYTES);
-            tx.execute(
-                "DELETE FROM runs_fts WHERE run_ulid = ?1",
-                params![record.run_ulid],
-            )?;
-            tx.execute(
-                "INSERT INTO runs_fts (
-                    run_ulid, project_id, repo, task,
-                    summary_text, findings_text, check_excerpt, tool_signatures
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    record.run_ulid,
-                    record.project_id,
-                    record.repo,
-                    record.task,
-                    capped.summary_text,
-                    capped.findings_text,
-                    capped.check_excerpt,
-                    capped.tool_signatures,
-                ],
-            )?;
-        }
-
+        upsert_run_conn(&self.conn, record, fts)?;
         tx.commit()?;
         self.bump_ui_change();
         Ok(())
@@ -3986,25 +3899,25 @@ fn upsert_run_conn(
             task = excluded.task,
             tier = excluded.tier,
             runner_pool = excluded.runner_pool,
-            harness = excluded.harness,
-            model = excluded.model,
-            effort = excluded.effort,
+            harness = COALESCE(excluded.harness, runs.harness),
+            model = COALESCE(excluded.model, runs.model),
+            effort = COALESCE(excluded.effort, runs.effort),
             epoch_id = excluded.epoch_id,
-            base_sha = excluded.base_sha,
-            head_sha = excluded.head_sha,
+            base_sha = COALESCE(excluded.base_sha, runs.base_sha),
+            head_sha = COALESCE(excluded.head_sha, runs.head_sha),
             failure_bucket = excluded.failure_bucket,
             fault_code = excluded.fault_code,
             failure_sig_hash = excluded.failure_sig_hash,
-            duration_ms = excluded.duration_ms,
-            turns = excluded.turns,
-            input_tokens = excluded.input_tokens,
-            output_tokens = excluded.output_tokens,
-            cache_read_tokens = excluded.cache_read_tokens,
-            thinking_tokens = excluded.thinking_tokens,
-            landed_at_ms = excluded.landed_at_ms,
-            archive_pruned_stage = excluded.archive_pruned_stage,
+            duration_ms = COALESCE(excluded.duration_ms, runs.duration_ms),
+            turns = COALESCE(excluded.turns, runs.turns),
+            input_tokens = COALESCE(excluded.input_tokens, runs.input_tokens),
+            output_tokens = COALESCE(excluded.output_tokens, runs.output_tokens),
+            cache_read_tokens = COALESCE(excluded.cache_read_tokens, runs.cache_read_tokens),
+            thinking_tokens = COALESCE(excluded.thinking_tokens, runs.thinking_tokens),
+            landed_at_ms = COALESCE(excluded.landed_at_ms, runs.landed_at_ms),
+            archive_pruned_stage = MAX(runs.archive_pruned_stage, excluded.archive_pruned_stage),
             started_at_ms = excluded.started_at_ms,
-            finished_at_ms = excluded.finished_at_ms",
+            finished_at_ms = COALESCE(excluded.finished_at_ms, runs.finished_at_ms)",
         params![
             record.run_ulid,
             record.workitem_id,

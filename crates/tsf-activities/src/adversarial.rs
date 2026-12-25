@@ -1195,6 +1195,75 @@ impl RunnerAdversarialStage1Executor {
         }))
     }
 
+    /// Persist an `adversarial_stage1` archive and record a matching baseline row in
+    /// `runs-ledger.db` (when configured) so superseded or un-published stage-1 runs never leave
+    /// unindexed orphan archives.
+    fn archive_and_record_stage1_run(
+        &self,
+        input: &ExecuteAdversarialStage1Input,
+        log_bytes: &[u8],
+        manifest: &RunArchiveManifest,
+        summary_text: &str,
+        findings_text: &str,
+        excerpt_for_fts: Option<&str>,
+    ) -> Option<String> {
+        let archive_path = write_check_archive_zst(
+            &self.cfg.state_dir,
+            input.run_id,
+            log_bytes,
+            manifest,
+        )
+        .ok()
+        .map(|p| p.check_log_zst.display().to_string());
+
+        if let Some(ref ledger) = self.cfg.ledger
+            && let Ok(guard) = ledger.lock()
+        {
+            let parsed_fault = manifest
+                .fault_code
+                .as_deref()
+                .and_then(|s| s.parse::<FaultCode>().ok())
+                .or_else(|| (!manifest.passed).then_some(FaultCode::AdversarialFailed));
+            let record = RunRecord {
+                run_ulid: manifest.run_id.clone(),
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                repo: format!("{}/{}", input.owner, input.repo),
+                task: "adversarial_stage1".into(),
+                tier: "0-token".into(),
+                runner_pool: runner_pool_as_str(input.pool).into(),
+                harness: None,
+                model: None,
+                effort: None,
+                epoch_id: 1,
+                base_sha: Some(input.base_sha.clone()),
+                head_sha: Some(input.head_sha.clone()),
+                failure_bucket: parsed_fault.map(|f| f.bucket().as_str().to_string()),
+                fault_code: parsed_fault.map(|f| f.as_str().to_string()),
+                failure_sig_hash: None,
+                duration_ms: Some(manifest.duration_ms as i64),
+                turns: Some(0),
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                cache_read_tokens: Some(0),
+                thinking_tokens: Some(0),
+                landed_at_ms: None,
+                archive_pruned_stage: 0,
+                started_at_ms: manifest.started_at_ms,
+                finished_at_ms: Some(manifest.finished_at_ms),
+            };
+            let fts = RunFtsEntry {
+                summary_text: summary_text.to_string(),
+                findings_text: findings_text.to_string(),
+                check_excerpt: excerpt_for_fts.unwrap_or_default().to_string(),
+                tool_signatures: String::new(),
+            };
+            let _ = guard.upsert_run(&record, Some(&fts));
+        }
+
+        archive_path
+    }
+
     fn finish_forbidden_path(
         &self,
         input: &ExecuteAdversarialStage1Input,
@@ -1220,14 +1289,14 @@ impl RunnerAdversarialStage1Executor {
             started_at_ms,
             finished_at_ms,
         };
-        let archive_path = write_check_archive_zst(
-            &self.cfg.state_dir,
-            input.run_id,
+        let archive_path = self.archive_and_record_stage1_run(
+            input,
             formatted.as_bytes(),
             &manifest,
-        )
-        .ok()
-        .map(|p| p.check_log_zst.display().to_string());
+            &msg,
+            &msg,
+            Some(&formatted),
+        );
 
         ExecuteAdversarialStage1Output {
             run_id: input.run_id,
@@ -1297,14 +1366,15 @@ impl RunnerAdversarialStage1Executor {
             started_at_ms: p.started_at_ms,
             finished_at_ms,
         };
-        let archive_path = write_check_archive_zst(
-            &self.cfg.state_dir,
-            p.input.run_id,
+        let reasons_joined = p.verdict.failure_reasons.join("\n");
+        let archive_path = self.archive_and_record_stage1_run(
+            p.input,
             archive_log.as_bytes(),
             &manifest,
-        )
-        .ok()
-        .map(|a| a.check_log_zst.display().to_string());
+            &p.verdict.summary,
+            &reasons_joined,
+            Some(&raw_excerpt),
+        );
 
         ExecuteAdversarialStage1Output {
             run_id: p.input.run_id,
