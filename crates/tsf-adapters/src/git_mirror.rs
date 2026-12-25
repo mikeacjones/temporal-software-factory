@@ -4,9 +4,10 @@
 //! (Spec §1.4, ADR-0005, ADR-0011).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::io::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1148,6 +1149,48 @@ fn normalize_posix_relative(parent_path: &str, rel: &str) -> String {
     }
 }
 
+/// Exclusive per-mirror OS `flock(LOCK_EX)` guard on sibling `<mirror_path>.sync.lock`
+/// serializing concurrent `clone --mirror` and `fetch --prune` operations across both
+/// threads in the worker process and separate CLI/daemon processes.
+struct MirrorSyncLockGuard {
+    file: File,
+}
+
+impl MirrorSyncLockGuard {
+    fn acquire(mirror_path: &Path) -> Result<Self, GitMirrorError> {
+        let mut lock_os = mirror_path.as_os_str().to_os_string();
+        lock_os.push(".sync.lock");
+        let lock_path = PathBuf::from(lock_os);
+        if let Some(parent) = lock_path.parent() {
+            ensure_dir_0700(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(GitMirrorError::Io(err));
+        }
+    }
+}
+
+impl Drop for MirrorSyncLockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 fn sync_bare_mirror(
     mirror_path: &Path,
     remote_url: &str,
@@ -1156,6 +1199,7 @@ fn sync_bare_mirror(
     allow_file_protocol: bool,
 ) -> Result<bool, GitMirrorError> {
     let abs_mirror = abs_path(mirror_path)?;
+    let _sync_lock = MirrorSyncLockGuard::acquire(&abs_mirror)?;
     let resolved_remote = resolve_local_remote_url(remote_url)?;
     let is_local = allow_file_protocol && is_local_git_url(&resolved_remote);
     let created = if !abs_mirror.exists() {

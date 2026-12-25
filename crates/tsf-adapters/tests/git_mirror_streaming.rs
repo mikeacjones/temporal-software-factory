@@ -707,3 +707,93 @@ fn p4c_r4_p1_5_read_blob_at_verified_commit_rejects_missing_referenced_blob_and_
         "commit whose tree references a missing/deleted blob MUST return Err (fail closed), NOT Ok(None)! got: {corrupt_res:?}"
     );
 }
+
+#[test]
+fn concurrent_sync_repo_calls_serialize_on_per_mirror_flock_without_ref_lock_races() {
+    use std::sync::{Arc, Barrier};
+
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("remote.git");
+    init_bare_repo(&remote);
+
+    let work = tmp.path().join("work");
+    clone_work(&remote, &work);
+    fs::write(work.join("README.md"), "v1\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "-m", "v1"]);
+    git(&work, &["push", "origin", "main"]);
+
+    let store = Arc::new(BareMirrorStore::new(tmp.path().join("state")));
+    let remote_url = format!("file://{}", remote.display());
+
+    // Phase 1: 4 threads concurrently run the initial `clone --mirror` + `fetch --prune` on the same repo.
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let store = Arc::clone(&store);
+        let remote_url = remote_url.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            store.sync_repo(&MirrorSyncRequest {
+                owner: "mikeacjones".into(),
+                repo: "concurrent-demo".into(),
+                remote_url,
+                auth: GitAuth::None,
+                extra_refspecs: vec![],
+                target_rev: Some("refs/heads/main".into()),
+            })
+        }));
+    }
+    let mut created_count = 0usize;
+    for h in handles {
+        let res = h
+            .join()
+            .expect("worker thread panicked")
+            .expect("concurrent initial sync_repo must succeed cleanly under flock");
+        if res.created {
+            created_count += 1;
+        }
+    }
+    assert_eq!(
+        created_count, 1,
+        "exactly one concurrent caller should perform initial clone --mirror"
+    );
+
+    // Phase 2: advance multiple refs on the remote and fetch concurrently from 6 threads.
+    for round in 2..=4 {
+        fs::write(work.join("README.md"), format!("v{round}\n")).unwrap();
+        git(&work, &["add", "README.md"]);
+        git(&work, &["commit", "-m", &format!("v{round}")]);
+        let sha = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["push", "origin", "main"]);
+        git(&work, &["push", "--force", "origin", &format!("HEAD:refs/pull/820/head")]);
+
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let store = Arc::clone(&store);
+            let remote_url = remote_url.clone();
+            let barrier = Arc::clone(&barrier);
+            let sha = sha.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let res = store.sync_repo(&MirrorSyncRequest {
+                    owner: "mikeacjones".into(),
+                    repo: "concurrent-demo".into(),
+                    remote_url,
+                    auth: GitAuth::None,
+                    extra_refspecs: vec![],
+                    target_rev: Some("refs/pull/820/head".into()),
+                })?;
+                assert_eq!(res.head_sha, sha);
+                Ok::<_, tsf_adapters::git_mirror::GitMirrorError>(())
+            }));
+        }
+        for h in handles {
+            h.join()
+                .expect("fetch thread panicked")
+                .expect("concurrent fetch --prune must not fail with cannot lock ref");
+        }
+    }
+}

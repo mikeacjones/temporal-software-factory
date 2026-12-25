@@ -687,7 +687,7 @@ pub fn build_claude_settings_json() -> String {
 /// to `hooks_path` (e.g. `/run/hooks.ndjson` on Linux or `/Users/admin/.tsf-run/hooks.ndjson` on macOS Tart).
 pub fn build_claude_settings_json_for_hooks_path(hooks_path: &str) -> String {
     let pre_tool_cmd = format!(
-        r#"bash -c 'payload=$(cat); printf "%s\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
+        r#"bash -c 'payload=$(cat); printf "%s\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately wrap up any pending work cleanly and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
         hooks = hooks_path
     );
     let structured_output_guard_cmd = format!(
@@ -988,7 +988,7 @@ pub fn build_agy_workspace_hooks_json_for_hooks_path(
     );
 
     let pre_invocation_cmd = format!(
-        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"PreInvocation\",\"payload\":%s}}\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 30 ]; then printf "{{\"injectSteps\":[{{\"errorMessage\":{{\"userMessage\":\"Run deadline reached (T-30s); terminating cleanly.\"}}}}],\"terminationBehavior\":\"terminate\"}}\n"; exit 0; elif [ "$rem" -le 180 ]; then printf "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}}}]}}\n" "$rem"; exit 0; fi; fi; printf "{{}}\n"'"#,
+        r#"bash -c 'payload=$(cat); if [ -z "$payload" ]; then payload="{{}}"; fi; printf "{{\"event\":\"PreInvocation\",\"payload\":%s}}\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 30 ]; then printf "{{\"injectSteps\":[{{\"errorMessage\":{{\"userMessage\":\"Run deadline reached (T-30s); terminating cleanly.\"}}}}],\"terminationBehavior\":\"terminate\"}}\n"; exit 0; elif [ "$rem" -le 180 ]; then printf "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately wrap up any pending work cleanly and call submit_proposal now.\"}}}}]}}\n" "$rem"; exit 0; fi; fi; printf "{{}}\n"'"#,
         hooks = hooks_path,
     );
 

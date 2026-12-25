@@ -2375,3 +2375,118 @@ async fn rework_merge_origin_main_ignores_main_files_in_changed_paths_and_contra
     drop(cr);
     let _ = srv.await;
 }
+
+#[tokio::test]
+async fn host_mcp_broker_filters_tools_list_and_context_schema_by_role_while_failing_closed_on_direct_calls() {
+    let dir = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let broker = HostMcpBroker::new(HostMcpBrokerConfig {
+        run_id: RunId::from_parts(1_700_000_000_000, 99),
+        project_id: "proj-role-filter".into(),
+        role: AgentTaskRole::AutomatedReview,
+        state_dir: dir.path().to_path_buf(),
+        max_screenshots: 5,
+        immutable_globs: vec![],
+        ledger,
+        context_data: BrokerContextData::default(),
+        guest_files: Arc::new(MockGuestFiles::new(vec![])),
+        proposal_validator: Arc::new(ToggleableGitValidator::new()),
+        on_heartbeat: None,
+    });
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        if let Ok(svc) = broker.serve(server_io).await {
+            let _ = svc.waiting().await;
+        }
+    });
+
+    let (cr, mut cw) = tokio::io::split(client_io);
+    let mut cr = BufReader::new(cr);
+    let init = initialize_mcp(&mut cw, &mut cr, "2026-07-28").await;
+    let instructions = init["result"]["instructions"]
+        .as_str()
+        .expect("server instructions");
+    assert!(!instructions.contains("record_discovery"), "{instructions}");
+    assert!(!instructions.contains("pr_threads"), "{instructions}");
+    assert!(instructions.contains("issue_comments"), "{instructions}");
+    assert!(instructions.contains("commits"), "{instructions}");
+
+    let list_resp = send_jsonrpc(
+        &mut cw,
+        &mut cr,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 2, "cold brake must only advertise get_context & submit_proposal: {names:?}");
+    assert!(names.contains(&"get_context"));
+    assert!(names.contains(&"submit_proposal"));
+    assert!(!names.contains(&"record_discovery"));
+    assert!(!names.contains(&"get_check_log"));
+    assert!(!names.contains(&"stage_artifact"));
+
+    let get_context_tool = tools
+        .iter()
+        .find(|t| t["name"] == "get_context")
+        .expect("get_context tool");
+    let desc = get_context_tool["description"].as_str().unwrap();
+    assert!(desc.contains("issue_comments") && desc.contains("commits"), "{desc}");
+    assert!(!desc.contains("pr_threads") && !desc.contains("discoveries") && !desc.contains("ci_health"), "{desc}");
+
+    let schema_str = get_context_tool["inputSchema"].to_string();
+    assert!(!schema_str.contains("pr_threads"), "schema leaked forbidden stream: {schema_str}");
+    assert!(!schema_str.contains("discoveries"), "schema leaked forbidden stream: {schema_str}");
+    assert!(!schema_str.contains("ci_health"), "schema leaked forbidden stream: {schema_str}");
+
+    // Direct invocation of forbidden tool & stream MUST STILL fail closed with PermissionDenied!
+    let denied_tool = send_jsonrpc(
+        &mut cw,
+        &mut cr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "record_discovery",
+                "arguments": {
+                    "kind": "root_cause",
+                    "repo": "mikeacjones/demo",
+                    "paths": ["src/lib.rs"],
+                    "summary": "should be denied"
+                }
+            }
+        }),
+    )
+    .await;
+    let err_msg = denied_tool["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("PermissionDenied"),
+        "direct call to hidden forbidden tool must still fail closed with PermissionDenied: {denied_tool}"
+    );
+
+    let denied_stream = send_jsonrpc(
+        &mut cw,
+        &mut cr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "get_context",
+                "arguments": { "kind": "pr_threads" }
+            }
+        }),
+    )
+    .await;
+    let stream_err = denied_stream["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        stream_err.contains("PermissionDenied"),
+        "direct call to forbidden stream must still fail closed with PermissionDenied: {denied_stream}"
+    );
+
+    drop(cw);
+    drop(cr);
+    let _ = srv.await;
+}

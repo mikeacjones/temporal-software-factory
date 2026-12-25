@@ -138,6 +138,14 @@ pub enum McpToolKind {
 }
 
 impl McpToolKind {
+    pub const ALL: [Self; 5] = [
+        Self::GetContext,
+        Self::GetCheckLog,
+        Self::RecordDiscovery,
+        Self::StageArtifact,
+        Self::SubmitProposal,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GetContext => "get_context",
@@ -145,6 +153,17 @@ impl McpToolKind {
             Self::RecordDiscovery => "record_discovery",
             Self::StageArtifact => "stage_artifact",
             Self::SubmitProposal => "submit_proposal",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "get_context" => Some(Self::GetContext),
+            "get_check_log" => Some(Self::GetCheckLog),
+            "record_discovery" => Some(Self::RecordDiscovery),
+            "stage_artifact" => Some(Self::StageArtifact),
+            "submit_proposal" => Some(Self::SubmitProposal),
+            _ => None,
         }
     }
 }
@@ -161,6 +180,14 @@ pub enum ContextStreamKind {
 }
 
 impl ContextStreamKind {
+    pub const ALL: [Self; 5] = [
+        Self::IssueComments,
+        Self::PrThreads,
+        Self::Commits,
+        Self::Discoveries,
+        Self::CiHealth,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::IssueComments => "issue_comments",
@@ -258,6 +285,60 @@ pub const fn can_call_tool(role: AgentTaskRole, tool: McpToolKind) -> bool {
                 | AgentTaskRole::PublicRelease
                 | AgentTaskRole::ReleasePrep
         ),
+    }
+}
+
+/// Ordered list of Host-Brokered MCP tools permitted for `role`.
+pub fn allowed_tools_for_role(role: AgentTaskRole) -> Vec<McpToolKind> {
+    McpToolKind::ALL
+        .into_iter()
+        .filter(|tool| can_call_tool(role, *tool))
+        .collect()
+}
+
+/// Ordered list of `get_context` streams permitted for `role`.
+pub fn allowed_context_streams_for_role(role: AgentTaskRole) -> Vec<ContextStreamKind> {
+    ContextStreamKind::ALL
+        .into_iter()
+        .filter(|stream| can_read_context_stream(role, *stream))
+        .collect()
+}
+
+/// Role-scoped MCP instruction string listing strictly the tools and `get_context` streams
+/// permitted for `role` (never advertising denied tools or cold-barrier streams).
+pub fn format_role_mcp_instructions(role: AgentTaskRole, codex_prefix: bool) -> String {
+    let tools = allowed_tools_for_role(role)
+        .into_iter()
+        .map(|tool| {
+            if codex_prefix {
+                format!("`mcp__tsf__{}`", tool.as_str())
+            } else {
+                tool.as_str().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let streams = allowed_context_streams_for_role(role)
+        .into_iter()
+        .map(|stream| {
+            if codex_prefix {
+                format!("`{}`", stream.as_str())
+            } else {
+                stream.as_str().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if codex_prefix {
+        format!(
+            "Permitted `tsf` MCP tools for role `{}`: {tools}. Permitted `get_context` streams: {streams}.",
+            role.as_str()
+        )
+    } else {
+        format!(
+            "Temporal Software Factory Host-Brokered MCP server for role '{}'. Permitted tools: {tools}. Permitted get_context streams: {streams}.",
+            role.as_str()
+        )
     }
 }
 

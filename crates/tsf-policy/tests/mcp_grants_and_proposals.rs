@@ -473,3 +473,60 @@ fn explore_proposal_routing_outcomes_validate_and_serialize_cleanly() {
         assert!(errs.iter().any(|e| e.contains("close_reason")));
     }
 }
+
+#[test]
+fn role_mcp_instructions_and_allowlists_match_grant_matrix_without_advertising_denied_capabilities() {
+    use tsf_policy::mcp::{
+        allowed_context_streams_for_role, allowed_tools_for_role, format_role_mcp_instructions,
+    };
+
+    // Cold-brake review & arbiter roles: strictly get_context + submit_proposal, strictly issue_comments + commits.
+    for role in [
+        AgentTaskRole::AutomatedReview,
+        AgentTaskRole::JudgementCallArbiter,
+        AgentTaskRole::AdversarialVerify,
+    ] {
+        assert_eq!(
+            allowed_tools_for_role(role),
+            vec![McpToolKind::GetContext, McpToolKind::SubmitProposal],
+            "unexpected tool allowlist for {role:?}"
+        );
+        assert_eq!(
+            allowed_context_streams_for_role(role),
+            vec![ContextStreamKind::IssueComments, ContextStreamKind::Commits],
+            "unexpected stream allowlist for {role:?}"
+        );
+        let instr = format_role_mcp_instructions(role, false);
+        assert!(!instr.contains("record_discovery"), "{instr}");
+        assert!(!instr.contains("get_check_log"), "{instr}");
+        assert!(!instr.contains("stage_artifact"), "{instr}");
+        assert!(!instr.contains("pr_threads"), "{instr}");
+        assert!(!instr.contains("discoveries"), "{instr}");
+        assert!(!instr.contains("ci_health"), "{instr}");
+
+        let codex_instr = format_role_mcp_instructions(role, true);
+        assert!(codex_instr.contains("`mcp__tsf__get_context`"), "{codex_instr}");
+        assert!(codex_instr.contains("`mcp__tsf__submit_proposal`"), "{codex_instr}");
+        assert!(!codex_instr.contains("record_discovery"), "{codex_instr}");
+        assert!(!codex_instr.contains("pr_threads"), "{codex_instr}");
+    }
+
+    // Wayfinder & Decompose: no record_discovery, no ci_health.
+    for role in [AgentTaskRole::Wayfinder, AgentTaskRole::Decompose] {
+        assert!(!allowed_tools_for_role(role).contains(&McpToolKind::RecordDiscovery));
+        assert!(!allowed_context_streams_for_role(role).contains(&ContextStreamKind::CiHealth));
+        assert!(allowed_context_streams_for_role(role).contains(&ContextStreamKind::Discoveries));
+    }
+
+    // Implement & Rework: all 5 tools, no ci_health stream.
+    for role in [AgentTaskRole::Implement, AgentTaskRole::Rework] {
+        assert_eq!(allowed_tools_for_role(role).len(), 5);
+        assert!(!allowed_context_streams_for_role(role).contains(&ContextStreamKind::CiHealth));
+        assert!(allowed_context_streams_for_role(role).contains(&ContextStreamKind::PrThreads));
+    }
+
+    // Scout: includes ci_health and record_discovery, excludes stage_artifact.
+    assert!(allowed_context_streams_for_role(AgentTaskRole::Scout).contains(&ContextStreamKind::CiHealth));
+    assert!(allowed_tools_for_role(AgentTaskRole::Scout).contains(&McpToolKind::RecordDiscovery));
+    assert!(!allowed_tools_for_role(AgentTaskRole::Scout).contains(&McpToolKind::StageArtifact));
+}

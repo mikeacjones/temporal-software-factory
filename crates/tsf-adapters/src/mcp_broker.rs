@@ -36,8 +36,9 @@ use tsf_policy::id::RunId;
 use tsf_policy::mcp::{
     AgentTaskRole, ContextFilter, ContextStreamKind, GetCheckLogParams, GetContextParams,
     MAX_ARTIFACT_FILE_BYTES, MAX_ARTIFACT_RUN_BYTES, MAX_DISCOVERY_SUMMARY_BYTES, McpToolKind,
-    RecordDiscoveryParams, RunProposal, StageArtifactParams, SubmitProposalParams, can_call_tool,
-    can_read_context_stream, detect_artifact_format, validate_changed_paths,
+    RecordDiscoveryParams, RunProposal, StageArtifactParams, SubmitProposalParams,
+    allowed_context_streams_for_role, can_call_tool, can_read_context_stream,
+    detect_artifact_format, format_role_mcp_instructions, validate_changed_paths,
     validate_proposal_structure, validate_required_screenshots, validate_tsf_toml_update,
 };
 
@@ -1799,16 +1800,101 @@ impl HostMcpBroker {
     }
 }
 
+impl HostMcpBroker {
+    /// Return the subset of MCP tools visible to `self.inner.role` in `tools/list` and `get_tool`,
+    /// with `get_context`'s description and `kind` JSON Schema enum narrowed strictly to the
+    /// streams permitted for this role. Direct `tools/call` still routes through `self.tool_router`
+    /// so any unauthorized invocation fails closed with `PermissionDenied`.
+    fn visible_tools_for_role(&self) -> Vec<rmcp::model::Tool> {
+        let role = self.inner.role;
+        let allowed_streams: Vec<&'static str> = allowed_context_streams_for_role(role)
+            .into_iter()
+            .map(ContextStreamKind::as_str)
+            .collect();
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| {
+                McpToolKind::parse(tool.name.as_ref())
+                    .is_none_or(|kind| can_call_tool(role, kind))
+            })
+            .map(|mut tool| {
+                if tool.name.as_ref() == McpToolKind::GetContext.as_str() {
+                    let stream_list = allowed_streams.join(", ");
+                    tool.description = Some(
+                        format!(
+                            "Read paginated Work item context slices. Permitted streams for role '{}': {stream_list}.",
+                            role.as_str()
+                        )
+                        .into(),
+                    );
+                    let mut schema = (*tool.input_schema).clone();
+                    narrow_get_context_kind_enum(&mut schema, &allowed_streams);
+                    tool.input_schema = Arc::new(schema);
+                }
+                tool
+            })
+            .collect()
+    }
+}
+
+fn narrow_get_context_kind_enum(
+    schema: &mut serde_json::Map<String, serde_json::Value>,
+    allowed_streams: &[&str],
+) {
+    let enum_values: Vec<serde_json::Value> = allowed_streams
+        .iter()
+        .map(|s| serde_json::Value::String((*s).to_string()))
+        .collect();
+    for defs_key in ["$defs", "definitions"] {
+        if let Some(defs) = schema.get_mut(defs_key).and_then(|v| v.as_object_mut())
+            && let Some(kind_def) = defs
+                .get_mut("ContextStreamKind")
+                .and_then(|v| v.as_object_mut())
+            && kind_def.contains_key("enum")
+        {
+            kind_def.insert("enum".into(), serde_json::Value::Array(enum_values.clone()));
+        }
+    }
+    if let Some(props) = schema.get_mut("properties").and_then(|v| v.as_object_mut())
+        && let Some(kind_prop) = props.get_mut("kind").and_then(|v| v.as_object_mut())
+        && kind_prop.contains_key("enum")
+    {
+        kind_prop.insert("enum".into(), serde_json::Value::Array(enum_values));
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for HostMcpBroker {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
         info.server_info = Implementation::new("tsf-host-mcp-broker", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(
-            "Temporal Software Factory Host-Brokered MCP server. Use get_context, get_check_log, record_discovery, stage_artifact, and submit_proposal."
-                .into(),
-        );
+        info.instructions = Some(format_role_mcp_instructions(self.inner.role, false));
         info
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools: self.visible_tools_for_role(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.visible_tools_for_role()
+            .into_iter()
+            .find(|tool| tool.name.as_ref() == name)
     }
 }
 

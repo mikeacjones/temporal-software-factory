@@ -1963,14 +1963,14 @@ impl RunnerAgentRunExecutor {
             let codex_config_path = format!("{codex_home}/config.toml");
             let codex_hooks_path = format!("{codex_home}/hooks.json");
             let codex_prompt_path = format!("{guest_run_dir}/codex-prompt.txt");
+            let mcp_grants_summary =
+                tsf_policy::mcp::format_role_mcp_instructions(input.role, true);
             let dev_instructions = format!(
                 "{}\n\n## Host-Brokered MCP Tools (`mcp__tsf__*`)\n\
                  Always call `mcp__tsf__submit_proposal` before finishing so the factory validates \
                  your git commits, review anchors, and VerificationContract live in-turn. \
-                 Available `tsf` MCP tools (subject to role grants): `mcp__tsf__get_context`, \
-                 `mcp__tsf__get_check_log`, `mcp__tsf__record_discovery`, `mcp__tsf__stage_artifact`, \
-                 `mcp__tsf__submit_proposal`.",
-                effective_system_prompt
+                 {}",
+                effective_system_prompt, mcp_grants_summary
             );
             let codex_config_toml = build_codex_config_toml_for_profile(
                 &selected.model,
