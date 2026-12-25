@@ -99,6 +99,32 @@ fn delivery_branch_name_formats_kebab_slug_and_round_trips_factory_issue_extract
     assert!(b3.len() <= "tsf/issue-123-".len() + 48);
     assert!(!b3.ends_with('-'));
     assert_eq!(extract_factory_issue_number(Some(&b3), None), Some(123));
+
+    // Empty branch_prefix (the default) produces strictly descriptive branch names with no
+    // `tsf/` or `issue-<n>-` prefix, strips leading `[#<n>]` tags, truncates on word boundaries,
+    // and protects reserved default branch names.
+    assert_eq!(
+        build_delivery_branch_name(42, "Fix: OAuth 2.0 Token Refresh & Retry!!", ""),
+        "fix-oauth-2-0-token-refresh-retry"
+    );
+    assert_eq!(
+        build_delivery_branch_name(
+            786,
+            "GA: workflow: expose incoming cancellation reason inside Context",
+            ""
+        ),
+        "ga-workflow-expose-incoming-cancellation-reason"
+    );
+    assert_eq!(
+        build_delivery_branch_name(
+            799,
+            "[#51] Serverless AWS Lambda worker helper (aws-lambdaworker)",
+            ""
+        ),
+        "serverless-aws-lambda-worker-helper-aws"
+    );
+    assert_eq!(build_delivery_branch_name(9, "   !!!   ", ""), "change-9");
+    assert_eq!(build_delivery_branch_name(77, "main", ""), "main-77");
 }
 
 #[test]

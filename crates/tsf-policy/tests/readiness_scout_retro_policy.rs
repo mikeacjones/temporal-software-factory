@@ -442,6 +442,10 @@ fn retro_watermark_clustering_executable_check_guard_and_force_human_merge_routi
     let branch = retro_branch_name("tsf/", run_id);
     assert!(branch.starts_with("tsf/retro-"));
     assert!(is_retro_branch_or_pr(Some(&branch), None));
+    let prefixless_branch = retro_branch_name("", run_id);
+    assert!(prefixless_branch.starts_with("retro-"));
+    assert!(!prefixless_branch.starts_with("tsf/"));
+    assert!(is_retro_branch_or_pr(Some(&prefixless_branch), None));
     assert!(is_retro_branch_or_pr(
         Some("custom-branch"),
         Some(RETRO_FORCE_HUMAN_MERGE_MARKER)

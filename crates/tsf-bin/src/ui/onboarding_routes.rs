@@ -1737,7 +1737,7 @@ pub fn synthesize_draft_tsf_toml(default_branch: &str, detected_stacks: &[String
          caches = {}\n\n\
          [git]\n\
          base_branch = \"{branch}\"\n\
-         branch_prefix = \"tsf/\"\n\
+         branch_prefix = \"\"\n\
          merge_method = \"rebase\"\n\n\
          [preflight]\n\
          require_bins = {}\n\

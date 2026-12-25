@@ -965,7 +965,7 @@ pub async fn dispatch_publish_public_with_client(
         max_project_workitems: project.max_concurrent_workitems.max(1),
         operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
         base_branch: "main".to_string(),
-        branch_prefix: "tsf/".to_string(),
+        branch_prefix: String::new(),
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: None,

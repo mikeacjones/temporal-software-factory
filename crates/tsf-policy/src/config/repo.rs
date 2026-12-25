@@ -212,6 +212,10 @@ impl FromStr for MergeMethod {
 #[serde(deny_unknown_fields)]
 pub struct GitConfig {
     pub base_branch: String,
+    /// Optional git branch prefix (e.g. `"tsf/"` or `"feat/"`). Defaults to `""` (empty) so
+    /// delivery, retro, and climb branches are strictly named for what they do without a
+    /// synthetic `tsf/` prefix.
+    #[serde(default)]
     pub branch_prefix: String,
     /// Pull request merge method (`"rebase"`, `"merge"`, or `"squash"`). Defaults to `"rebase"` so
     /// App-opened PRs preserve the SSH-signed human `Author` instead of attributing commits to
@@ -224,7 +228,7 @@ impl Default for GitConfig {
     fn default() -> Self {
         Self {
             base_branch: "main".to_string(),
-            branch_prefix: "tsf/".to_string(),
+            branch_prefix: String::new(),
             merge_method: MergeMethod::Rebase,
         }
     }
@@ -683,10 +687,22 @@ impl RepoConfig {
         if self.git.base_branch.trim().is_empty() {
             return Err(ConfigError::validation("git.base_branch must not be empty"));
         }
-        if self.git.branch_prefix.trim().is_empty() {
-            return Err(ConfigError::validation(
-                "git.branch_prefix must not be empty",
-            ));
+        if !self.git.branch_prefix.is_empty() {
+            let prefix = &self.git.branch_prefix;
+            if prefix.trim() != prefix
+                || prefix.starts_with('/')
+                || prefix.contains("..")
+                || prefix.contains("//")
+                || prefix.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+                })
+            {
+                return Err(ConfigError::validation(format!(
+                    "git.branch_prefix '{prefix}' is not a valid git ref prefix"
+                )));
+            }
         }
 
         if self.version == 1 {

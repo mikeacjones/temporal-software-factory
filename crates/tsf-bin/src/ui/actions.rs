@@ -1472,7 +1472,7 @@ pub(crate) async fn execute_start_inception_with_gh(
         max_project_workitems: 2,
         operator_login: actor.clone(),
         base_branch: "main".into(),
-        branch_prefix: "tsf/".into(),
+        branch_prefix: String::new(),
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: Some(InceptionWorkflowSpec {

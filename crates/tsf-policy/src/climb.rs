@@ -63,7 +63,7 @@ pub fn sanitize_climb_slug(name: &str) -> String {
 fn normalize_branch_prefix(branch_prefix: &str) -> String {
     let prefix = branch_prefix.trim();
     if prefix.is_empty() {
-        "tsf/".to_string()
+        String::new()
     } else if prefix.ends_with('/') {
         prefix.to_string()
     } else {

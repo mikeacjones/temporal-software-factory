@@ -31,7 +31,7 @@ use tsf_adapters::github_webhook::decode_and_route_github_webhook;
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
-use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
+use tsf_policy::climb::{extract_climb_name_from_pr, is_climb_branch_or_pr, parse_climb_pr_marker};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::identity::{
@@ -755,7 +755,7 @@ impl WebhookProcessor {
                 return (cfg.runner.pool, cfg.git.base_branch, cfg.git.branch_prefix);
             }
         }
-        (RunnerPool::LinuxStandard, "main".into(), "tsf/".into())
+        (RunnerPool::LinuxStandard, "main".into(), String::new())
     }
 
     fn lookup_mirror_base_branch(&self, git_host: &GitHostId, payload: &Value) -> Option<String> {
@@ -1354,7 +1354,7 @@ impl WebhookProcessor {
                     stale_discoveries,
                 })
             }
-            WebhookRouteDecision::Dispatch(routed) => {
+            WebhookRouteDecision::Dispatch(mut routed) => {
                 let project_entry = projects
                     .projects
                     .iter()
@@ -1370,6 +1370,105 @@ impl WebhookProcessor {
                     return Ok(WebhookProcessOutcome::Dropped {
                         reason: WebhookDropReason::UnenrolledOrPausedRepo,
                     });
+                }
+
+                // GitHub `check_run` / `check_suite` `rerequested` webhook payloads do not carry
+                // `pull_request.body`. When the branch name has no `tsf/issue-<n>-` prefix (the
+                // default for strictly descriptive branches), resolve the linked delivery ticket
+                // from the PR description (`<!-- tsf-workitem: issue/<n> -->`) or `RunsLedger`.
+                if let RoutedWebhookDetail::CheckRerequested {
+                    pr_number: Some(pr_num),
+                    linked_issue: None,
+                    ..
+                } = &routed.detail
+                {
+                    let pr_num = *pr_num;
+                    let routed_git_host = project_entry
+                        .and_then(|p| p.primary_repo())
+                        .map(|r| r.effective_git_host_id())
+                        .unwrap_or_else(GitHostId::github);
+                    let mut resolved_issue: Option<u64> = None;
+                    let mut resolved_retro_or_climb = false;
+
+                    if routed_git_host == GitHostId::github()
+                        && let Some(gh) = &self.github
+                        && let Ok(pr_info) = gh
+                            .get_pull_request(&routed.source_owner, &routed.source_repo_name, pr_num)
+                            .await
+                    {
+                        resolved_issue = extract_factory_issue_number(
+                            Some(&pr_info.head_ref),
+                            Some(&pr_info.body),
+                        );
+                        if resolved_issue.is_none()
+                            && (is_retro_branch_or_pr(
+                                Some(&pr_info.head_ref),
+                                Some(&pr_info.body),
+                            ) || is_climb_branch_or_pr(
+                                Some(&pr_info.head_ref),
+                                Some(&pr_info.body),
+                            ))
+                        {
+                            resolved_retro_or_climb = true;
+                        }
+                    }
+
+                    if resolved_issue.is_none()
+                        && !resolved_retro_or_climb
+                        && let Ok(Some((_, issue_num))) = self
+                            .ledger
+                            .lock()
+                            .expect("poisoned RunsLedger mutex")
+                            .find_latest_delivery_workitem_for_pr(
+                                &routed.project_id,
+                                &routed.source_repo,
+                                pr_num,
+                            )
+                    {
+                        resolved_issue = Some(issue_num);
+                    }
+
+                    if let Some(issue_num) = resolved_issue {
+                        if let Some(proj) = project_entry
+                            && let Some(primary_entry) = proj.primary_repo()
+                            && let Ok(primary_ref) = primary_entry.to_repository_ref(None)
+                        {
+                            let identity = WorkItemIdentity::Ticket {
+                                repository: primary_ref,
+                                ticket: TicketRef {
+                                    tracker: proj.effective_ticket_tracker_id(),
+                                    ticket_id: issue_num.to_string(),
+                                    display_key: format!("#{issue_num}"),
+                                    web_url: None,
+                                },
+                            };
+                            if let Ok(wf_id) = format_workitem_workflow_id(&identity) {
+                                routed.workflow_id = wf_id;
+                            }
+                            if let Some((po, pr)) = primary_entry.effective_owner_and_name() {
+                                routed.owner = po.to_string();
+                                routed.repo = pr.to_string();
+                            }
+                        } else {
+                            routed.workflow_id = workitem_issue_workflow_id(
+                                &routed.owner,
+                                &routed.repo,
+                                issue_num,
+                            );
+                        }
+                        routed.workitem_kind = WorkItemKind::Delivery;
+                        if let RoutedWebhookDetail::CheckRerequested {
+                            linked_issue: ref mut d_linked,
+                            ..
+                        } = routed.detail
+                        {
+                            *d_linked = Some(issue_num);
+                        }
+                        routed.payload_summary =
+                            serde_json::to_string(&routed.detail).unwrap_or_default();
+                    } else if resolved_retro_or_climb {
+                        routed.workitem_kind = WorkItemKind::Delivery;
+                    }
                 }
                 if let RoutedWebhookDetail::IssueComment {
                     issue_number,

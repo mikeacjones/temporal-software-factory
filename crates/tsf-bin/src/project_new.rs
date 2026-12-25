@@ -188,7 +188,7 @@ pub async fn run_project_new_with_io<R: BufRead, W: Write>(
         max_project_workitems: 2,
         operator_login: "mikeacjones".into(),
         base_branch: "main".into(),
-        branch_prefix: "tsf/".into(),
+        branch_prefix: String::new(),
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: Some(InceptionWorkflowSpec {

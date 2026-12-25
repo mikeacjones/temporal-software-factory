@@ -570,7 +570,7 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     max_project_workitems: 2,
                     operator_login: self.operator_login.clone(),
                     base_branch: "main".into(),
-                    branch_prefix: "tsf/".into(),
+                    branch_prefix: String::new(),
                     continue_as_new_event_threshold: None,
                     carried_state: None,
                     inception: None,

@@ -291,35 +291,87 @@ pub fn build_implement_prompt_packet_with_checks(
     }
 }
 
-/// Format a deterministic factory delivery branch name `<prefix>/issue-<n>-<slug>`
-/// (default `tsf/issue-<n>-<slug>`) guaranteed to round-trip through
-/// `tsf_policy::webhook::extract_factory_issue_number`.
+/// Strip leading bracketed parent/ticket tracking tags like `[#51] ` so prefixless delivery
+/// branches stay strictly descriptive of what the branch does.
+fn strip_leading_ticket_tag(title: &str) -> &str {
+    let mut rest = title.trim();
+    loop {
+        if let Some(after_open) = rest.strip_prefix("[#")
+            && let Some(close_idx) = after_open.find(']')
+            && close_idx > 0
+            && after_open[..close_idx]
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            rest = after_open[close_idx + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    rest
+}
+
+/// Format a deterministic factory delivery branch name.
+///
+/// - When `branch_prefix` is empty (`""`, the default), emits a strictly descriptive kebab-case
+///   branch name (`<slug>`) named for what it does — with no `tsf/` or `issue-<n>-` prefix,
+///   clean word-boundary truncation, and reserved default-branch collision protection.
+/// - When `branch_prefix` is explicitly non-empty (e.g. `"tsf/"`), emits
+///   `<prefix>/issue-<n>-<slug>` for backwards compatibility with repos explicitly opting into a
+///   branch prefix.
 pub fn build_delivery_branch_name(
     issue_number: u64,
     issue_title: &str,
     branch_prefix: &str,
 ) -> String {
     let prefix = branch_prefix.trim().trim_end_matches('/');
-    let prefix = if prefix.is_empty() { "tsf" } else { prefix };
+    let effective_title = if prefix.is_empty() {
+        strip_leading_ticket_tag(issue_title)
+    } else {
+        issue_title
+    };
 
-    let mut slug = String::new();
+    let mut raw_slug = String::new();
     let mut prev_dash = false;
-    for ch in issue_title.chars() {
+    for ch in effective_title.chars() {
         if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
+            raw_slug.push(ch.to_ascii_lowercase());
             prev_dash = false;
-        } else if !slug.is_empty() && !prev_dash {
-            slug.push('-');
+        } else if !raw_slug.is_empty() && !prev_dash {
+            raw_slug.push('-');
             prev_dash = true;
         }
-        if slug.len() >= MAX_BRANCH_SLUG_LEN {
-            break;
-        }
     }
-    let slug = slug.trim_matches('-');
-    let slug = if slug.is_empty() { "task" } else { slug };
+    let raw_slug = raw_slug.trim_matches('-');
 
-    format!("{prefix}/issue-{issue_number}-{slug}")
+    let slug = if raw_slug.len() <= MAX_BRANCH_SLUG_LEN {
+        raw_slug
+    } else {
+        let cut = &raw_slug[..MAX_BRANCH_SLUG_LEN];
+        let next_is_dash = raw_slug.as_bytes().get(MAX_BRANCH_SLUG_LEN) == Some(&b'-');
+        if next_is_dash {
+            cut.trim_end_matches('-')
+        } else if let Some(last_dash) = cut.rfind('-')
+            && last_dash >= MAX_BRANCH_SLUG_LEN / 2
+        {
+            cut[..last_dash].trim_end_matches('-')
+        } else {
+            cut.trim_end_matches('-')
+        }
+    };
+
+    if prefix.is_empty() {
+        if slug.is_empty() {
+            return format!("change-{issue_number}");
+        }
+        if matches!(slug, "main" | "master" | "head" | "develop" | "trunk") {
+            return format!("{slug}-{issue_number}");
+        }
+        slug.to_string()
+    } else {
+        let slug = if slug.is_empty() { "task" } else { slug };
+        format!("{prefix}/issue-{issue_number}-{slug}")
+    }
 }
 
 /// Rewrite all `tsf-artifact://<id>` occurrences in `text` using `rewrites`.

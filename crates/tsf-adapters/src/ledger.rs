@@ -1563,6 +1563,39 @@ impl RunsLedger {
         Ok(out)
     }
 
+    /// Resolve the most recent delivery ticket `(workitem_id, issue_number)` associated with
+    /// `(project_id, repository, pr_number)` in `brake_publications`. Used as a durable fallback
+    /// when a `check_run`/`check_suite` `rerequested` webhook arrives for a prefixless branch
+    /// whose GitHub payload omits `pull_request.body`.
+    pub fn find_latest_delivery_workitem_for_pr(
+        &self,
+        project_id: &str,
+        repository: &str,
+        pr_number: u64,
+    ) -> Result<Option<(String, u64)>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT workitem_id
+             FROM brake_publications
+             WHERE project_id = ?1
+               AND LOWER(repository) = LOWER(?2)
+               AND pr_number = ?3
+               AND workitem_id LIKE '%/issue/%'
+             ORDER BY created_at_ms DESC, updated_at_ms DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![project_id, repository, pr_number as i64])?;
+        if let Some(row) = rows.next()? {
+            let workitem_id: String = row.get(0)?;
+            if let Some((_, num_str)) = workitem_id.rsplit_once("/issue/")
+                && let Ok(num) = num_str.parse::<u64>()
+                && num > 0
+            {
+                return Ok(Some((workitem_id, num)));
+            }
+        }
+        Ok(None)
+    }
+
     fn get_brake_publication_inner(
         &self,
         external_id: &str,

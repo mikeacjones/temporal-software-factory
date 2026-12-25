@@ -40,6 +40,16 @@ fn climb_labels_branches_and_pr_markers_roundtrip() {
     assert!(branch.starts_with("tsf/climb-ga-sdk-parity-"));
     assert_eq!(branch.len(), "tsf/climb-ga-sdk-parity-".len() + 8);
 
+    // Empty branch_prefix omits `tsf/` and still round-trips cleanly.
+    assert_eq!(climb_branch_prefix("", "ga-sdk-parity"), "climb-ga-sdk-parity-");
+    let prefixless_branch = climb_branch_name("", "GA SDK Parity", run_id);
+    assert!(prefixless_branch.starts_with("climb-ga-sdk-parity-"));
+    assert!(!prefixless_branch.starts_with("tsf/"));
+    assert_eq!(
+        extract_climb_name_from_pr(Some(&prefixless_branch), None).as_deref(),
+        Some("ga-sdk-parity")
+    );
+
     let marker = render_climb_pr_marker("ga-sdk-parity", "Inline fast-path buffer reuse", &["src/client.zig".into()]);
     let parsed = parse_climb_pr_marker(&format!("Summary\n\n{marker}\n")).expect("marker must parse");
     assert_eq!(parsed.climb_name, "ga-sdk-parity");

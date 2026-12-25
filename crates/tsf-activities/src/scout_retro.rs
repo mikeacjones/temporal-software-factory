@@ -46,7 +46,8 @@ use tsf_policy::readiness::{
     SimilarityCandidateIssue, build_retro_prompt_packet, build_scout_prompt_packet,
     cluster_recurring_retro_findings, evaluate_scout_dedupe, extract_retro_latent_tickets,
     plan_scout_ticket_filing, render_scout_supplement_comment, retro_branch_name,
-    scout_ticket_evidence_sha256, should_trigger_scheduled_retro, should_trigger_watermark_retro,
+    retro_branch_prefix, scout_ticket_evidence_sha256, should_trigger_scheduled_retro,
+    should_trigger_watermark_retro,
     validate_retro_diff_retires_into_executable_check,
 };
 use tsf_workflows::activities::{
@@ -1210,12 +1211,8 @@ impl ScoutRetroExecutor for LiveScoutRetroExecutor {
             let branch_prefix = repo_cfg
                 .as_ref()
                 .map(|c| c.git.branch_prefix.clone())
-                .unwrap_or_else(|| "tsf/".into());
-            let norm_prefix = if branch_prefix.ends_with('/') {
-                format!("{branch_prefix}retro-")
-            } else {
-                format!("{branch_prefix}/retro-")
-            };
+                .unwrap_or_default();
+            let norm_prefix = retro_branch_prefix(&branch_prefix);
 
             let open_retro_prs = self
                 .cfg

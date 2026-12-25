@@ -2217,3 +2217,125 @@ role = "primary"
         checks[0].0
     );
 }
+
+#[tokio::test]
+async fn prefixless_descriptive_branch_routes_pr_and_check_rerequested_to_delivery_ticket() {
+    use tsf_policy::fault::CheckRunConclusion;
+    use tsf_policy::identity::{GitHostId, RepositoryRef};
+    use tsf_policy::trigger::{BrakePublicationIntent, BrakePublicationPolicy};
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let trigger = Arc::new(RecordingTriggerClient::default());
+    let processor = WebhookProcessor::new(
+        ledger.clone(),
+        Arc::new(StaticProjectsProvider::new(sample_projects())),
+        trigger.clone(),
+    );
+
+    // 1. `pull_request.synchronize` on a strictly descriptive prefixless branch (no `tsf/` and
+    //    no `issue-<n>-`) MUST route via `<!-- tsf-workitem: issue/786 -->` in the PR body.
+    let pr_sync = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-prefixless-pr-sync".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            payload: json!({
+                "action": "synchronize",
+                "repository": {
+                    "name": "demo-repo",
+                    "owner": { "login": "mikeacjones" }
+                },
+                "pull_request": {
+                    "number": 808,
+                    "draft": true,
+                    "body": "Closes #786\n\n<!-- tsf-workitem: issue/786 -->\n\n## Summary\nExpose cancellation reason.",
+                    "head": {
+                        "ref": "workflow-expose-incoming-cancellation-reason",
+                        "sha": "e6b239256ff46ab729db90bd226f0ce4174c9362"
+                    },
+                    "base": { "ref": "main", "sha": "ae058474d7" }
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_930_000_000,
+        })
+        .await
+        .expect("prefixless PR synchronize must dispatch");
+    match pr_sync {
+        WebhookProcessOutcome::Dispatched { workflow_id, .. } => {
+            assert_eq!(workflow_id, "workitem/mikeacjones/demo-repo/issue/786");
+        }
+        other => panic!("expected Dispatched, got {other:?}"),
+    }
+
+    // 2. Seed a `brake_publications` row linking PR #808 to `issue/786`, then deliver a
+    //    `check_run.rerequested` webhook whose GitHub payload has ONLY the prefixless branch
+    //    name (no `pull_request.body`) — WebhookProcessor MUST resolve `issue/786` via ledger
+    //    fallback instead of misrouting to `.../pr/808`!
+    ledger
+        .lock()
+        .unwrap()
+        .upsert_brake_publication_intent(&BrakePublicationIntent {
+            external_id: "brake-demo-808".into(),
+            project_id: "demo".into(),
+            workitem_id: "workitem/mikeacjones/demo-repo/issue/786".into(),
+            run_id: "01jtestrun0000000000000001".into(),
+            repository: RepositoryRef {
+                git_host: GitHostId::github(),
+                repository: "mikeacjones/demo-repo".into(),
+                web_url: None,
+            },
+            head_sha: "e6b239256ff46ab729db90bd226f0ce4174c9362".into(),
+            policy: BrakePublicationPolicy::PullRequest,
+            conclusion: CheckRunConclusion::Success,
+            summary_title: "tsf/check passed".into(),
+            summary_markdown: "all checks green".into(),
+            context_name: Some("tsf/check".into()),
+            created_at_ms: 1_796_930_001_000,
+            pr_number: Some(808),
+            verification_target: None,
+        })
+        .expect("seed brake_publication for PR #808");
+
+    let check_rerun = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-prefixless-check-rerun".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "check_run".into(),
+            payload: json!({
+                "action": "rerequested",
+                "check_run": {
+                    "name": "tsf/check",
+                    "head_sha": "e6b239256ff46ab729db90bd226f0ce4174c9362",
+                    "check_suite": {
+                        "head_branch": "workflow-expose-incoming-cancellation-reason"
+                    },
+                    "pull_requests": [{
+                        "number": 808,
+                        "head": { "ref": "workflow-expose-incoming-cancellation-reason" },
+                        "base": { "sha": "ae058474d7" }
+                    }]
+                },
+                "repository": {
+                    "name": "demo-repo",
+                    "default_branch": "main",
+                    "owner": { "login": "mikeacjones" }
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_930_010_000,
+        })
+        .await
+        .expect("prefixless check_run.rerequested must dispatch");
+    match check_rerun {
+        WebhookProcessOutcome::Dispatched { workflow_id, .. } => {
+            assert_eq!(workflow_id, "workitem/mikeacjones/demo-repo/issue/786");
+        }
+        other => panic!("expected Dispatched to issue/786, got {other:?}"),
+    }
+
+    let dispatched = trigger.calls.lock().unwrap();
+    assert_eq!(dispatched.len(), 2);
+    assert_eq!(dispatched[1].1.issue_number, Some(786));
+    assert_eq!(dispatched[1].1.pr_number, Some(808));
+}

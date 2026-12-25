@@ -1046,19 +1046,25 @@ pub const fn should_trigger_scheduled_retro(has_open_retro_pr: bool) -> bool {
     !has_open_retro_pr
 }
 
-/// Canonical `tsf/retro-<ulid8>` branch name for a `Retro` PR (`Spec §2.1 #11`).
-pub fn retro_branch_name(branch_prefix: &str, run_id: RunId) -> String {
+/// Branch prefix matched to enforce at most one open `Retro` PR (`retro-` when
+/// `branch_prefix` is empty, or `<prefix>/retro-` when explicitly configured).
+pub fn retro_branch_prefix(branch_prefix: &str) -> String {
     let prefix = branch_prefix.trim();
-    let norm_prefix = if prefix.is_empty() {
-        "tsf/".to_string()
+    if prefix.is_empty() {
+        "retro-".to_string()
     } else if prefix.ends_with('/') {
-        prefix.to_string()
+        format!("{prefix}retro-")
     } else {
-        format!("{prefix}/")
-    };
+        format!("{prefix}/retro-")
+    }
+}
+
+/// Canonical `retro-<ulid8>` (or `<prefix>/retro-<ulid8>`) branch name for a `Retro` PR (`Spec §2.1 #11`).
+pub fn retro_branch_name(branch_prefix: &str, run_id: RunId) -> String {
+    let norm_prefix = retro_branch_prefix(branch_prefix);
     let ulid_lower = run_id.to_string().to_ascii_lowercase();
     let suffix = &ulid_lower[..ulid_lower.len().min(8)];
-    format!("{norm_prefix}retro-{suffix}")
+    format!("{norm_prefix}{suffix}")
 }
 
 /// Return `true` when a branch name (`tsf/retro-*` or `<prefix>/retro-*`) or PR body

@@ -47,6 +47,7 @@ use tsf_policy::implement::{
 use tsf_policy::mcp::{
     AgentTaskRole, NeedsClarificationProposal, RunProposal, validate_required_screenshots,
 };
+use tsf_policy::webhook::extract_factory_issue_number;
 use tsf_workflows::activities::{
     BrokerContextItemDto, BrokerContextSnapshot, FetchWorkItemContextInput,
     FetchWorkItemContextOutput, ImplementEffectKind, PublishImplementEffectsInput,
@@ -486,7 +487,7 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                 }
             };
 
-            let repo_checks: Vec<PromptCheckInput> = mirrors
+            let parsed_repo_cfg = mirrors
                 .read_blob_for_host(
                     &primary_git_host,
                     &input.owner,
@@ -509,7 +510,14 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                         .flatten()
                 })
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .and_then(|raw| RepoConfig::from_toml_str(&raw).ok())
+                .and_then(|raw| RepoConfig::from_toml_str(&raw).ok());
+
+            let effective_branch_prefix = parsed_repo_cfg
+                .as_ref()
+                .map(|cfg| cfg.git.branch_prefix.clone())
+                .unwrap_or_else(|| input.branch_prefix.clone());
+
+            let repo_checks: Vec<PromptCheckInput> = parsed_repo_cfg
                 .map(|cfg| {
                     cfg.checks
                         .into_iter()
@@ -557,15 +565,45 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
 
             // 5. Compute deterministic delivery branch name and check for any existing open PR
             //    (strictly on GitHub when `primary_git_host == github`; never cross-routing Forgejo).
-            let branch_name =
-                build_delivery_branch_name(input.issue_number, &issue_title, &input.branch_prefix);
+            let mut branch_name = build_delivery_branch_name(
+                input.issue_number,
+                &issue_title,
+                &effective_branch_prefix,
+            );
+            if branch_name.eq_ignore_ascii_case(&input.base_branch) {
+                branch_name = format!("{branch_name}-{}", input.issue_number);
+            }
+            let prefixless = effective_branch_prefix.trim().trim_end_matches('/').is_empty();
             let (existing_pr_number, existing_head_sha) = if primary_git_host == GitHostId::github()
                 && let Some(gh) = &self.github
             {
-                let existing_pr = gh
+                let mut existing_pr = gh
                     .find_open_pr_for_branch(&input.owner, &input.repo, &branch_name)
                     .await
                     .map_err(|err| github_error_to_activity_error("find_open_pr_for_branch", err))?;
+
+                // Guard against branch-slug collisions on prefixless descriptive branches: if an
+                // open PR already exists on `branch_name` for a DIFFERENT issue (or a non-factory
+                // PR with no matching `<!-- tsf-workitem: issue/<n> -->` marker), disambiguate
+                // with `-<issue_number>` so we never hijack an unrelated PR or branch.
+                if let Some(pr) = &existing_pr {
+                    let pr_issue =
+                        extract_factory_issue_number(Some(&pr.head_ref), Some(&pr.body));
+                    let belongs_to_other = match pr_issue {
+                        Some(other) => other != input.issue_number,
+                        None => prefixless,
+                    };
+                    if belongs_to_other {
+                        branch_name = format!("{branch_name}-{}", input.issue_number);
+                        existing_pr = gh
+                            .find_open_pr_for_branch(&input.owner, &input.repo, &branch_name)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("find_open_pr_for_branch", err)
+                            })?;
+                    }
+                }
+
                 let existing_head_sha = match &existing_pr {
                     Some(pr) if !pr.head_sha.is_empty() => Some(pr.head_sha.clone()),
                     _ => gh

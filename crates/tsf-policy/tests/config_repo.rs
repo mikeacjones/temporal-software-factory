@@ -394,3 +394,46 @@ checks = [
         Err(ConfigError::Validation(_))
     ));
 }
+
+#[test]
+fn git_branch_prefix_defaults_to_empty_and_rejects_invalid_ref_chars() {
+    let omitted = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+"#;
+    let cfg_omitted = RepoConfig::from_toml_str(omitted).expect("omitted branch_prefix is valid");
+    assert_eq!(cfg_omitted.git.branch_prefix, "");
+
+    let explicit_empty = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = ""
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+"#;
+    let cfg_empty =
+        RepoConfig::from_toml_str(explicit_empty).expect("empty branch_prefix is valid");
+    assert_eq!(cfg_empty.git.branch_prefix, "");
+
+    for bad in ["/leading-slash/", "has space/", "bad..dots/", "bad~tilde/"] {
+        let raw = explicit_empty.replace("branch_prefix = \"\"", &format!("branch_prefix = \"{bad}\""));
+        assert!(
+            matches!(RepoConfig::from_toml_str(&raw), Err(ConfigError::Validation(_))),
+            "expected invalid branch_prefix '{bad}' to be rejected"
+        );
+    }
+}

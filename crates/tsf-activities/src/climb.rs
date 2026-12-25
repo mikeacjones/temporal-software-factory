@@ -702,7 +702,7 @@ impl ClimbExecutor for LiveClimbExecutor {
             let branch_prefix = repo_cfg
                 .as_ref()
                 .map(|c| c.git.branch_prefix.clone())
-                .unwrap_or_else(|| "tsf/".into());
+                .unwrap_or_default();
             let pool = input.pool.unwrap_or_else(|| {
                 repo_cfg
                     .as_ref()
