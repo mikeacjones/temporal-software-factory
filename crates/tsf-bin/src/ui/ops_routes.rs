@@ -1138,6 +1138,11 @@ async fn handle_demote_project_autonomy_impl(
                 let app_integration_id = app_ids_by_owner
                     .get(&owner.to_ascii_lowercase())
                     .copied();
+                let merge_method = tsf_adapters::git_mirror::BareMirrorStore::in_state_dir(
+                    &state_dir,
+                )
+                .read_repo_merge_method(&owner, &repo, None)
+                .unwrap_or_default();
                 reconciler
                     .reconcile_protections(&ReconcileRepoProtectionsRequest {
                         owner,
@@ -1145,6 +1150,7 @@ async fn handle_demote_project_autonomy_impl(
                         role: repo_entry.role,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         app_integration_id,
+                        merge_method,
                         dry_run: false,
                     })
                     .map_err(|err| {

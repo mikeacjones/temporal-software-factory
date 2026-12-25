@@ -482,6 +482,9 @@ pub struct ReconcileRepoProtectionsRequest {
     pub role: RepoRole,
     pub autonomy_mode: AutonomyMode,
     pub app_integration_id: Option<u64>,
+    /// Configured `[git].merge_method` from `.tsf.toml` (defaults to [`MergeMethod::Rebase`] so
+    /// App-opened PRs preserve human commit authorship instead of allowing squash-merge bot leaks).
+    pub merge_method: MergeMethod,
     pub dry_run: bool,
 }
 
@@ -737,7 +740,7 @@ impl GhCliRulesetClient {
             req.role,
             req.autonomy_mode,
             req.app_integration_id,
-            MergeMethod::Squash,
+            req.merge_method,
         );
         let desired_tags = desired_github_immutable_tags_ruleset();
 

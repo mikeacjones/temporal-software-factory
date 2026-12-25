@@ -1287,6 +1287,9 @@ pub fn onboard_project(
         let app_integration_id = host_app_ids
             .get(&repo.owner.trim().to_ascii_lowercase())
             .copied();
+        let merge_method = BareMirrorStore::in_state_dir(state_dir)
+            .read_repo_merge_method(&repo.owner, &repo.name, pinned_head.as_deref())
+            .unwrap_or_default();
         let protections = gh_client
             .reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
                 owner: repo.owner.clone(),
@@ -1294,6 +1297,7 @@ pub fn onboard_project(
                 role: repo.role,
                 autonomy_mode: entry.autonomy_mode,
                 app_integration_id,
+                merge_method,
                 dry_run: args.dry_run,
             })
             .map_err(|source| ProjectCliError::GitHubProtections {
@@ -1773,6 +1777,16 @@ async fn sync_project_pause_with_live_temporal(
     enabled: bool,
 ) -> Option<ProjectTemporalSyncSummary> {
     let host_path = state_dir.join("host.toml");
+    // Only connect to a live Temporal Server when this `state_dir` is a live bootstrapped
+    // daemon state directory (`host.toml` + `temporal.db` present) or an explicit
+    // `TSF_TEMPORAL_ADDRESS` override is provided. Prevents offline CLI invocations and temp-dir
+    // tests from signaling the host's live production Temporal daemon on `127.0.0.1:7333`.
+    let has_explicit_addr = std::env::var("TSF_TEMPORAL_ADDRESS")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if !host_path.exists() || (!state_dir.join("temporal.db").exists() && !has_explicit_addr) {
+        return None;
+    }
     let profile = fs::read_to_string(&host_path)
         .ok()
         .and_then(|raw| HostConfig::from_toml_str(&raw).ok())

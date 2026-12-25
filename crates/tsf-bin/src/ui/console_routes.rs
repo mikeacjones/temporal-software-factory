@@ -3479,6 +3479,7 @@ pub fn preview_onboarding_rulesets(
             role: repo_entry.role,
             autonomy_mode: entry.autonomy_mode,
             app_integration_id,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: true,
         }) {
             Ok(report) => reports.push(report),
@@ -6383,6 +6384,12 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 let app_integration_id = app_ids_by_owner
                                     .get(&owner.to_ascii_lowercase())
                                     .copied();
+                                let merge_method =
+                                    tsf_adapters::git_mirror::BareMirrorStore::in_state_dir(
+                                        &state_dir,
+                                    )
+                                    .read_repo_merge_method(owner, name, None)
+                                    .unwrap_or_default();
                                 ruleset_reconciler
                                     .reconcile_protections(&ReconcileRepoProtectionsRequest {
                                         owner: owner.to_string(),
@@ -6390,6 +6397,7 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                         role: repo_entry.role,
                                         autonomy_mode: entry.autonomy_mode,
                                         app_integration_id,
+                                        merge_method,
                                         dry_run: false,
                                     })
                                     .map_err(|err| ProjectsMutationError::PostCommitUncertain {

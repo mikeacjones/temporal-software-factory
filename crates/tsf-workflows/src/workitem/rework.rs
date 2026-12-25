@@ -410,6 +410,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                             question_md: nc.question_md,
                             options: nc.options,
                             operator_login,
+                            pr_number: Some(context.pr_number),
                         },
                     },
                 )

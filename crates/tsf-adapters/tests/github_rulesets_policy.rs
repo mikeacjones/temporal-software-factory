@@ -533,3 +533,47 @@ fn codex_p4b_p1_4_protection_report_rejects_unknown_expected_app_id_bypass_actor
         evaluate_protection_floor(&intent, &tags_report, AutonomyMode::AutonomousSquash, true);
     assert!(!tags_eval.eligible);
 }
+
+#[test]
+fn human_merge_ruleset_disallows_squash_unless_explicitly_configured_in_tsf_toml() {
+    for method in [MergeMethod::Rebase, MergeMethod::Merge] {
+        let spec = desired_github_default_branch_ruleset(
+            RepoRole::Primary,
+            AutonomyMode::HumanMerge,
+            Some(6139565),
+            method,
+        );
+        let pr_rule = spec
+            .rules
+            .iter()
+            .find(|r| r.rule_type == "pull_request")
+            .expect("pull_request rule present");
+        let allowed = pr_rule
+            .parameters
+            .as_ref()
+            .unwrap()
+            .get("allowed_merge_methods")
+            .unwrap();
+        assert_eq!(
+            allowed,
+            &serde_json::json!(["rebase", "merge"]),
+            "human_merge ruleset for merge_method={method:?} must exclude squash to prevent tsf-factory[bot] author leaks"
+        );
+    }
+
+    let opt_in_squash = desired_github_default_branch_ruleset(
+        RepoRole::Primary,
+        AutonomyMode::HumanMerge,
+        Some(6139565),
+        MergeMethod::Squash,
+    );
+    let pr_rule = opt_in_squash
+        .rules
+        .iter()
+        .find(|r| r.rule_type == "pull_request")
+        .unwrap();
+    assert_eq!(
+        pr_rule.parameters.as_ref().unwrap()["allowed_merge_methods"],
+        serde_json::json!(["squash", "rebase", "merge"])
+    );
+}

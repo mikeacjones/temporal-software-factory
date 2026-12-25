@@ -1265,6 +1265,26 @@ pub(crate) async fn execute_merge_pr_with_resolved_target(
 ) -> Response {
     let now_ms = current_unix_ms();
 
+    let repo_merge_method = state.state_dir.as_deref().and_then(|dir| {
+        tsf_adapters::git_mirror::BareMirrorStore::in_state_dir(dir)
+            .read_repo_merge_method(&owner, &repo, None)
+    });
+    let effective_merge_method = match req.merge_method {
+        tsf_policy::console_contracts_v2::OperatorPrMergeMethod::Squash
+            if repo_merge_method
+                .is_some_and(|m| m != tsf_policy::config::MergeMethod::Squash) =>
+        {
+            return json_response(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": "squash merge is blocked for this repository because GitHub attributes squash commits on App-opened PRs to tsf-factory[bot]; use merge or rebase (or explicitly set [git].merge_method = \"squash\" in .tsf.toml)",
+                    "code": "squash_merge_disallowed_by_repo_policy",
+                }),
+            );
+        }
+        explicit => explicit,
+    };
+
     let owner_cl = owner.clone();
     let repo_cl = repo.clone();
     let pr_num = req.pr_number;
@@ -1272,7 +1292,7 @@ pub(crate) async fn execute_merge_pr_with_resolved_target(
         owner: owner.clone(),
         repo: repo.clone(),
         pr_number: req.pr_number,
-        merge_method: req.merge_method,
+        merge_method: effective_merge_method,
         expected_head_sha: req.expected_head_sha.clone(),
         commit_title: req.commit_title.clone(),
         commit_message: req.commit_message.clone(),
@@ -1358,7 +1378,7 @@ pub(crate) async fn execute_merge_pr_with_resolved_target(
             "workitem_id": workitem_id,
             "pr_number": req.pr_number,
             "merge_commit_sha": receipt.merge_commit_sha,
-            "merge_method": req.merge_method.as_str(),
+            "merge_method": effective_merge_method.as_str(),
             "actor": receipt.actor,
         }),
     )

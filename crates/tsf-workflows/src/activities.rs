@@ -750,6 +750,10 @@ pub enum ImplementEffectKind {
         #[serde(default)]
         options: Vec<String>,
         operator_login: String,
+        /// Optional open PR number when `Rework` requests clarification on a linked Issue, so the
+        /// PR's pinned status comment mirrors that the PR is parked awaiting clarification.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr_number: Option<u64>,
     },
     ClarificationReplyRejected {
         expected_prompt_rev: u32,

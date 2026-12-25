@@ -2889,6 +2889,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     question_md,
                     options,
                     operator_login,
+                    pr_number,
                 } => {
                     self.ticket_add_labels(
                         &bindings,
@@ -2929,6 +2930,25 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             ),
                         )
                         .await?;
+
+                    // When `Rework` requests clarification on a Work item that already has an open
+                    // PR, mirror a concise pointer on the PR's pinned status comment so viewing the
+                    // PR immediately explains why it is parked and where to reply.
+                    if let Some(pr_num) = pr_number.filter(|n| *n != input.issue_number) {
+                        let _ = self
+                            .ticket_upsert_pinned_status(
+                                &bindings,
+                                &input.owner,
+                                &input.repo,
+                                pr_num,
+                                &input.workitem_id,
+                                &format!(
+                                    "Parked on `needs-human` (`NeedsClarification`, `prompt_rev={prompt_rev}`): awaiting human clarification on #{}. Reply on #{} to resume.",
+                                    input.issue_number, input.issue_number
+                                ),
+                            )
+                            .await;
+                    }
 
                     self.record_ledger_run(
                         &input,

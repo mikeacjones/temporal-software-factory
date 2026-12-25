@@ -292,6 +292,9 @@ impl AutonomyCircuitBreakerController {
                 .app_ids_by_owner
                 .get(&repo_entry.owner.to_ascii_lowercase())
                 .copied();
+            let merge_method = BareMirrorStore::in_state_dir(&self.state_dir)
+                .read_repo_merge_method(&repo_entry.owner, &repo_entry.name, None)
+                .unwrap_or_default();
             match self
                 .rulesets
                 .reconcile_protections(&ReconcileRepoProtectionsRequest {
@@ -300,6 +303,7 @@ impl AutonomyCircuitBreakerController {
                     role: repo_entry.role,
                     autonomy_mode: AutonomyMode::HumanMerge,
                     app_integration_id: app_id,
+                    merge_method,
                     dry_run: false,
                 }) {
                 Ok(_) => rulesets_reconciled += 1,

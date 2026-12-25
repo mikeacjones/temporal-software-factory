@@ -621,7 +621,7 @@ probe = "always"
     assert_eq!(pr_rule["parameters"]["require_last_push_approval"], false);
     assert_eq!(
         pr_rule["parameters"]["allowed_merge_methods"],
-        serde_json::json!(["squash"])
+        serde_json::json!(["rebase"])
     );
 
     let checks_rule = rules

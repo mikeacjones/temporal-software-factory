@@ -182,6 +182,7 @@ fn dry_run_plans_protections_without_mutating_github() {
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: true,
         })
         .expect("dry-run reconcile succeeds");
@@ -218,6 +219,7 @@ fn live_reconcile_enforces_working_and_public_release_rulesets_idempotently_and_
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect("first live reconcile succeeds");
@@ -239,6 +241,7 @@ fn live_reconcile_enforces_working_and_public_release_rulesets_idempotently_and_
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect("second live reconcile succeeds");
@@ -273,6 +276,7 @@ fn live_reconcile_enforces_working_and_public_release_rulesets_idempotently_and_
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect("drift repair succeeds");
@@ -289,6 +293,7 @@ fn live_reconcile_enforces_working_and_public_release_rulesets_idempotently_and_
             role: RepoRole::PublicRelease,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect("public_release reconcile succeeds");
@@ -390,6 +395,7 @@ sys.exit(99)
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: Some(424242),
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect_err("wrong operator login must fail closed before mutating rulesets");
@@ -494,6 +500,7 @@ sys.exit(0)
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect_err("GhCliRulesetClient::new() must reject non-operator login by default");
@@ -519,6 +526,7 @@ sys.exit(0)
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         }),
         Err(tsf_adapters::gh_rulesets::GhRulesetsError::UnauthorizedIdentity { .. })
@@ -535,6 +543,7 @@ sys.exit(0)
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect("first live reconcile succeeds as mikeacjones");
@@ -548,6 +557,7 @@ sys.exit(0)
             role: RepoRole::Primary,
             autonomy_mode: AutonomyMode::HumanMerge,
             app_integration_id: None,
+            merge_method: tsf_policy::config::MergeMethod::default(),
             dry_run: false,
         })
         .expect_err("second live reconcile on same client MUST fail closed after account switch");

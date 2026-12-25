@@ -61,7 +61,7 @@ impl GitHubGitHost {
             operator_client: None,
             rulesets_client: None,
             app_integration_ids: BTreeMap::new(),
-            default_merge_method: MergeMethod::Squash,
+            default_merge_method: MergeMethod::default(),
             dry_run_protections: false,
         }
     }

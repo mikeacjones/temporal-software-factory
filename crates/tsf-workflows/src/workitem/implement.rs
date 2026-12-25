@@ -544,6 +544,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                             question_md: nc.question_md,
                             options: nc.options,
                             operator_login,
+                            pr_number: None,
                         },
                     },
                 )

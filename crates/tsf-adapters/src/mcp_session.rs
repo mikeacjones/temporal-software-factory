@@ -512,6 +512,7 @@ impl OnboardingRulesetsPreviewProvider for DefaultOnboardingRulesetsPreviewProvi
                 role: repo_entry.role,
                 autonomy_mode: entry.autonomy_mode,
                 app_integration_id,
+                merge_method: tsf_policy::config::MergeMethod::default(),
                 dry_run: true,
             }) {
                 Ok(report) => reports.push(report),

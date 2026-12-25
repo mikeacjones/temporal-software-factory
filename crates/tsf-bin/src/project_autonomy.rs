@@ -517,6 +517,7 @@ fn reverify_pinned_working_repos(
 /// reports zero pending changes) before returning the graduation failure error (P1 #1).
 fn rollback_and_verify_github_protections(
     gh_client: &GhCliRulesetClient,
+    mirror_store: &tsf_adapters::git_mirror::BareMirrorStore,
     mutated_repos: &[&ProjectRepoEntry],
     restore_mode: AutonomyMode,
     host_app_ids: &BTreeMap<String, u64>,
@@ -531,12 +532,16 @@ fn rollback_and_verify_github_protections(
         let app_integration_id = host_app_ids
             .get(&repo_entry.owner.to_ascii_lowercase())
             .copied();
+        let merge_method = mirror_store
+            .read_repo_merge_method(&repo_entry.owner, &repo_entry.name, None)
+            .unwrap_or_default();
         let restore_req = ReconcileRepoProtectionsRequest {
             owner: repo_entry.owner.clone(),
             repo: repo_entry.name.clone(),
             role: repo_entry.role,
             autonomy_mode: restore_mode,
             app_integration_id,
+            merge_method,
             dry_run: false,
         };
         if let Err(err) = gh_client.reconcile_repo_protections(&restore_req) {
@@ -1067,6 +1072,9 @@ pub fn set_project_autonomy_with_options(
         if !args.dry_run {
             mutated_repos.push(repo_entry);
         }
+        let merge_method = mirror_store
+            .read_repo_merge_method(&repo_entry.owner, &repo_entry.name, None)
+            .unwrap_or_default();
         let protections = match gh_client.reconcile_repo_protections(
             &ReconcileRepoProtectionsRequest {
                 owner: repo_entry.owner.clone(),
@@ -1074,6 +1082,7 @@ pub fn set_project_autonomy_with_options(
                 role: repo_entry.role,
                 autonomy_mode: target_mode,
                 app_integration_id,
+                merge_method,
                 dry_run: args.dry_run,
             },
         ) {
@@ -1086,6 +1095,7 @@ pub fn set_project_autonomy_with_options(
                 if should_rollback_on_failure {
                     return Err(rollback_and_verify_github_protections(
                         &gh_client,
+                        &mirror_store,
                         &mutated_repos,
                         previous_autonomy_mode,
                         &host_app_ids,
@@ -1120,6 +1130,7 @@ pub fn set_project_autonomy_with_options(
                     if should_rollback_on_failure {
                         return Err(rollback_and_verify_github_protections(
                             &gh_client,
+                            &mirror_store,
                             &mutated_repos,
                             previous_autonomy_mode,
                             &host_app_ids,
@@ -1144,6 +1155,7 @@ pub fn set_project_autonomy_with_options(
                 if should_rollback_on_failure {
                     return Err(rollback_and_verify_github_protections(
                         &gh_client,
+                        &mirror_store,
                         &mutated_repos,
                         previous_autonomy_mode,
                         &host_app_ids,
@@ -1206,6 +1218,7 @@ pub fn set_project_autonomy_with_options(
             if should_rollback_on_failure {
                 return Err(rollback_and_verify_github_protections(
                     &gh_client,
+                    &mirror_store,
                     &mutated_repos,
                     previous_autonomy_mode,
                     &host_app_ids,

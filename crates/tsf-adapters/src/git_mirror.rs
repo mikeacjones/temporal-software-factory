@@ -534,6 +534,25 @@ impl BareMirrorStore {
         read_blob_from_git_dir(&mirror_path, rev, file_path)
     }
 
+    /// Resolve `[git].merge_method` from `.tsf.toml` in a repository's bare mirror (checked at
+    /// `base_sha` when provided, falling back to `HEAD`). Returns `None` when the mirror or
+    /// `.tsf.toml` is absent or unreadable.
+    pub fn read_repo_merge_method(
+        &self,
+        owner: &str,
+        repo: &str,
+        base_sha: Option<&str>,
+    ) -> Option<tsf_policy::config::MergeMethod> {
+        let blob = base_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sha| self.read_blob(owner, repo, sha, ".tsf.toml").ok().flatten())
+            .or_else(|| self.read_blob(owner, repo, "HEAD", ".tsf.toml").ok().flatten())?;
+        let raw = String::from_utf8(blob).ok()?;
+        let cfg = tsf_policy::config::RepoConfig::from_toml_str(&raw).ok()?;
+        Some(cfg.git.merge_method)
+    }
+
     /// Read `<commit_sha>:<file_path>` from a bare mirror while FIRST verifying that
     /// `<commit_sha>^{commit}` exists as a readable commit object.
     ///

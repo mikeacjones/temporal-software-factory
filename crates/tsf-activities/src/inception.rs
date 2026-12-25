@@ -405,6 +405,7 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     role: RepoRole::Primary,
                     autonomy_mode: AutonomyMode::HumanMerge,
                     app_integration_id: app_id,
+                    merge_method: tsf_policy::config::MergeMethod::default(),
                     dry_run: false,
                 };
                 tokio::task::spawn_blocking(move || {

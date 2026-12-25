@@ -118,8 +118,13 @@ pub fn desired_github_rulesets_from_intent(
 ) -> (GitHubRulesetSpec, Option<GitHubRulesetSpec>) {
     let allowed_merge_methods = if intent.required_approving_review_count == 0 {
         json!([merge_method.as_str()])
-    } else {
+    } else if merge_method == MergeMethod::Squash {
         json!(["squash", "rebase", "merge"])
+    } else {
+        // Disallow GitHub squash-merge in `human_merge` rulesets unless `[git].merge_method = "squash"`
+        // is explicitly opted in: GitHub always attributes squash commits on App-opened PRs to
+        // `tsf-factory[bot]`, overwriting the human SSH-signed commit Author (#76).
+        json!(["rebase", "merge"])
     };
 
     let mut rules = Vec::new();

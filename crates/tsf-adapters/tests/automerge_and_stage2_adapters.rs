@@ -147,12 +147,9 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
     {
         let g = state.lock().unwrap();
         assert_eq!(g.recorded_merge_bodies.len(), 1);
-        assert_eq!(g.recorded_merge_bodies[0]["merge_method"], "squash");
+        assert_eq!(g.recorded_merge_bodies[0]["merge_method"], "rebase");
         assert_eq!(g.recorded_merge_bodies[0]["sha"], "head11112222");
-        assert_eq!(
-            g.recorded_merge_bodies[0]["commit_title"],
-            "feat: add timer (#52)"
-        );
+        assert!(g.recorded_merge_bodies[0].get("commit_title").is_none());
     }
 
     // 2. 405 Method Not Allowed -> NotMergeable (conflict or branch protection).

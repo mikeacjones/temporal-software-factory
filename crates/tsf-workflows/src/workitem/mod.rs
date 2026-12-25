@@ -196,6 +196,9 @@ macro_rules! execute_project_guarded_activity {
                 {
                     $ctx.state_mut(|s| {
                         s.project_paused = true;
+                        if s.phase_label != "paused_project" {
+                            s.pre_project_pause_phase_label = Some(s.phase_label.clone());
+                        }
                         s.phase_label = "paused_project".into();
                     });
                     if $ctx
@@ -1130,6 +1133,7 @@ pub struct WorkItemWorkflow {
     // Epoch-bounded Rework, operator pause, & conflict state (#33)
     pub(crate) paused: bool,
     pub(crate) project_paused: bool,
+    pub(crate) pre_project_pause_phase_label: Option<String>,
     pub(crate) completed_rework_runs: u64,
     pub(crate) cancelled_rework_runs: u64,
     pub(crate) conflict_rework_attempts_in_epoch: u8,
@@ -3338,13 +3342,26 @@ impl WorkItemWorkflow {
         self.received_signals = self.received_signals.saturating_add(1);
         self.project_paused = paused;
         if paused {
+            if self.phase_label != "paused_project" {
+                self.pre_project_pause_phase_label = Some(self.phase_label.clone());
+            }
             self.phase_label = "paused_project".into();
         } else if self.phase_label == "paused_project" {
-            self.phase_label = if self.paused {
-                "paused_by_operator".into()
-            } else {
-                "idle".into()
-            };
+            self.phase_label = self
+                .pre_project_pause_phase_label
+                .take()
+                .filter(|prev| !prev.is_empty() && prev != "paused_project")
+                .unwrap_or_else(|| {
+                    if self.paused {
+                        "paused_by_operator".into()
+                    } else if self.awaiting_clarification {
+                        "awaiting_clarification".into()
+                    } else if self.halted {
+                        "halted".into()
+                    } else {
+                        "idle".into()
+                    }
+                });
         }
     }
 

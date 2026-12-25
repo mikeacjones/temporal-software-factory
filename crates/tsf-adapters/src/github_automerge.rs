@@ -89,7 +89,7 @@ impl GitHubAppClient {
             .with_permission("contents", "write");
         let token = self.installation_token(owner, &scope, now_secs).await?;
 
-        let effective_method = req.merge_method.unwrap_or(MergeMethod::Squash);
+        let effective_method = req.merge_method.unwrap_or_default();
         let mut payload = serde_json::json!({
             "merge_method": effective_method.as_str(),
             "sha": req.sha,
