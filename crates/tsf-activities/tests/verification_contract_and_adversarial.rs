@@ -621,6 +621,7 @@ struct LocalSandboxRunner {
     workspace_root: std::path::PathBuf,
     start_calls: Mutex<usize>,
     executed_scripts: Mutex<Vec<String>>,
+    streamed_files: Mutex<Vec<(String, usize)>>,
 }
 
 impl LocalSandboxRunner {
@@ -630,12 +631,14 @@ impl LocalSandboxRunner {
             workspace_root: root,
             start_calls: Mutex::new(0),
             executed_scripts: Mutex::new(Vec::new()),
+            streamed_files: Mutex::new(Vec::new()),
         }
     }
 
     fn reset_recordings(&self) {
         *self.start_calls.lock().unwrap() = 0;
         self.executed_scripts.lock().unwrap().clear();
+        self.streamed_files.lock().unwrap().clear();
     }
 }
 
@@ -698,12 +701,24 @@ impl Runner for LocalSandboxRunner {
     fn stream_file_to_guest<'a>(
         &'a self,
         _container_name: &'a str,
-        _guest_path: &'a str,
-        _bytes: &'a [u8],
+        guest_path: &'a str,
+        bytes: &'a [u8],
         _mode: &'a str,
         _owner: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
+        self.streamed_files
+            .lock()
+            .unwrap()
+            .push((guest_path.to_string(), bytes.len()));
+        let path = std::path::PathBuf::from(guest_path);
+        let data = bytes.to_vec();
+        Box::pin(async move {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, &data)?;
+            Ok(())
+        })
     }
 
     fn stream_tar_to_path<'a>(
@@ -2106,8 +2121,8 @@ echo "All ${count} tests passed."
         })
         .unwrap();
 
-    let runner: Arc<dyn Runner> =
-        Arc::new(LocalSandboxRunner::new(tmp.path().join("sandbox82")));
+    let local_runner = Arc::new(LocalSandboxRunner::new(tmp.path().join("sandbox82")));
+    let runner: Arc<dyn Runner> = local_runner.clone();
     let mut cfg = RunnerAdversarialStage1Config::new(state_dir, cache_dir, runner);
     cfg.free_ssd_floor_gib = 0;
     cfg.verify_egress_guard = false;
@@ -2161,7 +2176,7 @@ echo "All ${count} tests passed."
                 owner: "mikeacjones".into(),
                 repo: "demo82".into(),
                 git_host: None,
-                base_sha,
+                base_sha: base_sha.clone(),
                 head_sha: inline_test_sha,
                 pool: RunnerPool::LinuxStandard,
                 timeout_minutes: Some(5),
@@ -2187,5 +2202,87 @@ echo "All ${count} tests passed."
     assert_eq!(
         res_inline.red_on_base_classification,
         Some(RedOnBaseFailureKind::RuntimeTestFailure)
+    );
+
+    // 3. Large inline-test overlay (>150 KiB, exceeding Linux's 128 KiB MAX_ARG_STRLEN) MUST
+    //    stream via `stream_file_to_guest` over stdin and NEVER embed file contents into `sh -c`
+    //    argv (regression test for PR #820 E2BIG silent checkout failure).
+    run_git(&seed, &["checkout", "--force", &base_sha]);
+    let padding = "// padding line to exceed 128 KiB Linux MAX_ARG_STRLEN argv limit\n".repeat(2500);
+    let large_base_content = format!("// FIXED=0\n{padding}pub fn run() void {{}}\n");
+    std::fs::write(seed.join("src/worker.zig"), &large_base_content).unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "large base worker.zig (>150 KiB)"]);
+    let large_base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["push", "origin", "HEAD:refs/heads/tsf/large-base"],
+    );
+
+    let large_head_content = format!(
+        "// FIXED=1\n{padding}pub fn run() void {{}}\n\ntest \"inline regression\" {{\n    // EXPECT_FIXED\n    try testing.expect(true);\n}}\n"
+    );
+    std::fs::write(seed.join("src/worker.zig"), &large_head_content).unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "bugfix with inline test on >150 KiB file"]);
+    let large_head_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["push", "origin", "HEAD:refs/heads/tsf/large-inline-test"],
+    );
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo82".into(),
+            remote_url: remote_bare.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+
+    local_runner.reset_recordings();
+    let res_large = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_810_000_000, 3),
+                workitem_id: "workitem/demo82/3".into(),
+                project_id: "demo82".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo82".into(),
+                git_host: None,
+                base_sha: large_base_sha,
+                head_sha: large_head_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: None,
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::Bugfix),
+                autonomy_mode: AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        res_large.passed,
+        "large (>150 KiB) inline test overlay must pass Stage-1 via stream_file_to_guest: {:?}",
+        res_large.failure_reasons
+    );
+    let streamed = local_runner.streamed_files.lock().unwrap();
+    assert!(
+        streamed
+            .iter()
+            .any(|(path, len)| path.ends_with("src/worker.zig") && *len > 150_000),
+        "expected >150 KiB src/worker.zig overlay to be streamed via stream_file_to_guest, got: {:?}",
+        *streamed
+    );
+    let scripts = local_runner.executed_scripts.lock().unwrap();
+    assert!(
+        scripts.iter().all(|s| s.len() < 4096),
+        "Phase C must NEVER embed overlaid file contents into sh -c argv (max script len = {})",
+        scripts.iter().map(String::len).max().unwrap_or(0)
     );
 }

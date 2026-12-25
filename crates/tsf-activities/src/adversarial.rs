@@ -816,10 +816,10 @@ impl RunnerAdversarialStage1Executor {
                 && cancelled_err.is_none()
             {
                 let checkout_head = format!(
-                    "git checkout --force {} >/dev/null 2>&1 && git clean -fd >/dev/null 2>&1",
+                    "set -e\ngit checkout --force {} && git clean -fd",
                     shell_single_quote(&input.head_sha)
                 );
-                let _ = exec_cancellable_params(CancellableExecParams {
+                match exec_cancellable_params(CancellableExecParams {
                     runner: &self.cfg.runner,
                     container_name: &container_name,
                     workdir: Some(&workdir),
@@ -828,9 +828,22 @@ impl RunnerAdversarialStage1Executor {
                     active_lease: &active_lease,
                     ctx_and_drain: ctx_and_drain.as_ref(),
                 })
-                .await;
+                .await
+                {
+                    Ok(out) if out.exit_code == Some(0) => {}
+                    Ok(out) => {
+                        full_log.push_str(&format!(
+                            "=== Phase A checkout head_sha failed (exit {:?}) ===\n{}\n",
+                            out.exit_code, out.combined_output
+                        ));
+                        runner_failure = Some(RunnerFailureKind::StartFailed);
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                    }
+                }
 
-                if need_phase_a_checks {
+                if need_phase_a_checks && runner_failure.is_none() && cancelled_err.is_none() {
                     match run_checks_and_count_tests(
                         &head_stage1_checks,
                         "head",
@@ -913,10 +926,10 @@ impl RunnerAdversarialStage1Executor {
                 && cancelled_err.is_none()
             {
                 let checkout_base = format!(
-                    "git checkout --force {} >/dev/null 2>&1 && git clean -fd >/dev/null 2>&1",
+                    "set -e\ngit checkout --force {} && git clean -fd",
                     shell_single_quote(&input.base_sha)
                 );
-                let _ = exec_cancellable_params(CancellableExecParams {
+                match exec_cancellable_params(CancellableExecParams {
                     runner: &self.cfg.runner,
                     container_name: &container_name,
                     workdir: Some(&workdir),
@@ -925,9 +938,22 @@ impl RunnerAdversarialStage1Executor {
                     active_lease: &active_lease,
                     ctx_and_drain: ctx_and_drain.as_ref(),
                 })
-                .await;
+                .await
+                {
+                    Ok(out) if out.exit_code == Some(0) => {}
+                    Ok(out) => {
+                        full_log.push_str(&format!(
+                            "=== Phase B checkout base_sha failed (exit {:?}) ===\n{}\n",
+                            out.exit_code, out.combined_output
+                        ));
+                        runner_failure = Some(RunnerFailureKind::StartFailed);
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                    }
+                }
 
-                if need_phase_b_checks {
+                if need_phase_b_checks && runner_failure.is_none() && cancelled_err.is_none() {
                     match run_checks_and_count_tests(
                         &base_stage1_checks,
                         "base",
@@ -1015,7 +1041,7 @@ impl RunnerAdversarialStage1Executor {
             if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
                 if need_phase_c {
                     let mut overlay_script = format!(
-                        "set -e\ngit checkout --force {} >/dev/null 2>&1\ngit clean -fd >/dev/null 2>&1\n",
+                        "set -e\ngit checkout --force {} && git clean -fd\n",
                         shell_single_quote(&input.base_sha)
                     );
                     for tp in &checkout_from_head_paths {
@@ -1028,10 +1054,7 @@ impl RunnerAdversarialStage1Executor {
                             shell_single_quote(tp),
                         ));
                     }
-                    for (rel_path, overlaid_content) in &phase_c_file_overlays {
-                        append_heredoc_write_cmd(&mut overlay_script, rel_path, overlaid_content);
-                    }
-                    let _ = exec_cancellable_params(CancellableExecParams {
+                    match exec_cancellable_params(CancellableExecParams {
                         runner: &self.cfg.runner,
                         container_name: &container_name,
                         workdir: Some(&workdir),
@@ -1040,7 +1063,48 @@ impl RunnerAdversarialStage1Executor {
                         active_lease: &active_lease,
                         ctx_and_drain: ctx_and_drain.as_ref(),
                     })
-                    .await;
+                    .await
+                    {
+                        Ok(out) if out.exit_code == Some(0) => {}
+                        Ok(out) => {
+                            full_log.push_str(&format!(
+                                "=== Phase C checkout base_sha / transplant failed (exit {:?}) ===\n{}\n",
+                                out.exit_code, out.combined_output
+                            ));
+                            runner_failure = Some(RunnerFailureKind::StartFailed);
+                        }
+                        Err(act_err) => {
+                            cancelled_err = Some(act_err);
+                        }
+                    }
+
+                    // Stream grafted file overlays over stdin (`stream_file_to_guest`) instead of
+                    // embedding file contents into `sh -c` argv so large source files (>128 KiB
+                    // Linux `MAX_ARG_STRLEN`) never fail with `E2BIG` or leave the tree on head.
+                    if runner_failure.is_none() && cancelled_err.is_none() {
+                        for (rel_path, overlaid_content) in &phase_c_file_overlays {
+                            let guest_path =
+                                format!("{}/{}", workdir.trim_end_matches('/'), rel_path);
+                            if let Err(err) = self
+                                .cfg
+                                .runner
+                                .stream_file_to_guest(
+                                    &container_name,
+                                    &guest_path,
+                                    overlaid_content.as_bytes(),
+                                    "0644",
+                                    None,
+                                )
+                                .await
+                            {
+                                full_log.push_str(&format!(
+                                    "=== Phase C stream_file_to_guest({rel_path}) failed: {err} ===\n"
+                                ));
+                                runner_failure = Some(RunnerFailureKind::StartFailed);
+                                break;
+                            }
+                        }
+                    }
 
                     let mut combined_red_out = String::new();
                     let mut first_fail_exit: Option<i32> = None;
@@ -1058,60 +1122,64 @@ impl RunnerAdversarialStage1Executor {
                         }
                     }
 
-                    for (step_name, cmd) in &verification_cmds {
-                        match exec_cancellable_params(CancellableExecParams {
-                            runner: &self.cfg.runner,
-                            container_name: &container_name,
-                            workdir: Some(&workdir),
-                            script: cmd,
-                            cache_dir: &self.cfg.cache_dir,
-                            active_lease: &active_lease,
-                            ctx_and_drain: ctx_and_drain.as_ref(),
-                        })
-                        .await
-                        {
-                            Ok(out) => {
-                                full_log.push_str(&format!(
-                                    "=== red-on-base step: {step_name} (exit {:?}) ===\n{}\n",
-                                    out.exit_code, out.combined_output
-                                ));
-                                combined_red_out.push_str(&out.combined_output);
-                                if !combined_red_out.ends_with('\n') {
-                                    combined_red_out.push('\n');
-                                }
-                                if out.exit_code != Some(0) {
-                                    first_fail_exit = out.exit_code.or(Some(1));
-                                    let oom_hit = out.exit_code == Some(137)
-                                        || self
-                                            .cfg
-                                            .runner
-                                            .inspect_oom(&container_name)
-                                            .await
-                                            .is_ok_and(|insp| insp.is_oom());
-                                    if oom_hit {
-                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
+                    if runner_failure.is_none() && cancelled_err.is_none() {
+                        for (step_name, cmd) in &verification_cmds {
+                            match exec_cancellable_params(CancellableExecParams {
+                                runner: &self.cfg.runner,
+                                container_name: &container_name,
+                                workdir: Some(&workdir),
+                                script: cmd,
+                                cache_dir: &self.cfg.cache_dir,
+                                active_lease: &active_lease,
+                                ctx_and_drain: ctx_and_drain.as_ref(),
+                            })
+                            .await
+                            {
+                                Ok(out) => {
+                                    full_log.push_str(&format!(
+                                        "=== red-on-base step: {step_name} (exit {:?}) ===\n{}\n",
+                                        out.exit_code, out.combined_output
+                                    ));
+                                    combined_red_out.push_str(&out.combined_output);
+                                    if !combined_red_out.ends_with('\n') {
+                                        combined_red_out.push('\n');
                                     }
+                                    if out.exit_code != Some(0) {
+                                        first_fail_exit = out.exit_code.or(Some(1));
+                                        let oom_hit = out.exit_code == Some(137)
+                                            || self
+                                                .cfg
+                                                .runner
+                                                .inspect_oom(&container_name)
+                                                .await
+                                                .is_ok_and(|insp| insp.is_oom());
+                                        if oom_hit {
+                                            runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                        }
+                                        break;
+                                    }
+                                }
+                                Err(act_err) => {
+                                    cancelled_err = Some(act_err);
                                     break;
                                 }
-                            }
-                            Err(act_err) => {
-                                cancelled_err = Some(act_err);
-                                break;
                             }
                         }
                     }
 
-                    let final_red_exit = first_fail_exit.unwrap_or(0);
-                    red_on_base_exit_code = Some(final_red_exit);
-                    let kind =
-                        classify_red_on_base_failure(&combined_red_out, Some(final_red_exit));
-                    red_on_base_classification = Some(kind);
-                    transplant_result = Some(TransplantExecutionResult {
-                        transplanted_paths: transplanted_test_paths.clone(),
-                        failure_kind_on_base: kind,
-                        passed_on_head: head_checks_passed,
-                        base_output_excerpt: truncate_tail(&combined_red_out, 4096),
-                    });
+                    if runner_failure.is_none() && cancelled_err.is_none() {
+                        let final_red_exit = first_fail_exit.unwrap_or(0);
+                        red_on_base_exit_code = Some(final_red_exit);
+                        let kind =
+                            classify_red_on_base_failure(&combined_red_out, Some(final_red_exit));
+                        red_on_base_classification = Some(kind);
+                        transplant_result = Some(TransplantExecutionResult {
+                            transplanted_paths: transplanted_test_paths.clone(),
+                            failure_kind_on_base: kind,
+                            passed_on_head: head_checks_passed,
+                            base_output_excerpt: truncate_tail(&combined_red_out, 4096),
+                        });
+                    }
                 } else {
                     if skip_phase_c {
                         full_log.push_str(&format!(
@@ -3555,26 +3623,6 @@ fn adv_runner_failed(
         stage2_required: false,
         stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
     }
-}
-
-fn append_heredoc_write_cmd(script: &mut String, path: &str, content: &str) {
-    let mut suffix = 0u32;
-    let delim = loop {
-        let cand = format!("__TSF_STAGE1_OVERLAY_{suffix}__");
-        if !content.contains(&cand) {
-            break cand;
-        }
-        suffix = suffix.saturating_add(1);
-    };
-    script.push_str(&format!(
-        "cat <<'{delim}' > {}\n",
-        shell_single_quote(path)
-    ));
-    script.push_str(content);
-    if !content.ends_with('\n') {
-        script.push('\n');
-    }
-    script.push_str(&format!("{delim}\n"));
 }
 
 fn read_git_changed_paths(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> Vec<String> {
