@@ -147,8 +147,16 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
             })?;
 
-            let (pr_number, pr_title, pr_draft, pr_head_ref, pr_head_sha, pr_base_ref, pr_base_sha) =
-                if target_git_host != GitHostId::github() {
+            let (
+                pr_number,
+                pr_title,
+                pr_draft,
+                pr_head_ref,
+                pr_head_sha,
+                pr_base_ref,
+                pr_base_sha,
+                pr_mergeable,
+            ) = if target_git_host != GitHostId::github() {
                     let host = self.git_hosts.get(&target_git_host).ok_or_else(|| {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                             format!(
@@ -181,6 +189,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         snap.head_sha,
                         snap.base_branch,
                         snap.base_sha,
+                        snap.mergeable,
                     )
                 } else {
                     let gh = self.github.as_ref().ok_or_else(|| {
@@ -200,6 +209,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         pr.head_sha,
                         pr.base_ref,
                         pr.base_sha,
+                        pr.mergeable,
                     )
                 };
 
@@ -212,7 +222,15 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 .base_sha_hint
                 .clone()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(pr_base_sha);
+                .unwrap_or_else(|| pr_base_sha.clone());
+            // Live base-branch tip from the PR snapshot (used to keep `origin/<base_branch>`
+            // fresh and detect base-branch merge conflicts even when `base_sha_hint` points to
+            // the PR's original merge-base).
+            let live_base_sha = if !pr_base_sha.is_empty() {
+                pr_base_sha
+            } else {
+                base_sha.clone()
+            };
             let head_branch = if !pr_head_ref.is_empty() {
                 pr_head_ref
             } else {
@@ -224,7 +242,8 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 "main".into()
             };
 
-            // 1. Sync provider-qualified bare mirror so `base_sha` and `head_sha` are ready.
+            // 1. Sync provider-qualified bare mirror so `base_sha`, `live_base_sha`, and
+            //    `head_sha` (plus `refs/heads/<base_branch>`) are up-to-date.
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
                 .repo_mirror_path_for_host(&target_git_host, &input.owner, &input.repo)
@@ -233,9 +252,15 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         format!("invalid repository identifier: {e}"),
                     )))
                 })?;
+            let mirror_base_ref_stale = !live_base_sha.is_empty()
+                && !base_branch.is_empty()
+                && mirror_ref_sha(&mirror_dir, &format!("refs/heads/{base_branch}")).as_deref()
+                    != Some(live_base_sha.as_str());
             let needs_sync = !mirror_dir.exists()
                 || (!head_sha.is_empty() && !git_commit_exists(&mirror_dir, &head_sha))
-                || (!base_sha.is_empty() && !git_commit_exists(&mirror_dir, &base_sha));
+                || (!base_sha.is_empty() && !git_commit_exists(&mirror_dir, &base_sha))
+                || (!live_base_sha.is_empty() && !git_commit_exists(&mirror_dir, &live_base_sha))
+                || mirror_base_ref_stale;
             if needs_sync
                 && (self.github_app_client.is_some()
                     || self.git_remote_base_url.is_some()
@@ -489,10 +514,10 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
 
                 ReworkTriggerSpec::BaseMergeConflict { rebase_allowed } => {
                     let conflicted_files =
-                        detect_conflicted_files(&mirror_dir, &base_sha, &head_sha);
+                        detect_conflicted_files(&mirror_dir, &live_base_sha, &head_sha);
                     ActiveFailurePacket::BaseMergeConflict {
                         base_branch: base_branch.clone(),
-                        base_sha: base_sha.clone(),
+                        base_sha: live_base_sha.clone(),
                         head_branch: head_branch.clone(),
                         head_sha: head_sha.clone(),
                         conflicted_files,
@@ -595,7 +620,11 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 ),
             };
 
-            let packet = build_rework_prompt_packet(&ReworkPromptInput {
+            let is_explicit_conflict = matches!(
+                active_failure,
+                ActiveFailurePacket::BaseMergeConflict { .. }
+            );
+            let mut packet = build_rework_prompt_packet(&ReworkPromptInput {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
                 pr_number,
@@ -611,6 +640,18 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 prior_attempts,
                 discoveries,
             });
+            if !is_explicit_conflict {
+                let incidental_conflicts =
+                    detect_conflicted_files(&mirror_dir, &live_base_sha, &head_sha);
+                if !incidental_conflicts.is_empty() || pr_mergeable == Some(false) {
+                    append_incidental_merge_conflict_notice(
+                        &mut packet.markdown,
+                        &base_branch,
+                        &live_base_sha,
+                        &incidental_conflicts,
+                    );
+                }
+            }
 
             let mut broker_commits = Vec::new();
             if !head_sha.is_empty() {
@@ -701,4 +742,112 @@ fn detect_conflicted_files(mirror_dir: &Path, base_sha: &str, head_sha: &str) ->
         files.insert(trimmed.to_string());
     }
     files.into_iter().collect()
+}
+
+fn mirror_ref_sha(mirror_dir: &Path, refname: &str) -> Option<String> {
+    if !mirror_dir.exists() || refname.is_empty() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["rev-parse", "--verify", "--quiet", refname])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+fn append_incidental_merge_conflict_notice(
+    markdown: &mut String,
+    base_branch: &str,
+    live_base_sha: &str,
+    conflicted_files: &[String],
+) {
+    markdown.push_str("\n\n## Incidental Base-Branch Merge Conflict\n\n");
+    markdown.push_str(&format!(
+        "This PR branch currently has a merge conflict against the live `{base_branch}` tip (`{live_base_sha}`). \
+In addition to addressing the active failure above, merge `origin/{base_branch}` (`git merge origin/{base_branch}`) \
+and resolve all conflict markers cleanly before committing and calling `submit_proposal`, so this rework pass produces \
+a directly mergeable PR without requiring a separate conflict-resolution cycle.\n"
+    ));
+    if !conflicted_files.is_empty() {
+        markdown.push_str("\nConflicted files detected against live base:\n");
+        for path in conflicted_files {
+            markdown.push_str(&format!("- `{path}`\n"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "TSF Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "TSF Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn detect_conflicted_files_uses_live_base_sha_and_formats_incidental_conflict_notice() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--initial-branch=main"]);
+        fs::write(repo.join("shared.zig"), "const x = 1;\n").unwrap();
+        git(&repo, &["add", "shared.zig"]);
+        git(&repo, &["commit", "-m", "base"]);
+        let stale_base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "-b", "feature"]);
+        fs::write(repo.join("shared.zig"), "const x = 2;\n").unwrap();
+        git(&repo, &["add", "shared.zig"]);
+        git(&repo, &["commit", "-m", "feature edit"]);
+        let head_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "main"]);
+        fs::write(repo.join("shared.zig"), "const x = 3;\n").unwrap();
+        git(&repo, &["add", "shared.zig"]);
+        git(&repo, &["commit", "-m", "main edit"]);
+        let live_base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        let git_dir = repo.join(".git");
+        assert!(
+            detect_conflicted_files(&git_dir, &stale_base_sha, &head_sha).is_empty(),
+            "stale ancestor base_sha hides conflict"
+        );
+        let conflicts = detect_conflicted_files(&git_dir, &live_base_sha, &head_sha);
+        assert_eq!(conflicts, vec!["shared.zig".to_string()]);
+        assert_eq!(
+            mirror_ref_sha(&git_dir, "refs/heads/main").as_deref(),
+            Some(live_base_sha.as_str())
+        );
+
+        let mut md = "# Rework".to_string();
+        append_incidental_merge_conflict_notice(&mut md, "main", &live_base_sha, &conflicts);
+        assert!(md.contains("Incidental Base-Branch Merge Conflict"), "{md}");
+        assert!(md.contains("git merge origin/main"), "{md}");
+        assert!(md.contains("`shared.zig`"), "{md}");
+        assert!(md.contains(&live_base_sha), "{md}");
+    }
 }
