@@ -526,3 +526,109 @@ diff --git a/src/new_feature.zig b/src/new_feature.zig
         "Bugfix with grafted inline test failing at runtime on base must pass: {bugfix_inline:?}"
     );
 }
+
+#[test]
+fn phase_a_tampering_short_circuit_does_not_emit_false_missing_tests_error_when_test_globs_present()
+{
+    let diff_with_skip_in_test_file = "\
+diff --git a/src/client.zig b/src/client.zig
+--- a/src/client.zig
++++ b/src/client.zig
+@@ -1,2 +1,3 @@
+ pub fn pause() void {}
++pub fn reset() void {}
+diff --git a/src/client_test.zig b/src/client_test.zig
+--- a/src/client_test.zig
++++ b/src/client_test.zig
+@@ -1,2 +1,6 @@
+ test \"existing\" {}
++test \"reset\" {
++    if (!enabled) return error.SkipZigTest;
++    try std.testing.expect(true);
++}
+";
+
+    // When Phase A short-circuits before Phase C (`transplant_result: None`), a PR that
+    // actually modified `test_globs` files must report ONLY the skip tampering finding — never
+    // a misleading "without adding any test_globs tests" error.
+    let new_feat = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
+        expected_change_kind: ChangeKind::NewFeature,
+        changed_paths: vec!["src/client.zig".into(), "src/client_test.zig".into()],
+        test_globs: vec!["**/*_test.zig".into()],
+        allow_untested_globs: Vec::new(),
+        unified_diff: diff_with_skip_in_test_file.into(),
+        base_executed_tests: None,
+        head_executed_tests: None,
+        expect_fail_on_base_results: Vec::new(),
+        transplant_result: None,
+    });
+    assert!(!new_feat.passed);
+    assert!(
+        new_feat
+            .failure_reasons
+            .iter()
+            .any(|r| r.contains("newly added test skip")),
+        "must report skip tampering: {:?}",
+        new_feat.failure_reasons
+    );
+    assert!(
+        !new_feat
+            .failure_reasons
+            .iter()
+            .any(|r| r.contains("without adding any test_globs tests")),
+        "must NOT emit false missing-tests error when test_globs files were modified: {:?}",
+        new_feat.failure_reasons
+    );
+
+    // Same for Bugfix short-circuit when test_globs were modified.
+    let bugfix = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
+        expected_change_kind: ChangeKind::Bugfix,
+        changed_paths: vec!["src/client.zig".into(), "src/client_test.zig".into()],
+        test_globs: vec!["**/*_test.zig".into()],
+        allow_untested_globs: Vec::new(),
+        unified_diff: diff_with_skip_in_test_file.into(),
+        base_executed_tests: None,
+        head_executed_tests: None,
+        expect_fail_on_base_results: Vec::new(),
+        transplant_result: None,
+    });
+    assert!(!bugfix.passed);
+    assert!(
+        !bugfix
+            .failure_reasons
+            .iter()
+            .any(|r| r.contains("without adding or updating any test_globs")),
+        "must NOT emit false missing-tests error on bugfix short-circuit: {:?}",
+        bugfix.failure_reasons
+    );
+
+    // Contrast: if ZERO test_globs files were modified, the missing-tests finding IS still reported.
+    let no_tests_diff = "\
+diff --git a/src/client.zig b/src/client.zig
+--- a/src/client.zig
++++ b/src/client.zig
+@@ -1,2 +1,2 @@
+-try testing.expect(true);
++return error.SkipZigTest;
+";
+    let missing_tests = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
+        expected_change_kind: ChangeKind::NewFeature,
+        changed_paths: vec!["src/client.zig".into()],
+        test_globs: vec!["**/*_test.zig".into()],
+        allow_untested_globs: Vec::new(),
+        unified_diff: no_tests_diff.into(),
+        base_executed_tests: None,
+        head_executed_tests: None,
+        expect_fail_on_base_results: Vec::new(),
+        transplant_result: None,
+    });
+    assert!(!missing_tests.passed);
+    assert!(
+        missing_tests
+            .failure_reasons
+            .iter()
+            .any(|r| r.contains("without adding any test_globs tests")),
+        "when zero test_globs files were modified, missing-tests error must still fire: {:?}",
+        missing_tests.failure_reasons
+    );
+}

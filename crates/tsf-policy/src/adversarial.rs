@@ -1543,12 +1543,23 @@ pub fn evaluate_stage1_adversarial(
     //    unless all modified paths match `base_sha`-anchored `allow_untested_globs`.
     let allow_untested_exempt =
         all_paths_allow_untested(&input.changed_paths, &input.allow_untested_globs);
+    // When Phase A static diff tampering short-circuits Stage-1 BEFORE Phase C runs
+    // (`transplant_result == None`), do not emit a misleading "without adding any test_globs
+    // tests" error if the PR actually modified `test_globs` files — only report the true
+    // Phase-A tampering findings.
+    let phase_c_short_circuited_by_tampering = !tampering.is_clean()
+        && input.transplant_result.is_none()
+        && !partition_test_glob_paths(&input.changed_paths, &input.test_globs)
+            .test_paths
+            .is_empty();
 
     if !allow_untested_exempt {
         match input.expected_change_kind {
             ChangeKind::Bugfix => match &input.transplant_result {
                 None => {
-                    if input.expect_fail_on_base_results.is_empty() {
+                    if input.expect_fail_on_base_results.is_empty()
+                        && !phase_c_short_circuited_by_tampering
+                    {
                         failure_reasons.push(
                             "bugfix change modified code outside allow_untested_globs without adding or updating any test_globs regression test"
                                 .into(),
@@ -1601,7 +1612,10 @@ pub fn evaluate_stage1_adversarial(
 
                 match &input.transplant_result {
                     None => {
-                        if input.expect_fail_on_base_results.is_empty() && !has_inline_tests {
+                        if input.expect_fail_on_base_results.is_empty()
+                            && !has_inline_tests
+                            && !phase_c_short_circuited_by_tampering
+                        {
                             failure_reasons.push(
                                 "new_feature change modified code outside allow_untested_globs without adding any test_globs tests"
                                     .into(),
