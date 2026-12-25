@@ -226,10 +226,52 @@ pub fn compute_contract_sha256(contract: &VerificationContract) -> String {
 }
 
 /// Render a [`VerificationContract`] as a canonical `<!-- tsf-verification-contract ... -->` HTML marker.
+///
+/// Escapes `-->` and `<!--` using standard RFC 8259 JSON `\uXXXX` escapes so literal HTML
+/// comment tokens or arrows inside contract strings (e.g. `<!-- example: unchecked -->`)
+/// never prematurely terminate the enclosing HTML comment in GitHub Markdown or on round-trip
+/// parsing.
 pub fn render_verification_contract_marker(contract: &VerificationContract) -> String {
     let json = serde_json::to_string_pretty(contract)
-        .expect("VerificationContract JSON serialization cannot fail");
+        .expect("VerificationContract JSON serialization cannot fail")
+        .replace("-->", "--\\u003e")
+        .replace("<!--", "\\u003c!--");
     format!("{VERIFICATION_CONTRACT_MARKER_PREFIX}\n{json}\n-->")
+}
+
+/// Find the byte offset of the closing `-->` delimiter for a `<!-- tsf-verification-contract`
+/// marker without truncating on literal `-->` substrings inside JSON string values.
+pub fn find_verification_contract_marker_end(after_prefix: &str) -> Option<usize> {
+    let bytes = after_prefix.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes[i..].starts_with(b"-->") {
+            return Some(i);
+        }
+        i += 1;
+    }
+    // Fallback for malformed markers containing an unclosed quote before `-->` so callers fail
+    // closed with `InvalidJson` rather than silently misreporting `UnclosedMarker`.
+    after_prefix.find("-->")
 }
 
 /// Extract and validate a trusted `<!-- tsf-verification-contract ... -->` JSON block after
@@ -255,7 +297,7 @@ pub fn parse_verification_contract(
             rest = after_prefix;
             continue;
         }
-        let Some(end) = after_prefix.find("-->") else {
+        let Some(end) = find_verification_contract_marker_end(after_prefix) else {
             return Err(ContractParseError::UnclosedMarker);
         };
         let raw_inner = after_prefix[..end].trim();

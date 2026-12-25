@@ -432,7 +432,12 @@ fn strip_comment_blocks_with_prefix(input: &str, prefix: &str) -> String {
     while let Some(start) = rest.find(prefix) {
         out.push_str(&rest[..start]);
         let after_prefix = &rest[start + prefix.len()..];
-        if let Some(end) = after_prefix.find("-->") {
+        let end_opt = if prefix == VERIFICATION_CONTRACT_MARKER_PREFIX {
+            crate::contract::find_verification_contract_marker_end(after_prefix)
+        } else {
+            after_prefix.find("-->")
+        };
+        if let Some(end) = end_opt {
             rest = &after_prefix[end + 3..];
         } else {
             // Unclosed marker: drop remainder rather than leaving broken HTML comment.
@@ -442,6 +447,16 @@ fn strip_comment_blocks_with_prefix(input: &str, prefix: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Returns `true` when `text` (issue body or explore prompt packet) carries a `tsf:decompose`
+/// child marker (`<!-- tsf-decompose:` or `<!-- tsf-plan-item: decompose:`).
+///
+/// Decomposed child issues created under `tsf:intake` must remain parked quietly awaiting
+/// `/tsf approve-plan` (and upstream blocker resolution) instead of firing automatic
+/// `IntakeTriage` `Explore` runs against stale `main` before the plan is approved.
+pub fn has_decompose_child_marker(text: &str) -> bool {
+    text.contains(DECOMPOSE_MARKER_PREFIX) || text.contains("<!-- tsf-plan-item: decompose:")
 }
 
 /// Render the canonical GitHub issue body for a decomposed child sub-issue, stamping both

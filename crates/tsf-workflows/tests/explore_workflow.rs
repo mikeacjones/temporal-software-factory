@@ -2538,3 +2538,189 @@ async fn explore_needs_decompose_routes_directly_to_decompose() {
 
     env.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decompose_child_under_tsf_intake_parks_quietly_and_existing_contract_clears_running_explore_phase()
+{
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // Case 1: Decompose child issue under `tsf:intake` WITHOUT a contract must park quietly in
+    // `parked_decompose_intake` with zero automatic Explore agent runs.
+    let decompose_body = "<!-- tsf-decompose: parent=52 node=docs-and-parity -->\n\nPart of #52 · Depends on #804, #805\n\nDocument drivers.";
+    let decompose_body_sha = compute_issue_body_sha256(decompose_body);
+
+    let state = Arc::new(Mutex::new(ScriptedExploreState {
+        issue_title: "Document drivers".into(),
+        issue_body: decompose_body.into(),
+        issue_state: "open".into(),
+        labels: vec!["tsf:intake".into()],
+        comments: Vec::new(),
+        base_sha: "base555555555555555555555555555555555555".into(),
+        ..Default::default()
+    }));
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+                .register_workflow::<CapacityCoordinatorWorkflow>()
+                .unwrap()
+                .register_workflow::<WorkItemWorkflow>()
+                .unwrap()
+                .register_workflow::<RunWorkflow>()
+                .unwrap()
+                .register_activities(ScriptedExploreActivities {
+                    state: Arc::clone(&state),
+                })
+                .build();
+            let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+                .register_activities(ScriptedExploreActivities {
+                    state: Arc::clone(&state),
+                })
+                .build();
+
+            let mut orch_w = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+            let mut runner_w = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+            let orch_sd = orch_w.shutdown_handle();
+            let runner_sd = runner_w.shutdown_handle();
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let wf_id_1 = workitem_issue_workflow_id("mikeacjones", "demo", 893);
+            let handle_1 = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    explore_delivery_input(893, false),
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-893-intake".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("tsf-factory[bot]".into()),
+                        payload_summary: "labeled tsf:intake".into(),
+                        issue_number: Some(893),
+                        by_human: Some(false),
+                        label: Some("tsf:intake".into()),
+                        has_tsf_intake_label: Some(true),
+                        issue_body_sha256: Some(decompose_body_sha),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id_1).build(),
+                )
+                .await
+                .unwrap();
+
+            let mut parked_snap: Option<WorkItemWorkflowSnapshot> = None;
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle_1
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "parked_decompose_intake" {
+                    parked_snap = Some(snap);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let parked_snap = parked_snap
+                .expect("decompose child under tsf:intake must park in parked_decompose_intake");
+            assert_eq!(parked_snap.completed_explore_runs, 0);
+            assert!(
+                state.lock().unwrap().explore_agent_inputs.is_empty(),
+                "decompose child under tsf:intake must not launch Explore agent runs"
+            );
+
+            handle_1
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_1.get_result(Default::default()).await.unwrap();
+
+            // Case 2: Non-decompose `tsf:intake` issue with a pre-existing embedded contract must
+            // short-circuit without launching Explore AND transition phase_label to `explore_completed`
+            // (never stuck on `running_explore`).
+            let pre_contract = sample_contract(ChangeKind::Bugfix, "cargo test existing_contract");
+            let pre_contract_sha = compute_contract_sha256(&pre_contract);
+            let normal_body = format!(
+                "Fix widget.\n\n{}\n",
+                tsf_policy::contract::render_verification_contract_marker(&pre_contract)
+            );
+            let normal_body_sha = compute_issue_body_sha256(&normal_body);
+            {
+                let mut st = state.lock().unwrap();
+                st.issue_title = "Fix widget".into();
+                st.issue_body = normal_body;
+                st.labels = vec!["tsf:intake".into()];
+            }
+
+            let wf_id_2 = workitem_issue_workflow_id("mikeacjones", "demo", 894);
+            let handle_2 = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    explore_delivery_input(894, false),
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-894-intake".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some(DEFAULT_OPERATOR_LOGIN.into()),
+                        payload_summary: "labeled tsf:intake".into(),
+                        issue_number: Some(894),
+                        by_human: Some(true),
+                        label: Some("tsf:intake".into()),
+                        has_tsf_intake_label: Some(true),
+                        issue_body_sha256: Some(normal_body_sha),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id_2).build(),
+                )
+                .await
+                .unwrap();
+
+            let mut completed_snap: Option<WorkItemWorkflowSnapshot> = None;
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle_2
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "explore_completed" {
+                    completed_snap = Some(snap);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let completed_snap = completed_snap
+                .expect("existing-contract tsf:intake ticket must transition out of running_explore to explore_completed");
+            assert_eq!(completed_snap.contract_sha256.as_deref(), Some(pre_contract_sha.as_str()));
+            assert_eq!(completed_snap.completed_explore_runs, 0);
+            assert!(
+                state.lock().unwrap().explore_agent_inputs.is_empty(),
+                "existing-contract short-circuit must not launch Explore agent runs"
+            );
+
+            handle_2
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_2.get_result(Default::default()).await.unwrap();
+
+            runner_sd();
+            orch_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}

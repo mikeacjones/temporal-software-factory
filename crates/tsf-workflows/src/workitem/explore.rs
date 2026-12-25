@@ -142,6 +142,30 @@ async fn execute_explore_core(
         return Ok(ExploreRunOutcome::HaltedOrParked);
     }
 
+    // Parked `tsf:decompose` child issues under `tsf:intake` must NOT trigger automatic `Explore`
+    // runs before `/tsf approve-plan` (and before upstream `blocked_by` slices land on `main`).
+    // Lock any already-embedded VerificationContract and park quietly until promoted to `tsf:ready`.
+    if mode == ExploreTriggerMode::IntakeTriage
+        && tsf_policy::decompose::has_decompose_child_marker(&explore_ctx.prompt_packet_md)
+        && ctx.patched(super::P4H_PARK_DECOMPOSE_INTAKE_AND_EXPLORE_PHASE_PATCH)
+    {
+        ctx.state_mut(|s| {
+            if let (Some(existing_contract), Some(existing_c_sha)) = (
+                explore_ctx.existing_verification_contract.clone(),
+                explore_ctx.existing_contract_sha256.clone(),
+            ) {
+                s.verification_contract = Some(existing_contract);
+                s.contract_sha256 = Some(existing_c_sha);
+            }
+            s.last_explored_body_sha256 = Some(explore_ctx.issue_body_sha256.clone());
+            s.awaiting_clarification = false;
+            s.halted = false;
+            s.last_fault_code = None;
+            s.phase_label = "parked_decompose_intake".into();
+        });
+        return Ok(ExploreRunOutcome::HaltedOrParked);
+    }
+
     // If a trusted VerificationContract already exists for the current body (e.g. Decompose child
     // or human-authored contract on a `tsf:intake` ticket), lock `(issue_body_sha256, contract_sha256)`
     // without spending a duplicate automatic `Explore` pass (ExplicitExplore still runs on demand).
@@ -151,6 +175,11 @@ async fn execute_explore_core(
             explore_ctx.existing_contract_sha256.clone(),
         )
     {
+        let proceed = mode == ExploreTriggerMode::PreCodeSynthesis
+            || explore_ctx.has_tsf_ready_label
+            || proceed_to_implement_if_ready;
+        let update_parked_phase =
+            !proceed && ctx.patched(super::P4H_PARK_DECOMPOSE_INTAKE_AND_EXPLORE_PHASE_PATCH);
         ctx.state_mut(|s| {
             s.verification_contract = Some(existing_contract.clone());
             s.contract_sha256 = Some(existing_c_sha.clone());
@@ -158,10 +187,10 @@ async fn execute_explore_core(
             s.awaiting_clarification = false;
             s.halted = false;
             s.last_fault_code = None;
+            if update_parked_phase {
+                s.phase_label = "explore_completed".into();
+            }
         });
-        let proceed = mode == ExploreTriggerMode::PreCodeSynthesis
-            || explore_ctx.has_tsf_ready_label
-            || proceed_to_implement_if_ready;
         return Ok(ExploreRunOutcome::ReadyWithContract {
             contract: existing_contract,
             contract_sha256: existing_c_sha,

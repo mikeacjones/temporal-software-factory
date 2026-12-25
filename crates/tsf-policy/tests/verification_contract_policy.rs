@@ -1252,6 +1252,76 @@ checks = [
     );
 }
 
+#[test]
+fn verification_contract_marker_escapes_and_parses_embedded_html_comment_delimiters() {
+    use tsf_policy::decompose::render_decomposed_child_issue_body;
+    use tsf_policy::mcp::ChildSpec;
+
+    let contract = VerificationContract {
+        expected_change_kind: ChangeKind::Chore,
+        verifications: vec![ContractCheck {
+            name: "readme-check".into(),
+            cmd: "zig build readme-check".into(),
+            tier: CheckTier::Hermetic,
+            expect_fail_on_base: false,
+        }],
+        must_touch_globs: vec!["README.md".into(), "PARITY.md".into()],
+        must_not_modify_globs: vec!["src/**".into()],
+        behavioral_criteria: vec![
+            "Positive: docs render cleanly and a --> b arrow is preserved.".into(),
+            "Negative: README.md contains no `<!-- example: unchecked -->` blocks.".into(),
+        ],
+    };
+
+    let expected_sha = compute_contract_sha256(&contract);
+    let rendered = render_verification_contract_marker(&contract);
+
+    // Escaped marker must contain ONLY the single closing `-->` at the end.
+    assert_eq!(
+        rendered.matches("-->").count(),
+        1,
+        "rendered marker must escape embedded `-->` tokens: {rendered}"
+    );
+    assert!(
+        rendered.ends_with("\n-->"),
+        "rendered marker must terminate with closing HTML comment"
+    );
+
+    let parsed = parse_verification_contract(&rendered)
+        .expect("parse rendered marker")
+        .expect("contract present");
+    assert_eq!(parsed.contract, contract);
+    assert_eq!(parsed.contract_sha256, expected_sha);
+
+    // Legacy unescaped marker (already posted on GitHub, e.g. #807) must ALSO parse cleanly.
+    let unescaped_json = serde_json::to_string_pretty(&contract).unwrap();
+    let legacy_body = format!(
+        "Intro text.\n\n<!-- tsf-verification-contract\n{unescaped_json}\n-->\n"
+    );
+    let parsed_legacy = parse_verification_contract(&legacy_body)
+        .expect("parse legacy unescaped marker")
+        .expect("legacy contract present");
+    assert_eq!(parsed_legacy.contract, contract);
+    assert_eq!(parsed_legacy.contract_sha256, expected_sha);
+
+    // Decompose body re-render strips a legacy unescaped marker cleanly without leaking JSON.
+    let child = ChildSpec {
+        id: "docs-and-parity".into(),
+        title: "Docs and parity".into(),
+        body_md: legacy_body,
+        depends_on: Vec::new(),
+        contract: Some(contract.clone()),
+    };
+    let rendered_child = render_decomposed_child_issue_body(52, &child, &contract, &[804, 805]);
+    assert_eq!(rendered_child.matches("<!-- tsf-verification-contract").count(), 1);
+    assert_eq!(rendered_child.matches("-->").count(), 2, "only decompose + contract closing delimiters");
+    let parsed_child = parse_verification_contract(&rendered_child)
+        .expect("parse decomposed child body")
+        .expect("child contract present");
+    assert_eq!(parsed_child.contract_sha256, expected_sha);
+}
+
+
 
 
 

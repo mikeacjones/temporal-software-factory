@@ -134,6 +134,13 @@ pub(crate) const P4H_DEDUPE_READY_BURST_AND_EXPLORE_HALT_PATCH: &str =
 /// never terminates active `WorkItemWorkflow` executions with `WorkflowExecutionFailed`.
 pub(crate) const P4H_PROJECT_PAUSE_SUSPEND_PATCH: &str = "p4h-project-pause-suspend-v1";
 
+/// ADR-0008 replay patch ID gating quiet parking of `tsf:decompose` child issues under
+/// `tsf:intake` (never burning automatic `Explore` runs on unapproved/blocked child slices)
+/// and updating `phase_label` from `"running_explore"` when `execute_explore_core`
+/// short-circuits on an existing trusted `VerificationContract`.
+pub(crate) const P4H_PARK_DECOMPOSE_INTAKE_AND_EXPLORE_PHASE_PATCH: &str =
+    "p4h-park-decompose-intake-and-explore-phase-v1";
+
 /// ADR-0008 replay patch ID gating ledger recording (`publish_implement_effects` with quiet
 /// `ImplementEffectKind::Fault`) on retried `Rework` and `FreshRunnerRetryOnce` coding attempts
 /// so failed/timed-out attempts never vanish from `runs-ledger.db`, token accounting, or leave
