@@ -1990,7 +1990,10 @@ pub fn build_stage2_adversarial_system_prompt(
          Test every positive and negative clause of the Work item's `VerificationContract.behavioral_criteria` \
          against the clean-room checkout: author temporary uncommitted counterexample tests and execute them \
          locally to falsify edge cases or spec omissions, but never commit probe edits to the PR branch \
-         (all dirty working-tree edits are discarded on exit).{ui_directive} \
+         (all dirty working-tree edits are discarded on exit). \
+         Time budget: clean-room `tsf/check` has already verified the full repository check suite at `{head_sha}`; \
+         run targeted/filtered test invocations (for example `-Dtest-filter`, single-test, or single-crate runs) \
+         that exercise your adversarial probes instead of re-running full multi-mode repository test suites.{ui_directive} \
          Finish by calling `submit_proposal(AdversarialProbeResult)` with `outcome: \"survived\"` only if \
          every clause holds at runtime, or `outcome: \"counterexample_found\"` with `test_diff`, \
          `failing_step`, and `failure_excerpt`."

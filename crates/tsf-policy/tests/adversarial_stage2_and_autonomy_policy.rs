@@ -230,6 +230,7 @@ fn stage2_cold_prompt_enforces_cold_barrier_behavioral_criteria_and_ui_runtime_t
     assert!(sys_prompt.contains("MobileBuildMCP"));
     assert!(sys_prompt.contains("diagnosing-bugs"));
     assert!(sys_prompt.contains("tdd"));
+    assert!(sys_prompt.contains("targeted/filtered"));
 
     let proof = build_stage2_adversarial_proof_payload(
         "base111111111111",
