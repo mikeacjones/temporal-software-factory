@@ -497,6 +497,7 @@ impl ScriptedBrakePubActivities {
             conclusion: Some(CheckRunConclusion::Success),
             undrafted: true,
             review_requested: true,
+            merge_conflict: false,
             pinned_comment_id: None,
         })
     }

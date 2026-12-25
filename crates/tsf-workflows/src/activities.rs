@@ -1250,6 +1250,8 @@ pub struct PublishReviewEffectsOutput {
     #[serde(default)]
     pub review_requested: bool,
     #[serde(default)]
+    pub merge_conflict: bool,
+    #[serde(default)]
     pub pinned_comment_id: Option<u64>,
 }
 

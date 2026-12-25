@@ -779,6 +779,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 });
 
                 let mut already_handed_off = initial_handoff_to_human_review;
+                let mut handoff_merge_conflict = pub_out.merge_conflict;
                 let mut arbiter_rework_findings: Option<Vec<ReviewFinding>> = None;
                 let mut arbiter_escalated_human = false;
                 let mut arbiter_note: Option<String> = None;
@@ -1825,7 +1826,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     && !already_handed_off
                 {
                     let handoff_run_id = allocate_deterministic_run_id(ctx);
-                    let _ = publish_review_effects(
+                    let handoff_out = publish_review_effects(
                         ctx,
                         PublishReviewEffectsInput {
                             run_id: handoff_run_id,
@@ -1854,6 +1855,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         },
                     )
                     .await?;
+                    handoff_merge_conflict |= handoff_out.merge_conflict;
                     already_handed_off = true;
                 }
                 let _ = already_handed_off;
@@ -1907,24 +1909,33 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 s.last_fault_code = None;
                                 s.last_halted_rework = None;
                                 if handoff_to_human_review {
-                                    if is_companion {
-                                        let comp_key = s.resolve_companion_state_key(
-                                            pending.target_git_host.as_deref(),
-                                            &eff_owner,
-                                            &eff_repo,
-                                        );
-                                        if let Some(c) = s.companion_repos.get_mut(&comp_key) {
-                                            c.pr_is_draft = false;
-                                        }
+                                    if handoff_merge_conflict && !is_companion {
+                                        let target_issue = pending
+                                            .issue_number
+                                            .or_else(|| s.resolve_issue_number(None));
+                                        s.try_wake_conflict_rework(context.pr_number, target_issue);
+                                        s.phase_label = "merge_conflict".into();
+                                        s.stall_deadline_ms = None;
                                     } else {
-                                        s.pr_is_draft = false;
+                                        if is_companion {
+                                            let comp_key = s.resolve_companion_state_key(
+                                                pending.target_git_host.as_deref(),
+                                                &eff_owner,
+                                                &eff_repo,
+                                            );
+                                            if let Some(c) = s.companion_repos.get_mut(&comp_key) {
+                                                c.pr_is_draft = false;
+                                            }
+                                        } else {
+                                            s.pr_is_draft = false;
+                                        }
+                                        s.phase_label = "awaiting_human_review".into();
+                                        s.stall_deadline_ms = compute_review_stall_deadline_ms(
+                                            now_ms,
+                                            input.timing.stall_deadline_secs,
+                                        );
+                                        s.stall_reminded = false;
                                     }
-                                    s.phase_label = "awaiting_human_review".into();
-                                    s.stall_deadline_ms = compute_review_stall_deadline_ms(
-                                        now_ms,
-                                        input.timing.stall_deadline_secs,
-                                    );
-                                    s.stall_reminded = false;
                                 } else {
                                     if !is_companion {
                                         let eligible = p2d_automerge
@@ -2286,7 +2297,7 @@ pub(crate) async fn run_skip_review_task(
     });
     let handoff = input.kind.is_ticket_workitem() && check_passed && !is_paused;
 
-    publish_review_effects(
+    let skip_out = publish_review_effects(
         ctx,
         PublishReviewEffectsInput {
             run_id,
@@ -2337,22 +2348,31 @@ pub(crate) async fn run_skip_review_task(
         s.last_review_blocking_count = 0;
         s.last_review_findings.clear();
         if handoff {
-            if is_companion {
-                let comp_key = s.resolve_companion_state_key(
-                    skip.target_git_host.as_deref(),
-                    &eff_owner,
-                    &eff_repo,
-                );
-                if let Some(c) = s.companion_repos.get_mut(&comp_key) {
-                    c.pr_is_draft = false;
-                }
+            if skip_out.merge_conflict && !is_companion {
+                let target_issue = skip
+                    .issue_number
+                    .or_else(|| s.resolve_issue_number(None));
+                s.try_wake_conflict_rework(skip.pr_number, target_issue);
+                s.phase_label = "merge_conflict".into();
+                s.stall_deadline_ms = None;
             } else {
-                s.pr_is_draft = false;
+                if is_companion {
+                    let comp_key = s.resolve_companion_state_key(
+                        skip.target_git_host.as_deref(),
+                        &eff_owner,
+                        &eff_repo,
+                    );
+                    if let Some(c) = s.companion_repos.get_mut(&comp_key) {
+                        c.pr_is_draft = false;
+                    }
+                } else {
+                    s.pr_is_draft = false;
+                }
+                s.phase_label = "awaiting_human_review".into();
+                s.stall_deadline_ms =
+                    compute_review_stall_deadline_ms(now_ms, input.timing.stall_deadline_secs);
+                s.stall_reminded = false;
             }
-            s.phase_label = "awaiting_human_review".into();
-            s.stall_deadline_ms =
-                compute_review_stall_deadline_ms(now_ms, input.timing.stall_deadline_secs);
-            s.stall_reminded = false;
         } else if input.kind == WorkItemKind::PrReview && !s.paused {
             s.phase_label = "report_only_idle".into();
         }

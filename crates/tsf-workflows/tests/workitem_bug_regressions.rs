@@ -601,6 +601,7 @@ impl ScriptedRegressionActivities {
             review_id: Some(902),
             undrafted: handoff,
             review_requested: handoff,
+            merge_conflict: false,
             pinned_comment_id: Some(77),
         })
     }

@@ -717,6 +717,7 @@ impl RegressionActivities {
             review_id: None,
             undrafted: false,
             review_requested: false,
+            merge_conflict: false,
             pinned_comment_id: Some(77),
         })
     }

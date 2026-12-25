@@ -977,7 +977,7 @@ impl LiveReviewEffectsPublisher {
         repo: &str,
         pr_number: u64,
         operator_login: &str,
-    ) -> Result<(bool, bool), ActivityError> {
+    ) -> Result<(bool, bool, bool), ActivityError> {
         let mut synthetic = ResolvedProjectProviderBindings {
             tracker_id: TicketTrackerId::github(),
             tracker_repo_slug: format!("{owner}/{repo}"),
@@ -1256,7 +1256,7 @@ impl LiveReviewEffectsPublisher {
         repo: &str,
         pr_number: u64,
         operator_login: &str,
-    ) -> Result<(bool, bool), ActivityError> {
+    ) -> Result<(bool, bool, bool), ActivityError> {
         if bindings.primary_git_host != GitHostId::github() {
             let host = self.git_hosts.get(&bindings.primary_git_host).ok_or_else(|| {
                 ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
@@ -1275,12 +1275,19 @@ impl LiveReviewEffectsPublisher {
                 display_key: format!("#{pr_number}"),
                 web_url: Some(host.pull_request_web_url(&repo_slug, &pr_number.to_string())),
             };
-            return host
+            let snap = host.get_pull_request(&pr_ref).await.map_err(|err| {
+                git_host_error_to_activity_error("get_pull_request(handoff)", err)
+            })?;
+            if snap.mergeable == Some(false) {
+                return Ok((false, false, true));
+            }
+            let (undrafted, review_requested) = host
                 .handoff_pr_to_human_review(&pr_ref, operator_login)
                 .await
                 .map_err(|err| {
                     git_host_error_to_activity_error("handoff_pr_to_human_review", err)
-                });
+                })?;
+            return Ok((undrafted, review_requested, false));
         }
         let gh = self.github.as_ref().ok_or_else(|| {
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
@@ -1291,6 +1298,12 @@ impl LiveReviewEffectsPublisher {
             .get_pull_request(owner, repo, pr_number)
             .await
             .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+
+        // Never undraft or request human review on a conflicting PR: keep it in Draft so
+        // `WorkItemWorkflow` can trigger automated base-branch conflict resolution first.
+        if pr.mergeable == Some(false) {
+            return Ok((false, false, true));
+        }
 
         let mut undrafted = false;
         if pr.draft {
@@ -1323,7 +1336,7 @@ impl LiveReviewEffectsPublisher {
             review_requested = true;
         }
 
-        Ok((undrafted, review_requested))
+        Ok((undrafted, review_requested, false))
     }
 
     fn record_review_ledger(
@@ -1786,7 +1799,9 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
 
                     // 4b. ONLY AFTER primary + ALL companion Brakes are verified & published,
                     //     execute Draft -> Ready human review handoff on primary + companions!
-                    let (undrafted, review_requested) =
+                    //     If the primary PR has a merge conflict (`mergeable == Some(false)`),
+                    //     keep primary + companions in Draft for automated conflict resolution.
+                    let (undrafted, review_requested, merge_conflict) =
                         if *handoff_to_human_review && blocking_count == 0 {
                             let primary_handoff = self
                                 .handoff_draft_pr_to_human_reviewer(
@@ -1797,25 +1812,32 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                     operator_login,
                                 )
                                 .await?;
-                            for (comp_host, comp_owner, comp_name, comp_pr_num) in
-                                companions_to_handoff
-                            {
-                                self.handoff_pr_for_host(
-                                    &comp_host,
-                                    &comp_owner,
-                                    &comp_name,
-                                    comp_pr_num,
-                                    operator_login,
-                                )
-                                .await?;
+                            if !primary_handoff.2 {
+                                for (comp_host, comp_owner, comp_name, comp_pr_num) in
+                                    companions_to_handoff
+                                {
+                                    self.handoff_pr_for_host(
+                                        &comp_host,
+                                        &comp_owner,
+                                        &comp_name,
+                                        comp_pr_num,
+                                        operator_login,
+                                    )
+                                    .await?;
+                                }
                             }
                             primary_handoff
                         } else {
-                            (false, false)
+                            (false, false, false)
                         };
 
                     // 5. Quietly update the single pinned status comment on the owning issue/PR.
-                    let pinned_body = if blocking_count == 0 && *handoff_to_human_review {
+                    let pinned_body = if blocking_count == 0 && *handoff_to_human_review && merge_conflict {
+                        format!(
+                            "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Brake**: `{AUTOMATED_REVIEW_CHECK_NAME}` passed on `{short_sha}` (`{judgement_count}` judgement call(s))\n- **Status**: Merge conflict detected against base branch — holding Draft for automated conflict resolution",
+                            input.workitem_id, input.pr_number
+                        )
+                    } else if blocking_count == 0 && *handoff_to_human_review {
                         format!(
                             "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Brake**: `{AUTOMATED_REVIEW_CHECK_NAME}` passed on `{short_sha}` (`{judgement_count}` judgement call(s))\n- **Status**: Marked ready for review (`@{operator_login}`)",
                             input.workitem_id, input.pr_number
@@ -1855,6 +1877,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         review_id,
                         undrafted,
                         review_requested,
+                        merge_conflict,
                         pinned_comment_id: Some(pinned_id),
                     })
                 }
@@ -1869,7 +1892,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         .discover_verified_companions_for_review(&bindings, &input)
                         .await?;
 
-                    let (undrafted, review_requested) = self
+                    let (undrafted, review_requested, merge_conflict) = self
                         .handoff_draft_pr_to_human_reviewer(
                             &bindings,
                             &input.owner,
@@ -1879,17 +1902,19 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         )
                         .await?;
 
-                    for (comp_host, comp_owner, comp_name, comp_pr_num, _comp_head_sha) in
-                        verified_companions
-                    {
-                        self.handoff_pr_for_host(
-                            &comp_host,
-                            &comp_owner,
-                            &comp_name,
-                            comp_pr_num,
-                            operator_login,
-                        )
-                        .await?;
+                    if !merge_conflict {
+                        for (comp_host, comp_owner, comp_name, comp_pr_num, _comp_head_sha) in
+                            verified_companions
+                        {
+                            self.handoff_pr_for_host(
+                                &comp_host,
+                                &comp_owner,
+                                &comp_name,
+                                comp_pr_num,
+                                operator_login,
+                            )
+                            .await?;
+                        }
                     }
 
                     let note_line = summary_note
@@ -1898,8 +1923,13 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         .filter(|s| !s.is_empty())
                         .map(|n| format!("\n- **Arbiter**: {n}"))
                         .unwrap_or_default();
+                    let status_line = if merge_conflict {
+                        "Merge conflict detected against base branch — holding Draft for automated conflict resolution".to_string()
+                    } else {
+                        format!("Marked ready for review (`@{operator_login}`)")
+                    };
                     let pinned_body = format!(
-                        "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Brake**: `{AUTOMATED_REVIEW_CHECK_NAME}` passed on `{short_sha}`{note_line}\n- **Status**: Marked ready for review (`@{operator_login}`)",
+                        "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Brake**: `{AUTOMATED_REVIEW_CHECK_NAME}` passed on `{short_sha}`{note_line}\n- **Status**: {status_line}",
                         input.workitem_id, input.pr_number
                     );
                     let pinned_id = self
@@ -1920,6 +1950,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         review_id: None,
                         undrafted,
                         review_requested,
+                        merge_conflict,
                         pinned_comment_id: Some(pinned_id),
                     })
                 }
@@ -1943,7 +1974,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         )
                         .await?;
 
-                    let (undrafted, review_requested) = if *handoff_to_human_review {
+                    let (undrafted, review_requested, merge_conflict) = if *handoff_to_human_review {
                         self.handoff_draft_pr_to_human_reviewer(
                             &bindings,
                             &input.owner,
@@ -1953,9 +1984,16 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         )
                         .await?
                     } else {
-                        (false, false)
+                        (false, false, false)
                     };
 
+                    let status_line = if merge_conflict {
+                        format!(
+                            "{summary} (merge conflict detected against base branch — holding Draft for automated conflict resolution)"
+                        )
+                    } else {
+                        summary
+                    };
                     let pinned_id = self
                         .review_upsert_pinned_status(
                             &bindings,
@@ -1964,7 +2002,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             comment_target,
                             &input.workitem_id,
                             &format!(
-                                "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Status**: {summary}",
+                                "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Status**: {status_line}",
                                 input.workitem_id, input.pr_number
                             ),
                         )
@@ -1977,6 +2015,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         review_id: None,
                         undrafted,
                         review_requested,
+                        merge_conflict,
                         pinned_comment_id: Some(pinned_id),
                     })
                 }
@@ -2006,6 +2045,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         review_id: None,
                         undrafted: false,
                         review_requested: false,
+                        merge_conflict: false,
                         pinned_comment_id: Some(cid),
                     })
                 }
@@ -2073,6 +2113,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         review_id: None,
                         undrafted: false,
                         review_requested: false,
+                        merge_conflict: false,
                         pinned_comment_id: Some(pinned_id),
                     })
                 }
@@ -2174,6 +2215,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         review_id: None,
                         undrafted: false,
                         review_requested: false,
+                        merge_conflict: false,
                         pinned_comment_id: Some(pinned_id),
                     })
                 }

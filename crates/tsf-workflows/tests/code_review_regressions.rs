@@ -1037,6 +1037,7 @@ impl LifecycleActivities {
             review_id: None,
             undrafted: true,
             review_requested: true,
+            merge_conflict: false,
             pinned_comment_id: Some(77),
         })
     }

@@ -77,6 +77,7 @@ struct ReviewWorkflowTestState {
     automerge_calls: Vec<ExecuteAutonomousMergeInput>,
     next_landed_sha: Option<String>,
     pr_is_draft: bool,
+    handoff_merge_conflict_once: bool,
     pr_has_review_label: bool,
     pr_head_branch: String,
     pr_head_sha: String,
@@ -574,12 +575,18 @@ impl ScriptedReviewWorkflowActivities {
                 let conclusion = evaluate_review_verdict_conclusion(verdict);
                 let mut undrafted = false;
                 let mut review_requested = false;
+                let mut merge_conflict = false;
                 if *handoff_to_human_review && verdict.blocking.is_empty() {
-                    if st.pr_is_draft {
-                        st.pr_is_draft = false;
-                        undrafted = true;
+                    if st.handoff_merge_conflict_once {
+                        st.handoff_merge_conflict_once = false;
+                        merge_conflict = true;
+                    } else {
+                        if st.pr_is_draft {
+                            st.pr_is_draft = false;
+                            undrafted = true;
+                        }
+                        review_requested = true;
                     }
-                    review_requested = true;
                 }
                 Ok(PublishReviewEffectsOutput {
                     run_id: input.run_id,
@@ -589,6 +596,7 @@ impl ScriptedReviewWorkflowActivities {
                         .then_some(8001),
                     undrafted,
                     review_requested,
+                    merge_conflict,
                     pinned_comment_id: Some(77),
                 })
             }
@@ -607,10 +615,24 @@ impl ScriptedReviewWorkflowActivities {
                     review_id: None,
                     undrafted,
                     review_requested: *handoff_to_human_review,
+                    merge_conflict: false,
                     pinned_comment_id: Some(77),
                 })
             }
             ReviewEffectKind::HandoffToHumanReview { .. } => {
+                if st.handoff_merge_conflict_once {
+                    st.handoff_merge_conflict_once = false;
+                    return Ok(PublishReviewEffectsOutput {
+                        run_id: input.run_id,
+                        check_run_id: None,
+                        conclusion: None,
+                        review_id: None,
+                        undrafted: false,
+                        review_requested: false,
+                        merge_conflict: true,
+                        pinned_comment_id: Some(77),
+                    });
+                }
                 let undrafted = st.pr_is_draft;
                 st.pr_is_draft = false;
                 Ok(PublishReviewEffectsOutput {
@@ -620,6 +642,7 @@ impl ScriptedReviewWorkflowActivities {
                     review_id: None,
                     undrafted,
                     review_requested: true,
+                    merge_conflict: false,
                     pinned_comment_id: Some(77),
                 })
             }
@@ -630,6 +653,7 @@ impl ScriptedReviewWorkflowActivities {
                 review_id: None,
                 undrafted: false,
                 review_requested: false,
+                merge_conflict: false,
                 pinned_comment_id: Some(77),
             }),
         }
@@ -3092,6 +3116,180 @@ async fn issue_99_judgement_call_arbiter_reworks_capped_at_1_per_epoch() {
                     "capped second arbiter disposition must downgrade Rework -> Accept so thread resolves"
                 );
             }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn human_merge_handoff_merge_conflict_holds_draft_and_triggers_conflict_rework() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([
+            ScriptedCodingReply {
+                harness: HarnessKind::Claude,
+                model: "claude-opus-4-7".into(),
+                landed_sha: "1111111111111111111111111111111111111111".into(),
+            },
+            ScriptedCodingReply {
+                harness: HarnessKind::Claude,
+                model: "claude-opus-4-7".into(),
+                landed_sha: "2222222222222222222222222222222222222222".into(),
+            },
+        ]),
+        review_queue: VecDeque::from([
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+        ]),
+        simplify_queue: VecDeque::from([
+            Ok((
+                SimplifyOutcomeProposal {
+                    changed: false,
+                    summary: "No-op simplify".into(),
+                    changes_made: vec![],
+                },
+                None,
+            )),
+            Ok((
+                SimplifyOutcomeProposal {
+                    changed: false,
+                    summary: "No-op simplify".into(),
+                    changes_made: vec![],
+                },
+                None,
+            )),
+        ]),
+        pr_is_draft: true,
+        handoff_merge_conflict_once: true,
+        pr_head_branch: "feature-conflict".into(),
+        pr_base_sha: "base-991".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 991);
+            let mut wf_input = make_workitem_input(
+                wf_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_input.enable_rework_execution = true;
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-991".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(991),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..160 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 2 && snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap.phase_label, "awaiting_human_review");
+            assert_eq!(
+                snap.completed_rework_runs, 1,
+                "human_merge merge_conflict on handoff must trigger 1 conflict-resolution Rework"
+            );
+            assert_eq!(snap.completed_review_runs, 2);
+            assert!(!state.lock().unwrap().pr_is_draft);
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

@@ -490,6 +490,7 @@ impl ScriptedEpochReworkActivities {
                     review_id: Some(8001),
                     undrafted,
                     review_requested: *handoff_to_human_review && verdict.blocking.is_empty(),
+                    merge_conflict: false,
                     pinned_comment_id: Some(77),
                 })
             }
@@ -507,6 +508,7 @@ impl ScriptedEpochReworkActivities {
                     review_id: None,
                     undrafted: *handoff_to_human_review,
                     review_requested: *handoff_to_human_review,
+                    merge_conflict: false,
                     pinned_comment_id: Some(77),
                 })
             }
@@ -520,6 +522,7 @@ impl ScriptedEpochReworkActivities {
                     review_id: None,
                     undrafted,
                     review_requested: true,
+                    merge_conflict: false,
                     pinned_comment_id: Some(77),
                 })
             }
@@ -530,6 +533,7 @@ impl ScriptedEpochReworkActivities {
                 review_id: None,
                 undrafted: false,
                 review_requested: false,
+                merge_conflict: false,
                 pinned_comment_id: Some(77),
             }),
         }

@@ -509,6 +509,7 @@ impl ReviewEffectsPublisher for SimpleReviewHarness {
                 review_id: Some(802),
                 undrafted: marked_ready,
                 review_requested: requested,
+                merge_conflict: false,
                 pinned_comment_id: Some(803),
             })
         })

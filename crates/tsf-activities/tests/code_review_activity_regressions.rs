@@ -617,6 +617,7 @@ async fn publish_implement_effects_records_pool_and_rework_task_avoids_nonspec_e
                 question_md: "Should we drop iOS 17?".into(),
                 options: vec!["Yes".into(), "No".into()],
                 operator_login: "mikeacjones".into(),
+                pr_number: None,
             },
         })
         .await

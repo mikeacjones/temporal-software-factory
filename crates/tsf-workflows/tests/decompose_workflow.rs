@@ -447,6 +447,7 @@ impl DecomposeTestActivities {
             review_id: Some(3),
             undrafted: true,
             review_requested: true,
+            merge_conflict: false,
             pinned_comment_id: Some(1),
         })
     }

@@ -910,3 +910,218 @@ async fn fetch_open_review_threads_and_apply_judgement_call_dispositions_exact_r
         vec!["PRRT_accept".to_string(), "PRRT_old_blocking".to_string()]
     );
 }
+
+#[tokio::test]
+async fn handoff_to_human_review_holds_draft_and_signals_merge_conflict_when_pr_not_mergeable() {
+    #[derive(Default)]
+    struct MockConflictGitHub {
+        undraft_calls: usize,
+        reviewer_calls: usize,
+        comments: Vec<Value>,
+    }
+
+    let gh_state = Arc::new(Mutex::new(MockConflictGitHub::default()));
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_tok",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/pulls/{num}",
+            get(|AxumPath((_o, _r, num)): AxumPath<(String, String, u64)>| async move {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "number": num,
+                        "node_id": "PR_node_conflict",
+                        "title": "feat: conflicting PR",
+                        "body": "Refs #815",
+                        "state": "open",
+                        "draft": true,
+                        "mergeable": false,
+                        "head": { "ref": "feature-conflict", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                        "base": { "ref": "main", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+                        "requested_reviewers": []
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/check-runs",
+            post(|| async { (StatusCode::CREATED, Json(json!({ "id": 5001 }))) }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{num}/comments",
+            get(|State(st): State<Arc<Mutex<MockConflictGitHub>>>| async move {
+                let g = st.lock().unwrap();
+                (StatusCode::OK, Json(json!(g.comments)))
+            })
+            .post(
+                |State(st): State<Arc<Mutex<MockConflictGitHub>>>, Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    let id = 200 + g.comments.len() as u64;
+                    g.comments.push(json!({
+                        "id": id,
+                        "body": body["body"],
+                        "user": { "login": "tsf-factory[bot]", "type": "Bot" }
+                    }));
+                    (StatusCode::CREATED, Json(json!({ "id": id })))
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/comments/{id}",
+            axum::routing::patch(
+                |State(st): State<Arc<Mutex<MockConflictGitHub>>>,
+                 AxumPath((_o, _r, id)): AxumPath<(String, String, u64)>,
+                 Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    if let Some(c) = g.comments.iter_mut().find(|c| c["id"] == id) {
+                        c["body"] = body["body"].clone();
+                    }
+                    (StatusCode::OK, Json(json!({ "id": id })))
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/pulls/{num}/requested_reviewers",
+            post(|State(st): State<Arc<Mutex<MockConflictGitHub>>>| async move {
+                st.lock().unwrap().reviewer_calls += 1;
+                (StatusCode::CREATED, Json(json!({})))
+            }),
+        )
+        .route(
+            "/graphql",
+            post(|State(st): State<Arc<Mutex<MockConflictGitHub>>>, Json(body): Json<Value>| async move {
+                let query = body["query"].as_str().unwrap_or("");
+                if query.contains("markPullRequestReadyForReview") {
+                    st.lock().unwrap().undraft_calls += 1;
+                }
+                (StatusCode::OK, Json(json!({ "data": {} })))
+            }),
+        )
+        .with_state(gh_state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret("gh-pem", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 12345,
+            installation_id: 67890,
+            private_key_keychain_account: "gh-pem".into(),
+            webhook_secret_keychain_account: "gh-hook".into(),
+        },
+    );
+    let github: Arc<dyn HumanSurface> = Arc::new(
+        GitHubAppClient::new(apps, secrets)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let publisher = LiveReviewEffectsPublisher::new(ReviewPublisherConfig {
+        state_dir: tmp.path().to_path_buf(),
+        ledger,
+        github,
+        ops_sink: None,
+    });
+
+    // 1. Verdict with handoff_to_human_review=true on conflicting PR must hold Draft!
+    let verdict_out = publisher
+        .publish_review_effects(PublishReviewEffectsInput {
+            run_id: RunId::from_parts(1_700_000_000_000, 101),
+            workitem_id: "workitem/mikeacjones/demo/issue/815".into(),
+            project_id: "demo".into(),
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            git_host: None,
+            kind: WorkItemKind::Delivery,
+            pr_number: 820,
+            issue_number: Some(815),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: Some(HarnessKind::Codex),
+            model: Some("gpt-5.4".into()),
+            duration_ms: 1000,
+            started_at_ms: 1000,
+            finished_at_ms: 2000,
+            usage: UsageStats::default(),
+            effect: ReviewEffectKind::Verdict {
+                verdict: ReviewVerdictProposal {
+                    blocking: vec![],
+                    judgement_calls: vec![],
+                },
+                handoff_to_human_review: true,
+                operator_login: "mikeacjones".into(),
+            },
+        })
+        .await
+        .expect("publish_review_effects(Verdict)");
+    assert!(!verdict_out.undrafted);
+    assert!(!verdict_out.review_requested);
+    assert!(verdict_out.merge_conflict);
+
+    // 2. Explicit HandoffToHumanReview on conflicting PR must also hold Draft!
+    let handoff_out = publisher
+        .publish_review_effects(PublishReviewEffectsInput {
+            run_id: RunId::from_parts(1_700_000_000_000, 102),
+            workitem_id: "workitem/mikeacjones/demo/issue/815".into(),
+            project_id: "demo".into(),
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            git_host: None,
+            kind: WorkItemKind::Delivery,
+            pr_number: 820,
+            issue_number: Some(815),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: None,
+            model: None,
+            duration_ms: 0,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+            usage: UsageStats::default(),
+            effect: ReviewEffectKind::HandoffToHumanReview {
+                operator_login: "mikeacjones".into(),
+                summary_note: Some("arbiter accepted".into()),
+            },
+        })
+        .await
+        .expect("publish_review_effects(HandoffToHumanReview)");
+    assert!(!handoff_out.undrafted);
+    assert!(!handoff_out.review_requested);
+    assert!(handoff_out.merge_conflict);
+
+    let g = gh_state.lock().unwrap();
+    assert_eq!(g.undraft_calls, 0, "must NEVER undraft a conflicting PR");
+    assert_eq!(g.reviewer_calls, 0, "must NEVER request human reviewers on a conflicting PR");
+    let body = g.comments.last().unwrap()["body"].as_str().unwrap();
+    assert!(
+        body.contains("Merge conflict detected against base branch"),
+        "pinned status comment must report merge conflict hold: {body}"
+    );
+}
