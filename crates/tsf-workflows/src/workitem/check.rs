@@ -15,7 +15,7 @@ use tsf_policy::fault::{
 use tsf_policy::perf_guard::compute_perf_fingerprint;
 use tsf_policy::triage::{
     BaseCheckResult, CheckFailureTriageInput, ExitClass, FailureSignatureInput, FlakyRerunOutcome,
-    TriageDecision, compute_failure_signature, evaluate_six_gate_triage,
+    TriageDecision, compute_failure_signature, evaluate_six_gate_triage_with_options,
 };
 use tsf_policy::trigger::BrakePublicationPolicy;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
@@ -1235,7 +1235,15 @@ pub(crate) async fn run_check_with_six_gate_triage(
             autonomy_mode: input.autonomy_mode,
         };
 
-        let decision = evaluate_six_gate_triage(&triage_input);
+        let decision_legacy = evaluate_six_gate_triage_with_options(&triage_input, false);
+        let decision_sig = evaluate_six_gate_triage_with_options(&triage_input, true);
+        let decision = if decision_legacy != decision_sig
+            && ctx.patched("p4h-gate5-signature-match-v1")
+        {
+            decision_sig
+        } else {
+            decision_legacy
+        };
         match decision {
             TriageDecision::RetryFreshRunner { .. } => {
                 // Gate 1: quiet 1x retry on a fresh disposable Runner (0 strikes).

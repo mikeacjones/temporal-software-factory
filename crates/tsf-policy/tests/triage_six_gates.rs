@@ -296,3 +296,81 @@ fn gate_5_checks_cached_base_sha_and_wakes_rework_only_when_base_is_green() {
         other => panic!("expected WakeRework(CheckFailed), got {other:?}"),
     }
 }
+
+#[test]
+fn zig_failure_signatures_match_identical_test_failures_and_gate5_wakes_rework_on_distinct_pr_failure() {
+    let base_output_run1 = "\
+error: 'testing.test.client: reset request_id' failed:
+failed command: ./.zig-cache/o/aaaa1111/test --seed=0x11111111
+Build Summary: 175/178 steps succeeded (1 failed); 2102/2118 tests passed (12 skipped, 1 failed)
+";
+    let base_output_run2 = "\
+error: 'testing.test.client: reset request_id' failed:
+failed command: ./.zig-cache/o/bbbb2222/test --seed=0x99999999
+Build Summary: 175/178 steps succeeded (1 failed); 2102/2118 tests passed (12 skipped, 1 failed)
+";
+    let pr_compile_error = "\
+src/client.zig:6758:48: error: member function expected 3 argument(s), found 4
+error: 1 compilation errors
+";
+
+    let sig_base_1 = compute_failure_signature(&FailureSignatureInput {
+        check_step: "unit-and-integration-debug".into(),
+        exit_class: ExitClass::from_exit_code(Some(1)),
+        raw_output: base_output_run1.into(),
+        failing_identifiers: vec![],
+    });
+    let sig_base_2 = compute_failure_signature(&FailureSignatureInput {
+        check_step: "unit-and-integration-debug".into(),
+        exit_class: ExitClass::from_exit_code(Some(1)),
+        raw_output: base_output_run2.into(),
+        failing_identifiers: vec![],
+    });
+    let sig_pr_compile = compute_failure_signature(&FailureSignatureInput {
+        check_step: "unit-and-integration-debug".into(),
+        exit_class: ExitClass::from_exit_code(Some(1)),
+        raw_output: pr_compile_error.into(),
+        failing_identifiers: vec![],
+    });
+
+    assert_eq!(
+        sig_base_1.hash, sig_base_2.hash,
+        "identical Zig failing tests must produce the same failure_sig_hash despite different seeds/cache hashes"
+    );
+    assert_ne!(
+        sig_base_1.hash, sig_pr_compile.hash,
+        "a newly introduced Zig compile error must have a distinct signature from a broken base test"
+    );
+
+    // 1. Unrelated PR hitting the EXACT SAME broken base test halts with BaseBranchBroken.
+    let mut same_as_base = base_input();
+    same_as_base.check_step = "unit-and-integration-debug".into();
+    same_as_base.exit_code = Some(1);
+    same_as_base.failing_identifiers.clear();
+    same_as_base.raw_output = base_output_run2.into();
+    same_as_base.flaky_rerun_outcome = Some(FlakyRerunOutcome::Failed);
+    same_as_base.base_check_cache = Some(BaseCheckResult::Failed {
+        failing_step: Some("unit-and-integration-debug".into()),
+        failure_sig_hash: Some(sig_base_1.hash.clone()),
+    });
+    assert!(matches!(
+        evaluate_six_gate_triage(&same_as_base),
+        TriageDecision::Halt {
+            gate: 5,
+            fault: FaultCode::BaseBranchBroken,
+            ..
+        }
+    ));
+
+    // 2. Fix-main PR (or Simplify pass) introducing a DIFFERENT failure in the same step
+    //    MUST wake Rework instead of falsely blaming BaseBranchBroken!
+    let mut distinct_pr_fail = same_as_base;
+    distinct_pr_fail.raw_output = pr_compile_error.into();
+    assert!(matches!(
+        evaluate_six_gate_triage(&distinct_pr_fail),
+        TriageDecision::WakeRework {
+            fault: FaultCode::CheckFailed,
+            ..
+        }
+    ));
+}

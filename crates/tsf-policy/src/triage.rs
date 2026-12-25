@@ -169,6 +169,16 @@ pub enum TriageDecision {
 /// Gate 3 (same-epoch duplicate signature) → Gate 4 (1× flaky rerun) →
 /// Gate 5 (cached `base_sha` verification) → `WakeRework`.
 pub fn evaluate_six_gate_triage(input: &CheckFailureTriageInput) -> TriageDecision {
+    evaluate_six_gate_triage_with_options(input, true)
+}
+
+/// Replay-safe variant of [`evaluate_six_gate_triage`] controlling whether Gate 5 requires a
+/// matching `failure_sig_hash` when `base_check_cache` recorded one (`true`), or falls back to
+/// legacy `same_step || same_sig` (`false`) for historical replay.
+pub fn evaluate_six_gate_triage_with_options(
+    input: &CheckFailureTriageInput,
+    require_matching_base_sig: bool,
+) -> TriageDecision {
     // Gate 0: In-Runner preflight failure -> PolicyStop:CIRefused (0 strikes)
     if let Some(preflight) = &input.preflight_failure {
         return TriageDecision::Halt {
@@ -288,8 +298,15 @@ pub fn evaluate_six_gate_triage(input: &CheckFailureTriageInput) -> TriageDecisi
             let same_step = failing_step
                 .as_deref()
                 .is_some_and(|step| step == input.check_step);
-            let same_sig = failure_sig_hash.as_deref().is_some_and(|h| h == sig.hash);
-            if same_step || same_sig {
+            let matches_base = if require_matching_base_sig {
+                match failure_sig_hash.as_deref().map(str::trim) {
+                    Some(base_sig) if !base_sig.is_empty() => base_sig == sig.hash,
+                    _ => same_step,
+                }
+            } else {
+                same_step || failure_sig_hash.as_deref().is_some_and(|h| h == sig.hash)
+            };
+            if matches_base {
                 return TriageDecision::Halt {
                     gate: 5,
                     fault: FaultCode::BaseBranchBroken,
@@ -464,9 +481,19 @@ fn extract_compiler_codes(line: &str, out: &mut BTreeSet<String>) {
             out.insert(format!("code:{cleaned}"));
         }
     }
+    // Zig compiler diagnostic: `<path>.zig:<line>:<col>: error: <message>`
+    if let Some((loc, msg)) = line.split_once(": error: ") {
+        let file = loc.split(':').next().unwrap_or("").trim();
+        if file.ends_with(".zig") {
+            let norm_msg = normalize_text(msg);
+            if !norm_msg.is_empty() {
+                out.insert(format!("zig:{file}:{norm_msg}"));
+            }
+        }
+    }
 }
 
-/// Extract failing test name from common test runner output lines (`cargo test`, `go test`, `pytest`).
+/// Extract failing test name from common test runner output lines (`cargo test`, `go test`, `pytest`, `zig build test`).
 fn extract_failed_test_name(line: &str) -> Option<String> {
     // Rust `cargo test`: `test foo::bar ... FAILED`
     if let Some(rest) = line.strip_prefix("test ")
@@ -485,6 +512,25 @@ fn extract_failed_test_name(line: &str) -> Option<String> {
         && let Some(name) = rest.split_whitespace().next()
     {
         return Some(name.to_string());
+    }
+    // Zig custom/stdlib test runner:
+    // `error: 'suite.test.case name' failed:`
+    // `error: 'suite.test.case name' logged 1 errors:`
+    if let Some(rest) = line.strip_prefix("error: '") {
+        if let Some(name) = rest.strip_suffix("' failed:") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some((name, suffix)) = rest.rsplit_once("' logged ")
+            && suffix.ends_with(" errors:")
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
     }
     None
 }
