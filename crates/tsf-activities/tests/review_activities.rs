@@ -751,7 +751,10 @@ async fn fetch_open_review_threads_and_apply_judgement_call_dispositions_exact_r
                                                         "isResolved": true,
                                                         "path": "src/old.rs",
                                                         "line": 3,
-                                                        "comments": { "nodes": [{ "author": { "login": "tsf-factory" }, "body": "**[Judgement call]** Already resolved." }] }
+                                                        "comments": { "nodes": [
+                                                            { "author": { "login": "tsf-factory" }, "body": "**[Judgement call]** Already resolved." },
+                                                            { "author": { "login": "tsf-factory[bot]" }, "body": "**[Cross-model arbiter — accepted]** Trade-off accepted in pass 1." }
+                                                        ] }
                                                     },
                                                     {
                                                         "id": "PRRT_human",
@@ -841,6 +844,18 @@ async fn fetch_open_review_threads_and_apply_judgement_call_dispositions_exact_r
         .map(|t| t.thread_id.as_str())
         .collect();
     assert_eq!(blk_ids, vec!["PRRT_old_blocking"]);
+
+    assert_eq!(
+        fetched.prior_accepted_arbiter_decisions.len(),
+        1,
+        "resolved bot judgement-call thread with arbiter-accepted reply must be surfaced"
+    );
+    assert_eq!(fetched.prior_accepted_arbiter_decisions[0].path, "src/old.rs");
+    assert!(
+        fetched.prior_accepted_arbiter_decisions[0]
+            .arbiter_reply
+            .contains("Trade-off accepted in pass 1.")
+    );
 
     let publisher = LiveReviewEffectsPublisher::new(ReviewPublisherConfig {
         state_dir,

@@ -585,3 +585,58 @@ fn simplify_prompt_includes_verbatim_directive_skills_and_validates_proposals() 
             .is_err()
     );
 }
+
+#[test]
+fn arbiter_prompt_surfaces_prior_accepted_arbiter_decisions_to_prevent_flip_flops() {
+    use tsf_policy::review::{
+        OpenReviewThread, PriorArbiterAcceptance,
+        build_judgement_call_arbiter_prompt_with_prior_acceptances,
+    };
+
+    let open = vec![OpenReviewThread {
+        thread_id: "PRRT_new".into(),
+        path: "src/nexus_test.zig".into(),
+        line: Some(2730),
+        author_login: "tsf-factory[bot]".into(),
+        body: "**[Judgement call]** Could assert input encode/decode too.".into(),
+        is_resolved: false,
+    }];
+
+    // Without prior acceptances: omits prior section & consistency rule.
+    let (sys_empty, user_empty) = build_judgement_call_arbiter_prompt_with_prior_acceptances(
+        "mikeacjones",
+        "temporal-sdk-zig",
+        821,
+        "base123",
+        "head456",
+        "test(nexus): dynamic E2E",
+        "# Cold context",
+        &open,
+        &[],
+    );
+    assert!(!sys_empty.contains("Previously Accepted Arbiter Decisions"));
+    assert!(!user_empty.contains("Previously Accepted Arbiter Decisions"));
+
+    // With prior acceptances: includes consistency rule + prior accepted rationale.
+    let prior = vec![PriorArbiterAcceptance {
+        path: "src/nexus_test.zig".into(),
+        line: Some(2728),
+        thread_body: "**[Judgement call]** Activity-run sub-block only checks result/heartbeat encode.".into(),
+        arbiter_reply: "**[Cross-model arbiter — accepted]** Accepting the activity-run codec assertions as written.".into(),
+    }];
+    let (sys_with, user_with) = build_judgement_call_arbiter_prompt_with_prior_acceptances(
+        "mikeacjones",
+        "temporal-sdk-zig",
+        821,
+        "base123",
+        "head456",
+        "test(nexus): dynamic E2E",
+        "# Cold context",
+        &open,
+        &prior,
+    );
+    assert!(sys_with.contains("Consistency with prior arbiter passes"));
+    assert!(user_with.contains("Previously Accepted Arbiter Decisions on This PR (1)"));
+    assert!(user_with.contains("src/nexus_test.zig:2728"));
+    assert!(user_with.contains("Accepting the activity-run codec assertions as written."));
+}

@@ -53,6 +53,10 @@ pub struct PullRequestReviewThread {
     pub author_login: String,
     pub body: String,
     pub is_resolved: bool,
+    /// Follow-up bot reply starting with `**[Cross-model arbiter — accepted]**` when an
+    /// earlier `JudgementCallArbiter` pass already accepted and resolved this thread.
+    #[serde(default)]
+    pub arbiter_accept_reply: Option<String>,
 }
 
 /// One inline diff-anchored comment inside [`SubmitPullRequestReviewRequest`].
@@ -508,11 +512,26 @@ impl GitHubAppClient {
             };
 
             for node in conn.nodes {
-                let first_comment = node.comments.nodes.into_iter().next();
+                let mut comments_iter = node.comments.nodes.into_iter();
+                let first_comment = comments_iter.next();
                 let (author_login, comment_body) = match first_comment {
                     Some(c) => (c.author.map(|a| a.login).unwrap_or_default(), c.body),
                     None => (String::new(), String::new()),
                 };
+                let arbiter_accept_reply = comments_iter.find_map(|c| {
+                    let login = c
+                        .author
+                        .map(|a| a.login)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let is_bot = login.ends_with("[bot]")
+                        || login == "tsf-factory"
+                        || login.starts_with("tsf-factory-")
+                        || login.ends_with("-bot");
+                    let trimmed = c.body.trim();
+                    (is_bot && trimmed.starts_with("**[Cross-model arbiter — accepted]**"))
+                        .then(|| trimmed.to_string())
+                });
                 if !node.id.is_empty() {
                     threads.push(PullRequestReviewThread {
                         thread_id: node.id,
@@ -521,6 +540,7 @@ impl GitHubAppClient {
                         author_login,
                         body: comment_body,
                         is_resolved: node.is_resolved,
+                        arbiter_accept_reply,
                     });
                 }
             }

@@ -30,7 +30,8 @@ use tsf_policy::readiness::{
     AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge, is_retro_branch_or_pr,
 };
 use tsf_policy::review::{
-    JudgementCallOverallDisposition, build_judgement_call_arbiter_prompt, build_simplify_prompt,
+    JudgementCallOverallDisposition,
+    build_judgement_call_arbiter_prompt_with_prior_acceptances, build_simplify_prompt,
     evaluate_judgement_call_dispositions, infer_coding_model_family,
 };
 use tsf_policy::workitem::{QuietHoursConfig, WorkItemKind, compute_waking_deadline_for_budget_ms};
@@ -855,7 +856,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     heavy_origin: false,
                                 };
                                 let (arbiter_system_prompt, arbiter_user_prompt) =
-                                    build_judgement_call_arbiter_prompt(
+                                    build_judgement_call_arbiter_prompt_with_prior_acceptances(
                                         &eff_owner,
                                         &eff_repo,
                                         context.pr_number,
@@ -864,6 +865,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                         &context.pr_title,
                                         &context.prompt_packet_md,
                                         &threads_out.judgement_call_threads,
+                                        &threads_out.prior_accepted_arbiter_decisions,
                                     );
                                 let mut arbiter_broker_context = context.broker_context.clone();
                                 arbiter_broker_context.expected_judgement_thread_ids = threads_out

@@ -439,6 +439,24 @@ fn is_bot_review_author(author_login: &str) -> bool {
         || lower.ends_with("-bot")
 }
 
+/// One resolved bot `**[Judgement call]**` thread that a prior `JudgementCallArbiter` pass
+/// on the same PR already accepted (`**[Cross-model arbiter — accepted]**`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorArbiterAcceptance {
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<i64>,
+    pub thread_body: String,
+    pub arbiter_reply: String,
+}
+
+/// Return `true` when `thread` is a resolved bot `**[Judgement call]**` inline review thread.
+pub fn is_resolved_bot_judgement_call_thread(thread: &OpenReviewThread) -> bool {
+    thread.is_resolved
+        && is_bot_review_author(&thread.author_login)
+        && thread.body.contains("**[Judgement call]**")
+}
+
 /// Return `true` when `thread` is an unresolved bot `**[Judgement call]**` inline review thread.
 pub fn is_bot_judgement_call_thread(thread: &OpenReviewThread) -> bool {
     !thread.is_resolved
@@ -467,6 +485,45 @@ pub fn build_judgement_call_arbiter_prompt(
     prompt_packet_md: &str,
     threads: &[OpenReviewThread],
 ) -> (String, String) {
+    build_judgement_call_arbiter_prompt_with_prior_acceptances(
+        owner,
+        repo,
+        pr_number,
+        base_sha,
+        head_sha,
+        pr_title,
+        prompt_packet_md,
+        threads,
+        &[],
+    )
+}
+
+/// Assemble the cold `(system_prompt, user_prompt)` for `AgentTaskRole::JudgementCallArbiter`,
+/// optionally supplying previously accepted arbiter dispositions from earlier passes on this PR
+/// so subsequent cold-review passes do not flip-flop accepted non-blocking trade-offs into
+/// redundant rework cycles on unchanged logic.
+#[allow(clippy::too_many_arguments)]
+pub fn build_judgement_call_arbiter_prompt_with_prior_acceptances(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    base_sha: &str,
+    head_sha: &str,
+    pr_title: &str,
+    prompt_packet_md: &str,
+    threads: &[OpenReviewThread],
+    prior_acceptances: &[PriorArbiterAcceptance],
+) -> (String, String) {
+    let prior_consistency_rule = if prior_acceptances.is_empty() {
+        String::new()
+    } else {
+        "\n- Consistency with prior arbiter passes: Earlier arbiter passes on this PR already accepted \
+and resolved the non-blocking trade-offs listed under `Previously Accepted Arbiter Decisions`. \
+If an open cold-review thread raises the same non-blocking point on unchanged logic, keep \
+`action = \"accept\"` unless a subsequent commit actually introduced a new regression or broke \
+the cited invariant."
+            .to_string()
+    };
     let system_prompt = format!(
         "You are executing the stateless cold cross-model Judgement-Call Arbiter for \
 {owner}/{repo} PR #{pr_number} (`{base_sha}`...`{head_sha}`). \
@@ -486,7 +543,7 @@ or weakened test guarantee that warrants automated rework. Provide a clear `repl
 do NOT ask Rework to run the full multi-profile CI/ReleaseSafe test matrix inside the coding container, \
 because clean-room `tsf/check` automatically runs the full matrix after push).\n\
 - `escalate_human`: The thread raises a genuine product/API/policy ambiguity requiring human operator judgement. \
-Provide a clear `reply` framing the decision; the orchestrator will tag the operator and leave the thread open.\n\
+Provide a clear `reply` framing the decision; the orchestrator will tag the operator and leave the thread open.{prior_consistency_rule}\n\
 Finish by calling `submit_proposal(JudgementCallDispositions)` covering EVERY listed `thread_id` \
 with zero missing or unknown thread IDs.",
         threads.len(),
@@ -522,6 +579,32 @@ with zero missing or unknown thread IDs.",
             t.author_login,
             t.body.trim(),
         );
+    }
+
+    if !prior_acceptances.is_empty() {
+        const MAX_PRIOR_ACCEPTANCES_BYTES: usize = 4096;
+        let mut prior_section = format!(
+            "## Previously Accepted Arbiter Decisions on This PR ({})\n\n",
+            prior_acceptances.len()
+        );
+        for (idx, p) in prior_acceptances.iter().enumerate() {
+            let loc = match p.line {
+                Some(line) => format!("{}:{line}", p.path),
+                None => p.path.clone(),
+            };
+            let entry = format!(
+                "{}. `{loc}` — **Prior thread**: {}\n   **Accepted rationale**: {}\n\n",
+                idx + 1,
+                truncate_utf8_bytes(p.thread_body.trim(), 280),
+                truncate_utf8_bytes(p.arbiter_reply.trim(), 480),
+            );
+            if prior_section.len() + entry.len() > MAX_PRIOR_ACCEPTANCES_BYTES {
+                prior_section.push_str("...[additional prior acceptances omitted for budget]\n\n");
+                break;
+            }
+            prior_section.push_str(&entry);
+        }
+        user_prompt.push_str(&prior_section);
     }
 
     user_prompt.push_str("## Cold Review Context Packet\n\n");

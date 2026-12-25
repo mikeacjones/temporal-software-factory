@@ -1270,6 +1270,8 @@ pub struct FetchOpenReviewThreadsOutput {
     pub judgement_call_threads: Vec<tsf_policy::review::OpenReviewThread>,
     #[serde(default)]
     pub superseded_blocking_threads: Vec<tsf_policy::review::OpenReviewThread>,
+    #[serde(default)]
+    pub prior_accepted_arbiter_decisions: Vec<tsf_policy::review::PriorArbiterAcceptance>,
 }
 
 /// Input to `OrchestratorActivities::apply_judgement_call_dispositions` (`#83`).

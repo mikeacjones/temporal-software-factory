@@ -27,9 +27,10 @@ use tsf_policy::implement::{
 use tsf_policy::mcp::{JudgementCallAction, ReviewVerdictProposal};
 use tsf_policy::review::{
     AUTOMATED_REVIEW_CHECK_NAME, ColdReviewOrigin, ColdReviewPromptInput, OpenReviewThread,
-    build_cold_review_prompt_packet, contains_review_run_marker,
+    PriorArbiterAcceptance, build_cold_review_prompt_packet, contains_review_run_marker,
     evaluate_review_verdict_conclusion, is_bot_blocking_thread, is_bot_judgement_call_thread,
-    render_inline_review_comments, render_pull_request_review_body,
+    is_resolved_bot_judgement_call_thread, render_inline_review_comments,
+    render_pull_request_review_body,
 };
 use tsf_policy::trigger::{AuthorityContext, BrakePublicationPolicy};
 use tsf_policy::workitem::WorkItemKind;
@@ -583,8 +584,10 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
 
             let mut judgement_call_threads = Vec::new();
             let mut superseded_blocking_threads = Vec::new();
+            let mut prior_accepted_arbiter_decisions = Vec::new();
 
             for raw in raw_threads {
+                let arbiter_accept_reply = raw.arbiter_accept_reply;
                 let thread = OpenReviewThread {
                     thread_id: raw.thread_id,
                     path: raw.path,
@@ -597,12 +600,22 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                     judgement_call_threads.push(thread);
                 } else if is_bot_blocking_thread(&thread) {
                     superseded_blocking_threads.push(thread);
+                } else if is_resolved_bot_judgement_call_thread(&thread)
+                    && let Some(arbiter_reply) = arbiter_accept_reply
+                {
+                    prior_accepted_arbiter_decisions.push(PriorArbiterAcceptance {
+                        path: thread.path,
+                        line: thread.line,
+                        thread_body: thread.body,
+                        arbiter_reply,
+                    });
                 }
             }
 
             Ok(FetchOpenReviewThreadsOutput {
                 judgement_call_threads,
                 superseded_blocking_threads,
+                prior_accepted_arbiter_decisions,
             })
         })
     }

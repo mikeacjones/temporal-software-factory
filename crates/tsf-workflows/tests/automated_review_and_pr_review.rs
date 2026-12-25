@@ -1705,7 +1705,7 @@ async fn judgement_call_arbiter_routes_opposite_family_resolves_threads_and_enab
                 body: "**[Blocking]** Earlier commit bug.".into(),
                 is_resolved: false,
             }],
-        }]),
+         prior_accepted_arbiter_decisions: vec![], }]),
         arbiter_queue: VecDeque::from([Ok(JudgementCallDispositionsProposal {
             summary: "Trade-off is reasonable; accepting.".into(),
             dispositions: vec![JudgementCallDisposition {
@@ -1915,7 +1915,7 @@ async fn judgement_call_arbiter_rework_wakes_automated_rework_without_undrafting
                     is_resolved: false,
                 }],
                 superseded_blocking_threads: vec![],
-            },
+             prior_accepted_arbiter_decisions: vec![], },
             FetchOpenReviewThreadsOutput {
                 judgement_call_threads: vec![],
                 superseded_blocking_threads: vec![OpenReviewThread {
@@ -1926,7 +1926,7 @@ async fn judgement_call_arbiter_rework_wakes_automated_rework_without_undrafting
                     body: "**[Blocking]** Old defect.".into(),
                     is_resolved: false,
                 }],
-            },
+             prior_accepted_arbiter_decisions: vec![], },
         ]),
         arbiter_queue: VecDeque::from([Ok(JudgementCallDispositionsProposal {
             summary: "AC2 requires Err on empty input; triggering rework.".into(),
@@ -2158,7 +2158,7 @@ async fn judgement_call_arbiter_escalate_human_and_failure_degrade_to_human_revi
                     is_resolved: false,
                 }],
                 superseded_blocking_threads: vec![],
-            },
+             prior_accepted_arbiter_decisions: vec![], },
             FetchOpenReviewThreadsOutput {
                 judgement_call_threads: vec![OpenReviewThread {
                     thread_id: "PRRT_fail_2".into(),
@@ -2176,7 +2176,7 @@ async fn judgement_call_arbiter_escalate_human_and_failure_degrade_to_human_revi
                     body: "**[Blocking]** Superseded.".into(),
                     is_resolved: false,
                 }],
-            },
+             prior_accepted_arbiter_decisions: vec![], },
         ]),
         arbiter_queue: VecDeque::from([
             Ok(JudgementCallDispositionsProposal {
@@ -2970,7 +2970,7 @@ async fn issue_99_judgement_call_arbiter_reworks_capped_at_1_per_epoch() {
                     is_resolved: false,
                 }],
                 superseded_blocking_threads: vec![],
-            },
+             prior_accepted_arbiter_decisions: vec![], },
             FetchOpenReviewThreadsOutput {
                 judgement_call_threads: vec![OpenReviewThread {
                     thread_id: "PRRT_99_2".into(),
@@ -2981,7 +2981,7 @@ async fn issue_99_judgement_call_arbiter_reworks_capped_at_1_per_epoch() {
                     is_resolved: false,
                 }],
                 superseded_blocking_threads: vec![],
-            },
+             prior_accepted_arbiter_decisions: vec![], },
         ]),
         arbiter_queue: VecDeque::from([
             Ok(JudgementCallDispositionsProposal {
