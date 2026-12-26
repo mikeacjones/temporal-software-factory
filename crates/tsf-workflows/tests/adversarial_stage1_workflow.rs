@@ -1287,7 +1287,7 @@ async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runne
             let run_id = RunId::from_parts(1_765_900_000_000, 1);
             let mut timing = WorkflowTimingConfig::fast_test();
             timing.run_timeout_secs = 1;
-            timing.heartbeat_timeout_secs = 1;
+            timing.heartbeat_timeout_secs = 30;
 
             let handle = client
                 .start_workflow(
@@ -1334,7 +1334,62 @@ async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runne
             assert_eq!(
                 adv_out.runner_failure,
                 Some(RunnerFailureKind::TimeoutExceeded),
-                "Stage-1 activity timeout must classify as TimeoutExceeded, got: {adv_out:?}"
+                "Stage-1 StartToClose timeout must classify as TimeoutExceeded, got: {adv_out:?}"
+            );
+
+            // Fix #29: A Heartbeat timeout (e.g., worker restart during deploy or worker crash)
+            // MUST classify as `RunnerReaped` (eligible for 1x quiet fresh-Runner retry), NOT
+            // `TimeoutExceeded`.
+            let hb_run_id = RunId::from_parts(1_765_900_000_000, 2);
+            let mut hb_timing = WorkflowTimingConfig::fast_test();
+            hb_timing.run_timeout_secs = 30;
+            hb_timing.heartbeat_timeout_secs = 1;
+
+            let hb_handle = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id: hb_run_id,
+                        workitem_id: Some("workitem/mikeacjones/demo/issue/84".into()),
+                        project_id: "demo".into(),
+                        task_kind: RunTaskKind::AdversarialStage1(RunAdversarialStage1TaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "demo".into(),
+                            git_host: None,
+                            base_sha: "base111".into(),
+                            head_sha: "head222".into(),
+                            pool: RunnerPool::LinuxStandard,
+                            timeout_minutes: Some(1),
+                            extra_refspecs: Vec::new(),
+                            checkout_target: None,
+                            priority: tsf_policy::capacity::LeasePriority::P1,
+                            max_project_workitems: 2,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            change_kind_hint: Some(ChangeKind::Bugfix),
+                            autonomy_mode: AutonomyMode::HumanMerge,
+                        }),
+                        coordinator_workflow_id: None,
+                        timing: hb_timing,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, hb_run_id.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let hb_out = hb_handle
+                .get_result(WorkflowGetResultOptions::default())
+                .await
+                .unwrap();
+            assert!(!hb_out.succeeded);
+            let hb_adv_out = hb_out
+                .adversarial_stage1_outcome
+                .expect("hb adversarial_stage1_outcome");
+            assert_eq!(
+                hb_adv_out.runner_failure,
+                Some(RunnerFailureKind::RunnerReaped),
+                "Stage-1 Heartbeat timeout must classify as RunnerReaped (Fix #29), got: {hb_adv_out:?}"
             );
 
             shutdown_orch();

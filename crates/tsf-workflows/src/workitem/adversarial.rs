@@ -501,19 +501,30 @@ pub(crate) async fn run_adversarial_stage1_task(
                 });
                 continue;
             }
-            let labels: Vec<String> = policy
+            let mut labels: Vec<String> = policy
                 .surfacing
                 .add_labels
                 .iter()
                 .map(|l| l.as_str().to_string())
                 .collect();
+            // Never silently halt a WorkItem without operator visibility (Fix #29): whenever
+            // Stage-1 transitions to `halted = true`, always surface a pinned status update,
+            // a loud escalation comment, and `needs-human` + `tsf:fault` labels.
+            if !labels.iter().any(|l| l == "needs-human") {
+                labels.push("needs-human".into());
+            }
+            if !labels.iter().any(|l| l == "tsf:fault") {
+                labels.push("tsf:fault".into());
+            }
             let summary = adv_out.summary.clone();
-            let loud_msg = (policy.surfacing.mode == SurfacingMode::LoudEscalation).then(|| {
-                format!(
-                    "@{DEFAULT_OPERATOR_LOGIN} `{ADVERSARIAL_VERIFY_CHECK_NAME}` halted (`{}`): {summary}",
-                    fault.as_str()
-                )
-            });
+            let pinned_msg = Some(format!(
+                "`{ADVERSARIAL_VERIFY_CHECK_NAME}` halted on `{short_head}` (`{}`): {summary}",
+                fault.as_str()
+            ));
+            let loud_msg = Some(format!(
+                "@{DEFAULT_OPERATOR_LOGIN} `{ADVERSARIAL_VERIFY_CHECK_NAME}` halted (`{}`): {summary}",
+                fault.as_str()
+            ));
             publish_adversarial_effects(
                 ctx,
                 PublishAdversarialEffectsInput {
@@ -540,7 +551,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                             fault.as_str()
                         ),
                         summary,
-                        pinned_status_message: None,
+                        pinned_status_message: pinned_msg,
                         loud_escalation_message: loud_msg,
                         add_labels: labels,
                         trigger_global_ops: policy.global_ops.file_tsf_ops_ticket,

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_workflow::common::error::IncomingError;
+use temporalio_workflow::common::error::{IncomingError, TimeoutType};
 use temporalio_workflow::{
     ActivityCancellationType, ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions,
     RetryPolicy, SignalWorkflowOptions, SyncWorkflowContext, WorkflowCancellationToken,
@@ -2488,8 +2488,12 @@ pub(crate) fn is_stale_execution_plan_error(err: &ActivityExecutionError) -> boo
 fn is_activity_timeout_error(err: &ActivityExecutionError, msg: &str) -> bool {
     let mut current = err.cause();
     while let Some(incoming) = current {
-        if matches!(incoming, IncomingError::Timeout(_)) {
-            return true;
+        if let IncomingError::Timeout(timeout_err) = incoming {
+            // A `Heartbeat` timeout means the worker process died, restarted during deploy,
+            // or lost liveness mid-activity (a Runner/Worker fault -> `RunnerReaped`, eligible
+            // for quiet 1x fresh-Runner retry), NOT that the task exceeded its execution
+            // budget (`StartToClose` / `ScheduleToClose` -> `TimeoutExceeded`, Fix #29).
+            return timeout_err.timeout_type() != TimeoutType::Heartbeat;
         }
         if let IncomingError::Application(app_err) = incoming
             && app_err.type_name() == Some("TimeoutExceeded")
@@ -2499,6 +2503,9 @@ fn is_activity_timeout_error(err: &ActivityExecutionError, msg: &str) -> bool {
         current = incoming.cause();
     }
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("heartbeat") {
+        return false;
+    }
     lower.contains("activity timed out")
         || lower.contains("timeoutexceeded")
         || lower.contains("timeout_exceeded")
