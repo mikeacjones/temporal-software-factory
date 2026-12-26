@@ -2,7 +2,7 @@ use tsf_policy::adversarial::{
     ADVERSARIAL_PROOF_BLOCK_SCHEMA, ADVERSARIAL_VERIFY_CHECK_NAME, ExpectFailOnBaseResult,
     RedOnBaseFailureKind, Stage1AdversarialEvaluationInput, TransplantExecutionResult,
     apply_inline_test_addition, apply_root_module_test_import, build_adversarial_proof_payload,
-    classify_red_on_base_failure, evaluate_stage1_adversarial, extract_added_inline_test_blocks,
+    build_phase_c_verification_cmds, classify_red_on_base_failure, evaluate_stage1_adversarial, extract_added_inline_test_blocks,
     extract_root_module_test_imports, parse_executed_test_count, partition_test_glob_paths,
     scan_diff_for_test_tampering, select_stage1_checks, stage1_checks_hash,
 };
@@ -630,5 +630,147 @@ diff --git a/src/client.zig b/src/client.zig
             .any(|r| r.contains("without adding any test_globs tests")),
         "when zero test_globs files were modified, missing-tests error must still fire: {:?}",
         missing_tests.failure_reasons
+    );
+}
+
+#[test]
+fn fix_28_extracts_non_src_zig_and_rust_module_test_imports_and_prioritizes_contract_checks() {
+    // 1. Non-`src/` Zig module root (`contrib/aws_secrets_manager/root.zig`, exact PR #843 shape)
+    //    must be recognized without needing manual `test_root_globs` configuration.
+    let contrib_root_diff = "\
+diff --git a/contrib/aws_secrets_manager/root.zig b/contrib/aws_secrets_manager/root.zig
+--- a/contrib/aws_secrets_manager/root.zig
++++ b/contrib/aws_secrets_manager/root.zig
+@@ -28,4 +28,5 @@ test {
+     _ = @import(\"sigv4_test.zig\");
+     _ = @import(\"aws_config_test.zig\");
+     _ = @import(\"payload_test.zig\");
++    _ = @import(\"transport_test.zig\");
+ }
+";
+    let overlays = extract_root_module_test_imports(
+        contrib_root_diff,
+        &["contrib/aws_secrets_manager/transport_test.zig".into()],
+        &[],
+    );
+    assert_eq!(overlays.len(), 1, "expected contrib root overlay: {overlays:?}");
+    assert_eq!(overlays[0].root_path, "contrib/aws_secrets_manager/root.zig");
+    assert_eq!(
+        overlays[0].imported_test_path,
+        "contrib/aws_secrets_manager/transport_test.zig"
+    );
+    assert!(overlays[0].inside_zig_test_block);
+
+    let base_contrib_root = "\
+pub const sigv4 = @import(\"sigv4.zig\");
+
+test {
+    _ = @import(\"sigv4_test.zig\");
+    _ = @import(\"aws_config_test.zig\");
+    _ = @import(\"payload_test.zig\");
+}
+";
+    let grafted = apply_root_module_test_import(base_contrib_root, &overlays[0]);
+    assert!(grafted.contains("_ = @import(\"transport_test.zig\");"));
+    assert!(
+        grafted.find("transport_test.zig").unwrap() < grafted.rfind('}').unwrap(),
+        "grafted import must lie inside test block:\n{grafted}"
+    );
+
+    // 2. Zig submodule adding its very first `test { _ = @import(...); }` block onto a base file
+    //    that has no `test { ... }` block yet must wrap it in `test { ... }` instead of emitting
+    //    invalid top-level `_ = @import(...)`.
+    let first_test_block_diff = "\
+diff --git a/src/testing.zig b/src/testing.zig
+--- a/src/testing.zig
++++ b/src/testing.zig
+@@ -1,2 +1,6 @@
+ pub const DevServer = @import(\"testing/DevServer.zig\");
++
++test {
++    _ = @import(\"testing/new_feature_test.zig\");
++}
+";
+    let sub_overlays = extract_root_module_test_imports(
+        first_test_block_diff,
+        &["src/testing/new_feature_test.zig".into()],
+        &[],
+    );
+    assert_eq!(sub_overlays.len(), 1, "expected submodule overlay: {sub_overlays:?}");
+    let base_testing_zig = "pub const DevServer = @import(\"testing/DevServer.zig\");\n";
+    let wrapped = apply_root_module_test_import(base_testing_zig, &sub_overlays[0]);
+    assert!(
+        wrapped.contains("test {\n    _ = @import(\"testing/new_feature_test.zig\");\n}"),
+        "must wrap first test import inside a test block:\n{wrapped}"
+    );
+
+    // 3. Rust nested submodule `crates/foo/src/bar/mod.rs` registering `#[cfg(test)] mod bar_test;`.
+    let rust_mod_diff = "\
+diff --git a/crates/foo/src/bar/mod.rs b/crates/foo/src/bar/mod.rs
+--- a/crates/foo/src/bar/mod.rs
++++ b/crates/foo/src/bar/mod.rs
+@@ -1,2 +1,3 @@
+ pub fn run() {}
++#[cfg(test)] mod bar_test;
+";
+    let rust_overlays = extract_root_module_test_imports(
+        rust_mod_diff,
+        &["crates/foo/src/bar/bar_test.rs".into()],
+        &[],
+    );
+    assert_eq!(rust_overlays.len(), 1, "expected rust mod.rs overlay: {rust_overlays:?}");
+    assert_eq!(rust_overlays[0].root_path, "crates/foo/src/bar/mod.rs");
+
+    // 4. Phase C verification command ordering prioritizes expect_fail_on_base contract checks,
+    //    then remaining contract checks, then deduplicated base_stage1_checks.
+    let base_checks = vec![
+        CheckStepConfig {
+            name: "format".into(),
+            tier: CheckTier::Hermetic,
+            cmd: "zig build fmt".into(),
+        },
+        CheckStepConfig {
+            name: "unit-and-integration-debug".into(),
+            tier: CheckTier::Host,
+            cmd: "zig build test".into(),
+        },
+    ];
+    let contract = tsf_policy::contract::VerificationContract {
+        expected_change_kind: ChangeKind::NewFeature,
+        verifications: vec![
+            tsf_policy::contract::ContractCheck {
+                name: "format".into(),
+                cmd: "zig build fmt".into(),
+                tier: CheckTier::Hermetic,
+                expect_fail_on_base: false,
+            },
+            tsf_policy::contract::ContractCheck {
+                name: "aws-debug".into(),
+                cmd: "zig build test-aws-secrets-manager".into(),
+                tier: CheckTier::Host,
+                expect_fail_on_base: false,
+            },
+            tsf_policy::contract::ContractCheck {
+                name: "aws-new-step".into(),
+                cmd: "zig build test-new-step".into(),
+                tier: CheckTier::Host,
+                expect_fail_on_base: true,
+            },
+        ],
+        must_touch_globs: Vec::new(),
+        must_not_modify_globs: Vec::new(),
+        behavioral_criteria: Vec::new(),
+    };
+    let ordered = build_phase_c_verification_cmds(&base_checks, Some(&contract));
+    let names: Vec<&str> = ordered.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "contract:aws-new-step",
+            "contract:format",
+            "contract:aws-debug",
+            "unit-and-integration-debug",
+        ],
+        "expected expect_fail_on_base first, then remaining contract checks, then deduplicated base checks"
     );
 }

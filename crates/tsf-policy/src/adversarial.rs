@@ -49,7 +49,12 @@ pub const DEFAULT_ADVERSARIAL_TEST_GLOBS: &[&str] = &[
 ];
 
 /// Fallback root-module file globs scanned for standalone test registrations when
-/// `[adversarial].test_root_globs` is empty (`#82`).
+/// `[adversarial].test_root_globs` is empty (`#82`, Fix #28).
+///
+/// `extract_root_module_test_imports` strictly filters to lines that import or register a path
+/// already present in `transplanted_test_paths`, so scanning any `.zig` / `.rs` module file
+/// safely covers non-`src/` module roots (such as `contrib/<mod>/root.zig`) and submodules
+/// (`mod.rs`, `src/testing.zig`) without ever transplanting production logic.
 pub const DEFAULT_TEST_ROOT_GLOBS: &[&str] = &[
     "src/temporal.zig",
     "src/root.zig",
@@ -61,7 +66,68 @@ pub const DEFAULT_TEST_ROOT_GLOBS: &[&str] = &[
     "**/src/main.zig",
     "**/src/lib.rs",
     "**/src/main.rs",
+    "root.zig",
+    "main.zig",
+    "lib.rs",
+    "main.rs",
+    "mod.rs",
+    "**/root.zig",
+    "**/main.zig",
+    "**/temporal.zig",
+    "**/lib.rs",
+    "**/main.rs",
+    "**/mod.rs",
+    "*.zig",
+    "**/*.zig",
+    "*.rs",
+    "**/*.rs",
 ];
+
+/// Order Phase C Red-on-Base verification commands so ticket-scoped `VerificationContract`
+/// checks run BEFORE full-suite `base_stage1_checks` (`Fix #28`):
+/// 1. `contract.verifications` with `expect_fail_on_base = true`
+/// 2. remaining `contract.verifications`
+/// 3. `base_stage1_checks` (deduplicated by trimmed `cmd`)
+///
+/// Because Phase C short-circuits on the first non-zero exit, running targeted contract test
+/// commands (e.g. `zig build test-aws-secrets-manager`) first proves Red-on-Base in seconds
+/// instead of waiting for unrelated full-suite builds, while still falling through to all
+/// `base_stage1_checks` whenever every contract check passes on `base_sha`.
+pub fn build_phase_c_verification_cmds(
+    base_stage1_checks: &[CheckStepConfig],
+    verification_contract: Option<&VerificationContract>,
+) -> Vec<(String, String)> {
+    let mut cmds: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(contract) = verification_contract {
+        for (idx, c) in contract.verifications.iter().enumerate() {
+            if c.expect_fail_on_base {
+                let norm = c.cmd.trim().to_string();
+                if !norm.is_empty() && seen.insert(norm) {
+                    cmds.push((format!("contract:{}", c.effective_name(idx)), c.cmd.clone()));
+                }
+            }
+        }
+        for (idx, c) in contract.verifications.iter().enumerate() {
+            if !c.expect_fail_on_base {
+                let norm = c.cmd.trim().to_string();
+                if !norm.is_empty() && seen.insert(norm) {
+                    cmds.push((format!("contract:{}", c.effective_name(idx)), c.cmd.clone()));
+                }
+            }
+        }
+    }
+
+    for step in base_stage1_checks {
+        let norm = step.cmd.trim().to_string();
+        if !norm.is_empty() && seen.insert(norm) {
+            cmds.push((step.name.clone(), step.cmd.clone()));
+        }
+    }
+
+    cmds
+}
 
 /// Select the subset of `effective_checks` to run during Stage-1 `AdversarialVerify` (`#84`).
 ///
@@ -1317,6 +1383,31 @@ fn insert_snippet_at_line(base_content: &str, insert_idx: usize, snippet: &str) 
     out
 }
 
+fn is_line_inside_zig_test_block(lines: &[&str], insert_idx: usize) -> bool {
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed == "test {" || trimmed.starts_with("test { ") {
+            let mut depth = 0i32;
+            let mut saw_open = false;
+            let mut j = i;
+            while j < lines.len() {
+                update_brace_depth(lines[j], &mut depth, &mut saw_open);
+                if saw_open && depth <= 0 {
+                    if insert_idx > i && insert_idx <= j {
+                        return true;
+                    }
+                    i = j;
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Deterministically graft a [`RootTestImportOverlay`] line onto `base_content` (`#82`).
 pub fn apply_root_module_test_import(
     base_content: &str,
@@ -1329,17 +1420,21 @@ pub fn apply_root_module_test_import(
 
     let lines: Vec<&str> = base_content.lines().collect();
 
-    // 1. Exact anchor_before match (try full context, then last non-empty line).
+    // 1. Exact anchor_before match (when inside a Zig `test { ... }` block, require the
+    //    matched insertion point to actually lie inside an existing `test { ... }` block so
+    //    we never emit bare `_ = @import(...)` at container top level when the PR added the
+    //    file's very first `test { ... }` block).
     if let Some(pos) = find_unique_subslice(&lines, &overlay.anchor_before) {
-        return insert_snippet_at_line(
-            base_content,
-            pos + overlay.anchor_before.len(),
-            &overlay.added_line,
-        );
+        let insert_idx = pos + overlay.anchor_before.len();
+        if !overlay.inside_zig_test_block || is_line_inside_zig_test_block(&lines, insert_idx) {
+            return insert_snippet_at_line(base_content, insert_idx, &overlay.added_line);
+        }
     }
 
     // 2. Exact anchor_after match.
-    if let Some(pos) = find_unique_subslice(&lines, &overlay.anchor_after) {
+    if let Some(pos) = find_unique_subslice(&lines, &overlay.anchor_after)
+        && (!overlay.inside_zig_test_block || is_line_inside_zig_test_block(&lines, pos))
+    {
         return insert_snippet_at_line(base_content, pos, &overlay.added_line);
     }
 

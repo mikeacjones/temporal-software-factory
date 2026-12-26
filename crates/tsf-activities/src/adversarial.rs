@@ -35,7 +35,8 @@ use tsf_policy::adversarial::{
     Stage1AdversarialVerdict, Stage2AdversarialOrigin, Stage2AdversarialPromptInput,
     Stage2UiRuntimeToolGrant, TransplantExecutionResult, all_paths_allow_untested,
     apply_inline_test_addition, apply_root_module_test_import, build_adversarial_proof_payload,
-    build_stage2_adversarial_prompt_packet, build_stage2_adversarial_proof_payload,
+    build_phase_c_verification_cmds, build_stage2_adversarial_prompt_packet,
+    build_stage2_adversarial_proof_payload,
     build_stage2_adversarial_system_prompt, classify_red_on_base_failure,
     detect_stage2_ui_runtime_tools, evaluate_stage1_adversarial, extract_added_inline_test_blocks,
     extract_root_module_test_imports, parse_executed_test_count, partition_test_glob_paths,
@@ -1109,18 +1110,10 @@ impl RunnerAdversarialStage1Executor {
                     let mut combined_red_out = String::new();
                     let mut first_fail_exit: Option<i32> = None;
 
-                    let mut verification_cmds: Vec<(String, String)> = base_stage1_checks
-                        .iter()
-                        .map(|s| (s.name.clone(), s.cmd.clone()))
-                        .collect();
-                    if let Some(ref contract) = input.verification_contract {
-                        for (idx, c) in contract.verifications.iter().enumerate() {
-                            verification_cmds.push((
-                                format!("contract:{}", c.effective_name(idx)),
-                                c.cmd.clone(),
-                            ));
-                        }
-                    }
+                    let verification_cmds = build_phase_c_verification_cmds(
+                        &base_stage1_checks,
+                        input.verification_contract.as_ref(),
+                    );
 
                     if runner_failure.is_none() && cancelled_err.is_none() {
                         for (step_name, cmd) in &verification_cmds {
