@@ -15,6 +15,7 @@ pub mod decompose;
 pub mod evidence;
 pub mod execution_plan;
 pub mod explore;
+pub mod external_ci;
 pub mod fault;
 pub mod feature;
 pub mod harness;

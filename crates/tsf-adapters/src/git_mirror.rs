@@ -1924,10 +1924,12 @@ mod ephemeral_read_tests {
             "P2 #1: bare mirror must exist at exact expected path {}",
             expected_abs_mirror.display()
         );
-        // Verify no duplicated relative prefix directory was created inside `state/mirrors`.
+        // Verify no duplicated relative prefix directory was created inside `state/mirrors`
+        // (ignoring the sibling per-mirror `.sync.lock` file).
         let entries: Vec<_> = fs::read_dir(tmp.path().join("state/mirrors"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".sync.lock"))
             .collect();
         assert_eq!(
             entries,

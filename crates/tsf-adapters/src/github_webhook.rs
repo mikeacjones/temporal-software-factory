@@ -375,7 +375,7 @@ pub fn decode_github_webhook(
         }
 
         "check_run" | "check_suite" => {
-            if action != "rerequested" {
+            if action != "rerequested" && action != "completed" {
                 return Ok(GitHubWebhookDecoded::Ignored(
                     WebhookDropReason::IgnoredAction {
                         event_type: event_type.to_string(),
@@ -388,6 +388,16 @@ pub fn decode_github_webhook(
                     let name = str_at(payload, &["check_run", "name"])
                         .unwrap_or("tsf/check")
                         .to_string();
+                    if action == "completed"
+                        && tsf_policy::external_ci::is_tsf_internal_check_name(&name)
+                    {
+                        return Ok(GitHubWebhookDecoded::Ignored(
+                            WebhookDropReason::IgnoredAction {
+                                event_type: event_type.to_string(),
+                                action: format!("{action}:internal_tsf_check"),
+                            },
+                        ));
+                    }
                     let branch = str_at(payload, &["check_run", "check_suite", "head_branch"]);
                     let sha = str_at(payload, &["check_run", "head_sha"])
                         .unwrap_or("")
@@ -423,6 +433,14 @@ pub fn decode_github_webhook(
 
             let linked_issue = extract_factory_issue_number(head_branch, None)
                 .or_else(|| extract_factory_issue_number(pr_head_ref, None));
+            if action == "completed" && pr_number.is_none() && linked_issue.is_none() {
+                return Ok(GitHubWebhookDecoded::Ignored(
+                    WebhookDropReason::IgnoredAction {
+                        event_type: event_type.to_string(),
+                        action: format!("{action}:non_pr"),
+                    },
+                ));
+            }
             let pull_request = pr_number.map(|num| PullRequestRef {
                 repository: repository.clone(),
                 pull_request_id: num.to_string(),

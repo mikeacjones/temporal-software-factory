@@ -518,6 +518,7 @@ impl WorkItemWorkflow {
                 && self.pending_skip_verify.is_none()
                 && self.pending_companion_skip_verifies.is_empty()
                 && self.pending_automerge.is_none()
+                && self.pending_external_ci_gate.is_none()
                 && self.quota_resume_at_ms.is_none()
                 && self.feature_planning.is_none();
 
@@ -1947,7 +1948,20 @@ impl WorkItemWorkflow {
                             });
                         }
                     }
-                    "check_run" | "check_suite" if action == "rerequested" => {
+                    "check_run" | "check_suite" if action == "completed" => {
+                    if let Some(gate) = self.pending_external_ci_gate.as_mut() {
+                        let sha_matches = sig
+                            .head_sha
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|sha| sha == gate.head_sha);
+                        if sha_matches {
+                            gate.next_poll_at_ms = 0;
+                        }
+                    }
+                }
+
+                "check_run" | "check_suite" if action == "rerequested" => {
                         let (target_sha, base_sha, pr_num, resolved_host) = {
                             let existing = self.companion_repos.get(&comp_key);
                             (
@@ -2084,6 +2098,7 @@ impl WorkItemWorkflow {
                             self.pending_adversarial = None;
                             self.pending_adversarial_stage2 = None;
                             self.pending_automerge = None;
+                            self.pending_external_ci_gate = None;
                             self.pending_review = None;
                             self.pending_rework = None;
                         }
@@ -2210,6 +2225,19 @@ impl WorkItemWorkflow {
                                     target_git_host: None,
                                 });
                             }
+                        }
+                    }
+                }
+
+                "check_run" | "check_suite" if action == "completed" => {
+                    if let Some(gate) = self.pending_external_ci_gate.as_mut() {
+                        let sha_matches = sig
+                            .head_sha
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|sha| sha == gate.head_sha);
+                        if sha_matches {
+                            gate.next_poll_at_ms = 0;
                         }
                     }
                 }

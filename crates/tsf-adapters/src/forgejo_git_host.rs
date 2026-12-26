@@ -462,6 +462,41 @@ impl GitHost for ForgejoGitHost {
         })
     }
 
+    fn list_external_ci_checks<'a>(
+        &'a self,
+        repository: &'a RepositoryRef,
+        head_sha: &'a str,
+    ) -> BoxGitHostFuture<'a, Vec<tsf_policy::external_ci::ExternalCiCheckItem>> {
+        Box::pin(async move {
+            let (owner, repo) = split_forgejo_repo(repository)?;
+            let statuses = self
+                .client
+                .list_commit_statuses(owner, repo, head_sha, AuthorityContext::Factory)
+                .await
+                .map_err(Self::map_forgejo_error)?;
+            Ok(statuses
+                .into_iter()
+                .map(|st| {
+                    let state = st.status.trim().to_ascii_lowercase();
+                    let (status, conclusion) = if state == "pending" {
+                        ("pending".to_string(), None)
+                    } else {
+                        ("completed".to_string(), Some(state))
+                    };
+                    tsf_policy::external_ci::ExternalCiCheckItem {
+                        name: st.context,
+                        source: tsf_policy::external_ci::ExternalCiSource::CommitStatus,
+                        id: Some(st.id),
+                        status,
+                        conclusion,
+                        details_url: (!st.target_url.trim().is_empty()).then_some(st.target_url),
+                        summary: (!st.description.trim().is_empty()).then_some(st.description),
+                    }
+                })
+                .collect())
+        })
+    }
+
     fn reconcile_protections<'a>(
         &'a self,
         target: &'a RepositoryRef,

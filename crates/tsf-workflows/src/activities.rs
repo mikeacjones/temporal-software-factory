@@ -1011,6 +1011,49 @@ pub enum ReworkTriggerSpec {
         #[serde(default)]
         rebase_allowed: bool,
     },
+    ExternalCiFailed {
+        head_sha: String,
+        #[serde(default)]
+        failed_checks: Vec<tsf_policy::external_ci::ExternalCiFailureDetail>,
+    },
+}
+
+/// Input to `OrchestratorActivities::inspect_external_ci` (`orchestrator` Task Queue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectExternalCiInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    #[serde(default)]
+    pub git_host: Option<String>,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub head_sha: String,
+    pub operator_login: String,
+    #[serde(default)]
+    pub update_pinned_status: bool,
+}
+
+/// Output from `OrchestratorActivities::inspect_external_ci`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectExternalCiOutput {
+    pub evaluation: tsf_policy::external_ci::ExternalCiEvaluation,
+    #[serde(default)]
+    pub pr_closed: bool,
+    #[serde(default)]
+    pub observed_head_sha: Option<String>,
+}
+
+impl InspectExternalCiOutput {
+    pub fn no_external_checks() -> Self {
+        Self {
+            evaluation: tsf_policy::external_ci::ExternalCiEvaluation::NoExternalChecks,
+            pr_closed: false,
+            observed_head_sha: None,
+        }
+    }
 }
 
 /// Input to `OrchestratorActivities::fetch_rework_context` (`orchestrator` Task Queue, `#33`).
@@ -1377,6 +1420,13 @@ impl OrchestratorActivities {
     /// events, and GraphQL `markPullRequestReadyForReview` -> REST `requested_reviewers` handoff).
     #[activity(name = "publish_review_effects")]
     pub fn publish_review_effects(input: PublishReviewEffectsInput) -> PublishReviewEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Inspect external (non-`tsf/*`) repository CI check runs and commit statuses on a PR's
+    /// current `head_sha` before marking ready for review or autonomously merging.
+    #[activity(name = "inspect_external_ci")]
+    pub fn inspect_external_ci(input: InspectExternalCiInput) -> InspectExternalCiOutput {
         unimplemented!()
     }
 

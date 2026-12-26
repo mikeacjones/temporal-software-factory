@@ -19,6 +19,7 @@ use tsf_adapters::github_review::{InlinePullRequestReviewComment, SubmitPullRequ
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
+use tsf_policy::external_ci::{ExternalCiEvaluation, evaluate_external_ci};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::identity::{GitHostId, PullRequestRef, RepositoryRef, TicketRef, TicketTrackerId};
 use tsf_policy::implement::{
@@ -38,7 +39,8 @@ use tsf_workflows::activities::{
     ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
     BrokerContextItemDto, BrokerContextSnapshot, FetchOpenReviewThreadsInput,
     FetchOpenReviewThreadsOutput, FetchReviewContextInput, FetchReviewContextOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, ReviewEffectKind,
+    InspectExternalCiInput, InspectExternalCiOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, ReviewEffectKind,
 };
 
 use crate::implement::{
@@ -89,6 +91,14 @@ pub trait ReviewEffectsPublisher: Send + Sync {
         >,
     > {
         Box::pin(async { Ok(ApplyJudgementCallDispositionsOutput::default()) })
+    }
+
+    fn inspect_external_ci<'a>(
+        &'a self,
+        _input: InspectExternalCiInput,
+    ) -> Pin<Box<dyn Future<Output = Result<InspectExternalCiOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(InspectExternalCiOutput::no_external_checks()) })
     }
 }
 
@@ -2352,6 +2362,206 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
             }
 
             Ok(out)
+        })
+    }
+
+    fn inspect_external_ci<'a>(
+        &'a self,
+        input: InspectExternalCiInput,
+    ) -> Pin<Box<dyn Future<Output = Result<InspectExternalCiOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let has_non_github = self.git_hosts.keys().any(|k| *k != GitHostId::github())
+                || self
+                    .ticket_trackers
+                    .keys()
+                    .any(|k| *k != TicketTrackerId::github());
+            let mut bindings = resolve_project_provider_bindings(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+                has_non_github,
+                self.github.is_some(),
+            )?;
+            let repo_git_host = if let Some(raw_host) = input
+                .git_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                GitHostId::new(raw_host).map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("invalid explicit git_host '{raw_host}' for InspectExternalCi: {e}"),
+                    )))
+                })?
+            } else {
+                resolve_workitem_repo_git_host(
+                    &self.state_dir,
+                    &input.workitem_id,
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e)))
+                })?
+            };
+            bindings.primary_git_host = repo_git_host.clone();
+            if input.issue_number.is_none() || input.workitem_id.contains("/pr/") {
+                bindings.standalone_pr_mode = true;
+            }
+
+            let checks = if repo_git_host != GitHostId::github() {
+                let host = self.git_hosts.get(&repo_git_host).ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(
+                            "git host '{}' not configured for InspectExternalCi",
+                            repo_git_host
+                        ),
+                    )))
+                })?;
+                let repo_slug = format!("{}/{}", input.owner, input.repo);
+                let repo_ref = RepositoryRef {
+                    git_host: repo_git_host.clone(),
+                    repository: repo_slug.clone(),
+                    web_url: Some(host.repository_web_url(&repo_slug)),
+                };
+                let pr_ref = PullRequestRef {
+                    repository: repo_ref.clone(),
+                    pull_request_id: input.pr_number.to_string(),
+                    display_key: format!("#{}", input.pr_number),
+                    web_url: Some(
+                        host.pull_request_web_url(&repo_slug, &input.pr_number.to_string()),
+                    ),
+                };
+                let snap = host.get_pull_request(&pr_ref).await.map_err(|err| {
+                    git_host_error_to_activity_error("get_pull_request(external_ci)", err)
+                })?;
+                if !snap.state.eq_ignore_ascii_case("open") {
+                    return Ok(InspectExternalCiOutput {
+                        evaluation: ExternalCiEvaluation::NoExternalChecks,
+                        pr_closed: true,
+                        observed_head_sha: Some(snap.head_sha),
+                    });
+                }
+                if !snap.head_sha.is_empty() && snap.head_sha != input.head_sha {
+                    return Ok(InspectExternalCiOutput {
+                        evaluation: ExternalCiEvaluation::NoExternalChecks,
+                        pr_closed: false,
+                        observed_head_sha: Some(snap.head_sha),
+                    });
+                }
+                host.list_external_ci_checks(&repo_ref, &input.head_sha)
+                    .await
+                    .map_err(|err| {
+                        git_host_error_to_activity_error("list_external_ci_checks", err)
+                    })?
+            } else {
+                let Some(gh) = &self.github else {
+                    return Ok(InspectExternalCiOutput::no_external_checks());
+                };
+                let pr = gh
+                    .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("get_pull_request(external_ci)", err)
+                    })?;
+                if !pr.state.eq_ignore_ascii_case("open") {
+                    return Ok(InspectExternalCiOutput {
+                        evaluation: ExternalCiEvaluation::NoExternalChecks,
+                        pr_closed: true,
+                        observed_head_sha: Some(pr.head_sha),
+                    });
+                }
+                if !pr.head_sha.is_empty() && pr.head_sha != input.head_sha {
+                    return Ok(InspectExternalCiOutput {
+                        evaluation: ExternalCiEvaluation::NoExternalChecks,
+                        pr_closed: false,
+                        observed_head_sha: Some(pr.head_sha),
+                    });
+                }
+                gh.list_external_ci_checks_for_ref(&input.owner, &input.repo, &input.head_sha)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("list_external_ci_checks_for_ref", err)
+                    })?
+            };
+
+            let evaluation = evaluate_external_ci(&checks);
+
+            if input.update_pinned_status {
+                let short_sha = &input.head_sha[..input.head_sha.len().min(12)];
+                let status_line = match &evaluation {
+                    ExternalCiEvaluation::Pending {
+                        pending_checks,
+                        passed_count,
+                    } => {
+                        let shown: Vec<&str> =
+                            pending_checks.iter().take(6).map(String::as_str).collect();
+                        let extra = pending_checks.len().saturating_sub(shown.len());
+                        let extra_suffix = if extra > 0 {
+                            format!(" (+{extra} more)")
+                        } else {
+                            String::new()
+                        };
+                        Some(format!(
+                            "Waiting for external CI checks on `{short_sha}` before marking ready ({passed_count} passed; pending: `{}`{extra_suffix})",
+                            shown.join("`, `")
+                        ))
+                    }
+                    ExternalCiEvaluation::Failed { failed_checks, .. } => {
+                        let names: Vec<&str> = failed_checks
+                            .iter()
+                            .take(6)
+                            .map(|f| f.name.as_str())
+                            .collect();
+                        Some(format!(
+                            "External CI failed on `{short_sha}` (`{}`) — holding Draft and routing to automated rework",
+                            names.join("`, `")
+                        ))
+                    }
+                    ExternalCiEvaluation::CancelledOrBlocked {
+                        cancelled_checks, ..
+                    } => {
+                        let names: Vec<&str> = cancelled_checks
+                            .iter()
+                            .take(6)
+                            .map(String::as_str)
+                            .collect();
+                        Some(format!(
+                            "External CI cancelled/blocked on `{short_sha}` (`{}`) — holding Draft until checks are re-run green (`@{}`)",
+                            names.join("`, `"),
+                            input.operator_login
+                        ))
+                    }
+                    ExternalCiEvaluation::NoExternalChecks
+                    | ExternalCiEvaluation::AllGreen { .. } => None,
+                };
+                if let Some(status_line) = status_line {
+                    let comment_target = input.issue_number.unwrap_or(input.pr_number);
+                    let pinned_body = format!(
+                        "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Brakes**: All 3 TSF brakes passed on `{short_sha}`\n- **External CI**: {status_line}",
+                        input.workitem_id, input.pr_number
+                    );
+                    let _ = self
+                        .review_upsert_pinned_status(
+                            &bindings,
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            &input.workitem_id,
+                            &pinned_body,
+                        )
+                        .await;
+                }
+            }
+
+            Ok(InspectExternalCiOutput {
+                evaluation,
+                pr_closed: false,
+                observed_head_sha: Some(input.head_sha),
+            })
         })
     }
 }

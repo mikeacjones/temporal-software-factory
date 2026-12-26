@@ -1360,6 +1360,22 @@ pub trait HumanSurface: Send + Sync {
         unimplemented_surface_future("create_check_run")
     }
 
+    fn list_external_ci_checks_for_ref<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _git_ref: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<Vec<tsf_policy::external_ci::ExternalCiCheckItem>, GitHubError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn upsert_pinned_status_comment<'a>(
         &'a self,
         _owner: &'a str,
@@ -1891,6 +1907,24 @@ impl HumanSurface for GitHubAppClient {
             let resp = check_github_response(resp, now_secs).await?;
             let parsed: PullRequestResponseApi = resp.json().await?;
             Ok(pr_api_to_info(parsed))
+        })
+    }
+
+    fn list_external_ci_checks_for_ref<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        git_ref: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<Vec<tsf_policy::external_ci::ExternalCiCheckItem>, GitHubError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            GitHubAppClient::list_external_ci_checks_for_ref(self, owner, repo, git_ref).await
         })
     }
 

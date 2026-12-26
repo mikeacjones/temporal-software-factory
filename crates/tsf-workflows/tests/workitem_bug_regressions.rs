@@ -24,6 +24,7 @@ use tokio::task::LocalSet;
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{AutonomyMode, CheckTier, RunnerPool};
 use tsf_policy::contract::{ContractCheck, VerificationContract};
+use tsf_policy::external_ci::{ExternalCiEvaluation, ExternalCiFailureDetail};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::harness::{HarnessKind, UsageStats};
 use tsf_policy::implement::compute_issue_body_sha256;
@@ -37,10 +38,11 @@ use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
     FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
     FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    ImplementEffectKind, LookupBaseCheckCacheInput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput, ReviewEffectKind,
+    ImplementEffectKind, InspectExternalCiInput, InspectExternalCiOutput,
+    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput, ReviewEffectKind, ReworkTriggerSpec,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -70,6 +72,9 @@ struct RegressionTestState {
     publish_code_change_attempts: usize,
     published_implement_effects: Vec<PublishImplementEffectsInput>,
     published_review_effects: Vec<PublishReviewEffectsInput>,
+    rework_triggers: Vec<ReworkTriggerSpec>,
+    external_ci_evaluations: VecDeque<InspectExternalCiOutput>,
+    external_ci_inspect_calls: usize,
     block_review_until_cancelled: bool,
     fail_next_review_auth: bool,
     review_started: Arc<AtomicBool>,
@@ -368,7 +373,8 @@ impl ScriptedRegressionActivities {
         input: FetchReworkContextInput,
     ) -> Result<FetchReworkContextOutput, ActivityError> {
         let (head_sha, base_sha, vc, c_sha) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.rework_triggers.push(input.trigger.clone());
             let (vc, sha) = match &st.current_contract {
                 Some((c, s)) => (Some(c.clone()), Some(s.clone())),
                 None => (None, None),
@@ -622,6 +628,20 @@ impl ScriptedRegressionActivities {
         _input: tsf_workflows::activities::ApplyJudgementCallDispositionsInput,
     ) -> Result<tsf_workflows::activities::ApplyJudgementCallDispositionsOutput, ActivityError> {
         Ok(Default::default())
+    }
+
+    #[activity(definition = tsf_workflows::activities::InspectExternalCi)]
+    async fn inspect_external_ci(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: InspectExternalCiInput,
+    ) -> Result<InspectExternalCiOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        st.external_ci_inspect_calls += 1;
+        Ok(st
+            .external_ci_evaluations
+            .pop_front()
+            .unwrap_or_else(InspectExternalCiOutput::no_external_checks))
     }
 
     #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
@@ -1080,23 +1100,20 @@ async fn issue_72_skip_review_cancels_active_review_and_publishes_neutral_immedi
                 "active AutomatedReview activity must observe cancellation"
             );
 
-            let skipped_published = state
-                .lock()
-                .unwrap()
+            let st = state.lock().unwrap();
+            let skipped_published = st
                 .published_review_effects
                 .iter()
-                .any(|e| {
-                    matches!(
-                        &e.effect,
-                        ReviewEffectKind::SkipReviewNeutral {
-                            handoff_to_human_review: true,
-                            ..
-                        }
-                    )
-                });
+                .any(|e| matches!(&e.effect, ReviewEffectKind::SkipReviewNeutral { .. }));
+            let handed_off = st
+                .published_review_effects
+                .iter()
+                .any(|e| matches!(&e.effect, ReviewEffectKind::HandoffToHumanReview { .. }));
+            drop(st);
+            assert!(skipped_published, "must publish SkipReviewNeutral");
             assert!(
-                skipped_published,
-                "must publish SkipReviewNeutral with handoff_to_human_review = true"
+                handed_off,
+                "must complete HandoffToHumanReview after external CI gate passes"
             );
 
             handle
@@ -1819,6 +1836,501 @@ async fn project_disabled_activity_suspends_workitem_cleanly_until_resumed() {
                 "WorkItemWorkflow must resume and complete publish + Check after set_project_paused(false)"
             );
             assert_eq!(state.lock().unwrap().publish_code_change_attempts, 2);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+/// Regression: when external CI on the PR's `head_sha` is `Pending`, `WorkItemWorkflow` MUST
+/// hold the PR in Draft (`phase_label = "awaiting_external_ci"`), NOT call
+/// `HandoffToHumanReview`, wake on `check_run.completed` / poll, and undraft ONLY once
+/// external CI reports `AllGreen`.
+#[tokio::test]
+async fn external_ci_pending_holds_draft_and_wakes_on_check_run_completed_to_handoff() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+
+    let head_sha = "eeee1111eeee1111eeee1111eeee1111eeee1111".to_string();
+    let state = Arc::new(Mutex::new(RegressionTestState {
+        implement_proposals: VecDeque::from([RunProposal::CodeChange(CodeChangeProposal {
+            pr_title: "feat: gated on external CI".into(),
+            summary_md: "Impl.".into(),
+            evidence_md: "Tested.".into(),
+            merge_danger_md: "Low.".into(),
+            change_kind: ChangeKind::NewFeature,
+            review_replies: vec![],
+        })]),
+        publish_code_change_behavior: Some(PublishCodeChangeBehavior::Succeed {
+            head_sha: head_sha.clone(),
+            pr_number: 851,
+        }),
+        check_outcomes: VecDeque::from([(true, None)]),
+        external_ci_evaluations: VecDeque::from([
+            InspectExternalCiOutput {
+                evaluation: ExternalCiEvaluation::Pending {
+                    pending_checks: vec!["unit-test (aarch64-macos, ReleaseSafe)".into()],
+                    passed_count: 5,
+                },
+                pr_closed: false,
+                observed_head_sha: Some(head_sha.clone()),
+            },
+            InspectExternalCiOutput {
+                evaluation: ExternalCiEvaluation::Pending {
+                    pending_checks: vec!["unit-test (aarch64-macos, ReleaseSafe)".into()],
+                    passed_count: 5,
+                },
+                pr_closed: false,
+                observed_head_sha: Some(head_sha.clone()),
+            },
+            InspectExternalCiOutput {
+                evaluation: ExternalCiEvaluation::AllGreen { passed_count: 6 },
+                pr_closed: false,
+                observed_head_sha: Some(head_sha.clone()),
+            },
+        ]),
+        ..Default::default()
+    }));
+
+    let (mut orch_w, mut runner_w, orch_sd, runner_sd) = spawn_workers(
+        &env,
+        ScriptedRegressionActivities {
+            state: Arc::clone(&state),
+        },
+    );
+    let client = env.client().clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 851);
+            let mut ready = make_signal("d-851-ready", "issues", "labeled", Some(851), None);
+            ready.label = Some("tsf:ready".into());
+            ready.has_tsf_ready_label = Some(true);
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wf_id),
+                    WorkItemWorkflow::on_trigger,
+                    ready,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Wait until external CI gate holds Draft in `awaiting_external_ci`.
+            let mut saw_awaiting_ci = false;
+            for _ in 0..120 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_external_ci" {
+                    assert!(
+                        !state.lock().unwrap().published_review_effects.iter().any(|e| {
+                            matches!(e.effect, ReviewEffectKind::HandoffToHumanReview { .. })
+                        }),
+                        "PR must stay Draft (no HandoffToHumanReview) while external CI is pending"
+                    );
+                    saw_awaiting_ci = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(saw_awaiting_ci, "expected phase_label == awaiting_external_ci");
+
+            // 2. Send check_run.completed wakeup signal -> finishes handoff once AllGreen!
+            let mut done_sig =
+                make_signal("d-851-ci-done", "check_run", "completed", Some(851), Some(851));
+            done_sig.head_sha = Some(head_sha.clone());
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    done_sig,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut handed_off = false;
+            for _ in 0..120 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    handed_off = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                handed_off,
+                "PR must transition to awaiting_human_review and undraft once external CI turns AllGreen"
+            );
+
+            let st = state.lock().unwrap();
+            assert!(
+                st.external_ci_inspect_calls >= 3,
+                "expected >= 3 inspect_external_ci polls, got {}",
+                st.external_ci_inspect_calls
+            );
+            assert!(
+                st.published_review_effects
+                    .iter()
+                    .any(|e| matches!(e.effect, ReviewEffectKind::HandoffToHumanReview { .. })),
+                "expected explicit HandoffToHumanReview only after AllGreen"
+            );
+            assert!(
+                st.rework_triggers.is_empty(),
+                "pending->green external CI must not trigger rework"
+            );
+            drop(st);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+/// Regression: when external CI reports `Failed` after all 3 TSF brakes passed, `WorkItemWorkflow`
+/// MUST keep the PR in Draft (NEVER undrafting it) and automatically route to `Rework` with
+/// `ReworkTriggerSpec::ExternalCiFailed`.
+#[tokio::test]
+async fn external_ci_failed_holds_draft_and_wakes_rework_with_failure_details() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+
+    let head_sha = "ffff2222ffff2222ffff2222ffff2222ffff2222".to_string();
+    let state = Arc::new(Mutex::new(RegressionTestState {
+        implement_proposals: VecDeque::from([
+            RunProposal::CodeChange(CodeChangeProposal {
+                pr_title: "feat: fails macOS CI".into(),
+                summary_md: "Impl.".into(),
+                evidence_md: "Tested.".into(),
+                merge_danger_md: "Low.".into(),
+                change_kind: ChangeKind::NewFeature,
+                review_replies: vec![],
+            }),
+            RunProposal::NeedsClarification(NeedsClarificationProposal {
+                question_md: "macOS runner failed on checkout".into(),
+                options: vec!["Fix runner".into(), "Retry".into()],
+            }),
+        ]),
+        publish_code_change_behavior: Some(PublishCodeChangeBehavior::Succeed {
+            head_sha: head_sha.clone(),
+            pr_number: 852,
+        }),
+        check_outcomes: VecDeque::from([(true, None)]),
+        external_ci_evaluations: VecDeque::from([InspectExternalCiOutput {
+            evaluation: ExternalCiEvaluation::Failed {
+                failed_checks: vec![ExternalCiFailureDetail {
+                    name: "unit-test (aarch64-macos, ReleaseSafe)".into(),
+                    conclusion: "failure".into(),
+                    details_url: Some("https://github.com/mikeacjones/demo/actions/runs/9".into()),
+                    summary: Some("src/foo.zig:42 [failure]: test failed on macOS".into()),
+                }],
+                pending_checks: vec![],
+                passed_count: 4,
+            },
+            pr_closed: false,
+            observed_head_sha: Some(head_sha.clone()),
+        }]),
+        ..Default::default()
+    }));
+
+    let (mut orch_w, mut runner_w, orch_sd, runner_sd) = spawn_workers(
+        &env,
+        ScriptedRegressionActivities {
+            state: Arc::clone(&state),
+        },
+    );
+    let client = env.client().clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 852);
+            let mut ready = make_signal("d-852-ready", "issues", "labeled", Some(852), None);
+            ready.label = Some("tsf:ready".into());
+            ready.has_tsf_ready_label = Some(true);
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wf_id),
+                    WorkItemWorkflow::on_trigger,
+                    ready,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            let mut saw_rework_finished = false;
+            for _ in 0..160 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.awaiting_clarification {
+                    saw_rework_finished = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                saw_rework_finished,
+                "failed external CI must wake Rework and never undraft the PR"
+            );
+
+            let st = state.lock().unwrap();
+            assert!(
+                !st.published_review_effects
+                    .iter()
+                    .any(|e| matches!(e.effect, ReviewEffectKind::HandoffToHumanReview { .. })),
+                "HandoffToHumanReview must NEVER be called when external CI is red"
+            );
+            assert_eq!(st.rework_triggers.len(), 1);
+            match &st.rework_triggers[0] {
+                ReworkTriggerSpec::ExternalCiFailed {
+                    head_sha: sha,
+                    failed_checks,
+                } => {
+                    assert_eq!(sha, &head_sha);
+                    assert_eq!(failed_checks.len(), 1);
+                    assert_eq!(
+                        failed_checks[0].name,
+                        "unit-test (aarch64-macos, ReleaseSafe)"
+                    );
+                }
+                other => panic!("expected ExternalCiFailed rework trigger, got {other:?}"),
+            }
+            drop(st);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+/// Regression: when external CI reports `CancelledOrBlocked` (zero code failures), the workflow
+/// MUST hold Draft in `external_ci_blocked` without waking spurious code `Rework`, and advance
+/// to `awaiting_human_review` once the checks are re-run and pass.
+#[tokio::test]
+async fn external_ci_cancelled_holds_draft_without_spurious_rework_until_rerun_green() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+
+    let head_sha = "cccc3333cccc3333cccc3333cccc3333cccc3333".to_string();
+    let state = Arc::new(Mutex::new(RegressionTestState {
+        implement_proposals: VecDeque::from([RunProposal::CodeChange(CodeChangeProposal {
+            pr_title: "feat: cancelled external CI rerun".into(),
+            summary_md: "Impl.".into(),
+            evidence_md: "Tested.".into(),
+            merge_danger_md: "Low.".into(),
+            change_kind: ChangeKind::NewFeature,
+            review_replies: vec![],
+        })]),
+        publish_code_change_behavior: Some(PublishCodeChangeBehavior::Succeed {
+            head_sha: head_sha.clone(),
+            pr_number: 853,
+        }),
+        check_outcomes: VecDeque::from([(true, None)]),
+        external_ci_evaluations: VecDeque::from([
+            InspectExternalCiOutput {
+                evaluation: ExternalCiEvaluation::CancelledOrBlocked {
+                    cancelled_checks: vec!["samples-test (macos-latest)".into()],
+                    pending_checks: vec![],
+                    passed_count: 5,
+                },
+                pr_closed: false,
+                observed_head_sha: Some(head_sha.clone()),
+            },
+            InspectExternalCiOutput {
+                evaluation: ExternalCiEvaluation::AllGreen { passed_count: 6 },
+                pr_closed: false,
+                observed_head_sha: Some(head_sha.clone()),
+            },
+        ]),
+        ..Default::default()
+    }));
+
+    let (mut orch_w, mut runner_w, orch_sd, runner_sd) = spawn_workers(
+        &env,
+        ScriptedRegressionActivities {
+            state: Arc::clone(&state),
+        },
+    );
+    let client = env.client().clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 853);
+            let mut ready = make_signal("d-853-ready", "issues", "labeled", Some(853), None);
+            ready.label = Some("tsf:ready".into());
+            ready.has_tsf_ready_label = Some(true);
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wf_id),
+                    WorkItemWorkflow::on_trigger,
+                    ready,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            let mut handed_off = false;
+            for _ in 0..160 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    handed_off = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                handed_off,
+                "cancelled external CI must hand off cleanly once re-run passes"
+            );
+
+            let st = state.lock().unwrap();
+            assert!(
+                st.rework_triggers.is_empty(),
+                "cancelled external CI must NOT trigger spurious code rework"
+            );
+            assert!(st.external_ci_inspect_calls >= 2);
+            drop(st);
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

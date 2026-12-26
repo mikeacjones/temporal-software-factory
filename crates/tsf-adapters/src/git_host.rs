@@ -306,6 +306,15 @@ pub trait GitHost: Send + Sync {
         })
     }
 
+    /// Inspect external CI check runs / commit statuses recorded on `head_sha`.
+    fn list_external_ci_checks<'a>(
+        &'a self,
+        _repository: &'a RepositoryRef,
+        _head_sha: &'a str,
+    ) -> BoxGitHostFuture<'a, Vec<tsf_policy::external_ci::ExternalCiCheckItem>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Conditionally merge a pull request enforcing `req.expected_head_sha`.
     fn merge_pr<'a>(
         &'a self,

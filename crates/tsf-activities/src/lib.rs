@@ -79,6 +79,7 @@ use tsf_workflows::activities::{
     PublishExploreEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
     PublishPublicReleasePrInput, PublishPublicReleasePrOutput, PublishRetroEffectsInput,
     PublishRetroEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
+    InspectExternalCiInput, InspectExternalCiOutput,
     PublishRunEffectsInput, PublishRunEffectsOutput, PublishScoutEffectsInput,
     PublishScoutEffectsOutput, PublishUpstreamAssessmentInput, PublishUpstreamAssessmentOutput,
     PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput, ReapOrphanRunInput,
@@ -1037,6 +1038,18 @@ impl OrchestratorActivitiesImpl {
                 "PublishReviewEffects publisher not configured on this worker",
             ),
         )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::InspectExternalCi)]
+    pub async fn inspect_external_ci(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: InspectExternalCiInput,
+    ) -> Result<InspectExternalCiOutput, ActivityError> {
+        if let Some(pub_impl) = &self.review_publisher {
+            return pub_impl.inspect_external_ci(input).await;
+        }
+        Ok(InspectExternalCiOutput::no_external_checks())
     }
 
     #[activity(definition = tsf_workflows::activities::FetchOpenReviewThreads)]

@@ -14,6 +14,7 @@ use crate::contract::{
     VerificationContract, render_contract_prompt_section, resolve_workitem_verification_contract,
 };
 use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
+use crate::external_ci::ExternalCiFailureDetail;
 use crate::implement::{
     MAX_PROMPT_PACKET_BYTES, PromptCommentInput, PromptDiscoveryInput, compute_issue_body_sha256,
     is_bot_status_comment,
@@ -97,6 +98,11 @@ pub enum ActiveFailurePacket {
         conflicted_files: Vec<String>,
         #[serde(default)]
         rebase_allowed: bool,
+    },
+    ExternalCiFailed {
+        head_sha: String,
+        #[serde(default)]
+        failed_checks: Vec<ExternalCiFailureDetail>,
     },
 }
 
@@ -526,6 +532,41 @@ fn render_active_failure_section(active: &ActiveFailurePacket) -> String {
             }
             out.push_str(
                 "\nIf the conflict is semantically ambiguous, escalate via `submit_proposal(NeedsClarification)` instead of guessing.\n",
+            );
+        }
+
+        ActiveFailurePacket::ExternalCiFailed {
+            head_sha,
+            failed_checks,
+        } => {
+            out.push_str("## Active Failure Packet: External CI Checks Failed\n\n");
+            let _ = writeln!(
+                &mut out,
+                "All TSF local checks passed on `{head_sha}`, but one or more external repository CI checks failed on the same commit. The PR cannot be considered ready or merged while external CI is red.\n"
+            );
+            for (idx, check) in failed_checks.iter().enumerate() {
+                let url_suffix = check
+                    .details_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| format!(" ({u})"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    &mut out,
+                    "{}. **`{}`** — conclusion `{}`{url_suffix}",
+                    idx + 1,
+                    check.name,
+                    check.conclusion
+                );
+                if let Some(summary) = check.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let bounded = truncate_utf8_bytes(summary.trim(), 2048);
+                    out.push_str("   ```text\n");
+                    out.push_str(bounded);
+                    out.push_str("\n   ```\n");
+                }
+            }
+            out.push_str(
+                "\nFix genuine code, test, formatting, changelog, or cross-platform failures via an append-only commit on this PR branch. If the failure is purely external CI/runner infrastructure unrelated to repository code (for example, a runner checkout/network outage or missing host tool), call `submit_proposal(NeedsClarification)` explaining the external infra failure instead of making speculative code edits.\n",
             );
         }
     }

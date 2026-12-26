@@ -14,6 +14,9 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use thiserror::Error;
+use tsf_policy::external_ci::{
+    ExternalCiCheckItem, ExternalCiSource, is_tsf_internal_check_name,
+};
 use tsf_policy::mcp::extract_tsf_artifact_refs;
 
 use crate::archive_inspect::{ArchiveInspectError, validate_run_ulid};
@@ -144,6 +147,40 @@ struct CheckRunOutputApi {
     title: Option<String>,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckRunAnnotationApi {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    start_line: u64,
+    #[serde(default)]
+    annotation_level: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CombinedStatusApi {
+    #[serde(default)]
+    statuses: Vec<CommitStatusItemApi>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitStatusItemApi {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    target_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +322,172 @@ impl GitHubAppClient {
                 }
             })
             .collect())
+    }
+
+    /// List all external CI check runs (paginated) and legacy commit statuses recorded on
+    /// `git_ref`, enriching failing non-`tsf/*` check runs with bounded annotation excerpts.
+    pub async fn list_external_ci_checks_for_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<Vec<ExternalCiCheckItem>, GitHubError> {
+        const MAX_PAGES: usize = 10;
+        const MAX_FAILED_ANNOTATIONS_FETCH: usize = 6;
+
+        let mut all_check_runs: Vec<CheckRunItemApi> = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let page_str = page.to_string();
+            let url = format!(
+                "{}/repos/{owner}/{repo}/commits/{git_ref}/check-runs",
+                self.api_base_url
+            );
+            let parsed: CheckRunsListApi = self
+                .github_get_json(
+                    owner,
+                    repo,
+                    ("checks", "read"),
+                    url,
+                    &[("per_page", "100"), ("page", page_str.as_str())],
+                )
+                .await?;
+            let count = parsed.check_runs.len();
+            all_check_runs.extend(parsed.check_runs);
+            if count < 100 {
+                break;
+            }
+        }
+
+        // Identify the latest check run ID per non-TSF check name so we only fetch annotations
+        // for currently failing checks (never stale superseded failures).
+        let mut latest_id_by_name: BTreeMap<String, u64> = BTreeMap::new();
+        for c in &all_check_runs {
+            let name = c.name.trim();
+            if name.is_empty() || is_tsf_internal_check_name(name) {
+                continue;
+            }
+            let entry = latest_id_by_name.entry(name.to_string()).or_insert(c.id);
+            if c.id > *entry {
+                *entry = c.id;
+            }
+        }
+
+        let mut items: Vec<ExternalCiCheckItem> = Vec::new();
+        let mut annotations_fetched = 0usize;
+
+        for c in all_check_runs {
+            let mut summary_parts: Vec<String> = Vec::new();
+            if let Some(out) = &c.output {
+                if let Some(title) = out.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    summary_parts.push(title.to_string());
+                }
+                if let Some(summary) = out
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    summary_parts.push(summary.to_string());
+                }
+                if let Some(text) = out.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    summary_parts.push(text.to_string());
+                }
+            }
+
+            let is_latest = latest_id_by_name.get(c.name.trim()).copied() == Some(c.id);
+            let is_failed = matches!(
+                c.conclusion
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("failure" | "timed_out" | "action_required")
+            );
+            if is_latest && is_failed && annotations_fetched < MAX_FAILED_ANNOTATIONS_FETCH {
+                annotations_fetched += 1;
+                let ann_url = format!(
+                    "{}/repos/{owner}/{repo}/check-runs/{}/annotations",
+                    self.api_base_url, c.id
+                );
+                if let Ok(annotations) = self
+                    .github_get_json::<Vec<CheckRunAnnotationApi>>(
+                        owner,
+                        repo,
+                        ("checks", "read"),
+                        ann_url,
+                        &[("per_page", "20")],
+                    )
+                    .await
+                {
+                    for ann in annotations.into_iter().take(12) {
+                        let msg = ann.message.trim();
+                        if msg.is_empty() {
+                            continue;
+                        }
+                        if ann.path.is_empty() {
+                            summary_parts.push(format!("[{}] {}", ann.annotation_level, msg));
+                        } else {
+                            summary_parts.push(format!(
+                                "{}:{} [{}]: {}",
+                                ann.path, ann.start_line, ann.annotation_level, msg
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let summary = if summary_parts.is_empty() {
+                None
+            } else {
+                Some(summary_parts.join("\n"))
+            };
+            items.push(ExternalCiCheckItem {
+                name: c.name,
+                source: ExternalCiSource::CheckRun,
+                id: Some(c.id),
+                status: c.status,
+                conclusion: c.conclusion,
+                details_url: c.details_url,
+                summary,
+            });
+        }
+
+        // Also inspect legacy GitHub Commit Statuses (best-effort: repos without `statuses: read`
+        // or without legacy statuses degrade cleanly to empty).
+        let status_url = format!(
+            "{}/repos/{owner}/{repo}/commits/{git_ref}/status",
+            self.api_base_url
+        );
+        if let Ok(combined) = self
+            .github_get_json::<CombinedStatusApi>(
+                owner,
+                repo,
+                ("statuses", "read"),
+                status_url,
+                &[],
+            )
+            .await
+        {
+            for st in combined.statuses {
+                let state = st.state.trim().to_ascii_lowercase();
+                let (status, conclusion) = if state == "pending" {
+                    ("pending".to_string(), None)
+                } else {
+                    ("completed".to_string(), Some(state))
+                };
+                items.push(ExternalCiCheckItem {
+                    name: st.context,
+                    source: ExternalCiSource::CommitStatus,
+                    id: st.id,
+                    status,
+                    conclusion,
+                    details_url: st.target_url,
+                    summary: st.description,
+                });
+            }
+        }
+
+        Ok(items)
     }
 
     /// List changed files and patches for a PR (`GET /repos/{owner}/{repo}/pulls/{pr_number}/files`).

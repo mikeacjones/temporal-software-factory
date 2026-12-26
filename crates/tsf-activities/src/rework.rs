@@ -524,6 +524,18 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         rebase_allowed: rebase_allowed && pr_draft,
                     }
                 }
+
+                ReworkTriggerSpec::ExternalCiFailed {
+                    head_sha: failed_sha,
+                    failed_checks,
+                } => ActiveFailurePacket::ExternalCiFailed {
+                    head_sha: if failed_sha.is_empty() {
+                        head_sha.clone()
+                    } else {
+                        failed_sha
+                    },
+                    failed_checks,
+                },
             };
 
             // 4. Fetch originating ticket spec + human comments (bot status stripped) for Delivery Work items.

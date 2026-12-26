@@ -3354,7 +3354,7 @@ pub fn should_signal_with_start(routed: &RoutedWebhookDispatch) -> bool {
         }
         RoutedWebhookDetail::PullRequestReview { .. } => true,
         RoutedWebhookDetail::IssueComment { slash_command, .. } => slash_command.is_some(),
-        RoutedWebhookDetail::CheckRerequested { .. } => true,
+        RoutedWebhookDetail::CheckRerequested { .. } => action == "rerequested",
         RoutedWebhookDetail::PublicIssueIntake { .. } => true,
         RoutedWebhookDetail::PublicReleaseTag { .. } => true,
         RoutedWebhookDetail::PublicReleasePrClosed { .. } => false,

@@ -147,6 +147,11 @@ pub(crate) const P4H_PARK_DECOMPOSE_INTAKE_AND_EXPLORE_PHASE_PATCH: &str =
 /// dangling `discoveries.source_run_ulid` references.
 pub(crate) const P4H_RECORD_CODING_RETRY_LEDGER_PATCH: &str = "p4h-record-coding-retry-ledger-v1";
 
+/// ADR-0008 replay patch ID gating first-class external CI verification (`inspect_external_ci`)
+/// before Draft-to-Ready human review handoff (`human_merge`) or autonomous merge
+/// (`autonomous_squash`) so a PR with pending or red external CI is never marked ready or merged.
+pub(crate) const P4I_EXTERNAL_CI_GATE_PATCH: &str = "p4i-external-ci-gate-v1";
+
 pub(crate) fn is_project_disabled_activity_error(err: &ActivityExecutionError) -> bool {
     let mut current = err.cause();
     while let Some(incoming) = current {
@@ -483,6 +488,8 @@ pub struct WorkItemCarryOverState {
     pub quota_resume_adversarial_stage2: Option<PendingAdversarial>,
     #[serde(default)]
     pub pending_automerge: Option<PendingAutonomousMerge>,
+    #[serde(default)]
+    pub pending_external_ci_gate: Option<PendingExternalCiGate>,
     #[serde(default)]
     pub merged_commit_sha: Option<String>,
     #[serde(default)]
@@ -916,6 +923,35 @@ impl PendingSkipVerify {
     }
 }
 
+/// Handoff target once all external CI checks on a PR's `head_sha` turn green.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExternalCiHandoffMode {
+    HumanReview {
+        #[serde(default)]
+        summary_note: Option<String>,
+    },
+    AutonomousMerge,
+}
+
+/// Queued external CI verification gate guarding Draft-to-Ready handoff and autonomous merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExternalCiGate {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub handoff_mode: ExternalCiHandoffMode,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub next_poll_at_ms: u64,
+    #[serde(default)]
+    pub status_comment_posted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAutonomousMerge {
     pub pr_number: u64,
@@ -1181,6 +1217,7 @@ pub struct WorkItemWorkflow {
     pub(crate) pending_adversarial_stage2: Option<PendingAdversarial>,
     pub(crate) quota_resume_adversarial_stage2: Option<PendingAdversarial>,
     pub(crate) pending_automerge: Option<PendingAutonomousMerge>,
+    pub(crate) pending_external_ci_gate: Option<PendingExternalCiGate>,
     pub(crate) merged_commit_sha: Option<String>,
     // Hill-Climbing Ratchet lifecycle state (#51)
     pub(crate) pending_climb: Option<PendingClimb>,
@@ -1334,6 +1371,7 @@ impl WorkItemWorkflow {
         self.pending_adversarial_stage2 = carried.pending_adversarial_stage2;
         self.quota_resume_adversarial_stage2 = carried.quota_resume_adversarial_stage2;
         self.pending_automerge = carried.pending_automerge;
+        self.pending_external_ci_gate = carried.pending_external_ci_gate;
         self.merged_commit_sha = carried.merged_commit_sha;
         self.pending_climb = carried.pending_climb;
         self.active_climb_name = carried.active_climb_name;
@@ -1458,6 +1496,7 @@ impl WorkItemWorkflow {
             pending_adversarial_stage2: self.pending_adversarial_stage2.clone(),
             quota_resume_adversarial_stage2: self.quota_resume_adversarial_stage2.clone(),
             pending_automerge: self.pending_automerge.clone(),
+            pending_external_ci_gate: self.pending_external_ci_gate.clone(),
             merged_commit_sha: self.merged_commit_sha.clone(),
             pending_climb: self.pending_climb.clone(),
             active_climb_name: self.active_climb_name.clone(),
@@ -1602,6 +1641,7 @@ impl WorkItemWorkflow {
         self.pending_adversarial_stage2 = None;
         self.pending_companion_adversarial_stage2.clear();
         self.pending_automerge = None;
+        self.pending_external_ci_gate = None;
         self.pending_review = None;
         self.pending_companion_reviews.clear();
     }
@@ -1617,6 +1657,7 @@ impl WorkItemWorkflow {
         self.pending_adversarial = None;
         self.pending_adversarial_stage2 = None;
         self.pending_automerge = None;
+        self.pending_external_ci_gate = None;
         self.pending_review = None;
         if companion_downstream_queues {
             self.pending_companion_checks.clear();
@@ -1639,6 +1680,7 @@ impl WorkItemWorkflow {
             self.pending_companion_checks.clear();
             self.pending_adversarial_stage2 = None;
             self.pending_automerge = None;
+            self.pending_external_ci_gate = None;
             self.pending_companion_adversarials.clear();
             self.pending_companion_adversarial_stage2.clear();
             self.pending_companion_reviews.clear();
@@ -2711,6 +2753,43 @@ impl WorkItemWorkflow {
                 continue;
             }
 
+            // 3c.5. External CI gate: verify all non-`tsf/*` repository CI checks on `head_sha`
+            //       are green before Draft-to-Ready human handoff or autonomous merge.
+            if let Some(ci_gate) = ctx.state(|s| {
+                if s.paused || s.halted || s.closed {
+                    None
+                } else {
+                    s.pending_external_ci_gate.clone()
+                }
+            }) {
+                let now_ms = deterministic_workflow_time_ms(ctx);
+                if now_ms >= ci_gate.next_poll_at_ms {
+                    review::run_external_ci_gate_task(ctx, &input, ci_gate).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                    continue;
+                }
+                if ctx.state(|s| {
+                    s.pending_automerge.is_none()
+                        && s.pending_rework.is_none()
+                        && s.pending_pr_rework.is_none()
+                        && s.pending_implement.is_none()
+                        && s.pending_explore.is_none()
+                        && s.pending_decompose.is_none()
+                        && s.pending_approve_plan.is_none()
+                        && s.pending_wayfinder.is_none()
+                        && s.quota_resume_at_ms.is_none()
+                }) {
+                    let wait_ms = ci_gate.next_poll_at_ms.saturating_sub(now_ms).max(1);
+                    let timer_fut = ctx.timer(Duration::from_millis(wait_ms));
+                    let wakeup_fut =
+                        ctx.wait_condition(|s| s.closed || s.paused || !s.mailbox.is_empty());
+                    let _ = race_biased(timer_fut, wakeup_fut).await;
+                    continue;
+                }
+            }
+
             // 3d. Synchronous Rung-3 `autonomous_squash` Draft-to-Ready + squash merge (`#52` AC 3).
             if let Some(pending_merge) = ctx.state_mut(|s| s.pending_automerge.take()) {
                 run_autonomous_merge_task(ctx, &input, pending_merge).await?;
@@ -3395,6 +3474,7 @@ impl WorkItemWorkflow {
             || self.pending_skip_review.is_some()
             || !self.pending_companion_skip_reviews.is_empty()
             || self.pending_automerge.is_some()
+            || (!self.paused && !self.halted && self.pending_external_ci_gate.is_some())
             || self.pending_rework.is_some()
             || self.pending_pr_rework.is_some()
             || self.pending_explore.is_some()

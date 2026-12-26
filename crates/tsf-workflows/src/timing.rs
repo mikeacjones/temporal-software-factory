@@ -54,4 +54,24 @@ impl WorkflowTimingConfig {
     pub const fn heartbeat_timeout(self) -> Duration {
         Duration::from_secs(self.heartbeat_timeout_secs)
     }
+
+    /// Poll interval in milliseconds while awaiting pending external CI checks (`60s` in
+    /// production, `100ms` in `fast_test` workflows).
+    pub const fn external_ci_poll_ms(&self) -> u64 {
+        if self.heartbeat_timeout_secs >= 30 {
+            60_000
+        } else {
+            100
+        }
+    }
+
+    /// Maximum cumulative wall-clock time in milliseconds to wait on pending/blocked external CI
+    /// before halting cleanly (`2h` in production, `5s` in `fast_test` workflows).
+    pub const fn external_ci_timeout_ms(&self) -> u64 {
+        if self.stall_deadline_secs >= 60 {
+            2 * 60 * 60 * 1_000
+        } else {
+            5_000
+        }
+    }
 }

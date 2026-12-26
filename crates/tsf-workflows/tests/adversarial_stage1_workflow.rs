@@ -602,6 +602,15 @@ impl ScriptedAdvActivities {
         Ok(Default::default())
     }
 
+    #[activity(definition = tsf_workflows::activities::InspectExternalCi)]
+    async fn inspect_external_ci(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: tsf_workflows::activities::InspectExternalCiInput,
+    ) -> Result<tsf_workflows::activities::InspectExternalCiOutput, ActivityError> {
+        Ok(tsf_workflows::activities::InspectExternalCiOutput::no_external_checks())
+    }
+
     #[activity(definition = tsf_workflows::activities::PublishRunEffects)]
     async fn publish_run_effects(
         self: Arc<Self>,

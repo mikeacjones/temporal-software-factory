@@ -733,6 +733,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     && input.kind.is_ticket_workitem()
                     && !is_paused
                     && !verdict.judgement_calls.is_empty();
+                let p4i_external_ci_gate =
+                    !is_companion && ctx.patched(super::P4I_EXTERNAL_CI_GATE_PATCH);
                 let initial_handoff_to_human_review = input.kind.is_ticket_workitem()
                     && (input.autonomy_mode == AutonomyMode::HumanMerge
                         || force_human_merge
@@ -740,7 +742,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     && is_clean
                     && !is_paused
                     && !defer_handoff_for_arbiter
-                    && !can_polish_now;
+                    && !can_polish_now
+                    && !p4i_external_ci_gate;
 
                 let pub_out = publish_review_effects(
                     ctx,
@@ -1826,6 +1829,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 if (p2_arbiter || p2_simplify || p2_optimize)
                     && handoff_to_human_review
                     && !already_handed_off
+                    && !p4i_external_ci_gate
                 {
                     let handoff_run_id = allocate_deterministic_run_id(ctx);
                     let handoff_out = publish_review_effects(
@@ -1852,7 +1856,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             usage: UsageStats::default(),
                             effect: ReviewEffectKind::HandoffToHumanReview {
                                 operator_login: operator_login.clone(),
-                                summary_note: arbiter_note,
+                                summary_note: arbiter_note.clone(),
                             },
                         },
                     )
@@ -1911,7 +1915,25 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 s.last_fault_code = None;
                                 s.last_halted_rework = None;
                                 if handoff_to_human_review {
-                                    if handoff_merge_conflict && !is_companion {
+                                    if p4i_external_ci_gate {
+                                        s.pending_external_ci_gate = Some(super::PendingExternalCiGate {
+                                            pr_number: context.pr_number,
+                                            head_sha: context.head_sha.clone(),
+                                            base_sha: Some(context.base_sha.clone()),
+                                            issue_number: pending
+                                                .issue_number
+                                                .or_else(|| s.resolve_issue_number(None)),
+                                            handoff_mode:
+                                                super::ExternalCiHandoffMode::HumanReview {
+                                                    summary_note: arbiter_note,
+                                                },
+                                            started_at_ms: now_ms,
+                                            next_poll_at_ms: now_ms,
+                                            status_comment_posted: false,
+                                        });
+                                        s.phase_label = "awaiting_external_ci".into();
+                                        s.stall_deadline_ms = None;
+                                    } else if handoff_merge_conflict && !is_companion {
                                         let target_issue = pending
                                             .issue_number
                                             .or_else(|| s.resolve_issue_number(None));
@@ -1956,7 +1978,25 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                     review_conclusion: Some(conclusion),
                                                 },
                                             );
-                                        if eligible {
+                                        if eligible && p4i_external_ci_gate {
+                                            s.pending_external_ci_gate =
+                                                Some(super::PendingExternalCiGate {
+                                                    pr_number: context.pr_number,
+                                                    head_sha: context.head_sha.clone(),
+                                                    base_sha: Some(context.base_sha.clone()),
+                                                    issue_number: pending
+                                                        .issue_number
+                                                        .or_else(|| s.resolve_issue_number(None)),
+                                                    handoff_mode:
+                                                        super::ExternalCiHandoffMode::AutonomousMerge,
+                                                    started_at_ms: now_ms,
+                                                    next_poll_at_ms: now_ms,
+                                                    status_comment_posted: false,
+                                                });
+                                            s.phase_label = "awaiting_external_ci".into();
+                                            s.stall_deadline_ms = None;
+                                            return;
+                                        } else if eligible {
                                             s.pending_automerge = Some(PendingAutonomousMerge {
                                                 pr_number: context.pr_number,
                                                 head_sha: context.head_sha.clone(),
@@ -2298,6 +2338,8 @@ pub(crate) async fn run_skip_review_task(
         )
     });
     let handoff = input.kind.is_ticket_workitem() && check_passed && !is_paused;
+    let p4i_external_ci_gate = !is_companion && ctx.patched(super::P4I_EXTERNAL_CI_GATE_PATCH);
+    let immediate_handoff = handoff && !p4i_external_ci_gate;
 
     let skip_out = publish_review_effects(
         ctx,
@@ -2312,7 +2354,7 @@ pub(crate) async fn run_skip_review_task(
             pr_number: skip.pr_number,
             issue_number: skip.issue_number,
             head_sha: skip.head_sha.clone(),
-            base_sha: skip.base_sha.unwrap_or_default(),
+            base_sha: skip.base_sha.clone().unwrap_or_default(),
             epoch_id,
             pool: input.default_pool,
             harness: None,
@@ -2323,7 +2365,7 @@ pub(crate) async fn run_skip_review_task(
             usage: UsageStats::default(),
             effect: ReviewEffectKind::SkipReviewNeutral {
                 reason: skip.reason,
-                handoff_to_human_review: handoff,
+                handoff_to_human_review: immediate_handoff,
                 operator_login,
             },
         },
@@ -2350,7 +2392,24 @@ pub(crate) async fn run_skip_review_task(
         s.last_review_blocking_count = 0;
         s.last_review_findings.clear();
         if handoff {
-            if skip_out.merge_conflict && !is_companion {
+            if p4i_external_ci_gate {
+                s.pending_external_ci_gate = Some(super::PendingExternalCiGate {
+                    pr_number: skip.pr_number,
+                    head_sha: skip.head_sha.clone(),
+                    base_sha: skip.base_sha.clone(),
+                    issue_number: skip
+                        .issue_number
+                        .or_else(|| s.resolve_issue_number(None)),
+                    handoff_mode: super::ExternalCiHandoffMode::HumanReview {
+                        summary_note: None,
+                    },
+                    started_at_ms: now_ms,
+                    next_poll_at_ms: now_ms,
+                    status_comment_posted: false,
+                });
+                s.phase_label = "awaiting_external_ci".into();
+                s.stall_deadline_ms = None;
+            } else if skip_out.merge_conflict && !is_companion {
                 let target_issue = skip
                     .issue_number
                     .or_else(|| s.resolve_issue_number(None));
@@ -2379,5 +2438,247 @@ pub(crate) async fn run_skip_review_task(
             s.phase_label = "report_only_idle".into();
         }
     });
+    Ok(())
+}
+
+async fn inspect_external_ci_activity(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: crate::activities::InspectExternalCiInput,
+) -> WorkflowResult<crate::activities::InspectExternalCiOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = crate::workitem::execute_project_guarded_activity!(
+        ctx,
+        OrchestratorActivities::inspect_external_ci,
+        req,
+        opts
+    )?;
+    Ok(res)
+}
+
+/// Evaluate external (non-`tsf/*`) repository CI checks on `gate.head_sha` before allowing
+/// Draft-to-Ready handoff (`human_merge`) or autonomous merge (`autonomous_squash`).
+pub(crate) async fn run_external_ci_gate_task(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    gate: super::PendingExternalCiGate,
+) -> WorkflowResult<()> {
+    let stale_or_inactive = ctx.state(|s| {
+        s.paused
+            || s.halted
+            || s.closed
+            || s.active_head_sha.as_deref() != Some(gate.head_sha.as_str())
+    });
+    if stale_or_inactive {
+        ctx.state_mut(|s| {
+            if s.active_head_sha.as_deref() != Some(gate.head_sha.as_str()) {
+                s.pending_external_ci_gate = None;
+            }
+        });
+        return Ok(());
+    }
+
+    let (operator_login, epoch_id) = ctx.state(|s| (s.operator_login.clone(), s.epoch_id));
+    let out = inspect_external_ci_activity(
+        ctx,
+        crate::activities::InspectExternalCiInput {
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            git_host: None,
+            pr_number: gate.pr_number,
+            issue_number: gate.issue_number,
+            head_sha: gate.head_sha.clone(),
+            operator_login: operator_login.clone(),
+            update_pinned_status: !gate.status_comment_posted,
+        },
+    )
+    .await?;
+
+    let now_ms = deterministic_workflow_time_ms(ctx);
+
+    if out.pr_closed {
+        ctx.state_mut(|s| {
+            s.pending_external_ci_gate = None;
+        });
+        return Ok(());
+    }
+
+    if let Some(observed_sha) = out
+        .observed_head_sha
+        .as_deref()
+        .filter(|sha| !sha.is_empty() && *sha != gate.head_sha)
+    {
+        let observed_sha = observed_sha.to_string();
+        let checks_enabled = input.enable_check_execution || input.coordinator_workflow_id.is_some();
+        ctx.state_mut(|s| {
+            s.pending_external_ci_gate = None;
+            if s.active_head_sha.as_deref() != Some(observed_sha.as_str()) {
+                s.active_head_sha = Some(observed_sha.clone());
+                if checks_enabled && !s.paused && !s.halted {
+                    s.pending_check = Some(PendingCheck {
+                        head_sha: observed_sha,
+                        base_sha: gate.base_sha.clone().or_else(|| s.last_base_sha.clone()),
+                        pr_number: Some(gate.pr_number),
+                        issue_number: gate.issue_number.or_else(|| s.resolve_issue_number(None)),
+                        target_owner: None,
+                        target_repo: None,
+                        target_git_host: None,
+                        refresh_verification_contract: false,
+                    });
+                }
+            }
+        });
+        return Ok(());
+    }
+
+    match out.evaluation {
+        tsf_policy::external_ci::ExternalCiEvaluation::NoExternalChecks
+        | tsf_policy::external_ci::ExternalCiEvaluation::AllGreen { .. } => {
+            match gate.handoff_mode {
+                super::ExternalCiHandoffMode::HumanReview { summary_note } => {
+                    let handoff_run_id = allocate_deterministic_run_id(ctx);
+                    let handoff_out = publish_review_effects(
+                        ctx,
+                        PublishReviewEffectsInput {
+                            run_id: handoff_run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: input.owner.clone(),
+                            repo: input.repo.clone(),
+                            git_host: None,
+                            kind: input.kind,
+                            pr_number: gate.pr_number,
+                            issue_number: gate.issue_number,
+                            head_sha: gate.head_sha.clone(),
+                            base_sha: gate.base_sha.clone().unwrap_or_default(),
+                            epoch_id,
+                            pool: input.default_pool,
+                            harness: None,
+                            model: None,
+                            duration_ms: 0,
+                            started_at_ms: 0,
+                            finished_at_ms: 0,
+                            usage: UsageStats::default(),
+                            effect: ReviewEffectKind::HandoffToHumanReview {
+                                operator_login,
+                                summary_note,
+                            },
+                        },
+                    )
+                    .await?;
+
+                    ctx.state_mut(|s| {
+                        s.pending_external_ci_gate = None;
+                        if s.paused {
+                            s.phase_label = "paused_by_operator".into();
+                            s.stall_deadline_ms = None;
+                        } else if handoff_out.merge_conflict {
+                            let target_issue =
+                                gate.issue_number.or_else(|| s.resolve_issue_number(None));
+                            s.try_wake_conflict_rework(gate.pr_number, target_issue);
+                            s.phase_label = "merge_conflict".into();
+                            s.stall_deadline_ms = None;
+                        } else {
+                            s.pr_is_draft = false;
+                            s.phase_label = "awaiting_human_review".into();
+                            s.stall_deadline_ms = compute_review_stall_deadline_ms(
+                                now_ms,
+                                input.timing.stall_deadline_secs,
+                            );
+                            s.stall_reminded = false;
+                        }
+                    });
+                }
+                super::ExternalCiHandoffMode::AutonomousMerge => {
+                    ctx.state_mut(|s| {
+                        s.pending_external_ci_gate = None;
+                        if s.paused {
+                            s.phase_label = "paused_by_operator".into();
+                            s.stall_deadline_ms = None;
+                        } else {
+                            s.pending_automerge = Some(PendingAutonomousMerge {
+                                pr_number: gate.pr_number,
+                                head_sha: gate.head_sha.clone(),
+                                base_sha: gate.base_sha.clone(),
+                                issue_number: gate
+                                    .issue_number
+                                    .or_else(|| s.resolve_issue_number(None)),
+                            });
+                            s.phase_label = "ready_to_autonomous_merge".into();
+                            s.stall_deadline_ms = None;
+                        }
+                    });
+                }
+            }
+        }
+        tsf_policy::external_ci::ExternalCiEvaluation::Pending { .. } => {
+            let poll_ms = input.timing.external_ci_poll_ms();
+            let timeout_ms = input.timing.external_ci_timeout_ms();
+            ctx.state_mut(|s| {
+                if let Some(active) = s.pending_external_ci_gate.as_mut()
+                    && active.head_sha == gate.head_sha
+                {
+                    if now_ms.saturating_sub(active.started_at_ms) >= timeout_ms {
+                        s.pending_external_ci_gate = None;
+                        s.halted = true;
+                        s.phase_label = "awaiting_external_ci_timeout".into();
+                        s.last_fault_code = Some(FaultCode::TimeoutExceeded);
+                        s.stall_deadline_ms = None;
+                    } else {
+                        active.status_comment_posted = true;
+                        active.next_poll_at_ms = now_ms.saturating_add(poll_ms);
+                        s.phase_label = "awaiting_external_ci".into();
+                        s.stall_deadline_ms = None;
+                    }
+                }
+            });
+        }
+        tsf_policy::external_ci::ExternalCiEvaluation::CancelledOrBlocked { .. } => {
+            let poll_ms = input.timing.external_ci_poll_ms();
+            let timeout_ms = input.timing.external_ci_timeout_ms();
+            ctx.state_mut(|s| {
+                if let Some(active) = s.pending_external_ci_gate.as_mut()
+                    && active.head_sha == gate.head_sha
+                {
+                    if now_ms.saturating_sub(active.started_at_ms) >= timeout_ms {
+                        s.pending_external_ci_gate = None;
+                        s.halted = true;
+                        s.phase_label = "external_ci_blocked".into();
+                        s.last_fault_code = Some(FaultCode::CheckFailed);
+                        s.stall_deadline_ms = None;
+                    } else {
+                        active.status_comment_posted = true;
+                        active.next_poll_at_ms = now_ms.saturating_add(poll_ms);
+                        s.phase_label = "external_ci_blocked".into();
+                        s.stall_deadline_ms = None;
+                    }
+                }
+            });
+        }
+        tsf_policy::external_ci::ExternalCiEvaluation::Failed { failed_checks, .. } => {
+            ctx.state_mut(|s| {
+                s.pending_external_ci_gate = None;
+                s.phase_label = "external_ci_failed".into();
+                s.last_fault_code = Some(FaultCode::CheckFailed);
+                s.stall_deadline_ms = None;
+                if input.enable_rework_execution && !s.paused {
+                    s.try_wake_automated_rework(
+                        FaultCode::CheckFailed,
+                        ReworkTriggerSpec::ExternalCiFailed {
+                            head_sha: gate.head_sha.clone(),
+                            failed_checks,
+                        },
+                        false,
+                    );
+                } else {
+                    s.halted = true;
+                }
+            });
+        }
+    }
+
     Ok(())
 }
