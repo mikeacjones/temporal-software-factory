@@ -223,14 +223,6 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 .clone()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| pr_base_sha.clone());
-            // Live base-branch tip from the PR snapshot (used to keep `origin/<base_branch>`
-            // fresh and detect base-branch merge conflicts even when `base_sha_hint` points to
-            // the PR's original merge-base).
-            let live_base_sha = if !pr_base_sha.is_empty() {
-                pr_base_sha
-            } else {
-                base_sha.clone()
-            };
             let head_branch = if !pr_head_ref.is_empty() {
                 pr_head_ref
             } else {
@@ -241,9 +233,15 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
             } else {
                 "main".into()
             };
+            let is_conflict_rework =
+                matches!(input.trigger, ReworkTriggerSpec::BaseMergeConflict { .. })
+                    || pr_mergeable == Some(false);
 
-            // 1. Sync provider-qualified bare mirror so `base_sha`, `live_base_sha`, and
-            //    `head_sha` (plus `refs/heads/<base_branch>`) are up-to-date.
+            // 1. Sync provider-qualified bare mirror so `base_sha`, `head_sha`, and the live
+            //    `refs/heads/<base_branch>` tip are up-to-date. GitHub's `pulls.get` API caches
+            //    a stale `pr.base.sha` on conflicting PRs even after `<base_branch>` advances, so
+            //    always force a mirror sync when a base-branch conflict is reported or triggered
+            //    and fetch `<base_branch>` explicitly.
             let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
             let mirror_dir = mirrors
                 .repo_mirror_path_for_host(&target_git_host, &input.owner, &input.repo)
@@ -252,15 +250,14 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         format!("invalid repository identifier: {e}"),
                     )))
                 })?;
-            let mirror_base_ref_stale = !live_base_sha.is_empty()
-                && !base_branch.is_empty()
-                && mirror_ref_sha(&mirror_dir, &format!("refs/heads/{base_branch}")).as_deref()
-                    != Some(live_base_sha.as_str());
-            let needs_sync = !mirror_dir.exists()
-                || (!head_sha.is_empty() && !git_commit_exists(&mirror_dir, &head_sha))
-                || (!base_sha.is_empty() && !git_commit_exists(&mirror_dir, &base_sha))
-                || (!live_base_sha.is_empty() && !git_commit_exists(&mirror_dir, &live_base_sha))
-                || mirror_base_ref_stale;
+            let needs_sync = should_sync_rework_mirror(
+                &mirror_dir,
+                &base_branch,
+                &head_sha,
+                &base_sha,
+                &pr_base_sha,
+                is_conflict_rework,
+            );
             if needs_sync
                 && (self.github_app_client.is_some()
                     || self.git_remote_base_url.is_some()
@@ -278,6 +275,14 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         "+refs/heads/{head_branch}:refs/heads/{head_branch}"
                     ));
                 }
+                if !base_branch.is_empty() {
+                    extra.push(format!(
+                        "+refs/heads/{base_branch}:refs/heads/{base_branch}"
+                    ));
+                    extra.push(format!(
+                        "+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"
+                    ));
+                }
                 let _ = sync_bare_mirror_for_run_with_host(
                     MirrorRunSyncParams {
                         state_dir: &self.state_dir,
@@ -292,6 +297,11 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 )
                 .await;
             }
+            // Resolve live `<base_branch>` tip AFTER syncing the bare mirror so stale
+            // `pr.base.sha` values from GitHub's PR API do not hide conflicts or report an
+            // outdated base SHA in conflict failure packets.
+            let live_base_sha =
+                resolve_live_base_sha(&mirror_dir, &base_branch, &pr_base_sha, &base_sha);
 
             // 2. Load `<= 8 KiB` active `<project>/discoveries`, `<= 3` prior-attempt rollups,
             //    and hydrate `check.log.zst` for `HostMcpBroker::get_check_log`.
@@ -756,6 +766,75 @@ fn detect_conflicted_files(mirror_dir: &Path, base_sha: &str, head_sha: &str) ->
     files.into_iter().collect()
 }
 
+fn should_sync_rework_mirror(
+    mirror_dir: &Path,
+    base_branch: &str,
+    head_sha: &str,
+    base_sha: &str,
+    pr_base_sha: &str,
+    is_conflict_rework: bool,
+) -> bool {
+    let mirror_base_ref_stale = !pr_base_sha.is_empty()
+        && !base_branch.is_empty()
+        && mirror_ref_sha(mirror_dir, &format!("refs/heads/{base_branch}")).as_deref()
+            != Some(pr_base_sha);
+    is_conflict_rework
+        || !mirror_dir.exists()
+        || (!head_sha.is_empty() && !git_commit_exists(mirror_dir, head_sha))
+        || (!base_sha.is_empty() && !git_commit_exists(mirror_dir, base_sha))
+        || (!pr_base_sha.is_empty() && !git_commit_exists(mirror_dir, pr_base_sha))
+        || mirror_base_ref_stale
+}
+
+fn git_is_ancestor(mirror_dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    if !mirror_dir.exists() || ancestor.is_empty() || descendant.is_empty() {
+        return false;
+    }
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Resolve the live tip of `<base_branch>` after syncing the bare mirror.
+///
+/// GitHub's `GET /repos/{owner}/{repo}/pulls/{pr}` endpoint frequently returns a stale
+/// `pr.base.sha` (pinned to the PR's older merge-base) even after `<base_branch>` has advanced
+/// and `pr.mergeable` flips to `false`. Prefer the freshly synced mirror's `refs/heads/<base_branch>`
+/// (or `refs/remotes/origin/<base_branch>`) unless the mirror ref is strictly behind `pr_base_sha`
+/// (e.g., an offline test mirror that was not synced).
+fn resolve_live_base_sha(
+    mirror_dir: &Path,
+    base_branch: &str,
+    pr_base_sha: &str,
+    base_sha: &str,
+) -> String {
+    let mirror_base = (!base_branch.is_empty())
+        .then(|| {
+            mirror_ref_sha(mirror_dir, &format!("refs/heads/{base_branch}"))
+                .or_else(|| mirror_ref_sha(mirror_dir, &format!("refs/remotes/origin/{base_branch}")))
+        })
+        .flatten();
+    if let Some(mirror_sha) = mirror_base {
+        if pr_base_sha.is_empty() || mirror_sha == pr_base_sha {
+            return mirror_sha;
+        }
+        if git_is_ancestor(mirror_dir, &mirror_sha, pr_base_sha) {
+            return pr_base_sha.to_string();
+        }
+        return mirror_sha;
+    }
+    if !pr_base_sha.is_empty() {
+        pr_base_sha.to_string()
+    } else {
+        base_sha.to_string()
+    }
+}
+
 fn mirror_ref_sha(mirror_dir: &Path, refname: &str) -> Option<String> {
     if !mirror_dir.exists() || refname.is_empty() {
         return None;
@@ -861,5 +940,73 @@ mod tests {
         assert!(md.contains("git merge origin/main"), "{md}");
         assert!(md.contains("`shared.zig`"), "{md}");
         assert!(md.contains(&live_base_sha), "{md}");
+    }
+
+    #[test]
+    fn resolve_live_base_sha_prefers_synced_mirror_over_stale_github_pr_base_sha() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--initial-branch=main"]);
+        fs::write(repo.join("memory.zig"), "const a = 1;\n").unwrap();
+        git(&repo, &["add", "memory.zig"]);
+        git(&repo, &["commit", "-m", "old main"]);
+        let stale_pr_base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "-b", "pr-branch"]);
+        fs::write(repo.join("memory.zig"), "const a = 2;\n").unwrap();
+        git(&repo, &["add", "memory.zig"]);
+        git(&repo, &["commit", "-m", "pr edit"]);
+        let head_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "main"]);
+        fs::write(repo.join("memory.zig"), "const a = 3;\n").unwrap();
+        git(&repo, &["add", "memory.zig"]);
+        git(&repo, &["commit", "-m", "new main"]);
+        let actual_main_tip = git(&repo, &["rev-parse", "HEAD"]);
+
+        let git_dir = repo.join(".git");
+
+        // When GitHub reports a stale `pr.base.sha` (`stale_pr_base_sha`) alongside
+        // `mergeable == false`, `resolve_live_base_sha` must pick the live mirror tip
+        // (`actual_main_tip`), enabling `detect_conflicted_files` to surface `memory.zig`.
+        let resolved = resolve_live_base_sha(&git_dir, "main", &stale_pr_base_sha, &stale_pr_base_sha);
+        assert_eq!(resolved, actual_main_tip);
+        assert_eq!(
+            detect_conflicted_files(&git_dir, &resolved, &head_sha),
+            vec!["memory.zig".to_string()]
+        );
+
+        // Even if the mirror's `refs/heads/main` still matched `stale_pr_base_sha`, an
+        // explicit/reported conflict (`is_conflict_rework == true`) must force a mirror sync.
+        git(&repo, &["update-ref", "refs/heads/main", &stale_pr_base_sha]);
+        assert!(
+            !should_sync_rework_mirror(
+                &git_dir,
+                "main",
+                &head_sha,
+                &stale_pr_base_sha,
+                &stale_pr_base_sha,
+                false
+            ),
+            "non-conflict rework skips redundant sync when all refs match"
+        );
+        assert!(
+            should_sync_rework_mirror(
+                &git_dir,
+                "main",
+                &head_sha,
+                &stale_pr_base_sha,
+                &stale_pr_base_sha,
+                true
+            ),
+            "conflict rework must force mirror sync even when stale pr.base.sha matches mirror ref"
+        );
+
+        // If an offline mirror's ref is strictly behind `pr_base_sha`, prefer newer `pr_base_sha`.
+        assert_eq!(
+            resolve_live_base_sha(&git_dir, "main", &actual_main_tip, &stale_pr_base_sha),
+            actual_main_tip
+        );
     }
 }
