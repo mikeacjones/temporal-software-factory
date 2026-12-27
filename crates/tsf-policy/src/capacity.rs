@@ -335,6 +335,8 @@ pub struct CapacityAdmissionState {
     wait_queue: Vec<QueuedEntry>,
     #[serde(default)]
     cli_fallback_overrides: BTreeMap<CliSlotKind, CliFallbackOverride>,
+    #[serde(default)]
+    paused_projects: BTreeSet<String>,
 }
 
 impl CapacityAdmissionState {
@@ -345,7 +347,24 @@ impl CapacityAdmissionState {
             active: BTreeMap::new(),
             wait_queue: Vec::new(),
             cli_fallback_overrides: BTreeMap::new(),
+            paused_projects: BTreeSet::new(),
         }
+    }
+
+    /// Pause or resume lease admission for `project_id`. Waiters for paused projects stay
+    /// queued in their original priority order without starving other unpaused projects.
+    pub fn set_project_paused(&mut self, project_id: impl Into<String>, paused: bool) {
+        let project_id = project_id.into();
+        if paused {
+            self.paused_projects.insert(project_id);
+        } else {
+            self.paused_projects.remove(&project_id);
+        }
+    }
+
+    /// Currently paused project IDs whose queued leases are held back from admission.
+    pub fn paused_projects(&self) -> &BTreeSet<String> {
+        &self.paused_projects
     }
 
     pub fn budget(&self) -> CapacityBudget {
@@ -808,6 +827,10 @@ impl CapacityAdmissionState {
         let entries = std::mem::take(&mut self.wait_queue);
         for entry in entries {
             let req = &entry.request;
+            if self.paused_projects.contains(&req.project_id) {
+                remaining.push(entry);
+                continue;
+            }
             let is_trusted_release = req.trusted_macos_release;
             let is_linux = !is_trusted_release
                 && matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
@@ -1058,6 +1081,10 @@ impl CapacityAdmissionState {
         let entries = std::mem::take(&mut self.wait_queue);
         for entry in entries {
             let req = &entry.request;
+            if self.paused_projects.contains(&req.project_id) {
+                remaining.push(entry);
+                continue;
+            }
             let is_trusted_release = req.trusted_macos_release;
             let req_group = effective_request_group(req);
             let is_linux = !is_trusted_release && req_group == Some("studio-linux");

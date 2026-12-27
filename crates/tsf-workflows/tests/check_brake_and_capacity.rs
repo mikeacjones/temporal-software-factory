@@ -28,7 +28,9 @@ use tsf_workflows::activities::{
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
-use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::coordinator::{
+    CapacityCoordinatorWorkflow, CoordinatorInput, SetProjectPausedRequest,
+};
 use tsf_workflows::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use tsf_workflows::workitem::{
     WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, workitem_pr_workflow_id,
@@ -929,6 +931,239 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
             runner_shutdown();
             orch_shutdown();
             t_run.await.unwrap();
+            t_orch.await.unwrap();
+        })
+        .await;
+
+    env.shutdown().await.expect("shutdown ephemeral Temporal");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_set_project_paused_blocks_queued_leases_until_resumed() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let mut orch_worker = Worker::new(
+                &runtime,
+                client.clone(),
+                WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+                    .detect_nondeterministic_futures(true)
+                    .register_workflow::<CapacityCoordinatorWorkflow>()
+                    .unwrap()
+                    .build(),
+            )
+            .unwrap();
+            let orch_shutdown = orch_worker.shutdown_handle();
+            let t_orch = tokio::task::spawn_local(async move { orch_worker.run().await.unwrap() });
+
+            let budget = CapacityBudget {
+                total_ram_gib: 64,
+                host_reserve_gib: 16,
+                linux_pool_gib: 8,
+                macos_slot_gib: 24,
+                macos_slots: 1,
+                max_concurrent_agy: 2,
+                max_concurrent_claude: 2,
+                max_concurrent_codex: 2,
+                trusted_macos_release_slots: 1,
+                trusted_macos_release_ram_gib: 16,
+                capacity_groups: BTreeMap::new(),
+            };
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Occupy the single 8 GiB Linux slot with run 1 (`proj-a`).
+            let run_1 = RunId::from_parts(1_765_800_001_000, 1);
+            let run_2 = RunId::from_parts(1_765_800_002_000, 2);
+            let run_3 = RunId::from_parts(1_765_800_003_000, 3);
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    tsf_policy::capacity::LeaseRequest {
+                        run_id: run_1,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        project_id: "proj-a".into(),
+                        workitem_id: Some("workitem/o/r/issue/1".into()),
+                        priority: LeasePriority::P1,
+                        max_project_workitems: 2,
+                        trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
+                        maintenance_barrier: false,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            // 2. Enqueue run 2 (`proj-a`, P1) and run 3 (`proj-b`, P3) while full.
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    tsf_policy::capacity::LeaseRequest {
+                        run_id: run_2,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        project_id: "proj-a".into(),
+                        workitem_id: Some("workitem/o/r/issue/2".into()),
+                        priority: LeasePriority::P1,
+                        max_project_workitems: 2,
+                        trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
+                        maintenance_barrier: false,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::enqueue_lease,
+                    tsf_policy::capacity::LeaseRequest {
+                        run_id: run_3,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        fallback_cli_slot: None,
+                        project_id: "proj-b".into(),
+                        workitem_id: Some("workitem/o/r2/issue/3".into()),
+                        priority: LeasePriority::P3,
+                        max_project_workitems: 2,
+                        trusted_macos_release: false,
+                        capacity_group: None,
+                        memory_mib: None,
+                        maintenance_barrier: false,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            // 3. Pause `proj-a`, then release run 1 -> `proj-b` (run 3) must admit while `proj-a` (run 2) stays queued!
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::set_project_paused,
+                    SetProjectPausedRequest {
+                        project_id: "proj-a".into(),
+                        paused: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    run_1,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let st_paused = coord
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(st_paused.paused_projects.contains("proj-a"));
+            assert!(
+                st_paused.active_leases.contains_key(&run_3),
+                "unpaused proj-b must admit when slot frees: {st_paused:?}"
+            );
+            assert!(
+                !st_paused.active_leases.contains_key(&run_2),
+                "paused proj-a must NOT admit while paused: {st_paused:?}"
+            );
+            assert_eq!(st_paused.queued_run_ids, vec![run_2]);
+
+            // 4. Release run 3 -> run 2 STILL stays queued while paused.
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::release_lease,
+                    run_3,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let st_idle_paused = coord
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(st_idle_paused.active_leases.is_empty());
+            assert_eq!(st_idle_paused.queued_run_ids, vec![run_2]);
+
+            // 5. Resume `proj-a` -> run 2 immediately admits!
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::set_project_paused,
+                    SetProjectPausedRequest {
+                        project_id: "proj-a".into(),
+                        paused: false,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let st_resumed = coord
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert!(!st_resumed.paused_projects.contains("proj-a"));
+            assert!(
+                st_resumed.active_leases.contains_key(&run_2),
+                "resuming proj-a must immediately admit queued run 2: {st_resumed:?}"
+            );
+
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            coord.get_result(Default::default()).await.unwrap();
+
+            orch_shutdown();
             t_orch.await.unwrap();
         })
         .await;

@@ -341,13 +341,17 @@ pub async fn promote_worker_deployment_version(
 
 /// Ensure `coordinator/mac-studio` is running, reconcile the live `host.toml`
 /// [`CapacityBudget`] (including newly added `[[capacity_groups]]`) via `update_budget` FIRST,
-/// and ONLY THEN clear drain mode (`set_draining(false)`) so pending requests are never admitted
-/// under an obsolete larger budget.
+/// synchronize per-project pause state from `projects.toml`, and ONLY THEN clear drain mode
+/// (`set_draining(false)`) so pending requests are never admitted under an obsolete budget or for
+/// a paused project.
 pub async fn ensure_coordinator_started_and_clear_drain(
     client: &Client,
     timing: WorkflowTimingConfig,
     budget: CapacityBudget,
+    state_dir: &Path,
 ) -> Result<(), WorkerSupervisorError> {
+    use tsf_workflows::coordinator::SetProjectPausedRequest;
+
     client
         .signal_with_start_workflow(
             CapacityCoordinatorWorkflow::run,
@@ -364,6 +368,32 @@ pub async fn ensure_coordinator_started_and_clear_drain(
 
     let coord_handle =
         client.get_workflow_handle::<CapacityCoordinatorWorkflow>(COORDINATOR_WORKFLOW_ID);
+
+    if let Ok(raw) = std::fs::read_to_string(state_dir.join("projects.toml"))
+        && let Ok(projects_cfg) = tsf_policy::config::ProjectsConfig::from_toml_str(&raw)
+    {
+        for project in &projects_cfg.projects {
+            if let Err(err) = coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::set_project_paused,
+                    SetProjectPausedRequest {
+                        project_id: project.project_id.clone(),
+                        paused: !project.enabled,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+            {
+                tracing::warn!(
+                    project_id = %project.project_id,
+                    enabled = project.enabled,
+                    error = %err,
+                    "failed syncing project pause state onto coordinator/mac-studio at startup"
+                );
+            }
+        }
+    }
+
     coord_handle
         .signal(
             CapacityCoordinatorWorkflow::set_draining,
@@ -895,11 +925,12 @@ pub async fn run_worker_supervisor_with_telemetry(
                 return Err(err);
             }
 
-            // 5. Ensure CapacityCoordinatorWorkflow is running and clear drain mode.
+            // 5. Ensure CapacityCoordinatorWorkflow is running, sync paused projects, and clear drain mode.
             ensure_coordinator_started_and_clear_drain(
                 &client,
                 cfg.coordinator_timing,
                 cfg.coordinator_budget,
+                &cfg.state_dir,
             )
             .await?;
 

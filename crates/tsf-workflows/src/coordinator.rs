@@ -150,6 +150,14 @@ pub struct ReleaseAgentLeaseRequest {
     pub observed_cli_slot: Option<CliSlotKind>,
 }
 
+/// Signal payload toggling per-project admission pause on `CapacityCoordinatorWorkflow`
+/// so queued `RunWorkflow` leases for a paused project are never granted while paused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetProjectPausedRequest {
+    pub project_id: String,
+    pub paused: bool,
+}
+
 /// Point-in-time query snapshot of `CapacityCoordinatorWorkflow`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoordinatorStatus {
@@ -172,6 +180,8 @@ pub struct CoordinatorStatus {
     pub used_codex_slots: u32,
     #[serde(default)]
     pub active_cli_fallbacks: BTreeMap<CliSlotKind, CliSlotKind>,
+    #[serde(default)]
+    pub paused_projects: BTreeSet<String>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -257,6 +267,7 @@ impl CapacityCoordinatorWorkflow {
             used_claude_slots: self.admission.used_claude_slots(),
             used_codex_slots: self.admission.used_codex_slots(),
             active_cli_fallbacks: self.admission.active_cli_fallbacks(now_ms),
+            paused_projects: self.admission.paused_projects().clone(),
         }
     }
 }
@@ -389,6 +400,21 @@ impl CapacityCoordinatorWorkflow {
         if draining {
             self.drain_generation = self.drain_generation.saturating_add(1);
         } else {
+            self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+        }
+    }
+
+    /// Pause or resume lease admission for a single `project_id`. Queued waiters for a paused
+    /// project remain safely parked in priority order without starving other projects, and are
+    /// admitted immediately when `paused == false`.
+    #[signal(name = "set_project_paused")]
+    pub fn set_project_paused(
+        &mut self,
+        ctx: &mut SyncWorkflowContext<Self>,
+        req: SetProjectPausedRequest,
+    ) {
+        self.admission.set_project_paused(req.project_id, req.paused);
+        if !req.paused {
             self.admit_pending(system_time_to_ms(ctx.workflow_time()));
         }
     }

@@ -1722,6 +1722,31 @@ pub(crate) fn workitem_belongs_to_project(workflow_id: &str, project: &ProjectEn
     false
 }
 
+/// Signal `coordinator/mac-studio` with `set_project_paused(!enabled)` so queued `RunWorkflow`
+/// leases for a paused Project are never admitted while the Project is paused, and resume
+/// immediately when re-enabled.
+pub(crate) async fn sync_project_coordinator_pause_state(
+    client: &temporalio_client::Client,
+    project_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    use temporalio_client::WorkflowSignalOptions;
+    use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, SetProjectPausedRequest};
+
+    let coord = client.get_workflow_handle::<CapacityCoordinatorWorkflow>(COORDINATOR_WORKFLOW_ID);
+    coord
+        .signal(
+            CapacityCoordinatorWorkflow::set_project_paused,
+            SetProjectPausedRequest {
+                project_id: project_id.to_string(),
+                paused: !enabled,
+            },
+            WorkflowSignalOptions::default(),
+        )
+        .await
+        .map_err(|e| format!("failed signaling {COORDINATOR_WORKFLOW_ID} set_project_paused: {e}"))
+}
+
 /// Signal every running `WorkItemWorkflow` belonging to `project` with `set_project_paused(!enabled)`
 /// so pausing a Project cleanly suspends active Work items (and resuming wakes them) without ever
 /// causing terminal `WorkflowExecutionFailed` crashes.
@@ -1807,6 +1832,14 @@ async fn sync_project_pause_with_live_temporal(
     };
 
     let mut summary = ProjectTemporalSyncSummary::default();
+    if let Err(err) = sync_project_coordinator_pause_state(&client, project_id, enabled).await {
+        tracing::warn!(
+            project_id,
+            enabled,
+            error = %err,
+            "failed signaling CapacityCoordinatorWorkflow set_project_paused during project toggle"
+        );
+    }
     if let Err(err) =
         crate::schedule::reconcile_project_schedules(&client, state_dir, Some(project_id)).await
     {

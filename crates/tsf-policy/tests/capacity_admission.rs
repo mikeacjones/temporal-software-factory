@@ -693,3 +693,82 @@ fn maintenance_barriers_are_strictly_exclusive_and_wait_for_custom_linux_capacit
     assert_eq!(g_barrier_2.len(), 1);
     assert_eq!(g_barrier_2[0].run_id, run_id(11));
 }
+
+#[test]
+fn paused_project_holds_queued_waiters_without_starving_other_projects_and_resumes_on_unpause() {
+    let budget = CapacityBudget {
+        total_ram_gib: 64,
+        host_reserve_gib: 16,
+        linux_pool_gib: 16,
+        macos_slot_gib: 24,
+        macos_slots: 1,
+        max_concurrent_agy: 2,
+        max_concurrent_claude: 2,
+        max_concurrent_codex: 2,
+        trusted_macos_release_slots: 1,
+        trusted_macos_release_ram_gib: 16,
+        capacity_groups: std::collections::BTreeMap::new(),
+    };
+
+    for legacy in [false, true] {
+        let mut state = CapacityAdmissionState::new(budget.clone());
+
+        // Fill the 16 GiB Linux pool with 2 active 8 GiB runs for proj-a.
+        state.enqueue(req(1, RunnerPool::LinuxStandard, None, "proj-a", Some("wi-1"), LeasePriority::P1));
+        state.enqueue(req(2, RunnerPool::LinuxStandard, None, "proj-a", Some("wi-2"), LeasePriority::P1));
+        let initial = if legacy {
+            state.admit_ready_at_legacy(false, 100)
+        } else {
+            state.admit_ready_at(false, 100)
+        };
+        assert_eq!(initial.len(), 2);
+
+        // Queue a P1 waiter for proj-a AND a lower-priority P3 waiter for proj-b.
+        state.enqueue(req(3, RunnerPool::LinuxStandard, None, "proj-a", Some("wi-3"), LeasePriority::P1));
+        state.enqueue(req(4, RunnerPool::LinuxStandard, None, "proj-b", Some("wi-4"), LeasePriority::P3));
+
+        // Pause proj-a, then free one active slot from proj-a.
+        state.set_project_paused("proj-a", true);
+        assert!(state.paused_projects().contains("proj-a"));
+        assert!(state.release(run_id(1)));
+
+        // Queued P1 proj-a waiter MUST NOT admit while paused, and MUST NOT starve P3 proj-b!
+        let after_pause_release = if legacy {
+            state.admit_ready_at_legacy(false, 200)
+        } else {
+            state.admit_ready_at(false, 200)
+        };
+        assert_eq!(
+            after_pause_release.iter().map(|g| g.run_id).collect::<Vec<_>>(),
+            vec![run_id(4)],
+            "legacy={legacy}: paused proj-a waiter must stay queued while unpaused proj-b admits"
+        );
+        assert_eq!(state.queued_run_ids(), vec![run_id(3)]);
+
+        // Free the other active slot -> proj-a STILL must not admit while paused.
+        assert!(state.release(run_id(2)));
+        let still_paused = if legacy {
+            state.admit_ready_at_legacy(false, 300)
+        } else {
+            state.admit_ready_at(false, 300)
+        };
+        assert!(
+            still_paused.is_empty(),
+            "legacy={legacy}: paused proj-a waiter must stay held when pool has spare capacity"
+        );
+
+        // Unpause proj-a -> queued P1 waiter immediately admits!
+        state.set_project_paused("proj-a", false);
+        assert!(!state.paused_projects().contains("proj-a"));
+        let resumed = if legacy {
+            state.admit_ready_at_legacy(false, 400)
+        } else {
+            state.admit_ready_at(false, 400)
+        };
+        assert_eq!(
+            resumed.iter().map(|g| g.run_id).collect::<Vec<_>>(),
+            vec![run_id(3)],
+            "legacy={legacy}: unpausing proj-a must immediately admit its queued waiter"
+        );
+    }
+}

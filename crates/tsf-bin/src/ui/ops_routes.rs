@@ -322,6 +322,20 @@ impl UiScheduleClient for TemporalUiScheduleClient {
         enabled: bool,
     ) -> BoxScheduleFuture<'_, Result<(), ScheduleCliError>> {
         Box::pin(async move {
+            if let Err(err) = crate::project::sync_project_coordinator_pause_state(
+                &self.client,
+                &project_id,
+                enabled,
+            )
+            .await
+            {
+                tracing::warn!(
+                    project_id = %project_id,
+                    enabled,
+                    error = %err,
+                    "failed signaling CapacityCoordinatorWorkflow set_project_paused during Operator console project toggle"
+                );
+            }
             crate::schedule::reconcile_project_schedules(
                 &self.client,
                 &self.state_dir,
