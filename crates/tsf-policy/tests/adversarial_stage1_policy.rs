@@ -800,4 +800,84 @@ diff --git a/crates/foo/src/bar/mod.rs b/crates/foo/src/bar/mod.rs
         Some(1),
         false
     ));
+
+    // 6. Fix #34: Test-only bugfixes (only test_globs + optional allow_untested_globs) skip
+    //    Phase C Red-on-Base transplant (which would copy the fix itself onto base_sha), while
+    //    still enforcing anti-tampering and non-regressing executed test counts.
+    let test_globs = vec!["**/*_test.zig".into()];
+    let allow_untested = vec!["changelog/**/*.md".into()];
+    assert!(tsf_policy::adversarial::is_test_only_change(
+        &["src/testing/time_skipping_v2_test.zig".into()],
+        &test_globs,
+        &allow_untested,
+    ));
+    assert!(tsf_policy::adversarial::is_test_only_change(
+        &[
+            "src/testing/time_skipping_v2_test.zig".into(),
+            "changelog/fixed/flaky-test.md".into(),
+        ],
+        &test_globs,
+        &allow_untested,
+    ));
+    assert!(!tsf_policy::adversarial::is_test_only_change(
+        &[
+            "src/testing/time_skipping_v2_test.zig".into(),
+            "src/testing/env.zig".into(),
+        ],
+        &test_globs,
+        &allow_untested,
+    ));
+    assert!(!tsf_policy::adversarial::is_test_only_change(
+        &["changelog/fixed/flaky-test.md".into()],
+        &test_globs,
+        &allow_untested,
+    ));
+
+    let test_only_bugfix_pass = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
+        expected_change_kind: ChangeKind::Bugfix,
+        changed_paths: vec!["src/testing/time_skipping_v2_test.zig".into()],
+        test_globs: test_globs.clone(),
+        allow_untested_globs: allow_untested.clone(),
+        unified_diff: "diff --git a/src/testing/time_skipping_v2_test.zig b/src/testing/time_skipping_v2_test.zig\n@@ -1 +1,2 @@\n+    .jitter = .zero,\n".into(),
+        base_executed_tests: Some(4512),
+        head_executed_tests: Some(4512),
+        expect_fail_on_base_results: Vec::new(),
+        transplant_result: None,
+    });
+    assert!(
+        test_only_bugfix_pass.passed,
+        "test-only bugfix with clean diff and preserved test count must pass Stage-1 without Phase C: {:?}",
+        test_only_bugfix_pass.failure_reasons
+    );
+
+    // Anti-tampering still rejects a test-only bugfix that deletes assertions!
+    let test_only_tampering = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
+        expected_change_kind: ChangeKind::Bugfix,
+        changed_paths: vec!["src/testing/time_skipping_v2_test.zig".into()],
+        test_globs: test_globs.clone(),
+        allow_untested_globs: allow_untested.clone(),
+        unified_diff: "diff --git a/src/testing/time_skipping_v2_test.zig b/src/testing/time_skipping_v2_test.zig\n@@ -560,1 +560,0 @@\n-    try testing.expect(after_desc.info.action_count >= 3);\n".into(),
+        base_executed_tests: Some(4512),
+        head_executed_tests: Some(4512),
+        expect_fail_on_base_results: Vec::new(),
+        transplant_result: None,
+    });
+    assert!(
+        !test_only_tampering.passed,
+        "test-only bugfix deleting assertions must still fail Stage-1 anti-tampering"
+    );
+
+    // Test-only NewFeature still requires >= 1 net-new passing test on head_sha!
+    let test_only_feature_no_new = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
+        expected_change_kind: ChangeKind::NewFeature,
+        changed_paths: vec!["src/testing/time_skipping_v2_test.zig".into()],
+        test_globs,
+        allow_untested_globs: allow_untested,
+        unified_diff: String::new(),
+        base_executed_tests: Some(4512),
+        head_executed_tests: Some(4512),
+        expect_fail_on_base_results: Vec::new(),
+        transplant_result: None,
+    });
+    assert!(!test_only_feature_no_new.passed);
 }

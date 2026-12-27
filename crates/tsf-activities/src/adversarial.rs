@@ -39,9 +39,10 @@ use tsf_policy::adversarial::{
     build_stage2_adversarial_proof_payload,
     build_stage2_adversarial_system_prompt, classify_red_on_base_failure,
     detect_stage2_ui_runtime_tools, evaluate_stage1_adversarial, extract_added_inline_test_blocks,
-    extract_root_module_test_imports, parse_executed_test_count, partition_test_glob_paths,
-    scan_diff_for_test_tampering, select_stage1_checks, should_run_stage2_adversarial_probe,
-    should_treat_phase_c_base_oom_as_runner_fault, stage1_checks_hash,
+    extract_root_module_test_imports, is_test_only_change, parse_executed_test_count,
+    partition_test_glob_paths, scan_diff_for_test_tampering, select_stage1_checks,
+    should_run_stage2_adversarial_probe, should_treat_phase_c_base_oom_as_runner_fault,
+    stage1_checks_hash,
 };
 use tsf_policy::capacity::runner_pool_as_str;
 use tsf_policy::config::{AutonomyMode, CheckStepConfig, RepoConfig, RunnerPool};
@@ -577,7 +578,10 @@ impl RunnerAdversarialStage1Executor {
             self.lookup_executed_test_count(&repo_slug, &input.base_sha, &base_stage1_hash);
 
         let partition = partition_test_glob_paths(&changed_paths, &test_globs);
-        let skip_phase_c = matches!(evaluated_change_kind, ChangeKind::Refactor | ChangeKind::Chore);
+        let test_only_change =
+            is_test_only_change(&changed_paths, &test_globs, &allow_untested_globs);
+        let skip_phase_c = matches!(evaluated_change_kind, ChangeKind::Refactor | ChangeKind::Chore)
+            || test_only_change;
         let checkout_from_head_paths: Vec<String> = if skip_phase_c {
             Vec::new()
         } else {

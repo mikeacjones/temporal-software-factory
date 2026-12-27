@@ -693,6 +693,24 @@ pub fn partition_test_glob_paths(
     }
 }
 
+/// Returns `true` when `changed_paths` modifies at least one `test_globs` file and zero
+/// non-test production code files outside `allow_untested_globs` (for example, a PR fixing
+/// a flaky test file and optionally adding a changelog fragment).
+///
+/// For test-only changes, Stage-1 Phase C (`test_globs` transplant onto `base_sha`) is
+/// meaningless because transplanting the modified test file(s) onto `base_sha` copies the
+/// entire fix onto `base_sha`, making the transplanted tree identical to `head_sha`.
+pub fn is_test_only_change(
+    changed_paths: &[String],
+    test_globs: &[String],
+    allow_untested_globs: &[String],
+) -> bool {
+    let partition = partition_test_glob_paths(changed_paths, test_globs);
+    !partition.test_paths.is_empty()
+        && (partition.code_paths.is_empty()
+            || all_paths_allow_untested(&partition.code_paths, allow_untested_globs))
+}
+
 /// Classification of what happened when `head_sha` `test_globs` were transplanted onto `base_sha`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1658,9 +1676,16 @@ pub fn evaluate_stage1_adversarial(
     }
 
     // 4. `test_globs` transplant onto `base_sha` governed by `expected_change_kind`,
-    //    unless all modified paths match `base_sha`-anchored `allow_untested_globs`.
+    //    unless all modified paths match `base_sha`-anchored `allow_untested_globs`,
+    //    or the PR is a test-only change (only `test_globs` + optional `allow_untested_globs`,
+    //    where transplanting `test_globs` onto `base_sha` literally copies the fix itself).
     let allow_untested_exempt =
         all_paths_allow_untested(&input.changed_paths, &input.allow_untested_globs);
+    let test_only_change = is_test_only_change(
+        &input.changed_paths,
+        &input.test_globs,
+        &input.allow_untested_globs,
+    );
     // When Phase A static diff tampering short-circuits Stage-1 BEFORE Phase C runs
     // (`transplant_result == None`), do not emit a misleading "without adding any test_globs
     // tests" error if the PR actually modified `test_globs` files — only report the true
@@ -1673,50 +1698,54 @@ pub fn evaluate_stage1_adversarial(
 
     if !allow_untested_exempt {
         match input.expected_change_kind {
-            ChangeKind::Bugfix => match &input.transplant_result {
-                None => {
-                    if input.expect_fail_on_base_results.is_empty()
-                        && !phase_c_short_circuited_by_tampering
-                    {
-                        failure_reasons.push(
-                            "bugfix change modified code outside allow_untested_globs without adding or updating any test_globs regression test"
-                                .into(),
-                        );
+            ChangeKind::Bugfix => {
+                if !test_only_change {
+                    match &input.transplant_result {
+                        None => {
+                            if input.expect_fail_on_base_results.is_empty()
+                                && !phase_c_short_circuited_by_tampering
+                            {
+                                failure_reasons.push(
+                                    "bugfix change modified code outside allow_untested_globs without adding or updating any test_globs regression test"
+                                        .into(),
+                                );
+                            }
+                        }
+                        Some(tr) => {
+                            if tr.transplanted_paths.is_empty()
+                                && input.expect_fail_on_base_results.is_empty()
+                            {
+                                failure_reasons.push(
+                                    "bugfix change modified zero test_globs files and provided no expect_fail_on_base reproducer"
+                                        .into(),
+                                );
+                            } else if !tr.transplanted_paths.is_empty() {
+                                match tr.failure_kind_on_base {
+                                    RedOnBaseFailureKind::PassedUnexpectedly => {
+                                        failure_reasons.push(format!(
+                                            "Red-on-Base failed for bugfix: transplanted test_globs ({}) passed on base_sha instead of reproducing the bug",
+                                            tr.transplanted_paths.join(", ")
+                                        ));
+                                    }
+                                    RedOnBaseFailureKind::CompileOrMissingSymbol => {
+                                        failure_reasons.push(format!(
+                                            "Red-on-Base failed for bugfix: transplanted test_globs ({}) failed to compile / hit missing symbol on base_sha; bugfix tests must compile against base_sha and fail at test runtime",
+                                            tr.transplanted_paths.join(", ")
+                                        ));
+                                    }
+                                    RedOnBaseFailureKind::RuntimeTestFailure => {}
+                                }
+                                if !tr.passed_on_head {
+                                    failure_reasons.push(
+                                        "bugfix tests failed on head_sha during Stage-1 verification"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
-                Some(tr) => {
-                    if tr.transplanted_paths.is_empty()
-                        && input.expect_fail_on_base_results.is_empty()
-                    {
-                        failure_reasons.push(
-                            "bugfix change modified zero test_globs files and provided no expect_fail_on_base reproducer"
-                                .into(),
-                        );
-                    } else if !tr.transplanted_paths.is_empty() {
-                        match tr.failure_kind_on_base {
-                            RedOnBaseFailureKind::PassedUnexpectedly => {
-                                failure_reasons.push(format!(
-                                    "Red-on-Base failed for bugfix: transplanted test_globs ({}) passed on base_sha instead of reproducing the bug",
-                                    tr.transplanted_paths.join(", ")
-                                ));
-                            }
-                            RedOnBaseFailureKind::CompileOrMissingSymbol => {
-                                failure_reasons.push(format!(
-                                    "Red-on-Base failed for bugfix: transplanted test_globs ({}) failed to compile / hit missing symbol on base_sha; bugfix tests must compile against base_sha and fail at test runtime",
-                                    tr.transplanted_paths.join(", ")
-                                ));
-                            }
-                            RedOnBaseFailureKind::RuntimeTestFailure => {}
-                        }
-                        if !tr.passed_on_head {
-                            failure_reasons.push(
-                                "bugfix tests failed on head_sha during Stage-1 verification"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
-            },
+            }
 
             ChangeKind::NewFeature => {
                 let valid_expect_fail = !input.expect_fail_on_base_results.is_empty()
@@ -1728,41 +1757,43 @@ pub fn evaluate_stage1_adversarial(
                     extract_added_inline_test_blocks(&input.unified_diff, &input.test_globs);
                 let has_inline_tests = !inline_additions.is_empty();
 
-                match &input.transplant_result {
-                    None => {
-                        if input.expect_fail_on_base_results.is_empty()
-                            && !has_inline_tests
-                            && !phase_c_short_circuited_by_tampering
-                        {
-                            failure_reasons.push(
-                                "new_feature change modified code outside allow_untested_globs without adding any test_globs tests"
-                                    .into(),
-                            );
+                if !test_only_change {
+                    match &input.transplant_result {
+                        None => {
+                            if input.expect_fail_on_base_results.is_empty()
+                                && !has_inline_tests
+                                && !phase_c_short_circuited_by_tampering
+                            {
+                                failure_reasons.push(
+                                    "new_feature change modified code outside allow_untested_globs without adding any test_globs tests"
+                                        .into(),
+                                );
+                            }
                         }
-                    }
-                    Some(tr) => {
-                        if tr.transplanted_paths.is_empty() {
-                            if input.expect_fail_on_base_results.is_empty() && !has_inline_tests {
-                                failure_reasons
-                                    .push("new_feature change modified zero test_globs files".into());
-                            } else if !tr.passed_on_head {
-                                failure_reasons.push(
-                                    "new_feature tests failed on head_sha during Stage-1 verification"
-                                        .into(),
-                                );
-                            }
-                        } else {
-                            if tr.failure_kind_on_base == RedOnBaseFailureKind::PassedUnexpectedly {
-                                failure_reasons.push(format!(
-                                    "Red-on-Base failed for new_feature: transplanted test_globs ({}) passed on base_sha without exercising new behavior",
-                                    tr.transplanted_paths.join(", ")
-                                ));
-                            }
-                            if !tr.passed_on_head {
-                                failure_reasons.push(
-                                    "new_feature tests failed on head_sha during Stage-1 verification"
-                                        .into(),
-                                );
+                        Some(tr) => {
+                            if tr.transplanted_paths.is_empty() {
+                                if input.expect_fail_on_base_results.is_empty() && !has_inline_tests {
+                                    failure_reasons
+                                        .push("new_feature change modified zero test_globs files".into());
+                                } else if !tr.passed_on_head {
+                                    failure_reasons.push(
+                                        "new_feature tests failed on head_sha during Stage-1 verification"
+                                            .into(),
+                                    );
+                                }
+                            } else {
+                                if tr.failure_kind_on_base == RedOnBaseFailureKind::PassedUnexpectedly {
+                                    failure_reasons.push(format!(
+                                        "Red-on-Base failed for new_feature: transplanted test_globs ({}) passed on base_sha without exercising new behavior",
+                                        tr.transplanted_paths.join(", ")
+                                    ));
+                                }
+                                if !tr.passed_on_head {
+                                    failure_reasons.push(
+                                        "new_feature tests failed on head_sha during Stage-1 verification"
+                                            .into(),
+                                    );
+                                }
                             }
                         }
                     }
