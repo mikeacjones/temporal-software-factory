@@ -1081,6 +1081,8 @@ pub enum PendingLifecycleEffect {
     },
     ClearLabels {
         issue_number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr_number: Option<u64>,
         labels: Vec<String>,
         #[serde(default)]
         status_message: Option<String>,
@@ -2292,11 +2294,13 @@ impl WorkItemWorkflow {
                         ),
                         PendingLifecycleEffect::ClearLabels {
                             issue_number,
+                            pr_number,
                             labels,
                             status_message,
                         } => (
                             issue_number,
                             ImplementEffectKind::ClearLabels {
+                                pr_number,
                                 labels,
                                 status_message,
                             },

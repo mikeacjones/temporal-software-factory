@@ -734,6 +734,8 @@ pub enum ImplementEffectKind {
         pr_number: Option<u64>,
     },
     ClearLabels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr_number: Option<u64>,
         labels: Vec<String>,
         #[serde(default)]
         status_message: Option<String>,

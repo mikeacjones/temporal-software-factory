@@ -216,21 +216,26 @@ impl WorkItemWorkflow {
     }
 
     /// Reset the rework epoch and optionally queue removal of `needs-human`, `tsf:fault`,
-    /// and `tsf:paused` labels on GitHub.
+    /// `tsf:paused`, `tsf:paused-ops`, and `tsf:paused-quota` labels on BOTH the ticket
+    /// and any linked PR (check/adversarial faults apply labels to `pr_number`, while
+    /// implement/rework faults apply labels to `issue_number`).
     pub(crate) fn reset_epoch_with_effects(&mut self, emit_clear_labels: bool) {
         self.reset_epoch();
+        let issue_num = self.resolve_issue_number(None);
+        let pr_num = self.resolve_pr_number(None);
         if emit_clear_labels
-            && let Some(target_num) = self
-                .resolve_issue_number(None)
-                .or_else(|| self.resolve_pr_number(None))
+            && let Some(target_num) = issue_num.or(pr_num)
         {
             self.pending_lifecycle_effects
                 .push(PendingLifecycleEffect::ClearLabels {
                     issue_number: target_num,
+                    pr_number: pr_num.filter(|&p| p != target_num),
                     labels: vec![
                         "needs-human".into(),
                         "tsf:fault".into(),
                         "tsf:paused".into(),
+                        "tsf:paused-ops".into(),
+                        "tsf:paused-quota".into(),
                     ],
                     status_message: None,
                 });
@@ -688,6 +693,7 @@ impl WorkItemWorkflow {
                                 self.pending_lifecycle_effects.push(
                                     PendingLifecycleEffect::ClearLabels {
                                         issue_number: parent_num,
+                                        pr_number: None,
                                         labels: Vec::new(),
                                         status_message: Some(reason),
                                     },
@@ -2327,4 +2333,67 @@ pub(crate) fn parse_pr_number_from_workitem_id(workitem_id: &str) -> Option<u64>
         .rsplit_once("/pr/")
         .and_then(|(_, num)| num.parse::<u64>().ok())
         .filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_epoch_with_effects_clears_labels_on_both_issue_and_linked_pr() {
+        let mut st = WorkItemWorkflow {
+            workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue/802".into(),
+            last_issue_number: Some(802),
+            last_pr_number: Some(846),
+            halted: true,
+            paused: true,
+            ..WorkItemWorkflow::default()
+        };
+
+        st.reset_epoch_with_effects(true);
+
+        assert!(!st.halted);
+        assert!(!st.paused);
+        assert_eq!(st.pending_lifecycle_effects.len(), 1);
+        match &st.pending_lifecycle_effects[0] {
+            PendingLifecycleEffect::ClearLabels {
+                issue_number,
+                pr_number,
+                labels,
+                status_message,
+            } => {
+                assert_eq!(*issue_number, 802);
+                assert_eq!(*pr_number, Some(846));
+                assert!(labels.iter().any(|l| l == "needs-human"));
+                assert!(labels.iter().any(|l| l == "tsf:fault"));
+                assert!(labels.iter().any(|l| l == "tsf:paused"));
+                assert!(labels.iter().any(|l| l == "tsf:paused-ops"));
+                assert!(labels.iter().any(|l| l == "tsf:paused-quota"));
+                assert_eq!(*status_message, None);
+            }
+            other => panic!("expected ClearLabels, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reset_epoch_with_effects_omits_duplicate_pr_number_for_standalone_pr() {
+        let mut st = WorkItemWorkflow {
+            workitem_id: "workitem/mikeacjones/temporal-sdk-zig/pr/900".into(),
+            last_pr_number: Some(900),
+            halted: true,
+            ..WorkItemWorkflow::default()
+        };
+
+        st.reset_epoch_with_effects(true);
+
+        assert_eq!(st.pending_lifecycle_effects.len(), 1);
+        assert!(matches!(
+            &st.pending_lifecycle_effects[0],
+            PendingLifecycleEffect::ClearLabels {
+                issue_number: 900,
+                pr_number: None,
+                ..
+            }
+        ));
+    }
 }

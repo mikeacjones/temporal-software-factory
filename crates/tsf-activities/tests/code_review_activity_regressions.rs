@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -105,6 +105,7 @@ fn generate_test_rsa_pem() -> Vec<u8> {
 #[derive(Default)]
 struct MockGhState {
     added_labels: Vec<(String, u64, Vec<String>)>,
+    removed_labels: Vec<(String, u64, String)>,
     comments: Vec<(String, u64, String)>,
     pr_bodies: BTreeMap<(String, u64), String>,
     check_runs: Vec<(String, String, Option<String>)>,
@@ -149,6 +150,16 @@ async fn start_mock_github(state: Arc<Mutex<MockGhState>>) -> (String, tokio::ta
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
                     st.lock().unwrap().added_labels.push((repo, num, labels));
+                    (StatusCode::OK, Json(json!([])))
+                },
+            ),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{num}/labels/{label}",
+            delete(
+                |State(st): State<Arc<Mutex<MockGhState>>>,
+                 AxumPath((_o, repo, num, label)): AxumPath<(String, String, u64, String)>| async move {
+                    st.lock().unwrap().removed_labels.push((repo, num, label));
                     (StatusCode::OK, Json(json!([])))
                 },
             ),
@@ -2122,6 +2133,127 @@ cmd = "true"
         .expect("corrupt bundle must return structured refusal, NOT retryable NetworkBlip Err");
     assert!(!out_corrupt.published_pr);
     assert_eq!(out_corrupt.fault_code, Some(FaultCode::SchemaProposalInvalid));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn publish_implement_effects_clear_labels_removes_stale_fault_labels_from_both_issue_and_linked_pr()
+{
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let gh_state = Arc::new(Mutex::new(MockGhState::default()));
+    let (api_url, srv) = start_mock_github(Arc::clone(&gh_state)).await;
+    let gh = make_github_client(&api_url);
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let secrets = Arc::new(InMemorySecretStore::new());
+
+    let publisher = LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
+        state_dir: state_dir.clone(),
+        ledger: Arc::clone(&ledger),
+        github: gh,
+        secret_store: secrets,
+        signing_key_account: "signing-key".into(),
+        committer_name: "TSF".into(),
+        committer_email: "tsf@example.com".into(),
+        git_remote_base_url: None,
+        raw_artifact_url_base: None,
+        ops_sink: None,
+    });
+
+    // Ticket #802 with linked PR #846: ClearLabels MUST remove stale fault/pause labels from BOTH.
+    let out = publisher
+        .publish_implement_effects(PublishImplementEffectsInput {
+            run_id: RunId::from_parts(1_765_700_002_000, 1),
+            workitem_id: "workitem/mikeacjones/temporal-sdk-zig/issue/802".into(),
+            project_id: "temporal-sdk-zig".into(),
+            owner: "mikeacjones".into(),
+            repo: "temporal-sdk-zig".into(),
+            issue_number: 802,
+            epoch_id: 2,
+            pool: RunnerPool::LinuxStandard,
+            task_role: None,
+            harness: None,
+            model: None,
+            duration_ms: 0,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+            usage: UsageStats::default(),
+            effect: ImplementEffectKind::ClearLabels {
+                pr_number: Some(846),
+                labels: vec![
+                    "needs-human".into(),
+                    "tsf:fault".into(),
+                    "tsf:paused".into(),
+                ],
+                status_message: None,
+            },
+        })
+        .await
+        .expect("ClearLabels must succeed");
+    assert_eq!(out.pr_number, Some(846));
+
+    let removed = gh_state.lock().unwrap().removed_labels.clone();
+    for target in [802_u64, 846_u64] {
+        for label in ["needs-human", "tsf:fault", "tsf:paused"] {
+            assert!(
+                removed
+                    .iter()
+                    .any(|(r, n, l)| r == "temporal-sdk-zig" && *n == target && l == label),
+                "expected label '{label}' removed from #{target}, got {removed:?}"
+            );
+        }
+    }
+
+    // Standalone PR (#900 == issue_number): must remove once, not twice.
+    gh_state.lock().unwrap().removed_labels.clear();
+    publisher
+        .publish_implement_effects(PublishImplementEffectsInput {
+            run_id: RunId::from_parts(1_765_700_002_100, 2),
+            workitem_id: "workitem/mikeacjones/temporal-sdk-zig/pr/900".into(),
+            project_id: "temporal-sdk-zig".into(),
+            owner: "mikeacjones".into(),
+            repo: "temporal-sdk-zig".into(),
+            issue_number: 900,
+            epoch_id: 2,
+            pool: RunnerPool::LinuxStandard,
+            task_role: None,
+            harness: None,
+            model: None,
+            duration_ms: 0,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+            usage: UsageStats::default(),
+            effect: ImplementEffectKind::ClearLabels {
+                pr_number: Some(900),
+                labels: vec!["needs-human".into(), "tsf:fault".into()],
+                status_message: None,
+            },
+        })
+        .await
+        .expect("standalone PR ClearLabels must succeed");
+    let standalone_removed = gh_state.lock().unwrap().removed_labels.clone();
+    assert_eq!(
+        standalone_removed.len(),
+        2,
+        "standalone PR ClearLabels must not double-delete labels: {standalone_removed:?}"
+    );
+
+    // Replay compatibility: legacy serialized ClearLabels without `pr_number` must deserialize cleanly.
+    let legacy_kind: ImplementEffectKind =
+        serde_json::from_str(r#"{"kind":"clear_labels","labels":["needs-human","tsf:fault"]}"#)
+            .expect("legacy ClearLabels JSON must deserialize with pr_number: None");
+    assert!(matches!(
+        legacy_kind,
+        ImplementEffectKind::ClearLabels {
+            pr_number: None,
+            ..
+        }
+    ));
 
     srv.abort();
 }

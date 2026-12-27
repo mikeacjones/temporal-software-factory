@@ -3467,6 +3467,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                 }
 
                 ImplementEffectKind::ClearLabels {
+                    pr_number,
                     labels,
                     status_message,
                 } => {
@@ -3480,6 +3481,23 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 label,
                             )
                             .await;
+                    }
+                    if let Some(pr_num) = pr_number
+                        && *pr_num != input.issue_number
+                    {
+                        for label in labels {
+                            let _ = self
+                                .publish_standalone_pr_discussion(
+                                    &bindings,
+                                    &input.owner,
+                                    &input.repo,
+                                    *pr_num,
+                                    TicketUpdateKind::RemoveLabel {
+                                        label: label.clone(),
+                                    },
+                                )
+                                .await;
+                        }
                     }
                     let pinned_id = if let Some(msg) = status_message {
                         self.ticket_upsert_pinned_status(
@@ -3498,7 +3516,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
-                        pr_number: None,
+                        pr_number: *pr_number,
                         pr_url: None,
                         head_sha: None,
                         base_sha: None,
