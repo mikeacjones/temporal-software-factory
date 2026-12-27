@@ -163,11 +163,31 @@ async fn handle_rubygems(
     (StatusCode::OK, st.rubygems_payload.to_string())
 }
 
+async fn handle_github_redirected_releases(
+    State(state): State<Arc<Mutex<MockUpstreamState>>>,
+) -> impl IntoResponse {
+    let st = state.lock().unwrap();
+    let body_val = st
+        .github_pages
+        .first()
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let mut resp_headers = HeaderMap::new();
+    if let Some(et) = &st.github_etag {
+        resp_headers.insert("etag", HeaderValue::from_str(et).unwrap());
+    }
+    (StatusCode::OK, resp_headers, body_val.to_string())
+}
+
 async fn start_mock_server(
     state: Arc<Mutex<MockUpstreamState>>,
 ) -> (String, UpstreamSourceEndpoints) {
     let app = Router::new()
         .route("/repos/{owner}/{repo}/releases", get(handle_github_releases))
+        .route(
+            "/repositories/{id}/releases",
+            get(handle_github_redirected_releases),
+        )
         .route("/data.json", get(handle_xcode_releases))
         .route("/api/v1/versions/{gem}", get(handle_rubygems))
         .with_state(state);
@@ -475,6 +495,64 @@ async fn rejects_cross_host_redirects_poisoned_link_headers_and_disallowed_hosts
     assert!(
         matches!(err2, UpstreamSourceError::DisallowedHost { .. }),
         "expected DisallowedHost on poisoned Link next, got {err2:?}"
+    );
+
+    // 4. Same-origin GitHub repository-transfer 301/302 redirect to `/repositories/<id>/releases`
+    //    succeeds, while non-repo paths and redirect loops are still rejected fail-closed!
+    {
+        let mut st = state.lock().unwrap();
+        st.github_poisoned_link_next = None;
+        st.github_etag = Some("W/\"transferred-1\"".into());
+        st.github_pages = vec![json!([
+            { "id": 301, "tag_name": "v3.0.1", "draft": false, "prerelease": false }
+        ])];
+        st.github_redirect_location = Some(format!(
+            "{}/repositories/397401267/releases?per_page=100",
+            _base
+        ));
+    }
+    let redirected = client
+        .poll(&source, &PollValidators::default(), 1_700_000_000_000)
+        .await
+        .expect("same-origin GitHub /repositories/<id>/releases redirect must succeed");
+    match redirected {
+        UpstreamPollResult::Releases { releases, etag, .. } => {
+            assert_eq!(releases.len(), 1);
+            assert_eq!(releases[0].version, "3.0.1");
+            assert_eq!(etag.as_deref(), Some("W/\"transferred-1\""));
+        }
+        other => panic!("expected Releases after same-origin redirect, got {other:?}"),
+    }
+
+    // 5. Same-origin redirect to a non-repo GitHub API path (e.g. `/user`) MUST still fail closed.
+    {
+        let mut st = state.lock().unwrap();
+        st.github_redirect_location = Some(format!("{}/user", _base));
+    }
+    let non_repo_err = client
+        .poll(&source, &PollValidators::default(), 1_700_000_000_000)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(non_repo_err, UpstreamSourceError::RedirectRejected { .. }),
+        "expected RedirectRejected on non-repo GitHub path, got {non_repo_err:?}"
+    );
+
+    // 6. Same-origin redirect loop exceeding MAX_SAME_ORIGIN_REDIRECTS MUST fail closed.
+    {
+        let mut st = state.lock().unwrap();
+        st.github_redirect_location = Some(format!(
+            "{}/repos/advplyr/audiobookshelf/releases?per_page=100",
+            _base
+        ));
+    }
+    let loop_err = client
+        .poll(&source, &PollValidators::default(), 1_700_000_000_000)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(loop_err, UpstreamSourceError::RedirectRejected { .. }),
+        "expected RedirectRejected on redirect loop, got {loop_err:?}"
     );
 }
 

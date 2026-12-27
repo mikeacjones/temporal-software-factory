@@ -627,104 +627,156 @@ impl UpstreamSourceClient {
         validators: Option<&PollValidators>,
         now_ms: i64,
     ) -> Result<BoundedHttpResponse, UpstreamSourceError> {
-        let url = if attach_github_headers {
+        const MAX_SAME_ORIGIN_REDIRECTS: usize = 3;
+
+        let mut url = if attach_github_headers {
             self.validate_github_api_url(raw_url)?
         } else {
             self.validate_allowed_url(raw_url)?
         };
-        let mut req = self.http.get(url.clone());
-
-        if attach_github_headers {
-            req = req
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-            if let Some(pat) = &self.github_pat
-                && self.matches_exact_github_api_origin(&url)
-            {
-                req = req.bearer_auth(pat.as_str());
-            }
+        let github_base_path = if attach_github_headers {
+            self.validate_allowed_url(&self.endpoints.github_api_base)
+                .ok()
+                .map(|b| b.path().trim_end_matches('/').to_string())
+                .unwrap_or_default()
         } else {
-            req = req.header("Accept", "application/json");
-        }
+            String::new()
+        };
 
-        if let Some(val) = validators {
-            if let Some(etag) = val.etag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                req = req.header("If-None-Match", etag);
+        for hop in 0..=MAX_SAME_ORIGIN_REDIRECTS {
+            let mut req = self.http.get(url.clone());
+
+            if attach_github_headers {
+                req = req
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+                if let Some(pat) = &self.github_pat
+                    && self.matches_exact_github_api_origin(&url)
+                {
+                    req = req.bearer_auth(pat.as_str());
+                }
+            } else {
+                req = req.header("Accept", "application/json");
             }
-            if let Some(lm) = val
-                .last_modified
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                req = req.header("If-Modified-Since", lm);
+
+            if let Some(val) = validators {
+                if let Some(etag) = val.etag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    req = req.header("If-None-Match", etag);
+                }
+                if let Some(lm) = val
+                    .last_modified
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    req = req.header("If-Modified-Since", lm);
+                }
             }
-        }
 
-        let mut resp = req.send().await?;
-        let status = resp.status();
+            let mut resp = req.send().await?;
+            let status = resp.status();
 
-        let headers = resp.headers().clone();
-        let etag = header_string(&headers, "etag");
-        let last_modified = header_string(&headers, "last-modified");
-        let link_next = parse_link_next(&headers);
+            let headers = resp.headers().clone();
+            let etag = header_string(&headers, "etag");
+            let last_modified = header_string(&headers, "last-modified");
+            let link_next = parse_link_next(&headers);
 
-        if status == reqwest::StatusCode::NOT_MODIFIED {
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                return Ok(BoundedHttpResponse {
+                    not_modified: true,
+                    body: Vec::new(),
+                    etag,
+                    last_modified,
+                    link_next: None,
+                });
+            }
+
+            if status.is_redirection() {
+                let location = headers
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                // Follow bounded same-origin redirects (e.g. GitHub's 301
+                // `/repos/<old>/<repo>/releases` -> `/repositories/<id>/releases` when an
+                // upstream repository transfers orgs or renames), while failing closed on
+                // any cross-host redirect, scheme downgrade, non-repo GitHub path, or loop.
+                if hop < MAX_SAME_ORIGIN_REDIRECTS
+                    && let Some(loc) = location.as_deref()
+                    && let Ok(resolved) = url.join(loc)
+                {
+                    let validated = if attach_github_headers {
+                        self.validate_github_api_url(resolved.as_str())
+                    } else {
+                        self.validate_allowed_url(resolved.as_str())
+                    };
+                    if let Ok(next_url) = validated {
+                        let same_origin = url_origin_tuple(&next_url).is_some()
+                            && url_origin_tuple(&next_url) == url_origin_tuple(&url)
+                            && next_url.scheme().eq_ignore_ascii_case(url.scheme())
+                            && next_url.username().is_empty()
+                            && next_url.password().is_none();
+                        let path_allowed = if attach_github_headers {
+                            let rel = next_url
+                                .path()
+                                .strip_prefix(github_base_path.as_str())
+                                .unwrap_or(next_url.path());
+                            rel.starts_with("/repos/") || rel.starts_with("/repositories/")
+                        } else {
+                            true
+                        };
+                        if same_origin && path_allowed {
+                            url = next_url;
+                            continue;
+                        }
+                    }
+                }
+                return Err(UpstreamSourceError::RedirectRejected {
+                    status: status.as_u16(),
+                    location,
+                });
+            }
+
+            if is_rate_limited(status.as_u16(), &headers) {
+                let retry_after = parse_retry_after_delay(&headers, now_ms);
+                let blocked_until_ms = now_ms.saturating_add(retry_after.as_millis() as i64);
+                let body_preview = read_bounded_body(&mut resp, 2048).await.unwrap_or_default();
+                let reason = String::from_utf8_lossy(&body_preview).trim().to_string();
+                return Err(UpstreamSourceError::RateLimited {
+                    provider: provider.to_string(),
+                    auth_scope: auth_scope.to_string(),
+                    status: status.as_u16(),
+                    retry_after,
+                    blocked_until_ms,
+                    reason: if reason.is_empty() {
+                        format!("HTTP {} rate limit exceeded", status.as_u16())
+                    } else {
+                        reason
+                    },
+                });
+            }
+
+            if !status.is_success() {
+                let body_preview = read_bounded_body(&mut resp, 4096).await.unwrap_or_default();
+                return Err(UpstreamSourceError::HttpStatus {
+                    provider: provider.to_string(),
+                    status: status.as_u16(),
+                    message: String::from_utf8_lossy(&body_preview).trim().to_string(),
+                });
+            }
+
+            let body = read_bounded_body(&mut resp, self.max_response_bytes).await?;
             return Ok(BoundedHttpResponse {
-                not_modified: true,
-                body: Vec::new(),
+                not_modified: false,
+                body,
                 etag,
                 last_modified,
-                link_next: None,
+                link_next,
             });
         }
 
-        if status.is_redirection() {
-            let location = headers
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(ToOwned::to_owned);
-            return Err(UpstreamSourceError::RedirectRejected {
-                status: status.as_u16(),
-                location,
-            });
-        }
-
-        if is_rate_limited(status.as_u16(), &headers) {
-            let retry_after = parse_retry_after_delay(&headers, now_ms);
-            let blocked_until_ms = now_ms.saturating_add(retry_after.as_millis() as i64);
-            let body_preview = read_bounded_body(&mut resp, 2048).await.unwrap_or_default();
-            let reason = String::from_utf8_lossy(&body_preview).trim().to_string();
-            return Err(UpstreamSourceError::RateLimited {
-                provider: provider.to_string(),
-                auth_scope: auth_scope.to_string(),
-                status: status.as_u16(),
-                retry_after,
-                blocked_until_ms,
-                reason: if reason.is_empty() {
-                    format!("HTTP {} rate limit exceeded", status.as_u16())
-                } else {
-                    reason
-                },
-            });
-        }
-
-        if !status.is_success() {
-            let body_preview = read_bounded_body(&mut resp, 4096).await.unwrap_or_default();
-            return Err(UpstreamSourceError::HttpStatus {
-                provider: provider.to_string(),
-                status: status.as_u16(),
-                message: String::from_utf8_lossy(&body_preview).trim().to_string(),
-            });
-        }
-
-        let body = read_bounded_body(&mut resp, self.max_response_bytes).await?;
-        Ok(BoundedHttpResponse {
-            not_modified: false,
-            body,
-            etag,
-            last_modified,
-            link_next,
+        Err(UpstreamSourceError::RedirectRejected {
+            status: 301,
+            location: None,
         })
     }
 
