@@ -1082,3 +1082,37 @@ immutable_globs = ["Benchmarks/**"]
     );
     assert!(r_diff_err.executed_commands().is_empty());
 }
+
+#[test]
+fn list_mirror_changed_paths_uses_merge_base_when_base_branch_advances() {
+    use tsf_activities::check::list_mirror_changed_paths;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "--initial-branch=main"]);
+    std::fs::write(repo.join("src.zig"), "const x = 1;\n").unwrap();
+    std::fs::write(repo.join("harness.sh"), "#!/bin/sh\necho base\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+
+    run_git(&repo, &["checkout", "-b", "feature"]);
+    std::fs::write(repo.join("src.zig"), "const x = 2;\n").unwrap();
+    run_git(&repo, &["add", "src.zig"]);
+    run_git(&repo, &["commit", "-m", "feature edit"]);
+    let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    run_git(&repo, &["checkout", "main"]);
+    std::fs::write(repo.join("harness.sh"), "#!/bin/sh\necho updated\n").unwrap();
+    run_git(&repo, &["add", "harness.sh"]);
+    run_git(&repo, &["commit", "-m", "main advances"]);
+    let advanced_main_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let paths = list_mirror_changed_paths(&repo.join(".git"), &advanced_main_sha, &head_sha)
+        .expect("merge-base diff must succeed across diverged main");
+    assert_eq!(
+        paths,
+        vec!["src.zig".to_string()],
+        "unrelated commit on advanced main must not appear as changed by the PR"
+    );
+}

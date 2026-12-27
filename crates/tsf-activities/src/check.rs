@@ -6075,7 +6075,7 @@ pub fn list_mirror_changed_paths(
     if base.starts_with('-') || head.starts_with('-') {
         return Err("base_sha and head_sha must not start with '-'".into());
     }
-    let range = format!("{base}..{head}");
+    let range = format!("{base}...{head}");
     let out = Command::new("git")
         .arg("--git-dir")
         .arg(mirror_dir)

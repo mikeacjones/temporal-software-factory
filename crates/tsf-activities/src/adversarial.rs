@@ -3647,7 +3647,7 @@ fn read_git_changed_paths(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> 
     let Ok(out) = Command::new("git")
         .arg("--git-dir")
         .arg(mirror_dir)
-        .args(["diff", "--name-only", &format!("{base_sha}..{head_sha}")])
+        .args(["diff", "--name-only", &format!("{base_sha}...{head_sha}")])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
     else {
@@ -3671,7 +3671,7 @@ fn read_git_unified_diff(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> S
     let Ok(out) = Command::new("git")
         .arg("--git-dir")
         .arg(mirror_dir)
-        .args(["diff", "--unified=0", &format!("{base_sha}..{head_sha}")])
+        .args(["diff", "--unified=0", &format!("{base_sha}...{head_sha}")])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
     else {
@@ -3698,7 +3698,7 @@ fn read_git_file_diff(
         .args([
             "diff",
             "--unified=3",
-            &format!("{base_sha}..{head_sha}"),
+            &format!("{base_sha}...{head_sha}"),
             "--",
             rel_path,
         ])
@@ -3767,4 +3767,92 @@ fn truncate_head(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+    use tsf_policy::adversarial::scan_diff_for_test_tampering;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "TSF Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "TSF Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn merge_base_diff_helpers_ignore_unrelated_commits_on_advanced_base_branch() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--initial-branch=main"]);
+        fs::write(repo.join("transport.zig"), "pub fn send() void {}\n").unwrap();
+        fs::write(repo.join(".tsf.toml"), "[git]\nbase_branch = \"main\"\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "base"]);
+
+        // PR branches from original base and modifies only transport.zig.
+        git(&repo, &["checkout", "-b", "fix-transport"]);
+        fs::write(
+            repo.join("transport.zig"),
+            "pub fn send() void { /* darwin retry */ }\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "transport.zig"]);
+        git(&repo, &["commit", "-m", "fix transport"]);
+        let head_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        // Meanwhile, `main` advances with a new test file containing assertions and a `.tsf.toml` change.
+        git(&repo, &["checkout", "main"]);
+        fs::write(
+            repo.join("extension_test.zig"),
+            "test \"ext\" {\n    try testing.expectEqualStrings(\"a\", \"a\");\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".tsf.toml"),
+            "[git]\nbase_branch = \"main\"\nbranch_prefix = \"\"\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "unrelated PR merged to main"]);
+        let advanced_base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        let git_dir = repo.join(".git");
+
+        // All three helpers must diff against merge-base(advanced_base_sha, head_sha), NOT two-dot:
+        // 1. Only transport.zig was changed by this PR (not extension_test.zig or .tsf.toml).
+        let changed = read_git_changed_paths(&git_dir, &advanced_base_sha, &head_sha);
+        assert_eq!(changed, vec!["transport.zig".to_string()]);
+
+        // 2. Unified diff must NOT show extension_test.zig assertions as deleted by this PR.
+        let diff = read_git_unified_diff(&git_dir, &advanced_base_sha, &head_sha);
+        let tampering = scan_diff_for_test_tampering(&diff);
+        assert!(
+            tampering.deleted_assertions.is_empty(),
+            "unrelated assertions landed on main must not appear as deleted: {:?}",
+            tampering.deleted_assertions
+        );
+
+        // 3. `.tsf.toml` diff must be None because this PR did not touch `.tsf.toml`.
+        assert_eq!(
+            read_git_file_diff(&git_dir, &advanced_base_sha, &head_sha, ".tsf.toml"),
+            None
+        );
+    }
 }
