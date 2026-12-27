@@ -622,6 +622,7 @@ struct LocalSandboxRunner {
     start_calls: Mutex<usize>,
     executed_scripts: Mutex<Vec<String>>,
     streamed_files: Mutex<Vec<(String, usize)>>,
+    sticky_oom_killed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LocalSandboxRunner {
@@ -632,6 +633,7 @@ impl LocalSandboxRunner {
             start_calls: Mutex::new(0),
             executed_scripts: Mutex::new(Vec::new()),
             streamed_files: Mutex::new(Vec::new()),
+            sticky_oom_killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -639,6 +641,8 @@ impl LocalSandboxRunner {
         *self.start_calls.lock().unwrap() = 0;
         self.executed_scripts.lock().unwrap().clear();
         self.streamed_files.lock().unwrap().clear();
+        self.sticky_oom_killed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -668,6 +672,8 @@ impl Runner for LocalSandboxRunner {
         spec: &'a RunnerContainerSpec,
     ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
         *self.start_calls.lock().unwrap() += 1;
+        self.sticky_oom_killed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let name = spec.run_id.runner_name();
         let ws = self.workspace_root.clone();
         Box::pin(async move {
@@ -754,6 +760,7 @@ impl Runner for LocalSandboxRunner {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| self.workspace_root.clone());
         let cmd_str = script.to_string();
+        let sticky_oom = Arc::clone(&self.sticky_oom_killed);
         Box::pin(async move {
             let out = Command::new("sh")
                 .args(["-c", &cmd_str])
@@ -761,6 +768,9 @@ impl Runner for LocalSandboxRunner {
                 .output()?;
             let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
             combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            if out.status.code() == Some(137) || combined.contains("SIMULATED_CONTAINER_OOM") {
+                sticky_oom.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             Ok(ContainerExecOutput {
                 exit_code: out.status.code(),
                 combined_output: combined,
@@ -801,10 +811,13 @@ impl Runner for LocalSandboxRunner {
         &'a self,
         _container_name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
-        Box::pin(async {
+        let oom = self
+            .sticky_oom_killed
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
             Ok(DockerOomInspect {
-                oom_killed: false,
-                exit_code: Some(0),
+                oom_killed: oom,
+                exit_code: if oom { Some(137) } else { Some(0) },
             })
         })
     }
@@ -2284,5 +2297,176 @@ echo "All ${count} tests passed."
         scripts.iter().all(|s| s.len() < 4096),
         "Phase C must NEVER embed overlaid file contents into sh -c argv (max script len = {})",
         scripts.iter().map(String::len).max().unwrap_or(0)
+    );
+}
+
+#[tokio::test]
+async fn fix_30_stage1_accepts_oom_bugfix_when_head_passes_and_base_ooms() {
+    let tmp = TempDir::new().unwrap();
+    let remote_bare = tmp.path().join("remote.git");
+    let seed = tmp.path().join("seed");
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    std::fs::create_dir_all(&seed).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    run_git(&tmp.path().to_path_buf(), &["init", "--bare", remote_bare.to_str().unwrap()]);
+    run_git(&seed, &["init", "-b", "main"]);
+    run_git(&seed, &["config", "user.name", "TSF Test"]);
+    run_git(&seed, &["config", "user.email", "test@tsf.local"]);
+
+    std::fs::write(
+        seed.join(".tsf.toml"),
+        r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = ""
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "sh run_unit.sh"
+[adversarial]
+enabled = true
+test_globs = ["tests/**"]
+probe = "never"
+"#,
+    )
+    .unwrap();
+    std::fs::write(seed.join("run_unit.sh"), "echo '1 passed; 0 failed'\nexit 0\n").unwrap();
+    // Base commit reproduces an OOM bug when running the contract command (`SIMULATED_CONTAINER_OOM`
+    // triggers sticky Docker cgroup OOM while the build wrapper exits 1, matching `zig build` OOM).
+    std::fs::write(
+        seed.join("run_samples.sh"),
+        "echo 'SIMULATED_CONTAINER_OOM: process terminated with signal KILL'\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(seed.join("tests")).unwrap();
+    std::fs::write(seed.join("tests/oom_test.sh"), "exit 0\n").unwrap();
+
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "base with OOM bug"]);
+    let base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["remote", "add", "origin", remote_bare.to_str().unwrap()]);
+    run_git(&seed, &["push", "origin", "main"]);
+
+    // Head commit fixes the OOM bug and adds a regression test.
+    std::fs::write(seed.join("run_samples.sh"), "echo 'samples passed cleanly'\nexit 0\n").unwrap();
+    std::fs::write(seed.join("tests/oom_test.sh"), "sh run_samples.sh\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "fix OOM bug"]);
+    let head_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", "origin", "HEAD:refs/heads/fix-oom"]);
+
+    // Also create a broken head commit that STILL OOMs on the contract command.
+    run_git(&seed, &["checkout", &base_sha]);
+    std::fs::write(seed.join("tests/oom_test.sh"), "sh run_samples.sh\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "head still OOMs"]);
+    let oom_head_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", "origin", "HEAD:refs/heads/still-oom"]);
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo-oom".into(),
+            remote_url: remote_bare.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let local_runner = Arc::new(LocalSandboxRunner::new(tmp.path().join("sandbox-oom")));
+    let runner: Arc<dyn Runner> = local_runner.clone();
+    let mut cfg = RunnerAdversarialStage1Config::new(state_dir, cache_dir, runner);
+    cfg.free_ssd_floor_gib = 0;
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    let adv_exec = RunnerAdversarialStage1Executor::new(cfg);
+
+    let contract = tsf_policy::contract::VerificationContract {
+        expected_change_kind: ChangeKind::Bugfix,
+        verifications: vec![tsf_policy::contract::ContractCheck {
+            name: "samples-test-filtered".into(),
+            cmd: "sh run_samples.sh".into(),
+            tier: CheckTier::Host,
+            expect_fail_on_base: true,
+        }],
+        must_touch_globs: Vec::new(),
+        must_not_modify_globs: Vec::new(),
+        behavioral_criteria: Vec::new(),
+    };
+
+    // 1. Real OOM bugfix: head passes with 0 OOM, base OOMs in Phase B + Phase C -> MUST PASS!
+    let res_fix = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_820_000_000, 1),
+                workitem_id: "workitem/demo-oom/1".into(),
+                project_id: "demo-oom".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo-oom".into(),
+                git_host: None,
+                base_sha: base_sha.clone(),
+                head_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: Some(contract.clone()),
+                contract_sha256: Some("sha-oom-fix".into()),
+                change_kind_hint: Some(ChangeKind::Bugfix),
+                autonomy_mode: AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fix.runner_failure, None, "base_sha OOM must NOT halt as RunnerOom");
+    assert!(
+        res_fix.passed,
+        "OOM bugfix PR must pass Stage-1 when head passes and base OOMs: {:?}",
+        res_fix.failure_reasons
+    );
+    assert_eq!(
+        res_fix.red_on_base_classification,
+        Some(RedOnBaseFailureKind::RuntimeTestFailure)
+    );
+
+    // 2. Broken head: head itself OOMs on the contract command -> MUST halt as RunnerOom!
+    let res_head_oom = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_820_000_000, 2),
+                workitem_id: "workitem/demo-oom/2".into(),
+                project_id: "demo-oom".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo-oom".into(),
+                git_host: None,
+                base_sha,
+                head_sha: oom_head_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: Some(contract),
+                contract_sha256: Some("sha-oom-broken".into()),
+                change_kind_hint: Some(ChangeKind::Bugfix),
+                autonomy_mode: AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!res_head_oom.passed);
+    assert_eq!(
+        res_head_oom.runner_failure,
+        Some(tsf_policy::triage::RunnerFailureKind::RunnerOom)
     );
 }

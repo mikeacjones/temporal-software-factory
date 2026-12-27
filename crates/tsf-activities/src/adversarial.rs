@@ -41,7 +41,7 @@ use tsf_policy::adversarial::{
     detect_stage2_ui_runtime_tools, evaluate_stage1_adversarial, extract_added_inline_test_blocks,
     extract_root_module_test_imports, parse_executed_test_count, partition_test_glob_paths,
     scan_diff_for_test_tampering, select_stage1_checks, should_run_stage2_adversarial_probe,
-    stage1_checks_hash,
+    should_treat_phase_c_base_oom_as_runner_fault, stage1_checks_hash,
 };
 use tsf_policy::capacity::runner_pool_as_str;
 use tsf_policy::config::{AutonomyMode, CheckStepConfig, RepoConfig, RunnerPool};
@@ -908,7 +908,21 @@ impl RunnerAdversarialStage1Executor {
                                     "=== head expect_fail_on_base check: {} (exit {:?}) ===\n{}\n",
                                     c.name, out.exit_code, out.combined_output
                                 ));
-                                head_expect_pass_by_idx.push(out.exit_code == Some(0));
+                                let passed = out.exit_code == Some(0);
+                                head_expect_pass_by_idx.push(passed);
+                                if !passed {
+                                    let oom_hit = out.exit_code == Some(137)
+                                        || self
+                                            .cfg
+                                            .runner
+                                            .inspect_oom(&container_name)
+                                            .await
+                                            .is_ok_and(|insp| insp.is_oom());
+                                    if oom_hit {
+                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                        break;
+                                    }
+                                }
                             }
                             Err(act_err) => {
                                 cancelled_err = Some(act_err);
@@ -1139,14 +1153,22 @@ impl RunnerAdversarialStage1Executor {
                                     }
                                     if out.exit_code != Some(0) {
                                         first_fail_exit = out.exit_code.or(Some(1));
-                                        let oom_hit = out.exit_code == Some(137)
-                                            || self
-                                                .cfg
+                                        let head_passed_without_oom = head_checks_passed
+                                            && head_expect_pass_by_idx.iter().all(|&p| p);
+                                        let container_oom_killed = if head_passed_without_oom {
+                                            false
+                                        } else {
+                                            self.cfg
                                                 .runner
                                                 .inspect_oom(&container_name)
                                                 .await
-                                                .is_ok_and(|insp| insp.is_oom());
-                                        if oom_hit {
+                                                .is_ok_and(|insp| insp.is_oom())
+                                        };
+                                        if should_treat_phase_c_base_oom_as_runner_fault(
+                                            head_passed_without_oom,
+                                            out.exit_code,
+                                            container_oom_killed,
+                                        ) {
                                             runner_failure = Some(RunnerFailureKind::RunnerOom);
                                         }
                                         break;

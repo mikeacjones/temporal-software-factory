@@ -762,6 +762,29 @@ pub fn classify_red_on_base_failure(
     RedOnBaseFailureKind::RuntimeTestFailure
 }
 
+/// Decide whether a non-zero exit during Stage-1 Phase C (`Red-on-Base` on `base_sha`)
+/// should halt the Run as `RunnerFailureKind::RunnerOom` rather than count as a genuine
+/// Red-on-Base failure on `base_sha`.
+///
+/// When `head_sha` already passed cleanly with zero OOM under the same runner memory limit
+/// (`head_passed_without_oom == true`), an OOM / `SIGKILL` (`exit 137` or sticky container
+/// cgroup `oom_kill`) while running transplanted tests or `expect_fail_on_base` checks on
+/// `base_sha` reproduces the exact OOM / memory-budget bug that `head_sha` fixes (and
+/// Docker's container-wide `OOMKilled` flag can also remain sticky from Phase B's
+/// `expect_fail_on_base` check on `base_sha`). Escalating that as `RunnerOom` makes OOM
+/// bugfix PRs impossible to verify. Only when `head_sha` itself did not pass cleanly without
+/// OOM should a Phase C OOM be treated as a runner infrastructure fault.
+pub fn should_treat_phase_c_base_oom_as_runner_fault(
+    head_passed_without_oom: bool,
+    exit_code: Option<i32>,
+    container_oom_killed: bool,
+) -> bool {
+    if head_passed_without_oom {
+        return false;
+    }
+    exit_code == Some(137) || container_oom_killed
+}
+
 /// A newly added inline test block extracted from a non-`test_globs` `.zig` or `.rs` source file
 /// in a unified diff (`#82`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

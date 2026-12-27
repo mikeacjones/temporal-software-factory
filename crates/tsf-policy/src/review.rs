@@ -537,8 +537,12 @@ engineering skills (`code-review`, `codebase-design`, `domain-modeling`). Do not
 For EVERY open `thread_id` listed in the prompt, decide one action:\n\
 - `accept`: The implementation satisfies the spec and standards and the trade-off is sound. \
 Provide a concise, specific `reply` explaining the rationale; the orchestrator will reply and resolve the thread.\n\
-- `rework`: The judgement call actually exposes a real spec violation, correctness bug, missing edge case, \
-or weakened test guarantee that warrants automated rework. Provide a clear `reply` and a concrete \
+- `rework`: The judgement call actually exposes a real spec violation, correctness or security bug, missing edge case, \
+or weakened test guarantee that warrants automated rework. Remember that choosing `rework` invalidates all passing \
+checks and re-runs the full build, test, adversarial, review, and CI pipeline — NEVER trigger `rework` solely for \
+doc-comment wording, optional style/naming polish, or documenting already-spec-compliant behavior when you agree \
+the implementation itself is sound; choose `accept` and note the trade-off in the thread reply instead. \
+When `rework` is genuinely warranted, provide a clear `reply` and a concrete \
 `rework_instruction` describing the exact fix required (specify targeted checks/tests to verify the fix; \
 do NOT ask Rework to run the full multi-profile CI/ReleaseSafe test matrix inside the coding container, \
 because clean-room `tsf/check` automatically runs the full matrix after push).\n\

@@ -773,4 +773,31 @@ diff --git a/crates/foo/src/bar/mod.rs b/crates/foo/src/bar/mod.rs
         ],
         "expected expect_fail_on_base first, then remaining contract checks, then deduplicated base checks"
     );
+
+    // 5. Fix #30: Phase C base_sha OOM is NOT a RunnerOom fault when head_sha passed cleanly.
+    assert!(!tsf_policy::adversarial::should_treat_phase_c_base_oom_as_runner_fault(
+        true,
+        Some(137),
+        true
+    ));
+    assert!(!tsf_policy::adversarial::should_treat_phase_c_base_oom_as_runner_fault(
+        true,
+        Some(1),
+        true
+    ));
+    assert!(tsf_policy::adversarial::should_treat_phase_c_base_oom_as_runner_fault(
+        false,
+        Some(137),
+        false
+    ));
+    assert!(tsf_policy::adversarial::should_treat_phase_c_base_oom_as_runner_fault(
+        false,
+        Some(1),
+        true
+    ));
+    assert!(!tsf_policy::adversarial::should_treat_phase_c_base_oom_as_runner_fault(
+        false,
+        Some(1),
+        false
+    ));
 }

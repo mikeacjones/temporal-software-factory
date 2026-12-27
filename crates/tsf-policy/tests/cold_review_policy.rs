@@ -636,6 +636,7 @@ fn arbiter_prompt_surfaces_prior_accepted_arbiter_decisions_to_prevent_flip_flop
         &prior,
     );
     assert!(sys_with.contains("Consistency with prior arbiter passes"));
+    assert!(sys_with.contains("NEVER trigger `rework` solely for doc-comment wording"));
     assert!(user_with.contains("Previously Accepted Arbiter Decisions on This PR (1)"));
     assert!(user_with.contains("src/nexus_test.zig:2728"));
     assert!(user_with.contains("Accepting the activity-run codec assertions as written."));
