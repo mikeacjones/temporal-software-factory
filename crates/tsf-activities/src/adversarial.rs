@@ -572,10 +572,17 @@ impl RunnerAdversarialStage1Executor {
             .map(|a| a.test_root_globs.clone())
             .unwrap_or_default();
 
+        // Compare test counts, Phase B, and Phase C against the PR's actual merge-base with
+        // `input.base_sha` so unrelated commits adding tests to `main` after the PR branched do
+        // not falsely fail `head_executed_tests >= base_executed_tests` (while `.tsf.toml` policy
+        // floors above remain anchored to live `input.base_sha`).
+        let comparison_base_sha =
+            resolve_merge_base_sha(&mirror_dir, &input.base_sha, &input.head_sha);
+
         let cached_head_tests =
             self.lookup_executed_test_count(&repo_slug, &input.head_sha, &head_stage1_hash);
         let cached_base_tests =
-            self.lookup_executed_test_count(&repo_slug, &input.base_sha, &base_stage1_hash);
+            self.lookup_executed_test_count(&repo_slug, &comparison_base_sha, &base_stage1_hash);
 
         let partition = partition_test_glob_paths(&changed_paths, &test_globs);
         let test_only_change =
@@ -606,7 +613,7 @@ impl RunnerAdversarialStage1Executor {
                         &repo_git_host,
                         &input.owner,
                         &input.repo,
-                        &input.base_sha,
+                        &comparison_base_sha,
                         &ov.root_path,
                     ) && let Ok(text) = String::from_utf8(bytes)
                     {
@@ -631,7 +638,7 @@ impl RunnerAdversarialStage1Executor {
                         &repo_git_host,
                         &input.owner,
                         &input.repo,
-                        &input.base_sha,
+                        &comparison_base_sha,
                         &addition.path,
                     ) && let Ok(text) = String::from_utf8(bytes)
                     {
@@ -696,7 +703,7 @@ impl RunnerAdversarialStage1Executor {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
                 commit_sha: input.head_sha.clone(),
-                extra_shas: vec![input.base_sha.clone()],
+                extra_shas: vec![comparison_base_sha.clone()],
                 extra_refs: Vec::new(),
                 workspace_dir_name: Some(input.repo.clone()),
                 remote_url: None,
@@ -946,7 +953,7 @@ impl RunnerAdversarialStage1Executor {
             {
                 let checkout_base = format!(
                     "set -e\ngit checkout --force {} && git clean -fd",
-                    shell_single_quote(&input.base_sha)
+                    shell_single_quote(&comparison_base_sha)
                 );
                 match exec_cancellable_params(CancellableExecParams {
                     runner: &self.cfg.runner,
@@ -996,7 +1003,7 @@ impl RunnerAdversarialStage1Executor {
                             } else if passed && let Some(n) = count {
                                 self.store_executed_test_count(&ExecutedTestCountCacheRow {
                                     repo: repo_slug.clone(),
-                                    sha: input.base_sha.clone(),
+                                    sha: comparison_base_sha.clone(),
                                     checks_hash: base_stage1_hash.clone(),
                                     executed_tests: n as i64,
                                     run_ulid: input.run_id.to_string(),
@@ -1061,7 +1068,7 @@ impl RunnerAdversarialStage1Executor {
                 if need_phase_c {
                     let mut overlay_script = format!(
                         "set -e\ngit checkout --force {} && git clean -fd\n",
-                        shell_single_quote(&input.base_sha)
+                        shell_single_quote(&comparison_base_sha)
                     );
                     for tp in &checkout_from_head_paths {
                         let rev_path = format!("{}:{}", input.head_sha, tp);
@@ -3644,6 +3651,30 @@ fn adv_runner_failed(
     }
 }
 
+fn resolve_merge_base_sha(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> String {
+    if !mirror_dir.exists() || base_sha.is_empty() || head_sha.is_empty() {
+        return base_sha.to_string();
+    }
+    let Ok(out) = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["merge-base", base_sha, head_sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    else {
+        return base_sha.to_string();
+    };
+    if !out.status.success() {
+        return base_sha.to_string();
+    }
+    let mb = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if mb.is_empty() {
+        base_sha.to_string()
+    } else {
+        mb
+    }
+}
+
 fn read_git_changed_paths(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> Vec<String> {
     if !mirror_dir.exists() || base_sha.is_empty() || head_sha.is_empty() {
         return Vec::new();
@@ -3857,6 +3888,19 @@ mod tests {
         assert_eq!(
             read_git_file_diff(&git_dir, &advanced_base_sha, &head_sha, ".tsf.toml"),
             None
+        );
+
+        // 4. Fix #35: `resolve_merge_base_sha` resolves the PR's actual branch point (not
+        //    `advanced_base_sha`) so Stage-1 test-count baseline comparisons compare against
+        //    the commit the PR branched from rather than later commits merged to `main`.
+        let original_base_sha = git(&repo, &["rev-parse", "main~1"]);
+        assert_eq!(
+            resolve_merge_base_sha(&git_dir, &advanced_base_sha, &head_sha),
+            original_base_sha
+        );
+        assert_eq!(
+            resolve_merge_base_sha(&git_dir, &original_base_sha, &head_sha),
+            original_base_sha
         );
     }
 }
