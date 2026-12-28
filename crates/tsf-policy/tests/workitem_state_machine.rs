@@ -650,6 +650,35 @@ fn slash_commands_enforce_operator_auth_skip_review_constraints_and_parsing() {
             instructions: Some("tighten error handling".into()),
         })
     );
+    // Multi-line `/tsf rework` preserves fenced logs, bullet lists, and CRLF line endings
+    assert_eq!(
+        parse_slash_command(
+            "/tsf rework Fix musl CI failure:\r\n\r\n```\r\nerror: UnknownHostName\r\n```\r\n- preserve indentation\r\n"
+        ),
+        Ok(SlashCommand::Rework {
+            instructions: Some(
+                "Fix musl CI failure:\n\n```\nerror: UnknownHostName\n```\n- preserve indentation"
+                    .into(),
+            ),
+        })
+    );
+    // Bare `/tsf rework` followed by multi-line instructions preserves the following body
+    assert_eq!(
+        parse_slash_command("/tsf rework\n\nFix both items:\n- item 1\n- item 2\n"),
+        Ok(SlashCommand::Rework {
+            instructions: Some("Fix both items:\n- item 1\n- item 2".into()),
+        })
+    );
+    // Bare `/tsf rework` with only trailing blank lines remains `instructions: None`
+    assert_eq!(
+        parse_slash_command("/tsf rework   \n\n  \n"),
+        Ok(SlashCommand::Rework { instructions: None })
+    );
+    // Quoted `/tsf rework` lines are still ignored
+    assert_eq!(
+        parse_slash_command("> /tsf rework quoted directive"),
+        Err(SlashCommandParseError::NotACommand)
+    );
     assert_eq!(
         parse_slash_command("/tsf skip-review hotfix verified manually"),
         Ok(SlashCommand::SkipReview {

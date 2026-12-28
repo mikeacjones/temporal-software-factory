@@ -203,12 +203,20 @@ pub enum SlashCommandParseError {
     },
 }
 
-/// Parse the first `/tsf <subcommand> [args...]` line from a comment body.
+/// Parse the first `/tsf <subcommand> [args...]` directive from a comment body.
+///
+/// For `/tsf rework`, preserves both inline instructions on the directive line and any
+/// subsequent lines in the comment body (e.g. pasted CI failure logs, code blocks, or
+/// bulleted checklists) so multi-line operator directives are never silently truncated.
 pub fn parse_slash_command(comment_body: &str) -> Result<SlashCommand, SlashCommandParseError> {
-    let cmd_line = comment_body
-        .lines()
-        .map(str::trim)
-        .find(|line| *line == "/tsf" || line.starts_with("/tsf "))
+    let lines: Vec<&str> = comment_body.lines().collect();
+    let (cmd_idx, cmd_line) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(idx, raw)| {
+            let trimmed = raw.trim();
+            (trimmed == "/tsf" || trimmed.starts_with("/tsf ")).then_some((idx, trimmed))
+        })
         .ok_or(SlashCommandParseError::NotACommand)?;
 
     let rest = cmd_line.strip_prefix("/tsf").unwrap_or("").trim();
@@ -223,9 +231,22 @@ pub fn parse_slash_command(comment_body: &str) -> Result<SlashCommand, SlashComm
 
     match verb {
         "retry" => Ok(SlashCommand::Retry),
-        "rework" => Ok(SlashCommand::Rework {
-            instructions: (!tail.is_empty()).then(|| tail.to_string()),
-        }),
+        "rework" => {
+            let trailing_lines = &lines[cmd_idx + 1..];
+            let trailing_joined = trailing_lines.join("\n");
+            let trailing_trimmed_end = trailing_joined.trim_end();
+            let instructions = match (tail.is_empty(), trailing_trimmed_end.trim().is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(tail.to_string()),
+                (true, false) => Some(
+                    trailing_trimmed_end
+                        .trim_start_matches('\n')
+                        .to_string(),
+                ),
+                (false, false) => Some(format!("{tail}\n{trailing_trimmed_end}")),
+            };
+            Ok(SlashCommand::Rework { instructions })
+        }
         "review" => Ok(SlashCommand::Review),
         "verify" => Ok(SlashCommand::Verify),
         "skip-review" => {

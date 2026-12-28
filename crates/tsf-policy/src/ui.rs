@@ -741,7 +741,8 @@ pub fn extract_ui_echo_key_from_webhook(
     }
 }
 
-/// Format a validated [`SlashCommand`] into its canonical single-line `/tsf ...` comment text.
+/// Format a validated [`SlashCommand`] into its canonical `/tsf ...` comment text
+/// (preserving multi-line `/tsf rework` instructions).
 pub fn format_slash_command(cmd: &SlashCommand) -> String {
     match cmd {
         SlashCommand::Retry => "/tsf retry".into(),
@@ -765,22 +766,34 @@ pub fn format_slash_command(cmd: &SlashCommand) -> String {
 }
 
 /// Validate and normalize a UI-submitted `/tsf` slash command (accepting either `"/tsf retry"`
-/// or bare `"retry"`), returning the parsed [`SlashCommand`] and canonical comment body.
+/// or bare `"retry"`, and preserving multi-line `/tsf rework` bodies), returning the parsed
+/// [`SlashCommand`] and canonical comment body.
 pub fn normalize_ui_slash_command(
     raw_command: &str,
 ) -> Result<(SlashCommand, String), SlashCommandParseError> {
-    let first_line = raw_command
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim)
+    let lines: Vec<&str> = raw_command.lines().collect();
+    let (first_idx, first_line) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(idx, line)| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then_some((idx, trimmed))
+        })
         .ok_or(SlashCommandParseError::NotACommand)?;
 
-    let candidate = if first_line.starts_with("/tsf") {
+    let normalized_first = if first_line.starts_with("/tsf") {
         first_line.to_string()
     } else if first_line.starts_with('/') {
         return Err(SlashCommandParseError::NotACommand);
     } else {
         format!("/tsf {first_line}")
+    };
+
+    let candidate = if first_idx + 1 < lines.len() {
+        let rest = lines[first_idx + 1..].join("\n");
+        format!("{normalized_first}\n{rest}")
+    } else {
+        normalized_first
     };
 
     let parsed = parse_slash_command(&candidate)?;

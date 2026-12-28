@@ -383,6 +383,20 @@ fn derives_canonical_ui_write_through_webhook_echo_keys_and_normalizes_slash_com
             },
             "/tsf rework handle empty queue",
         ),
+        (
+            "rework Fix CI:\n\n```\nerror: boom\n```\n- item 1",
+            SlashCommand::Rework {
+                instructions: Some("Fix CI:\n\n```\nerror: boom\n```\n- item 1".into()),
+            },
+            "/tsf rework Fix CI:\n\n```\nerror: boom\n```\n- item 1",
+        ),
+        (
+            "/tsf rework\nFix CI:\n- item 1",
+            SlashCommand::Rework {
+                instructions: Some("Fix CI:\n- item 1".into()),
+            },
+            "/tsf rework Fix CI:\n- item 1",
+        ),
     ] {
         let (parsed, rendered) = normalize_ui_slash_command(raw).unwrap();
         assert_eq!(parsed, expected_cmd);
