@@ -74,6 +74,8 @@ pub enum ActiveFailurePacket {
         failure_reasons: Vec<String>,
         #[serde(default)]
         excerpt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        concurrent_review_findings: Vec<ReviewFinding>,
     },
     HumanChangesRequested {
         review_id: u64,
@@ -418,6 +420,7 @@ fn render_active_failure_section(active: &ActiveFailurePacket) -> String {
             summary,
             failure_reasons,
             excerpt,
+            concurrent_review_findings,
         } => {
             out.push_str(
                 "## Active Failure Packet: `tsf/adversarial-verify` Brake Failed\n\n",
@@ -435,6 +438,29 @@ fn render_active_failure_section(active: &ActiveFailurePacket) -> String {
                 out.push_str("\n### Failing Proof / Transplant Excerpt\n\n```text\n");
                 out.push_str(bounded_excerpt);
                 out.push_str("\n```\n");
+            }
+            if !concurrent_review_findings.is_empty() {
+                out.push_str("\n### Concurrent Blocking Automated Review Findings\n\n");
+                out.push_str(
+                    "The parallel `tsf/automated-review` run on this same SHA also found the blocking defects below. Resolve BOTH the adversarial violations above AND every blocking review finding below in this single rework commit:\n\n",
+                );
+                for (idx, f) in concurrent_review_findings.iter().enumerate() {
+                    let _ = writeln!(
+                        &mut out,
+                        "{}. **`{}` `{}:{}-{}`**: {}",
+                        idx + 1,
+                        f.repo,
+                        f.path,
+                        f.start_line,
+                        f.end_line,
+                        f.message.trim()
+                    );
+                    if let Some(sug) = &f.suggestion
+                        && !sug.trim().is_empty()
+                    {
+                        let _ = writeln!(&mut out, "   - Suggested fix: `{}`", sug.trim());
+                    }
+                }
             }
         }
 

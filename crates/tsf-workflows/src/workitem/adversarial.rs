@@ -907,6 +907,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                                 summary,
                                 failure_reasons,
                                 excerpt: raw_excerpt,
+                                concurrent_review_findings: Vec::new(),
                             },
                             false,
                         );
@@ -1545,6 +1546,7 @@ pub(crate) async fn finish_adversarial_stage2_run(
                                         summary,
                                         failure_reasons: vec![failure_excerpt],
                                         excerpt: combined_rework_excerpt,
+                                        concurrent_review_findings: Vec::new(),
                                     },
                                     false,
                                 );

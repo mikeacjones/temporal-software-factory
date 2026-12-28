@@ -996,6 +996,8 @@ pub enum ReworkTriggerSpec {
         failure_reasons: Vec<String>,
         #[serde(default)]
         excerpt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        concurrent_review_findings: Vec<ReviewFinding>,
     },
     HumanChangesRequested {
         review_id: u64,

@@ -2435,6 +2435,9 @@ pub(crate) async fn finish_automated_review_run(
                 let _ = already_handed_off;
 
                 let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
+                let merge_parallel_review_findings = blocked_by_parallel_adv
+                    && !verdict.blocking.is_empty()
+                    && ctx.patched("fix-merge-parallel-stage2-review-findings-into-rework-v1");
                 let now_ms = deterministic_workflow_time_ms(ctx);
 
                 ctx.state_mut(|s| {
@@ -2482,6 +2485,18 @@ pub(crate) async fn finish_automated_review_run(
                                 // Parallel Stage-2 `AdversarialVerify` already queued `Rework`,
                                 // halted, or paused for quota on this SHA; preserve its state
                                 // without double-charging `rework_attempts_in_epoch` or handing off.
+                                // Fix #55: when parallel `AutomatedReview` also found blocking
+                                // defects on this same SHA, attach them to the queued
+                                // `AdversarialFailed` rework packet so 1 rework attempt fixes both!
+                                if merge_parallel_review_findings
+                                    && let Some(ref mut prw) = s.pending_rework
+                                    && let ReworkTriggerSpec::AdversarialFailed {
+                                        ref mut concurrent_review_findings,
+                                        ..
+                                    } = prw.trigger
+                                {
+                                    *concurrent_review_findings = blocking_findings;
+                                }
                                 return;
                             }
                             if is_clean {

@@ -52,6 +52,7 @@ struct ScriptedStage2State {
     force_human_merge_on_publish: bool,
     stage2_ui_grant: Stage2UiRuntimeToolGrant,
     stage2_outcomes: VecDeque<AdversarialProbeProposal>,
+    review_outcomes: VecDeque<ReviewVerdictProposal>,
     automerge_dispositions: VecDeque<AutonomousMergeDisposition>,
     observed_stage2_agent_inputs: Vec<ExecuteAgentRunInput>,
     observed_rework_triggers: Vec<ReworkTriggerSpec>,
@@ -259,36 +260,45 @@ impl ScriptedStage2Activities {
                     finished_at_ms: 245,
                 })
             }
-            AgentTaskRole::AutomatedReview => Ok(ExecuteAgentRunOutput {
-                run_id: input.run_id,
-                succeeded: true,
-                harness: Some(HarnessKind::Agy),
-                model: Some("gemini-2.5-pro".into()),
-                observed_model_family: None,
-                rebind_cli_slot: None,
-                proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
-                    blocking: Vec::new(),
-                    judgement_calls: Vec::new(),
-                })),
-                failure_bucket: None,
-                fault_code: None,
-                error_detail: None,
-                quota_exhausted_reset_ms: None,
-                runner_failure: None,
-                disk_floor_refused: None,
-                bundle_path: None,
-                proposal_path: None,
-                transcript_path: None,
-                hooks_path: None,
-                manifest_path: None,
-                staged_artifact_ids: Vec::new(),
-                discoveries_recorded: 0,
-                num_turns: 1,
-                usage: UsageStats::default(),
-                duration_ms: 15,
-                started_at_ms: 300,
-                finished_at_ms: 315,
-            }),
+            AgentTaskRole::AutomatedReview => {
+                let verdict = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .review_outcomes
+                    .pop_front()
+                    .unwrap_or(ReviewVerdictProposal {
+                        blocking: Vec::new(),
+                        judgement_calls: Vec::new(),
+                    });
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(HarnessKind::Agy),
+                    model: Some("gemini-2.5-pro".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
+                    proposal: Some(RunProposal::ReviewVerdict(verdict)),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: Vec::new(),
+                    discoveries_recorded: 0,
+                    num_turns: 1,
+                    usage: UsageStats::default(),
+                    duration_ms: 15,
+                    started_at_ms: 300,
+                    finished_at_ms: 315,
+                })
+            }
             AgentTaskRole::Simplify => Ok(ExecuteAgentRunOutput {
                 run_id: input.run_id,
                 succeeded: true,
@@ -723,6 +733,26 @@ async fn stage2_cold_ui_counterexample_wakes_rework_then_survived_and_clean_revi
                 failure_excerpt: None,
             },
         ]),
+        review_outcomes: VecDeque::from([
+            // Parallel Stage-2 review on the initial counterexample SHA ALSO finds a blocking
+            // defect; Fix #55 must merge it into the single AdversarialFailed rework trigger
+            // without double-charging `rework_attempts_in_epoch`.
+            ReviewVerdictProposal {
+                blocking: vec![tsf_policy::mcp::ReviewFinding {
+                    repo: "acme/app".into(),
+                    path: "src/ui/TimerView.tsx".into(),
+                    start_line: 42,
+                    end_line: 48,
+                    message: "Pause handler leaks interval timer on unmount".into(),
+                    suggestion: Some("clear interval in useEffect cleanup".into()),
+                }],
+                judgement_calls: Vec::new(),
+            },
+            ReviewVerdictProposal {
+                blocking: Vec::new(),
+                judgement_calls: Vec::new(),
+            },
+        ]),
         automerge_dispositions: VecDeque::from([AutonomousMergeDisposition::Merged {
             merge_commit_sha: "merged_sha_52".into(),
             undrafted: true,
@@ -870,12 +900,24 @@ async fn stage2_cold_ui_counterexample_wakes_rework_then_survived_and_clean_revi
                     Stage2UiRuntimeToolGrant::PlaywrightReadOnly
                 );
 
-                // Stage-2 counterexample woke Rework with stage == "stage2_cross_family_probe"!
+                // Stage-2 counterexample woke Rework ONCE (no double-charge!) with BOTH the
+                // adversarial counterexample AND the concurrent blocking review finding (Fix #55)!
                 assert_eq!(g.observed_rework_triggers.len(), 1);
                 match &g.observed_rework_triggers[0] {
-                    ReworkTriggerSpec::AdversarialFailed { stage, excerpt, .. } => {
+                    ReworkTriggerSpec::AdversarialFailed {
+                        stage,
+                        excerpt,
+                        concurrent_review_findings,
+                        ..
+                    } => {
                         assert_eq!(stage, "stage2_cross_family_probe");
                         assert!(excerpt.contains("Display-only Pause button stub"));
+                        assert_eq!(concurrent_review_findings.len(), 1);
+                        assert!(
+                            concurrent_review_findings[0]
+                                .message
+                                .contains("Pause handler leaks interval timer on unmount")
+                        );
                     }
                     other => panic!("expected AdversarialFailed rework trigger, got: {other:?}"),
                 }
@@ -947,6 +989,7 @@ async fn autonomous_squash_caps_pre_merge_conflict_rework_at_1_per_epoch_and_exc
         force_human_merge_on_publish: false,
         stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
         stage2_outcomes: VecDeque::new(),
+        review_outcomes: VecDeque::new(),
         automerge_dispositions: VecDeque::from([
             AutonomousMergeDisposition::MergeConflict {
                 base_branch: "main".into(),

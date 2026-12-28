@@ -413,12 +413,26 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     summary,
                     failure_reasons,
                     excerpt,
-                } => ActiveFailurePacket::AdversarialFailed {
-                    stage,
-                    summary,
-                    failure_reasons,
-                    excerpt,
-                },
+                    concurrent_review_findings,
+                } => {
+                    for (idx, f) in concurrent_review_findings.iter().enumerate() {
+                        broker_pr_threads.push(BrokerContextItemDto {
+                            id: format!("finding-{}", idx + 1),
+                            summary: format!(
+                                "{}:{}-{}: {}",
+                                f.path, f.start_line, f.end_line, f.message
+                            ),
+                            unresolved: true,
+                        });
+                    }
+                    ActiveFailurePacket::AdversarialFailed {
+                        stage,
+                        summary,
+                        failure_reasons,
+                        excerpt,
+                        concurrent_review_findings,
+                    }
+                }
 
                 ReworkTriggerSpec::HumanChangesRequested {
                     review_id,

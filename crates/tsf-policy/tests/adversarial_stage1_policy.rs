@@ -262,12 +262,31 @@ fn executed_test_count_parser_and_stage1_evaluator_enforce_change_kind_red_on_ba
             summary: bugfix_compile_fail.summary.clone(),
             failure_reasons: bugfix_compile_fail.failure_reasons.clone(),
             excerpt: "error[E0425]: cannot find function `clamp_timer`".into(),
+            concurrent_review_findings: vec![tsf_policy::mcp::ReviewFinding {
+                repo: "acme/app".into(),
+                path: "src/timer.rs".into(),
+                start_line: 12,
+                end_line: 18,
+                message: "zero timeout overflows duration cast".into(),
+                suggestion: Some("clamp to 1ms".into()),
+            }],
         },
         prior_attempts: Vec::new(),
         discoveries: Vec::new(),
     });
     assert!(rework_pkt.markdown.contains("tsf/adversarial-verify"));
     assert!(rework_pkt.markdown.contains("clamp_timer"));
+    assert!(
+        rework_pkt
+            .markdown
+            .contains("Concurrent Blocking Automated Review Findings")
+    );
+    assert!(
+        rework_pkt
+            .markdown
+            .contains("zero timeout overflows duration cast")
+    );
+    assert!(rework_pkt.markdown.contains("clamp to 1ms"));
 }
 
 #[test]
