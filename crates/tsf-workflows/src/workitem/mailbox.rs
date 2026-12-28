@@ -221,6 +221,7 @@ impl WorkItemWorkflow {
         self.awaiting_clarification = false;
         self.last_halted_rework = None;
         self.stall_deadline_ms = None;
+        self.clean_rebase_carry_forward = None;
     }
 
     /// Reset the rework epoch and optionally queue removal of `needs-human`, `tsf:fault`,

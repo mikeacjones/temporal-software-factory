@@ -1244,6 +1244,398 @@ pub fn publish_signed_file_commit_on_base(
     })
 }
 
+/// Request for a zero-token, zero-worktree host-side clean rebase of an open PR branch onto
+/// the live tip of `base_branch` using `git merge-tree --write-tree` and in-memory Ed25519
+/// SSH signing (Fix #50).
+#[derive(Debug, Clone)]
+pub struct CleanHostRebaseRequest {
+    pub mirror_path: PathBuf,
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub branch_name: String,
+    pub base_branch: String,
+    /// Exact expected remote tip SHA on `refs/heads/<branch_name>` (CAS `--force-with-lease`).
+    pub expected_head_sha: String,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub timestamp_secs: i64,
+}
+
+/// Outcome of [`rebase_clean_signed_branch_in_mirror`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanHostRebaseOutcome {
+    /// Branch rebased cleanly onto `new_base_sha` with zero conflicts, SSH-signed in memory,
+    /// and pushed via CAS `--force-with-lease`.
+    Rebased {
+        new_head_sha: String,
+        new_base_sha: String,
+        signed_commit_count: usize,
+        /// `Some(sha256)` iff the rebased PR diff is byte-for-byte identical to the pre-rebase PR
+        /// diff, touches zero files modified on `old_merge_base..new_base_sha`, and the base
+        /// advance touched no policy/workflow/manifest files (eligible for deterministic-verified
+        /// Stage-2 brake carry-forward).
+        identical_diff_sha256: Option<String>,
+    },
+    /// Remote PR branch already moved away from `expected_head_sha` (concurrent push).
+    HeadMoved { observed_head_sha: String },
+    /// Branch is already fast-forwardable onto `base_branch` (no rebase needed).
+    AlreadyUpToDate,
+    /// Rebase encountered a genuine merge conflict or merge commit; caller must fall back to
+    /// normal `BaseMergeConflict` `Rework`.
+    HasConflicts { detail: String },
+}
+
+fn is_policy_or_manifest_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.starts_with(".github/") || p.starts_with(".tsf/") {
+        return true;
+    }
+    let file_name = p.rsplit('/').next().unwrap_or(p);
+    matches!(
+        file_name,
+        ".tsf.toml"
+            | "AGENTS.md"
+            | "CLAUDE.md"
+            | "blood-lint.json"
+            | "workspace.blood"
+            | "package.blood"
+            | "package.lock"
+            | "Cargo.toml"
+            | "Cargo.lock"
+            | "build.zig"
+            | "build.zig.zon"
+            | "Package.swift"
+            | "Package.resolved"
+            | "package.json"
+            | "pnpm-lock.yaml"
+            | "pyproject.toml"
+            | "go.mod"
+    )
+}
+
+fn git_diff_bytes(mirror_path: &Path, from_rev: &str, to_rev: &str) -> Result<Vec<u8>, GitPublishError> {
+    let mut cmd = git_cmd(&GitAuth::None, false);
+    cmd.arg("--git-dir").arg(mirror_path).args([
+        "diff",
+        "--binary",
+        "--no-color",
+        &format!("{from_rev}..{to_rev}"),
+    ]);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(GitPublishError::GitCommandFailed {
+            args: format!("diff --binary {from_rev}..{to_rev}"),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(out.stdout)
+}
+
+fn git_diff_name_set(
+    mirror_path: &Path,
+    from_rev: &str,
+    to_rev: &str,
+) -> Result<std::collections::BTreeSet<String>, GitPublishError> {
+    let mut cmd = git_cmd(&GitAuth::None, false);
+    cmd.arg("--git-dir").arg(mirror_path).args([
+        "diff",
+        "--name-only",
+        &format!("{from_rev}..{to_rev}"),
+    ]);
+    let stdout = run_git_checked(cmd, "diff --name-only")?;
+    Ok(stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Replay a clean, conflict-free PR branch onto the live tip of `base_branch` purely inside the
+/// bare mirror (`git merge-tree --write-tree`), sign every replayed commit in memory with
+/// `SshCommitSigner`, and push with strict CAS `--force-with-lease` (Fix #50).
+pub fn rebase_clean_signed_branch_in_mirror(
+    req: &CleanHostRebaseRequest,
+    signer: &SshCommitSigner,
+) -> Result<CleanHostRebaseOutcome, GitPublishError> {
+    if !req.mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
+    }
+    let is_local = is_local_git_url(&req.remote_url);
+    let target_ref = format!("refs/heads/{}", req.branch_name);
+    let base_remote_ref = format!("refs/remotes/origin/{}", req.base_branch);
+    let head_remote_ref = format!("refs/remotes/origin/{}", req.branch_name);
+
+    // 1. Verify remote tip CAS BEFORE fetching/rebasing.
+    if let Some(remote_sha) = ls_remote_ref(
+        &req.mirror_path,
+        &req.remote_url,
+        &target_ref,
+        &req.auth,
+        is_local,
+    )? && remote_sha != req.expected_head_sha
+    {
+        return Ok(CleanHostRebaseOutcome::HeadMoved {
+            observed_head_sha: remote_sha,
+        });
+    }
+
+    // 2. Fetch live base and head refs into bare mirror under the mirror sync lock.
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path)
+            .map_err(|e| GitPublishError::GitCommandFailed {
+                args: "acquire mirror sync lock for clean host rebase".into(),
+                stderr: e.to_string(),
+            })?;
+        let mut fetch_cmd = git_cmd(&req.auth, is_local);
+        fetch_cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            &req.remote_url,
+            &format!("+refs/heads/{}:{base_remote_ref}", req.base_branch),
+            &format!("+refs/heads/{}:{head_remote_ref}", req.branch_name),
+        ]);
+        run_git_checked(fetch_cmd, "fetch base and head refs for clean host rebase")?;
+    }
+
+    let Some(live_base_sha) = resolve_ref_in_git_dir(&req.mirror_path, &base_remote_ref) else {
+        return Ok(CleanHostRebaseOutcome::HasConflicts {
+            detail: format!("could not resolve live base ref '{base_remote_ref}'"),
+        });
+    };
+    let live_head_sha = resolve_ref_in_git_dir(&req.mirror_path, &head_remote_ref);
+    if let Some(ref observed) = live_head_sha
+        && observed != &req.expected_head_sha
+    {
+        return Ok(CleanHostRebaseOutcome::HeadMoved {
+            observed_head_sha: observed.clone(),
+        });
+    }
+
+    // 3. Compute old merge-base; short-circuit if already fast-forwardable.
+    let old_merge_base = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "merge-base",
+            &live_base_sha,
+            &req.expected_head_sha,
+        ]);
+        run_git_checked(cmd, "merge-base for clean host rebase")?
+            .trim()
+            .to_string()
+    };
+    if old_merge_base == live_base_sha {
+        return Ok(CleanHostRebaseOutcome::AlreadyUpToDate);
+    }
+
+    // 4. Reject PRs containing merge commits (fail closed to Rework).
+    let merges_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "rev-list",
+            "--merges",
+            &format!("{old_merge_base}..{}", req.expected_head_sha),
+        ]);
+        run_git_checked(cmd, "rev-list --merges")?
+    };
+    if !merges_out.trim().is_empty() {
+        return Ok(CleanHostRebaseOutcome::HasConflicts {
+            detail: "PR branch contains merge commits; falling back to Rework".into(),
+        });
+    }
+
+    let rev_list_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "rev-list",
+            "--reverse",
+            &format!("{old_merge_base}..{}", req.expected_head_sha),
+        ]);
+        run_git_checked(cmd, "rev-list for clean host rebase")?
+    };
+    let commits: Vec<String> = rev_list_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.is_empty() {
+        return Ok(CleanHostRebaseOutcome::HasConflicts {
+            detail: "PR branch has zero commits ahead of merge-base".into(),
+        });
+    }
+
+    // 5. Replay each commit purely inside the bare mirror via `git merge-tree --write-tree`
+    //    and Ed25519 SSH-sign every replayed commit in memory.
+    let mut current_parent = live_base_sha.clone();
+    let mut signed_commit_count = 0usize;
+
+    for (idx, orig_sha) in commits.iter().enumerate() {
+        let orig_parent = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["rev-parse", &format!("{orig_sha}^")]);
+            run_git_checked(cmd, "rev-parse commit parent")?
+                .trim()
+                .to_string()
+        };
+
+        let mut mt_cmd = git_cmd(&GitAuth::None, false);
+        mt_cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "merge-tree",
+            "--write-tree",
+            &format!("--merge-base={orig_parent}"),
+            &current_parent,
+            orig_sha,
+        ]);
+        let mt_out = mt_cmd.output()?;
+        if !mt_out.status.success() {
+            let stdout_str = String::from_utf8_lossy(&mt_out.stdout);
+            let stderr_str = String::from_utf8_lossy(&mt_out.stderr);
+            return Ok(CleanHostRebaseOutcome::HasConflicts {
+                detail: format!(
+                    "merge-tree conflict replaying commit {}: {} {}",
+                    &orig_sha[..orig_sha.len().min(12)],
+                    stdout_str.lines().take(6).collect::<Vec<_>>().join(" | "),
+                    stderr_str.trim()
+                ),
+            });
+        }
+        let merged_tree = String::from_utf8_lossy(&mt_out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if merged_tree.len() != 40 || !merged_tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(CleanHostRebaseOutcome::HasConflicts {
+                detail: format!("unexpected merge-tree output: '{merged_tree}'"),
+            });
+        }
+
+        // Skip empty cherry-picks whose tree equals the current parent's tree.
+        let parent_tree = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["rev-parse", &format!("{current_parent}^{{tree}}")]);
+            run_git_checked(cmd, "rev-parse current_parent tree")?
+                .trim()
+                .to_string()
+        };
+        if merged_tree == parent_tree {
+            continue;
+        }
+
+        let raw_msg = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["log", "-1", "--format=%B", orig_sha]);
+            run_git_checked(cmd, "read commit message for clean host rebase")?
+        };
+        let message = if raw_msg.trim().is_empty() {
+            format!("Rebase commit ({})\n", req.branch_name)
+        } else if raw_msg.ends_with('\n') {
+            raw_msg
+        } else {
+            format!("{raw_msg}\n")
+        };
+
+        let commit_ts = req.timestamp_secs.saturating_add(idx as i64);
+        let meta = CommitMetadata {
+            tree: merged_tree,
+            parents: vec![current_parent.clone()],
+            author_name: req.committer_name.clone(),
+            author_email: req.committer_email.clone(),
+            author_timestamp_secs: commit_ts,
+            author_tz: "+0000".into(),
+            committer_name: req.committer_name.clone(),
+            committer_email: req.committer_email.clone(),
+            committer_timestamp_secs: commit_ts,
+            committer_tz: "+0000".into(),
+            message,
+        };
+        current_parent = signer.write_signed_commit(&req.mirror_path, &meta)?;
+        signed_commit_count += 1;
+    }
+
+    if signed_commit_count == 0 {
+        return Ok(CleanHostRebaseOutcome::HasConflicts {
+            detail: "all PR commits became empty after rebasing onto base_branch".into(),
+        });
+    }
+    let signed_head_sha = current_parent;
+
+    // 6. Push guarded by strict CAS `--force-with-lease=refs/heads/<branch>:<expected_head_sha>`.
+    let lease_arg = format!("--force-with-lease={target_ref}:{}", req.expected_head_sha);
+    let refspec = format!("{signed_head_sha}:{target_ref}");
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args(["push", "--quiet", &lease_arg, &req.remote_url, &refspec]);
+    let push_out = push_cmd.output()?;
+    if !push_out.status.success() {
+        let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
+        if let Ok(Some(observed)) = ls_remote_ref(
+            &req.mirror_path,
+            &req.remote_url,
+            &target_ref,
+            &req.auth,
+            is_local,
+        ) && observed != req.expected_head_sha
+        {
+            return Ok(CleanHostRebaseOutcome::HeadMoved {
+                observed_head_sha: observed,
+            });
+        }
+        return Err(GitPublishError::ParentTipMismatch {
+            branch: req.branch_name.clone(),
+            expected: Some(req.expected_head_sha.clone()),
+            stderr,
+        });
+    }
+
+    // Best-effort update local mirror ref under sync lock.
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path).ok();
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["update-ref", &target_ref, &signed_head_sha])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+    }
+
+    // 7. Compute fail-closed Brake carry-forward eligibility:
+    //    - byte-for-byte identical binary diff against respective base,
+    //    - 100% disjoint changed paths vs base advance,
+    //    - base advance touched zero policy/workflow/manifest files.
+    let old_diff = git_diff_bytes(&req.mirror_path, &old_merge_base, &req.expected_head_sha)?;
+    let new_diff = git_diff_bytes(&req.mirror_path, &live_base_sha, &signed_head_sha)?;
+    let old_diff_sha = crate::crypto::sha256_hex(&old_diff);
+    let new_diff_sha = crate::crypto::sha256_hex(&new_diff);
+    let base_paths = git_diff_name_set(&req.mirror_path, &old_merge_base, &live_base_sha)?;
+    let pr_paths = git_diff_name_set(&req.mirror_path, &old_merge_base, &req.expected_head_sha)?;
+    let policy_touched = base_paths.iter().any(|p| is_policy_or_manifest_path(p));
+    let identical_diff_sha256 =
+        if old_diff_sha == new_diff_sha && base_paths.is_disjoint(&pr_paths) && !policy_touched {
+            Some(new_diff_sha)
+        } else {
+            None
+        };
+
+    Ok(CleanHostRebaseOutcome::Rebased {
+        new_head_sha: signed_head_sha,
+        new_base_sha: live_base_sha,
+        signed_commit_count,
+        identical_diff_sha256,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

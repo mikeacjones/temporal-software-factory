@@ -572,7 +572,25 @@ pub(crate) async fn run_adversarial_stage1_task(
 
         // 4. Happy path: Stage-1 `0`-token `Adversarial verification` PASSED!
         if adv_out.passed {
-            let run_stage2 = adv_out.stage2_required && ctx.patched("p2d-stage2-adversarial-probe");
+            let carry_forward_adv = if !is_companion {
+                ctx.state(|s| {
+                    s.clean_rebase_carry_forward
+                        .as_ref()
+                        .filter(|cf| {
+                            cf.target_head_sha == pending.head_sha && cf.epoch_id == s.epoch_id
+                        })
+                        .cloned()
+                })
+            } else {
+                None
+            };
+            let carried_stage2 = carry_forward_adv.is_some()
+                && ctx.patched("fix-clean-rebase-brake-carry-forward-v1");
+            let run_stage2 = if carried_stage2 {
+                false
+            } else {
+                adv_out.stage2_required && ctx.patched("p2d-stage2-adversarial-probe")
+            };
             if run_stage2 {
                 publish_adversarial_effects(
                     ctx,
@@ -624,7 +642,19 @@ pub(crate) async fn run_adversarial_stage1_task(
                 return Ok(());
             }
 
-            let summary = adv_out.summary.clone();
+            let summary = if let Some(ref cf) = carry_forward_adv
+                && carried_stage2
+            {
+                let short_prior = short_sha(&cf.prior_head_sha);
+                let short_diff = short_sha(&cf.identical_diff_sha256);
+                format!(
+                    "{}\n\nStage-2 probe carried forward from verified `{short_prior}` after clean host rebase onto `{}` (byte-for-byte identical diff `sha256:{short_diff}`, disjoint base paths).",
+                    adv_out.summary,
+                    short_sha(&cf.new_base_sha)
+                )
+            } else {
+                adv_out.summary.clone()
+            };
             publish_adversarial_effects(
                 ctx,
                 PublishAdversarialEffectsInput {

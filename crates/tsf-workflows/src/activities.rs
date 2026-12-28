@@ -3444,6 +3444,16 @@ pub struct ExecuteAutonomousMergeInput {
     pub operator_login: String,
 }
 
+/// Deterministic proof that a zero-token host clean rebase produced a byte-for-byte identical
+/// PR diff with disjoint changed paths from the base-branch advance and zero policy/manifest
+/// mutations on `base_branch` (Fix #50).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanRebaseCarryForward {
+    pub prior_head_sha: String,
+    pub new_base_sha: String,
+    pub identical_diff_sha256: String,
+}
+
 /// Disposition returned by `OrchestratorActivities::execute_autonomous_merge` (`#52` AC 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -3464,6 +3474,10 @@ pub enum AutonomousMergeDisposition {
     },
     SupersededHeadSha {
         observed_head_sha: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_base_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clean_rebase_carry_forward: Option<CleanRebaseCarryForward>,
     },
     DemotedToHumanMerge {
         reason: String,

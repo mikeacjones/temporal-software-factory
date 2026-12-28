@@ -974,6 +974,21 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     if let Some(git_host) = git_host_opt.as_ref() {
                         exec = exec.with_git_host(Arc::clone(git_host));
                     }
+                    if let Some(hc) = &host_cfg {
+                        exec = exec.with_clean_rebase_signer(
+                            tsf_activities::automerge::CleanRebaseSigningConfig {
+                                secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                                signing_key_account: hc
+                                    .signing
+                                    .ssh_signing_keychain_account
+                                    .clone(),
+                                committer_name: hc.signing.committer_name.clone(),
+                                committer_email: hc.signing.committer_email.clone(),
+                                github_app_client: Arc::clone(&gh),
+                                git_remote_base_url: None,
+                            },
+                        );
+                    }
                     exec
                 }))
                 .with_review_publisher(Arc::new(

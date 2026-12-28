@@ -459,6 +459,114 @@ pub(crate) async fn run_automated_review_task(
         return Ok(());
     }
 
+    // Fix #50: Clean host rebase Brake carry-forward — if a 0-token clean host rebase produced a
+    // byte-for-byte identical PR diff with disjoint changed paths against the base advance, AND
+    // fresh `tsf/check` + fresh Stage-1 `adversarial_verify` already passed on `pending.head_sha`,
+    // carry forward the verified clean review verdict directly to `PendingExternalCiGate` ->
+    // `AutonomousMerge` instead of repeating a 10+ minute cold review on an unchanged diff.
+    let carry_forward_rev = if !is_companion && !pending.force {
+        ctx.state(|s| {
+            let check_green = s.last_check_conclusion == Some(CheckRunConclusion::Success);
+            let adv_green = s.last_adversarial_conclusion == Some(CheckRunConclusion::Success);
+            if check_green && adv_green {
+                s.clean_rebase_carry_forward
+                    .as_ref()
+                    .filter(|cf| {
+                        cf.target_head_sha == pending.head_sha && cf.epoch_id == s.epoch_id
+                    })
+                    .cloned()
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(cf) = carry_forward_rev
+        && ctx.patched("fix-clean-rebase-brake-carry-forward-v1")
+    {
+        let run_id = allocate_deterministic_run_id(ctx);
+        let now_ms = deterministic_workflow_time_ms(ctx);
+        let (operator_login, epoch_id) = ctx.state(|s| (s.operator_login.clone(), s.epoch_id));
+        let _pub_out = publish_review_effects(
+            ctx,
+            PublishReviewEffectsInput {
+                run_id,
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                owner: eff_owner.clone(),
+                repo: eff_repo.clone(),
+                git_host: pending.target_git_host.clone(),
+                kind: input.kind,
+                pr_number: pending.pr_number,
+                issue_number: pending.issue_number,
+                head_sha: pending.head_sha.clone(),
+                base_sha: cf.new_base_sha.clone(),
+                epoch_id,
+                pool: input.default_pool,
+                harness: None,
+                model: Some("clean-rebase-carry-forward".into()),
+                duration_ms: 0,
+                started_at_ms: now_ms as i64,
+                finished_at_ms: now_ms as i64,
+                usage: UsageStats::default(),
+                effect: ReviewEffectKind::Verdict {
+                    verdict: tsf_policy::mcp::ReviewVerdictProposal {
+                        blocking: Vec::new(),
+                        judgement_calls: Vec::new(),
+                    },
+                    handoff_to_human_review: false,
+                    operator_login,
+                },
+            },
+        )
+        .await?;
+
+        ctx.state_mut(|s| {
+            s.clean_rebase_carry_forward = None;
+            s.reviewed_keys.insert(idem_key);
+            s.last_review_conclusion = Some(CheckRunConclusion::Success);
+            s.last_review_blocking_count = 0;
+            s.last_review_findings.clear();
+            s.completed_review_runs = s.completed_review_runs.saturating_add(1);
+            if s.paused {
+                s.phase_label = "paused_by_operator".into();
+                return;
+            }
+            let eligible = is_eligible_for_autonomous_squash_merge(
+                &AutonomousMergeEligibilityInput {
+                    autonomy_mode: input.autonomy_mode,
+                    kind: input.kind,
+                    force_human_merge: s.force_human_merge,
+                    head_branch: s.branch_name.as_deref(),
+                    pr_body: None,
+                    paused: s.paused,
+                    halted: s.halted,
+                    check_conclusion: s.last_check_conclusion,
+                    adversarial_conclusion: s.last_adversarial_conclusion,
+                    review_conclusion: s.last_review_conclusion,
+                },
+            );
+            if eligible {
+                s.pending_external_ci_gate = Some(super::PendingExternalCiGate {
+                    pr_number: pending.pr_number,
+                    head_sha: pending.head_sha.clone(),
+                    base_sha: Some(cf.new_base_sha.clone()),
+                    issue_number: pending
+                        .issue_number
+                        .or_else(|| s.resolve_issue_number(None)),
+                    handoff_mode: super::ExternalCiHandoffMode::AutonomousMerge,
+                    started_at_ms: now_ms,
+                    next_poll_at_ms: now_ms,
+                    status_comment_posted: false,
+                });
+                s.phase_label = "awaiting_external_ci".into();
+                s.stall_deadline_ms = None;
+            }
+        });
+        return Ok(());
+    }
+
     let operator_login = ctx.state(|s| s.operator_login.clone());
     let epoch_id = ctx.state(|s| s.epoch_id);
 

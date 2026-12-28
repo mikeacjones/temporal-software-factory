@@ -549,6 +549,20 @@ pub struct WorkItemCarryOverState {
     /// Phase 3 Feature Request planning state (`Spec §8.1–§8.7`, `ADR-0019`).
     #[serde(default)]
     pub feature_planning: Option<FeaturePlanningState>,
+    /// Single-use clean host rebase carry-forward eligibility state (Fix #50).
+    #[serde(default)]
+    pub clean_rebase_carry_forward: Option<CleanRebaseCarryForwardState>,
+}
+
+/// Single-use carry-forward proof attached when a zero-token host clean rebase produces a
+/// byte-for-byte identical PR diff with disjoint paths against an advanced base branch (Fix #50).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanRebaseCarryForwardState {
+    pub target_head_sha: String,
+    pub prior_head_sha: String,
+    pub new_base_sha: String,
+    pub identical_diff_sha256: String,
+    pub epoch_id: u32,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -1253,6 +1267,7 @@ pub struct WorkItemWorkflow {
     pub(crate) last_green_check_base_sha: Option<String>,
     pub(crate) last_green_check_perf_sha: Option<String>,
     pub(crate) last_green_check_toolchain_fp: Option<String>,
+    pub(crate) clean_rebase_carry_forward: Option<CleanRebaseCarryForwardState>,
     // Phase 3 Feature Request planning, cross-model DecisionArbiter, HumanOnlyBlocker & frontier state (ADR-0019)
     pub(crate) feature_planning: Option<FeaturePlanningState>,
 }
@@ -1402,6 +1417,7 @@ impl WorkItemWorkflow {
         self.last_green_check_base_sha = carried.last_green_check_base_sha;
         self.last_green_check_perf_sha = carried.last_green_check_perf_sha;
         self.last_green_check_toolchain_fp = carried.last_green_check_toolchain_fp;
+        self.clean_rebase_carry_forward = carried.clean_rebase_carry_forward;
         if self.feature_planning.is_none() {
             self.feature_planning = carried.feature_planning;
         }
@@ -1528,6 +1544,7 @@ impl WorkItemWorkflow {
             last_green_check_perf_sha: self.last_green_check_perf_sha.clone(),
             last_green_check_toolchain_fp: self.last_green_check_toolchain_fp.clone(),
             feature_planning: self.feature_planning.clone(),
+            clean_rebase_carry_forward: self.clean_rebase_carry_forward.clone(),
         }
     }
 

@@ -551,3 +551,194 @@ fn second_push_onto_existing_branch_tip_does_not_duplicate_commits() {
     );
     assert_eq!(parent, first.head_sha);
 }
+
+#[test]
+fn clean_host_rebase_signs_disjoint_commits_fails_closed_on_policy_or_conflict_and_enforces_cas() {
+    use tsf_adapters::git_publish::{
+        CleanHostRebaseOutcome, CleanHostRebaseRequest, rebase_clean_signed_branch_in_mirror,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let key = generate_ed25519_signing_key("tsf-test").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+
+    let remote_bare = tmp.path().join("remote.git");
+    run_git(tmp.path(), &["init", "--bare", "--initial-branch=main", remote_bare.to_str().unwrap()]);
+
+    let work = tmp.path().join("work");
+    run_git(tmp.path(), &["clone", remote_bare.to_str().unwrap(), work.to_str().unwrap()]);
+    run_git(&work, &["config", "user.name", "Michael Jones"]);
+    run_git(&work, &["config", "user.email", "25686778+mikeacjones@users.noreply.github.com"]);
+    fs::write(work.join("shared.txt"), "line1\n").unwrap();
+    fs::write(work.join("README.md"), "# demo\n").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "chore: init"]);
+    let base1 = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    // Feature branch A: disjoint file `pkg/core.blood`
+    run_git(&work, &["checkout", "-b", "feat-disjoint"]);
+    fs::create_dir_all(work.join("pkg")).unwrap();
+    fs::write(work.join("pkg/core.blood"), "pub fn core() {}\n").unwrap();
+    run_git(&work, &["add", "pkg/core.blood"]);
+    run_git(&work, &["commit", "-m", "feat: add core"]);
+    let head_a = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "feat-disjoint"]);
+
+    // Feature branch B: modifies `shared.txt` (will conflict with main!)
+    run_git(&work, &["checkout", &base1]);
+    run_git(&work, &["checkout", "-b", "feat-conflict"]);
+    fs::write(work.join("shared.txt"), "branch-b-change\n").unwrap();
+    run_git(&work, &["add", "shared.txt"]);
+    run_git(&work, &["commit", "-m", "feat: branch b"]);
+    let head_b = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "feat-conflict"]);
+
+    // Advance `main` with a disjoint file `pkg/codec.blood` + edit `shared.txt`
+    run_git(&work, &["checkout", "main"]);
+    fs::create_dir_all(work.join("pkg")).unwrap();
+    fs::write(work.join("pkg/codec.blood"), "pub fn codec() {}\n").unwrap();
+    fs::write(work.join("shared.txt"), "main-change\n").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "feat: sibling PR landed"]);
+    let base2 = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    let mirror_path = tmp.path().join("mirror.git");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            remote_bare.to_str().unwrap(),
+            mirror_path.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Disjoint clean rebase -> Rebased with SSH signature + identical_diff_sha256: Some(...)!
+    let res_a = rebase_clean_signed_branch_in_mirror(
+        &CleanHostRebaseRequest {
+            mirror_path: mirror_path.clone(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            branch_name: "feat-disjoint".into(),
+            base_branch: "main".into(),
+            expected_head_sha: head_a.clone(),
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_500_000,
+        },
+        &signer,
+    )
+    .expect("clean disjoint rebase succeeds");
+    let (new_head_a, diff_sha) = match res_a {
+        CleanHostRebaseOutcome::Rebased {
+            new_head_sha,
+            new_base_sha,
+            signed_commit_count,
+            identical_diff_sha256,
+        } => {
+            assert_eq!(new_base_sha, base2);
+            assert_eq!(signed_commit_count, 1);
+            (
+                new_head_sha,
+                identical_diff_sha256.expect("disjoint rebase must provide identical_diff_sha256"),
+            )
+        }
+        other => panic!("expected Rebased, got {other:?}"),
+    };
+    assert_eq!(diff_sha.len(), 64);
+    assert_eq!(
+        run_git(&remote_bare, &["rev-parse", "refs/heads/feat-disjoint^"]),
+        base2
+    );
+    let raw_commit = run_git(&remote_bare, &["cat-file", "commit", &new_head_a]);
+    assert!(raw_commit.contains("-----BEGIN SSH SIGNATURE-----"));
+    assert!(raw_commit.contains("author Michael Jones <25686778+mikeacjones@users.noreply.github.com>"));
+
+    // 2. CAS guard: calling again with stale `head_a` returns HeadMoved without touching remote!
+    let res_stale = rebase_clean_signed_branch_in_mirror(
+        &CleanHostRebaseRequest {
+            mirror_path: mirror_path.clone(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            branch_name: "feat-disjoint".into(),
+            base_branch: "main".into(),
+            expected_head_sha: head_a,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_500_100,
+        },
+        &signer,
+    )
+    .expect("stale CAS returns HeadMoved");
+    assert_eq!(
+        res_stale,
+        CleanHostRebaseOutcome::HeadMoved {
+            observed_head_sha: new_head_a.clone(),
+        }
+    );
+
+    // 3. Policy file change on main -> still rebases cleanly, but identical_diff_sha256 MUST be None!
+    run_git(&work, &["checkout", "main"]);
+    fs::write(work.join(".tsf.toml"), "version = 2\n").unwrap();
+    run_git(&work, &["add", ".tsf.toml"]);
+    run_git(&work, &["commit", "-m", "chore: update .tsf.toml"]);
+    let base3 = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    let res_policy = rebase_clean_signed_branch_in_mirror(
+        &CleanHostRebaseRequest {
+            mirror_path: mirror_path.clone(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            branch_name: "feat-disjoint".into(),
+            base_branch: "main".into(),
+            expected_head_sha: new_head_a,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_500_200,
+        },
+        &signer,
+    )
+    .expect("policy-base rebase succeeds");
+    match res_policy {
+        CleanHostRebaseOutcome::Rebased {
+            new_base_sha,
+            identical_diff_sha256,
+            ..
+        } => {
+            assert_eq!(new_base_sha, base3);
+            assert!(
+                identical_diff_sha256.is_none(),
+                "policy file change on base must fail closed (identical_diff_sha256 = None)"
+            );
+        }
+        other => panic!("expected Rebased, got {other:?}"),
+    }
+
+    // 4. Genuine merge conflict -> returns HasConflicts without modifying remote!
+    let res_conflict = rebase_clean_signed_branch_in_mirror(
+        &CleanHostRebaseRequest {
+            mirror_path,
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            branch_name: "feat-conflict".into(),
+            base_branch: "main".into(),
+            expected_head_sha: head_b.clone(),
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_500_300,
+        },
+        &signer,
+    )
+    .expect("conflict returns HasConflicts");
+    assert!(
+        matches!(res_conflict, CleanHostRebaseOutcome::HasConflicts { .. }),
+        "expected HasConflicts, got {res_conflict:?}"
+    );
+    assert_eq!(
+        run_git(&remote_bare, &["rev-parse", "refs/heads/feat-conflict"]),
+        head_b
+    );
+}

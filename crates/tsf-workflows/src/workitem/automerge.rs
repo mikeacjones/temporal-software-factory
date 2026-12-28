@@ -127,10 +127,39 @@ pub(crate) async fn run_autonomous_merge_task(
                 s.phase_label = "merge_conflict".into();
             }
         }
-        AutonomousMergeDisposition::SupersededHeadSha { observed_head_sha } => {
+        AutonomousMergeDisposition::SupersededHeadSha {
+            observed_head_sha,
+            new_base_sha,
+            clean_rebase_carry_forward,
+        } => {
+            if let Some(ref b) = new_base_sha
+                && !b.is_empty()
+            {
+                s.last_base_sha = Some(b.clone());
+            }
             if !observed_head_sha.is_empty()
                 && s.active_head_sha.as_deref() != Some(observed_head_sha.as_str())
             {
+                let prior_brakes_green =
+                    s.last_adversarial_conclusion == Some(tsf_policy::fault::CheckRunConclusion::Success)
+                        && matches!(
+                            s.last_review_conclusion,
+                            Some(
+                                tsf_policy::fault::CheckRunConclusion::Success
+                                    | tsf_policy::fault::CheckRunConclusion::Neutral
+                            )
+                        );
+                s.clean_rebase_carry_forward = if prior_brakes_green {
+                    clean_rebase_carry_forward.map(|cf| super::CleanRebaseCarryForwardState {
+                        target_head_sha: observed_head_sha.clone(),
+                        prior_head_sha: cf.prior_head_sha,
+                        new_base_sha: cf.new_base_sha,
+                        identical_diff_sha256: cf.identical_diff_sha256,
+                        epoch_id: s.epoch_id,
+                    })
+                } else {
+                    None
+                };
                 s.active_head_sha = Some(observed_head_sha.clone());
                 if checks_enabled && !s.paused && !s.halted {
                     s.pending_check = Some(PendingCheck {
