@@ -1434,9 +1434,22 @@ impl RunWorkflow {
                                         .head_sha
                                         .clone()
                                         .or_else(|| Some(req.base_sha.clone())),
-                                    base_sha: None,
+                                    base_sha: (!req.base_sha.trim().is_empty())
+                                        .then(|| req.base_sha.clone()),
                                     task_kind: ExecutionPlanTaskKind::Agent,
-                                    task_name: Some(format!("{:?}", req.role).to_ascii_lowercase()),
+                                    task_name: Some(
+                                        if req.role == AgentTaskRole::DecisionArbiter
+                                            && matches!(req.tier, RoutingTier::CrossFamilyBrake { .. })
+                                        {
+                                            "decision_challenger".to_string()
+                                        } else if req.role == AgentTaskRole::DecisionArbiter
+                                            && req.tier == RoutingTier::DecisionProposer
+                                        {
+                                            "decision_proposer".to_string()
+                                        } else {
+                                            req.role.as_str().to_string()
+                                        },
+                                    ),
                                     check_group_name: None,
                                     fallback_pool: req.pool,
                                     requested_timeout_minutes: req.timeout_minutes,
@@ -1484,14 +1497,27 @@ impl RunWorkflow {
                         let runner_queue = plan.task_queue.clone();
                         let capacity_group = Some(plan.capacity_group.0.clone());
                         let memory_mib = u32::try_from(plan.allocation.memory_mib).ok();
+                        let (effective_preferred_slot, effective_fallback_slot) =
+                            if let Some(first) = plan.model_candidates.first() {
+                                let pref = first.harness.cli_slot();
+                                let fb = plan
+                                    .model_candidates
+                                    .iter()
+                                    .map(|c| c.harness.cli_slot())
+                                    .find(|&slot| slot != pref);
+                                (pref, fb)
+                            } else {
+                                (preferred_slot, fallback_slot)
+                            };
+                        let explicit_model_candidates = plan.model_candidates.clone();
 
                         // 1. Acquire budgeted capacity + per-CLI slot lease with admitted group + memory_mib.
                         if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
                             let lease_req = LeaseRequest {
                                 run_id: input.run_id,
                                 pool: req.pool,
-                                cli_slot: Some(preferred_slot),
-                                fallback_cli_slot: fallback_slot,
+                                cli_slot: Some(effective_preferred_slot),
+                                fallback_cli_slot: effective_fallback_slot,
                                 workitem_id: input.workitem_id.clone(),
                                 project_id: input.project_id.clone(),
                                 max_project_workitems: req.max_project_workitems,
@@ -1529,8 +1555,9 @@ impl RunWorkflow {
                             }
                         }
 
-                        let mut granted_cli_slot =
-                            ctx.state(|s| s.granted_cli_slot).unwrap_or(preferred_slot);
+                        let mut granted_cli_slot = ctx
+                            .state(|s| s.granted_cli_slot)
+                            .unwrap_or(effective_preferred_slot);
 
                         let mut agent_res = {
                             let agent_input = ExecuteAgentRunInput {
@@ -1594,8 +1621,8 @@ impl RunWorkflow {
                                 coord_id,
                                 ReleaseAgentLeaseRequest {
                                     run_id: input.run_id,
-                                    preferred_cli_slot: preferred_slot,
-                                    fallback_cli_slot: fallback_slot,
+                                    preferred_cli_slot: effective_preferred_slot,
+                                    fallback_cli_slot: effective_fallback_slot,
                                     observed_cli_slot: Some(target_slot),
                                 },
                             )
@@ -1713,8 +1740,8 @@ impl RunWorkflow {
                                             coord_id,
                                             ReleaseAgentLeaseRequest {
                                                 run_id: input.run_id,
-                                                preferred_cli_slot: preferred_slot,
-                                                fallback_cli_slot: fallback_slot,
+                                                preferred_cli_slot: effective_preferred_slot,
+                                                fallback_cli_slot: effective_fallback_slot,
                                                 observed_cli_slot: None,
                                             },
                                         )
@@ -1768,26 +1795,44 @@ impl RunWorkflow {
                                         && let RoutingTier::CrossFamilyBrake { coded_by, .. } =
                                             req.tier
                                     {
-                                        let challenger_family =
-                                            out.observed_model_family.unwrap_or_else(|| {
-                                                infer_coding_model_family(
-                                                    out.harness,
-                                                    out.model.as_deref(),
-                                                )
+                                        let check = if !explicit_model_candidates.is_empty() {
+                                            let matches_configured = explicit_model_candidates.iter().any(|c| {
+                                                out.harness == Some(c.harness)
+                                                    && out
+                                                        .model
+                                                        .as_deref()
+                                                        .is_some_and(|m| m.eq_ignore_ascii_case(&c.model))
                                             });
-                                        let check = validate_arbiter_cross_family(
-                                            coded_by,
-                                            challenger_family,
-                                            routing_policy,
-                                        )
-                                        .and_then(|()| {
-                                            validate_arbiter_challenger_identity(
-                                                out.harness,
-                                                out.model.as_deref(),
+                                            if matches_configured {
+                                                Ok(())
+                                            } else {
+                                                Err(format!(
+                                                    "DecisionArbiter challenger identity {:?}/{:?} did not match configured [models] candidates",
+                                                    out.harness, out.model
+                                                ))
+                                            }
+                                        } else {
+                                            let challenger_family =
+                                                out.observed_model_family.unwrap_or_else(|| {
+                                                    infer_coding_model_family(
+                                                        out.harness,
+                                                        out.model.as_deref(),
+                                                    )
+                                                });
+                                            validate_arbiter_cross_family(
+                                                coded_by,
                                                 challenger_family,
                                                 routing_policy,
                                             )
-                                        });
+                                            .and_then(|()| {
+                                                validate_arbiter_challenger_identity(
+                                                    out.harness,
+                                                    out.model.as_deref(),
+                                                    challenger_family,
+                                                    routing_policy,
+                                                )
+                                            })
+                                        };
                                         if let Err(reason) = check {
                                             out.succeeded = false;
                                             out.proposal = None;
@@ -1903,8 +1948,8 @@ impl RunWorkflow {
                                     coord_id,
                                     ReleaseAgentLeaseRequest {
                                         run_id: input.run_id,
-                                        preferred_cli_slot: preferred_slot,
-                                        fallback_cli_slot: fallback_slot,
+                                        preferred_cli_slot: effective_preferred_slot,
+                                        fallback_cli_slot: effective_fallback_slot,
                                         observed_cli_slot,
                                     },
                                 )

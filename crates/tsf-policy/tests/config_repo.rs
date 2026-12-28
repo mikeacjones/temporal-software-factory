@@ -437,3 +437,104 @@ cmd = "cargo test"
         );
     }
 }
+
+#[test]
+fn repo_config_stage_models_parse_validate_and_resolve_with_host_override() {
+    use tsf_policy::config::RunnerCache;
+    use tsf_policy::harness::{
+        HarnessKind, ModelFamily, QuotaPool, ReasoningEffort, StageModelsConfig,
+    };
+
+    let raw = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+caches = ["blood", "cargo"]
+
+[git]
+base_branch = "main"
+branch_prefix = ""
+
+[[checks]]
+name = "test"
+tier = "hermetic"
+cmd = "blood test"
+
+[models]
+default = "gemini-4-neon-high"
+automated_review = "agy/gemini-4-carbon-high"
+adversarial_verify = { model = "gemini-4-carbon-high", harness = "agy", effort = "high" }
+explore = "gemini-helium-high"
+simplify = ["gemini-helium-high", "gemini-4-neon-high"]
+judgement_call_arbiter = "gemini-helium-medium"
+"#;
+
+    let cfg = RepoConfig::from_toml_str(raw).expect("valid .tsf.toml with [models] and blood cache");
+    assert_eq!(cfg.runner.caches, vec![RunnerCache::Blood, RunnerCache::Cargo]);
+    let repo_models = cfg.models.as_ref().expect("[models] parsed");
+
+    // Implement falls back to `default` -> agy / gemini-4-neon-high
+    let impl_cands = StageModelsConfig::resolve_layered(None, Some(repo_models), Some("implement"));
+    assert_eq!(impl_cands.len(), 1);
+    assert_eq!(impl_cands[0].harness, HarnessKind::Agy);
+    assert_eq!(impl_cands[0].model, "gemini-4-neon-high");
+    assert_eq!(impl_cands[0].family, ModelFamily::Gemini);
+    assert_eq!(impl_cands[0].pool, QuotaPool::AgyGemini);
+    assert_eq!(impl_cands[0].effort, ReasoningEffort::High);
+
+    // Cold review & adversarial resolve to Carbon (supporting both snake_case and legacy lowercase)
+    let rev_cands =
+        StageModelsConfig::resolve_layered(None, Some(repo_models), Some("automatedreview"));
+    assert_eq!(rev_cands[0].model, "gemini-4-carbon-high");
+    let adv_cands =
+        StageModelsConfig::resolve_layered(None, Some(repo_models), Some("adversarial_verify"));
+    assert_eq!(adv_cands[0].model, "gemini-4-carbon-high");
+
+    // Simplify resolves ordered fallback list; arbiter infers Medium effort from `-medium` suffix
+    let simp_cands = StageModelsConfig::resolve_layered(None, Some(repo_models), Some("simplify"));
+    assert_eq!(simp_cands.len(), 2);
+    assert_eq!(simp_cands[0].model, "gemini-helium-high");
+    assert_eq!(simp_cands[1].model, "gemini-4-neon-high");
+    let arb_cands = StageModelsConfig::resolve_layered(
+        None,
+        Some(repo_models),
+        Some("judgement_call_arbiter"),
+    );
+    assert_eq!(arb_cands[0].model, "gemini-helium-medium");
+    assert_eq!(arb_cands[0].effort, ReasoningEffort::Medium);
+
+    // Host `projects.toml` override takes precedence over repo `.tsf.toml`
+    let host_models: StageModelsConfig = toml::from_str(
+        r#"
+automated_review = "claude/claude-opus-5-6"
+"#,
+    )
+    .expect("host models override parses");
+    host_models.validate().expect("host models override validates");
+    let overridden = StageModelsConfig::resolve_layered(
+        Some(&host_models),
+        Some(repo_models),
+        Some("automated_review"),
+    );
+    assert_eq!(overridden[0].harness, HarnessKind::Claude);
+    assert_eq!(overridden[0].model, "claude-opus-5-6");
+    assert_eq!(overridden[0].effort, ReasoningEffort::Medium);
+    // Unoverridden roles still inherit repo `.tsf.toml`
+    let non_overridden =
+        StageModelsConfig::resolve_layered(Some(&host_models), Some(repo_models), Some("explore"));
+    assert_eq!(non_overridden[0].model, "gemini-helium-high");
+
+    // Reject unknown role keys and unrecognizable model strings
+    let bad_role = raw.replace("explore = \"gemini-helium-high\"", "bogus_stage = \"gemini-helium-high\"");
+    assert!(matches!(
+        RepoConfig::from_toml_str(&bad_role),
+        Err(ConfigError::Validation(_))
+    ));
+    let bad_model = raw.replace("explore = \"gemini-helium-high\"", "explore = \"unknown-vendor-model\"");
+    assert!(matches!(
+        RepoConfig::from_toml_str(&bad_model),
+        Err(ConfigError::Validation(_))
+    ));
+}

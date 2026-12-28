@@ -3469,6 +3469,7 @@ pub fn validate_bootstrap_proposal_payload(
                 ticket_tracker: None,
                 ticket_tracker_repository: None,
                 operator_acknowledged_protection_limitations: false,
+                models: None,
             };
             let wrapper = ProjectsConfig {
                 version: 1,

@@ -414,6 +414,10 @@ pub struct ResolvedExecutionPlan {
     pub isolation: RunnerIsolationProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_minutes: Option<u32>,
+    /// Optional explicit ordered model candidates resolved from `[projects.models]` /
+    /// trusted base `.tsf.toml` `[models]`. Empty when omitted (preserves default routing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_candidates: Vec<crate::harness::HarnessCandidate>,
 }
 
 impl ResolvedExecutionPlan {
@@ -645,6 +649,7 @@ pub fn resolve_execution_plan(
         task_queue,
         isolation: chosen.isolation,
         timeout_minutes: Some(clamped_timeout),
+        model_candidates: Vec::new(),
     })
 }
 
@@ -889,6 +894,7 @@ mod tests {
             task_queue: "runner-linux".into(),
             isolation: RunnerIsolationProfile::ContainerEgressGuarded,
             timeout_minutes: Some(30),
+            model_candidates: Vec::new(),
         };
 
         let mut live = RunnerCapabilities {

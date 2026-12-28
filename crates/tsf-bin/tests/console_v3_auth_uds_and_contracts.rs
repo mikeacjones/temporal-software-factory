@@ -3082,6 +3082,7 @@ cmd = \"cargo test\"
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     };
     let entry_toml = toml::to_string_pretty(&new_entry).unwrap();
 
@@ -7971,6 +7972,7 @@ role = "primary"
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     };
 
     let head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -8728,6 +8730,7 @@ role = "primary"
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     };
 
     let dry_run_checks_sha = write_onboarding_dry_run_check_receipt(

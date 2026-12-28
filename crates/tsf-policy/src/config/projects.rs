@@ -66,6 +66,10 @@ pub struct ProjectEntry {
     /// enrolling non-GitHub `human_merge` Projects (ADR-0020, Spec §2.4, §2.7).
     #[serde(default, skip_serializing_if = "is_false")]
     pub operator_acknowledged_protection_limitations: bool,
+    /// Optional host-owned per-stage/role model overrides (`[projects.models]`), taking
+    /// precedence over repository `.tsf.toml` `[models]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<crate::harness::StageModelsConfig>,
 }
 
 const fn is_false(v: &bool) -> bool {
@@ -394,6 +398,9 @@ impl ProjectsConfig {
                         tracker_repo
                     )));
                 }
+            }
+            if let Some(models) = &project.models {
+                models.validate()?;
             }
         }
 

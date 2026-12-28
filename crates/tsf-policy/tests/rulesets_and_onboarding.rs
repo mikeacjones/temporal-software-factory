@@ -61,6 +61,7 @@ fn projects_config_slug_parsing_upsert_and_pause_resume_work() {
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     };
 
     cfg.upsert_project(entry.clone())

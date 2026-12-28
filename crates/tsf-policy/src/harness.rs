@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::capacity::CliSlotKind;
-use crate::config::CapacityHostConfig;
+use crate::config::{CapacityHostConfig, ConfigError};
 use crate::fault::{FailureBucket, FailureClassification, FaultCode};
 
 /// Default autocompact token threshold for native 1M-context `claude` runs (ADR-0006).
@@ -40,7 +41,7 @@ pub const FORBIDDEN_RUNNER_ENV_VARS: &[&str] = &[
 ];
 
 /// Supported headless subscription CLI harnesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum HarnessKind {
     Agy,
@@ -73,7 +74,7 @@ impl fmt::Display for HarnessKind {
 }
 
 /// Model vendor family used to enforce cross-family cold Brakes (ADR-0006).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelFamily {
     Gemini,
@@ -82,7 +83,7 @@ pub enum ModelFamily {
 }
 
 /// Subscription quota pool tracked for routing and reserve enforcement (ADR-0006).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaPool {
     AgyGemini,
@@ -144,7 +145,7 @@ impl fmt::Display for QuotaPool {
 }
 
 /// Reasoning effort passed via `--effort` (standardized on `High` across factory tiers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum ReasoningEffort {
@@ -208,7 +209,7 @@ pub enum RoutingTier {
 }
 
 /// Concrete CLI + model + effort candidate in a tier fallback chain.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HarnessCandidate {
     pub harness: HarnessKind,
     pub model: String,
@@ -218,7 +219,7 @@ pub struct HarnessCandidate {
 }
 
 impl HarnessCandidate {
-    fn new(
+    pub fn new(
         harness: HarnessKind,
         model: &str,
         effort: ReasoningEffort,
@@ -232,6 +233,293 @@ impl HarnessCandidate {
             family,
             pool,
         }
+    }
+}
+
+/// Supported TOML keys in `[models]` (`.tsf.toml`) and `[projects.models]` (`projects.toml`).
+pub const VALID_STAGE_MODEL_KEYS: &[&str] = &[
+    "default",
+    "implement",
+    "rework",
+    "automated_review",
+    "judgement_call_arbiter",
+    "simplify",
+    "adversarial_verify",
+    "explore",
+    "decompose",
+    "wayfinder",
+    "scout",
+    "ratchet",
+    "retro",
+    "public_release",
+    "inception",
+    "upstream_assess",
+    "optimize",
+    "release_prep",
+    "decision_arbiter",
+    "decision_proposer",
+    "decision_challenger",
+];
+
+/// Declarative model specification for a single candidate inside `[models]` TOML config.
+///
+/// Supports either shorthand string (`"gemini-4-neon-high"`, `"agy/gemini-4-carbon-high"`,
+/// `"claude/claude-opus-5-6"`, `"codex/gpt-6.3-astra"`) or explicit table
+/// (`{ model = "gemini-4-carbon-high", harness = "agy", effort = "high" }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ModelCandidateSpec {
+    Shorthand(String),
+    Detailed {
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<HarnessKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
+    },
+}
+
+impl ModelCandidateSpec {
+    /// Validate and resolve this declarative spec into a concrete [`HarnessCandidate`].
+    pub fn to_candidate(&self) -> Result<HarnessCandidate, ConfigError> {
+        let (raw_model, explicit_harness, explicit_effort) = match self {
+            Self::Shorthand(raw) => (raw.trim(), None, None),
+            Self::Detailed {
+                model,
+                harness,
+                effort,
+            } => (model.trim(), *harness, *effort),
+        };
+        if raw_model.is_empty() {
+            return Err(ConfigError::validation(
+                "model entry must not be empty",
+            ));
+        }
+
+        let (prefix_harness, model_name) = if let Some((prefix, rest)) = raw_model.split_once('/') {
+            let parsed_harness = match prefix.trim().to_ascii_lowercase().as_str() {
+                "agy" => HarnessKind::Agy,
+                "claude" => HarnessKind::Claude,
+                "codex" => HarnessKind::Codex,
+                other => {
+                    return Err(ConfigError::validation(format!(
+                        "unsupported harness prefix '{other}' in model '{raw_model}'; expected 'agy', 'claude', or 'codex'"
+                    )));
+                }
+            };
+            let rest_trimmed = rest.trim();
+            if rest_trimmed.is_empty() {
+                return Err(ConfigError::validation(format!(
+                    "model name after '{prefix}/' must not be empty"
+                )));
+            }
+            if let Some(h) = explicit_harness
+                && h != parsed_harness
+            {
+                return Err(ConfigError::validation(format!(
+                    "conflicting harness '{h}' and model prefix '{parsed_harness}' in '{raw_model}'"
+                )));
+            }
+            (Some(parsed_harness), rest_trimmed)
+        } else {
+            (None, raw_model)
+        };
+
+        let lower = model_name.to_ascii_lowercase();
+        let family = if lower.starts_with("gemini") {
+            ModelFamily::Gemini
+        } else if lower.starts_with("claude")
+            || matches!(lower.as_str(), "opus" | "sonnet" | "haiku" | "fable")
+        {
+            ModelFamily::Claude
+        } else if lower.starts_with("gpt")
+            || lower.starts_with("codex")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+        {
+            ModelFamily::OpenAi
+        } else {
+            match explicit_harness.or(prefix_harness) {
+                Some(HarnessKind::Agy) => ModelFamily::Gemini,
+                Some(HarnessKind::Claude) => ModelFamily::Claude,
+                Some(HarnessKind::Codex) => ModelFamily::OpenAi,
+                None => {
+                    return Err(ConfigError::validation(format!(
+                        "cannot infer harness/model family for '{raw_model}'; prefix with 'agy/', 'claude/', or 'codex/' or set explicit `harness`"
+                    )));
+                }
+            }
+        };
+
+        let harness = explicit_harness.or(prefix_harness).unwrap_or(match family {
+            ModelFamily::Gemini => HarnessKind::Agy,
+            ModelFamily::Claude => HarnessKind::Claude,
+            ModelFamily::OpenAi => HarnessKind::Codex,
+        });
+
+        let pool = match (harness, family) {
+            (HarnessKind::Agy, ModelFamily::Gemini) => QuotaPool::AgyGemini,
+            (HarnessKind::Agy, ModelFamily::Claude | ModelFamily::OpenAi) => QuotaPool::Agy3p,
+            (HarnessKind::Claude, _) => QuotaPool::ClaudeMax,
+            (HarnessKind::Codex, _) => QuotaPool::CodexChatgpt,
+        };
+
+        let effort = explicit_effort.unwrap_or_else(|| {
+            if lower.ends_with("-low") {
+                ReasoningEffort::Low
+            } else if lower.ends_with("-medium") {
+                ReasoningEffort::Medium
+            } else if lower.ends_with("-high") || lower.ends_with("-xhigh") {
+                ReasoningEffort::High
+            } else {
+                match infer_ledger_effort(Some(harness), Some(model_name)) {
+                    "low" => ReasoningEffort::Low,
+                    "medium" => ReasoningEffort::Medium,
+                    _ => ReasoningEffort::High,
+                }
+            }
+        });
+
+        Ok(HarnessCandidate::new(harness, model_name, effort, family, pool))
+    }
+}
+
+/// One stage/role route entry in `[models]`: either a single candidate or an ordered fallback list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ModelRouteSpec {
+    Single(ModelCandidateSpec),
+    FallbackList(Vec<ModelCandidateSpec>),
+}
+
+impl ModelRouteSpec {
+    pub fn to_candidates(&self, key: &str) -> Result<Vec<HarnessCandidate>, ConfigError> {
+        match self {
+            Self::Single(spec) => Ok(vec![spec.to_candidate().map_err(|e| {
+                ConfigError::validation(format!("models.{key}: {e}"))
+            })?]),
+            Self::FallbackList(list) => {
+                if list.is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "models.{key} fallback list must not be empty"
+                    )));
+                }
+                list.iter()
+                    .enumerate()
+                    .map(|(idx, spec)| {
+                        spec.to_candidate().map_err(|e| {
+                            ConfigError::validation(format!("models.{key}[{idx}]: {e}"))
+                        })
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Declarative per-stage/role model configuration (`[models]` in `.tsf.toml`, with optional
+/// host-level override `[projects.models]` in `projects.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct StageModelsConfig {
+    pub roles: BTreeMap<String, ModelRouteSpec>,
+}
+
+impl StageModelsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_empty()
+    }
+
+    /// Normalize a role/task name (supporting both canonical `snake_case` like
+    /// `"automated_review"` and legacy Rust `Debug` lowercase like `"automatedreview"`).
+    pub fn canonical_role_key(raw: &str) -> Option<&'static str> {
+        let norm = raw.trim().to_ascii_lowercase();
+        if let Some(&exact) = VALID_STAGE_MODEL_KEYS.iter().find(|&&k| k == norm) {
+            return Some(exact);
+        }
+        let compact: String = norm.chars().filter(|&c| c != '_' && c != '-').collect();
+        VALID_STAGE_MODEL_KEYS
+            .iter()
+            .copied()
+            .find(|&k| k.replace('_', "") == compact)
+    }
+
+    /// Validate all role keys and model candidate specs.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (key, route) in &self.roles {
+            if !VALID_STAGE_MODEL_KEYS.contains(&key.as_str()) {
+                return Err(ConfigError::validation(format!(
+                    "unknown [models] stage/role key '{key}'; expected one of: {}",
+                    VALID_STAGE_MODEL_KEYS.join(", ")
+                )));
+            }
+            route.to_candidates(key)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve candidates for an exact key (e.g. `"automated_review"`, `"default"`).
+    pub fn candidates_for_key(&self, key: &str) -> Vec<HarnessCandidate> {
+        self.roles
+            .get(key)
+            .and_then(|spec| spec.to_candidates(key).ok())
+            .unwrap_or_default()
+    }
+
+    /// Resolve effective candidates for `task_name` with strict precedence:
+    /// 1. `host_override[role]` (`projects.toml`)
+    /// 2. `repo_models[role]` (`.tsf.toml` pinned at trusted `base_sha`)
+    /// 3. For `decision_proposer`/`decision_challenger`, also check `decision_arbiter`
+    /// 4. `host_override["default"]`
+    /// 5. `repo_models["default"]`
+    ///
+    /// Returns an empty `Vec` when neither host nor repo configures a model for this stage,
+    /// preserving TSF's default routing policy unchanged.
+    pub fn resolve_layered(
+        host_override: Option<&Self>,
+        repo_models: Option<&Self>,
+        task_name: Option<&str>,
+    ) -> Vec<HarnessCandidate> {
+        let mut lookup_keys: Vec<&str> = Vec::new();
+        if let Some(raw) = task_name
+            && let Some(canon) = Self::canonical_role_key(raw)
+        {
+            lookup_keys.push(canon);
+            if matches!(canon, "decision_proposer" | "decision_challenger") {
+                lookup_keys.push("decision_arbiter");
+            }
+        }
+
+        for key in &lookup_keys {
+            if let Some(host) = host_override {
+                let c = host.candidates_for_key(key);
+                if !c.is_empty() {
+                    return c;
+                }
+            }
+            if let Some(repo) = repo_models {
+                let c = repo.candidates_for_key(key);
+                if !c.is_empty() {
+                    return c;
+                }
+            }
+        }
+
+        if let Some(host) = host_override {
+            let c = host.candidates_for_key("default");
+            if !c.is_empty() {
+                return c;
+            }
+        }
+        if let Some(repo) = repo_models {
+            let c = repo.candidates_for_key("default");
+            if !c.is_empty() {
+                return c;
+            }
+        }
+
+        Vec::new()
     }
 }
 
@@ -693,15 +981,13 @@ pub fn select_harness(
     select_harness_for_policy(tier, availability, RoutingPolicyVersion::LegacyDualCli, None)
 }
 
-/// Select the first eligible candidate in `tier` under `policy` honoring concurrency caps and
-/// time-aware quota reserves (when `now_ms` is `Some`, expired exhausted snapshots auto-recover).
-pub fn select_harness_for_policy(
-    tier: RoutingTier,
+/// Select the first eligible candidate from an explicit ordered candidate list, honoring
+/// concurrency caps and time-aware quota reserves.
+pub fn select_harness_from_candidates(
+    candidates: &[HarnessCandidate],
     availability: &HarnessAvailability,
-    policy: RoutingPolicyVersion,
     now_ms: Option<u64>,
 ) -> Result<HarnessCandidate, RoutingError> {
-    let candidates = tier_candidates_for_policy(tier, policy);
     let mut any_had_quota = false;
     let mut earliest_reset_ms: Option<u64> = None;
 
@@ -739,7 +1025,7 @@ pub fn select_harness_for_policy(
             }
         };
         if slot_ok {
-            return Ok(candidate);
+            return Ok(candidate.clone());
         }
     }
 
@@ -748,6 +1034,18 @@ pub fn select_harness_for_policy(
     } else {
         Err(RoutingError::QuotaExhausted { earliest_reset_ms })
     }
+}
+
+/// Select the first eligible candidate in `tier` under `policy` honoring concurrency caps and
+/// time-aware quota reserves (when `now_ms` is `Some`, expired exhausted snapshots auto-recover).
+pub fn select_harness_for_policy(
+    tier: RoutingTier,
+    availability: &HarnessAvailability,
+    policy: RoutingPolicyVersion,
+    now_ms: Option<u64>,
+) -> Result<HarnessCandidate, RoutingError> {
+    let candidates = tier_candidates_for_policy(tier, policy);
+    select_harness_from_candidates(&candidates, availability, now_ms)
 }
 
 /// Outcome of authoritative slot-aware candidate selection (`#91`).
@@ -763,16 +1061,14 @@ pub enum SlotSelectionOutcome {
     },
 }
 
-/// Select an eligible candidate while strictly honoring `granted_slot` so fallback transitions can
-/// never bypass `CoordinatorWorkflow`'s per-CLI concurrency caps (`#91`).
-pub fn select_harness_for_granted_slot(
-    tier: RoutingTier,
+/// Select an eligible candidate from an explicit ordered candidate list while strictly honoring
+/// `granted_slot` so fallback transitions never bypass `CoordinatorWorkflow`'s per-CLI caps.
+pub fn select_harness_for_granted_slot_from_candidates(
+    candidates: &[HarnessCandidate],
     availability: &HarnessAvailability,
-    policy: RoutingPolicyVersion,
     granted_slot: Option<CliSlotKind>,
     now_ms: Option<u64>,
 ) -> Result<SlotSelectionOutcome, RoutingError> {
-    let candidates = tier_candidates_for_policy(tier, policy);
     let mut earliest_reset_ms: Option<u64> = None;
     let mut first_other_slot: Option<HarnessCandidate> = None;
 
@@ -799,15 +1095,15 @@ pub fn select_harness_for_granted_slot(
         }
         match granted_slot {
             Some(slot) if candidate.harness.cli_slot() == slot => {
-                return Ok(SlotSelectionOutcome::Execute(candidate));
+                return Ok(SlotSelectionOutcome::Execute(candidate.clone()));
             }
             Some(_) => {
                 if first_other_slot.is_none() {
-                    first_other_slot = Some(candidate);
+                    first_other_slot = Some(candidate.clone());
                 }
             }
             None => {
-                return Ok(SlotSelectionOutcome::Execute(candidate));
+                return Ok(SlotSelectionOutcome::Execute(candidate.clone()));
             }
         }
     }
@@ -820,6 +1116,19 @@ pub fn select_harness_for_granted_slot(
     }
 
     Err(RoutingError::QuotaExhausted { earliest_reset_ms })
+}
+
+/// Select an eligible candidate while strictly honoring `granted_slot` so fallback transitions can
+/// never bypass `CoordinatorWorkflow`'s per-CLI concurrency caps (`#91`).
+pub fn select_harness_for_granted_slot(
+    tier: RoutingTier,
+    availability: &HarnessAvailability,
+    policy: RoutingPolicyVersion,
+    granted_slot: Option<CliSlotKind>,
+    now_ms: Option<u64>,
+) -> Result<SlotSelectionOutcome, RoutingError> {
+    let candidates = tier_candidates_for_policy(tier, policy);
+    select_harness_for_granted_slot_from_candidates(&candidates, availability, granted_slot, now_ms)
 }
 
 /// Pure, deterministic description of a CLI subprocess invocation.

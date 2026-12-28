@@ -295,6 +295,7 @@ async fn prune_caches_and_archives_enforces_cache_ceiling_7d_30d_archive_tiers_s
             ticket_tracker: None,
             ticket_tracker_repository: None,
             operator_acknowledged_protection_limitations: false,
+            models: None,
         }],
     };
     fs::write(

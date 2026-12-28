@@ -44,6 +44,10 @@ pub struct RepoConfig {
     pub perf_optimize: Option<PerfOptimizeConfig>,
     #[serde(default)]
     pub schedules: Vec<ScheduleConfig>,
+    /// Optional per-stage/role model configuration (`[models]`), read strictly from trusted
+    /// default-branch `base_sha` and overridable per-project in `projects.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<crate::harness::StageModelsConfig>,
 }
 
 /// Execution pool tier for a disposable Runner (ADR-0005).
@@ -97,6 +101,7 @@ pub enum RunnerCache {
     Cargo,
     Sccache,
     Zig,
+    Blood,
     Gomod,
     Pnpm,
     Npm,
@@ -112,6 +117,7 @@ impl RunnerCache {
             Self::Cargo => "cargo",
             Self::Sccache => "sccache",
             Self::Zig => "zig",
+            Self::Blood => "blood",
             Self::Gomod => "gomod",
             Self::Pnpm => "pnpm",
             Self::Npm => "npm",
@@ -997,6 +1003,10 @@ impl RepoConfig {
                     sched.name
                 )));
             }
+        }
+
+        if let Some(models) = &self.models {
+            models.validate()?;
         }
 
         Ok(())

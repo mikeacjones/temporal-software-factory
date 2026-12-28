@@ -107,6 +107,7 @@ fn sample_projects_config(tf: ProjectTestFlightConfig) -> Arc<ProjectsConfig> {
             ticket_tracker: None,
             ticket_tracker_repository: None,
             operator_acknowledged_protection_limitations: false,
+            models: None,
         }],
     })
 }

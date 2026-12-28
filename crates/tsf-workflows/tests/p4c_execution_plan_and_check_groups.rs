@@ -92,6 +92,7 @@ fn sample_plan(
         task_queue: RUNNER_LINUX_TASK_QUEUE.to_string(),
         isolation: RunnerIsolationProfile::ContainerEgressGuarded,
         timeout_minutes: Some(30),
+        model_candidates: Vec::new(),
     }
 }
 
@@ -2753,6 +2754,7 @@ async fn p4c_r4_p1_3_public_release_stale_plan_readmission_preserves_primary_con
         task_queue: RUNNER_LINUX_TASK_QUEUE.into(),
         isolation: RunnerIsolationProfile::ContainerEgressGuarded,
         timeout_minutes: Some(20),
+        model_candidates: Vec::new(),
     };
 
     let state = Arc::new(Mutex::new(P4cTestState {

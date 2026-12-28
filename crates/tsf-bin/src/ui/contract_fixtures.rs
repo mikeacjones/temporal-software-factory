@@ -444,6 +444,7 @@ pub fn build_golden_console_fixtures() -> BTreeMap<String, Value> {
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     };
     let readiness_report = evaluate_project_readiness(&ProjectReadinessMetrics {
         project_id: "temporal-sdk-zig".to_string(),

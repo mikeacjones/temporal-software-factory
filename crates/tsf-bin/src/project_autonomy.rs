@@ -65,6 +65,12 @@ pub struct ProjectSetAutonomyArgs {
     #[arg(long)]
     pub acknowledge_protection_limitations: bool,
 
+    /// Bypass historical Rung-3 SQL readiness metrics when graduating a greenfield or dogfooding
+    /// GitHub Project directly to `autonomous_squash` (still validates `.tsf.toml`, non-GitHub
+    /// protection floors, and reconciles GitHub Rulesets).
+    #[arg(long)]
+    pub force: bool,
+
     /// Emit structured JSON instead of human-readable output.
     #[arg(long)]
     pub json: bool,
@@ -826,7 +832,7 @@ pub fn set_project_autonomy_with_options(
             &pinned_revs,
             &pinned_configs,
         )?;
-        if !report.rung3.passed {
+        if !report.rung3.passed && !args.force {
             let failed =
                 collect_failed_rung_criteria(&[&report.rung1, &report.rung2, &report.rung3]);
             return Err(ProjectCliError::AutonomyGraduationRefused {
@@ -1701,6 +1707,7 @@ role = "primary"
                 dry_run: false,
                 gh_bin: None,
                 acknowledge_protection_limitations: true,
+                force: false,
                 json: true,
             },
             opts.clone(),
@@ -1718,6 +1725,7 @@ role = "primary"
                 dry_run: false,
                 gh_bin: None,
                 acknowledge_protection_limitations: false,
+                force: false,
                 json: true,
             },
             opts.clone(),
@@ -1736,6 +1744,7 @@ role = "primary"
                 dry_run: false,
                 gh_bin: None,
                 acknowledge_protection_limitations: true,
+                force: false,
                 json: true,
             },
             opts,

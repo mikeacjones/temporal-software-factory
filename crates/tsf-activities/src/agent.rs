@@ -67,8 +67,8 @@ use tsf_policy::harness::{
     AgyInvocationSpec, ClaudeInvocationSpec, CodexInvocationSpec, CommandSpec, HarnessAvailability,
     HarnessCandidate, HarnessKind, HarnessOutcome, QuotaPool, QuotaReserves, QuotaSnapshot,
     RoutingError, SlotSelectionOutcome, UsageStats, build_agy_command,
-    build_claude_command, build_codex_command, select_harness_for_granted_slot,
-    select_harness_for_policy, tier_candidates_for_policy,
+    build_claude_command, build_codex_command, select_harness_for_granted_slot_from_candidates,
+    select_harness_from_candidates, tier_candidates_for_policy,
 };
 use tsf_policy::id::RunId;
 use tsf_policy::inception::InceptionOwner;
@@ -332,8 +332,16 @@ impl RunnerAgentRunExecutor {
         }
 
         // 3. Host-serialized Codex OAuth refresh & `/backend-api/wham/usage` preflight when
-        //    this tier can route to `HarnessKind::Codex` (`#93`, `#95`).
-        let tier_uses_codex = tier_candidates_for_policy(input.tier, input.routing_policy_version)
+        //    this tier/stage can route to `HarnessKind::Codex` (`#93`, `#95`).
+        let effective_candidates = input
+            .resolved_plan
+            .as_ref()
+            .filter(|p| !p.model_candidates.is_empty())
+            .map(|p| p.model_candidates.clone())
+            .unwrap_or_else(|| {
+                tier_candidates_for_policy(input.tier, input.routing_policy_version)
+            });
+        let tier_uses_codex = effective_candidates
             .iter()
             .any(|c| c.harness == HarnessKind::Codex);
         if tier_uses_codex {
@@ -489,19 +497,27 @@ impl RunnerAgentRunExecutor {
             None
         };
 
-        // 2. Serialized quota preflight & Gemini-first routing across standard/heavy/cross-family tiers.
+        // 2. Serialized quota preflight & routing (honoring explicit per-stage `[models]`
+        //    candidates from `resolved_plan` when configured, else default policy candidates).
         let availability = self
             .build_harness_availability(&input, started_at_ms as u64)
             .await;
+        let effective_candidates = input
+            .resolved_plan
+            .as_ref()
+            .filter(|p| !p.model_candidates.is_empty())
+            .map(|p| p.model_candidates.clone())
+            .unwrap_or_else(|| {
+                tier_candidates_for_policy(input.tier, input.routing_policy_version)
+            });
         let selected = if input
             .routing_policy_version
             .uses_slot_aware_rebind_routing()
             && input.granted_cli_slot.is_some()
         {
-            match select_harness_for_granted_slot(
-                input.tier,
+            match select_harness_for_granted_slot_from_candidates(
+                &effective_candidates,
                 &availability,
-                input.routing_policy_version,
                 input.granted_cli_slot,
                 Some(started_at_ms as u64),
             ) {
@@ -572,10 +588,9 @@ impl RunnerAgentRunExecutor {
                 }
             }
         } else {
-            match select_harness_for_policy(
-                input.tier,
+            match select_harness_from_candidates(
+                &effective_candidates,
                 &availability,
-                input.routing_policy_version,
                 Some(started_at_ms as u64),
             ) {
                 Ok(candidate) => candidate,

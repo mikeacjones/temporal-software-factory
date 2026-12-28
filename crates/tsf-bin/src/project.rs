@@ -1101,6 +1101,7 @@ pub fn onboard_project(
         ticket_tracker: existing_project.and_then(|p| p.ticket_tracker.clone()),
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: existing_project.and_then(|p| p.models.clone()),
     };
 
     // Validate candidate registry state before touching mirrors, GitHub, or disk.
@@ -1937,6 +1938,7 @@ mod tests {
             testflight: None,
             feature_planning: Default::default(),
             operator_acknowledged_protection_limitations: false,
+            models: None,
             repos: vec![
                 ProjectRepoEntry::parse_slug("mikeacjones/temporal-sdk-zig", RepoRole::Primary)
                     .unwrap(),

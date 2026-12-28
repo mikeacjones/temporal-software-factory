@@ -6070,6 +6070,7 @@ fn validate_configure_testflight_payload(
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     };
     let wrapper = ProjectsConfig {
         version: 1,

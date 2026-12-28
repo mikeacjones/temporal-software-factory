@@ -5,6 +5,7 @@ FROM ubuntu:24.04
 
 ARG ARCH=aarch64
 ARG ZIG_VERSION=0.17.1
+ARG BLOOD_VERSION=0.0.25
 ARG RUST_CHANNEL=1.95
 ARG CODEX_VERSION=0.178.0
 
@@ -47,6 +48,24 @@ RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ARCH}-linux-${
     && zig version \
     && codex --version
 
+# Install pinned Blood toolchain globally in /opt/blood/v${BLOOD_VERSION} + /usr/local/bin/blood
+# (keeping `blood` and `std-store/` co-located in the same directory).
+RUN case "${ARCH}" in \
+      aarch64) BLOOD_HOST="linux-arm64" ;; \
+      x86_64)  BLOOD_HOST="linux-x86_64" ;; \
+      *) echo "unsupported ARCH=${ARCH}" >&2; exit 1 ;; \
+    esac \
+    && tmp="$(mktemp -d)" \
+    && curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${BLOOD_HOST}.tar.gz" -o "${tmp}/blood.tar.gz" \
+    && curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt" \
+    && (cd "${tmp}" && grep "  blood-${BLOOD_VERSION}-${BLOOD_HOST}.tar.gz\$" SHA256SUMS.txt | sed "s/blood-${BLOOD_VERSION}-${BLOOD_HOST}.tar.gz/blood.tar.gz/" | sha256sum -c -) \
+    && mkdir -p "/opt/blood/v${BLOOD_VERSION}" \
+    && tar -xzf "${tmp}/blood.tar.gz" -C "/opt/blood/v${BLOOD_VERSION}" \
+    && ln -sfn "/opt/blood/v${BLOOD_VERSION}/blood" /usr/local/bin/blood \
+    && chmod -R a+rX /opt/blood \
+    && rm -rf "${tmp}" \
+    && blood --version
+
 # Rename Ubuntu 24.04's default UID 1000 `ubuntu` user to `runner` with NOPASSWD sudo (ADR-0005),
 # and pre-create workspace, context, and named cache volume mountpoints owned by `runner:runner`
 # so Docker initializes fresh `tsf-cache-*` volumes with UID 1000 write permissions.
@@ -61,6 +80,8 @@ RUN usermod -l runner -d /home/runner -m ubuntu \
         /home/runner/.cargo/git \
         /home/runner/.cache/sccache \
         /home/runner/.cache/zig \
+        /home/runner/.cache/blood \
+        /home/runner/.blood \
         /home/runner/.cache/uv \
         /home/runner/go/pkg/mod \
         /home/runner/.local/share/pnpm/store \
@@ -80,6 +101,7 @@ RUN curl -fsSL https://sh.rustup.rs \
     && curl -fsSL https://claude.ai/install.sh | bash \
     && curl -fsSL https://antigravity.google/cli/install.sh | bash \
     && zig version \
+    && blood --version \
     && rustc --version \
     && cargo --version \
     && claude --version \

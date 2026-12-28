@@ -373,5 +373,6 @@ pub fn build_inception_project_entry(owner: InceptionOwner, slug: &str) -> Proje
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     }
 }

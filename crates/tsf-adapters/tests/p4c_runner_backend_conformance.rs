@@ -1309,6 +1309,7 @@ async fn tart_disk_replacement_with_identical_json_changes_image_revision_and_tr
         task_queue: "runner-macos".into(),
         isolation: RunnerIsolationProfile::DisposableVmSoftnet,
         timeout_minutes: Some(10),
+        model_candidates: Vec::new(),
     };
     let admitted = AdmittedExecutionPlan {
         run_id: RunId::from_parts(1_766_500_000_701, 701),
@@ -1453,6 +1454,7 @@ async fn docker_runner_backend_propagates_container_removal_failure() {
             task_queue: "runner-linux".into(),
             isolation: RunnerIsolationProfile::ContainerEgressGuarded,
             timeout_minutes: Some(10),
+            model_candidates: Vec::new(),
         },
     };
     let err = backend
@@ -1888,6 +1890,7 @@ async fn interactive_turn_tart_staging_uses_tars_and_task_abort_triggers_backend
         task_queue: "runner-macos".into(),
         isolation: RunnerIsolationProfile::DisposableVmSoftnet,
         timeout_minutes: Some(15),
+        model_candidates: Vec::new(),
     };
 
     let run_id = RunId::from_parts(1_766_500_000_801, 801);
@@ -2257,6 +2260,7 @@ esac
         task_queue: "runner-macos".into(),
         isolation: RunnerIsolationProfile::DisposableVmSoftnet,
         timeout_minutes: Some(15),
+        model_candidates: Vec::new(),
     };
 
     let docker_cfg = DockerSessionContainerConfig {
@@ -2781,6 +2785,7 @@ esac
         task_queue: "runner-macos".into(),
         isolation: RunnerIsolationProfile::DisposableVmSoftnet,
         timeout_minutes: Some(15),
+        model_candidates: Vec::new(),
     };
 
     // Part 1: Cooperative yield extracts guest continuation BEFORE `tart delete`!

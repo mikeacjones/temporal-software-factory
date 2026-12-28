@@ -4010,6 +4010,7 @@ impl ResolveExecutionPlanOutput {
                 task_queue: "runner-linux".to_string(),
                 isolation: RunnerIsolationProfile::ContainerEgressGuarded,
                 timeout_minutes: timeout,
+                model_candidates: Vec::new(),
             },
             RunnerPool::LinuxHeavy => ResolvedExecutionPlan {
                 platform_id: PlatformId("studio-linux-base".to_string()),
@@ -4025,6 +4026,7 @@ impl ResolveExecutionPlanOutput {
                 task_queue: "runner-linux".to_string(),
                 isolation: RunnerIsolationProfile::ContainerEgressGuarded,
                 timeout_minutes: timeout,
+                model_candidates: Vec::new(),
             },
             RunnerPool::MacosXcode => ResolvedExecutionPlan {
                 platform_id: PlatformId("studio-macos-xcode".to_string()),
@@ -4043,6 +4045,7 @@ impl ResolveExecutionPlanOutput {
                 task_queue: "runner-macos".to_string(),
                 isolation: RunnerIsolationProfile::DisposableVmSoftnet,
                 timeout_minutes: timeout,
+                model_candidates: Vec::new(),
             },
         };
         Self {

@@ -190,6 +190,7 @@ fn run_set_autonomy_with_trusted_root(
             dry_run,
             gh_bin: Some(gh_bin.to_path_buf()),
             acknowledge_protection_limitations: false,
+            force: false,
             json: true,
         },
         SetProjectAutonomyOptions {
@@ -2418,6 +2419,7 @@ probe = "always"
                 dry_run: false,
                 gh_bin: Some(fake_gh.clone()),
                 acknowledge_protection_limitations: false,
+                force: false,
                 json: true,
             },
             SetProjectAutonomyOptions {
@@ -2784,6 +2786,7 @@ probe = "always"
                 dry_run,
                 gh_bin: Some(fake_gh.clone()),
                 acknowledge_protection_limitations: false,
+                force: false,
                 json: true,
             },
             SetProjectAutonomyOptions {

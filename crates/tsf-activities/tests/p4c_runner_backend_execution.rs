@@ -1108,6 +1108,7 @@ artifacts_on_failure = ["web/test-results/**"]
         task_queue: "runner-linux".into(),
         isolation: RunnerIsolationProfile::ContainerEgressGuarded,
         timeout_minutes: Some(25),
+        model_candidates: Vec::new(),
     };
 
     let mut fail_cfg = RunnerCheckRunConfig::new(
@@ -1375,6 +1376,7 @@ exit 0
         task_queue: "runner-linux".into(),
         isolation: RunnerIsolationProfile::ContainerEgressGuarded,
         timeout_minutes: Some(15),
+        model_candidates: Vec::new(),
     };
 
     let head_sha = seed_repo_mirror(
@@ -1601,6 +1603,7 @@ exit 0
         task_queue: "runner-linux".into(),
         isolation: RunnerIsolationProfile::ContainerEgressGuarded,
         timeout_minutes: Some(20),
+        model_candidates: Vec::new(),
     };
 
     let head_sha = seed_repo_mirror(
@@ -1800,6 +1803,7 @@ checks = [
         task_queue: "runner-linux".into(),
         isolation: RunnerIsolationProfile::ContainerEgressGuarded,
         timeout_minutes: Some(20),
+        model_candidates: Vec::new(),
     };
 
     let mut check_cfg = RunnerCheckRunConfig::new(

@@ -1786,6 +1786,7 @@ pub fn synthesize_draft_project_entry(
         ticket_tracker: None,
         ticket_tracker_repository: None,
         operator_acknowledged_protection_limitations: false,
+        models: None,
     }
 }
 

@@ -126,6 +126,18 @@ impl LiveExecutionPlanResolver {
             .unwrap_or(HOST_MAX_TIMEOUT_MINUTES)
     }
 
+    fn resolve_project_models_override(
+        &self,
+        project_id: &str,
+    ) -> Option<tsf_policy::harness::StageModelsConfig> {
+        let raw = std::fs::read_to_string(&self.projects_path).ok()?;
+        let cfg = ProjectsConfig::from_toml_str(&raw).ok()?;
+        cfg.projects
+            .into_iter()
+            .find(|p| p.project_id == project_id)
+            .and_then(|p| p.models)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn read_pinned_repo_config(
         &self,
@@ -577,11 +589,44 @@ impl LiveExecutionPlanResolver {
                 }
             }
             ExecutionPlanTaskKind::Agent | ExecutionPlanTaskKind::InteractiveTurn => {
+                // Read `[models]` strictly from trusted `base_sha` when provided (never from an
+                // unmerged PR `head_sha`) so unreviewed PRs cannot downgrade their own cold brakes.
+                let trusted_base_cfg = if input
+                    .base_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                    && input.base_sha.as_deref() != input.commit_sha.as_deref()
+                {
+                    self.read_pinned_repo_config(
+                        input.workitem_id.as_deref(),
+                        Some(input.project_id.as_str()),
+                        eff_owner.as_deref(),
+                        eff_repo.as_deref(),
+                        input.git_host.as_deref(),
+                        input.base_sha.as_deref(),
+                        false,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                let trusted_repo_models = trusted_base_cfg
+                    .as_ref()
+                    .or(repo_cfg.as_ref())
+                    .and_then(|c| c.models.as_ref());
+                let host_models = self.resolve_project_models_override(&input.project_id);
+                let model_candidates = tsf_policy::harness::StageModelsConfig::resolve_layered(
+                    host_models.as_ref(),
+                    trusted_repo_models,
+                    input.task_name.as_deref(),
+                );
+
                 let req = match repo_cfg {
                     Some(cfg) => cfg.effective_runner_requirements(input.task_name.as_deref()),
                     None => portable_requirements_from_v1_pool(input.fallback_pool),
                 };
-                let plan = resolve_execution_plan(
+                let mut plan = resolve_execution_plan(
                     &req,
                     &descriptors,
                     &self.capacity_groups,
@@ -593,6 +638,7 @@ impl LiveExecutionPlanResolver {
                         err.to_string(),
                     )))
                 })?;
+                plan.model_candidates = model_candidates;
                 Ok(ResolveExecutionPlanOutput {
                     plan,
                     check_groups: Vec::new(),
@@ -635,6 +681,7 @@ pub fn default_fallback_execution_plan(
             task_queue: "runner-linux".to_string(),
             isolation: RunnerIsolationProfile::ContainerEgressGuarded,
             timeout_minutes: timeout,
+            model_candidates: Vec::new(),
         },
         RunnerPool::LinuxHeavy => ResolvedExecutionPlan {
             platform_id: PlatformId("studio-linux-base".to_string()),
@@ -650,6 +697,7 @@ pub fn default_fallback_execution_plan(
             task_queue: "runner-linux".to_string(),
             isolation: RunnerIsolationProfile::ContainerEgressGuarded,
             timeout_minutes: timeout,
+            model_candidates: Vec::new(),
         },
         RunnerPool::MacosXcode => ResolvedExecutionPlan {
             platform_id: PlatformId("studio-macos-xcode".to_string()),
@@ -668,6 +716,7 @@ pub fn default_fallback_execution_plan(
             task_queue: "runner-macos".to_string(),
             isolation: RunnerIsolationProfile::DisposableVmSoftnet,
             timeout_minutes: timeout,
+            model_candidates: Vec::new(),
         },
     };
     ResolveExecutionPlanOutput {

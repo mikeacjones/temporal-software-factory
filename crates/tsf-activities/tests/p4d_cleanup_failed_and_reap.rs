@@ -521,6 +521,7 @@ impl WorkflowRecoveryActivities {
                 task_queue: RUNNER_LINUX_TASK_QUEUE.to_string(),
                 isolation: RunnerIsolationProfile::DisposableVmSoftnet,
                 timeout_minutes: Some(30),
+                model_candidates: Vec::new(),
             },
             check_groups: Vec::new(),
         })
