@@ -44,6 +44,12 @@ pub struct HostConfig {
     /// so untrusted repository `.tsf.toml` files cannot authorize host plugins.
     #[serde(default)]
     pub lsp_plugins: Option<LspPluginsConfig>,
+    /// Optional path to a host-owned, git-tracked factory config directory containing
+    /// `repos/<git_host>/<owner>/<repo>/tsf.toml` and `skills/<id>/**` overlays (taking
+    /// precedence over in-repo `.tsf.toml` / `.tsf/skills/` so target repos stay clean).
+    /// Defaults to `<state_dir>/config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_configs_dir: Option<String>,
 }
 
 /// Supported Git host adapter implementations configured under `[git_hosts.<id>]` (Spec §2.3).
@@ -331,6 +337,13 @@ impl HostConfig {
         self.observability.validate()?;
         if let Some(lsp) = &self.lsp_plugins {
             lsp.validate().map_err(ConfigError::validation)?;
+        }
+        if let Some(dir) = &self.repo_configs_dir
+            && dir.trim().is_empty()
+        {
+            return Err(ConfigError::validation(
+                "repo_configs_dir must not be empty when set",
+            ));
         }
         Ok(())
     }

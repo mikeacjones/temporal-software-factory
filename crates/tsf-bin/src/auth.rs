@@ -1085,6 +1085,7 @@ pub fn default_host_config() -> HostConfig {
             otlp_endpoint: None,
         },
         lsp_plugins: None,
+        repo_configs_dir: None,
     }
 }
 

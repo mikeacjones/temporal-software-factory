@@ -1518,7 +1518,72 @@ pub fn extract_repo_base_skills_from_mirror(
     )
 }
 
+/// Walk `<skills_root>/<skill_id>/**` on the trusted host filesystem, rejecting symlinks and
+/// invalid skill IDs/relative paths.
+fn collect_host_repo_skills_dir(skills_root: &Path) -> BTreeMap<String, Vec<SkillFile>> {
+    let mut by_skill: BTreeMap<String, Vec<SkillFile>> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(skills_root) else {
+        return by_skill;
+    };
+    for entry in entries.flatten() {
+        let skill_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&skill_path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(skill_id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_skill_id(&skill_id) {
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![(skill_path.clone(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for child in rd.flatten() {
+                let child_path = child.path();
+                let Ok(cmeta) = fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                let Some(name) = child.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if cmeta.file_type().is_dir() {
+                    stack.push((child_path, rel));
+                } else if cmeta.file_type().is_file()
+                    && validate_skill_rel_path(&skill_id, &rel).is_ok()
+                    && let Ok(contents) = fs::read(&child_path)
+                {
+                    files.push(SkillFile {
+                        rel_path: rel,
+                        contents,
+                    });
+                }
+            }
+        }
+        if !files.is_empty() {
+            files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            by_skill.insert(skill_id, files);
+        }
+    }
+    by_skill
+}
+
 /// Provider-qualified [`extract_repo_base_skills_from_mirror`] (`P4H` P1-1).
+///
+/// Loads host-owned `<repo_configs_dir>/repos/<git_host>/<owner>/<repo>/skills/<skill_id>/**`
+/// first (taking precedence by `skill_id`), then falls back to any base-pinned `.tsf/skills/`
+/// inside the bare mirror so target repositories do not need to commit `.tsf/skills/`.
 pub fn extract_repo_base_skills_from_mirror_for_host(
     mirrors: &BareMirrorStore,
     git_host: &tsf_policy::identity::GitHostId,
@@ -1526,48 +1591,75 @@ pub fn extract_repo_base_skills_from_mirror_for_host(
     repo: &str,
     base_sha: &str,
 ) -> Vec<SkillBundle> {
-    let Ok(paths) =
-        mirrors.list_tree_paths_for_host(git_host, owner, repo, base_sha, ".tsf/skills")
-    else {
-        return Vec::new();
-    };
-    let mut by_skill: BTreeMap<String, Vec<SkillFile>> = BTreeMap::new();
-    for full_path in paths {
-        let Some(rest) = full_path.strip_prefix(".tsf/skills/") else {
-            continue;
-        };
-        let Some((skill_id, rel_path)) = rest.split_once('/') else {
-            continue;
-        };
-        if !is_valid_skill_id(skill_id) || validate_skill_rel_path(skill_id, rel_path).is_err() {
-            continue;
+    let mut by_skill: BTreeMap<String, (Vec<SkillFile>, bool)> = BTreeMap::new();
+
+    if let Ok(Some(repo_cfg_dir)) = mirrors.host_repo_config_dir_for_host(git_host, owner, repo) {
+        let host_skills = collect_host_repo_skills_dir(&repo_cfg_dir.join("skills"));
+        for (skill_id, files) in host_skills {
+            by_skill.insert(skill_id, (files, true));
         }
-        if let Ok(Some(contents)) =
-            mirrors.read_blob_for_host(git_host, owner, repo, base_sha, &full_path)
-        {
-            by_skill
-                .entry(skill_id.to_string())
-                .or_default()
-                .push(SkillFile {
-                    rel_path: rel_path.to_string(),
-                    contents,
-                });
+    }
+
+    if let Ok(paths) =
+        mirrors.list_tree_paths_for_host(git_host, owner, repo, base_sha, ".tsf/skills")
+    {
+        let mut git_by_skill: BTreeMap<String, Vec<SkillFile>> = BTreeMap::new();
+        for full_path in paths {
+            let Some(rest) = full_path.strip_prefix(".tsf/skills/") else {
+                continue;
+            };
+            let Some((skill_id, rel_path)) = rest.split_once('/') else {
+                continue;
+            };
+            if by_skill.contains_key(skill_id) {
+                continue;
+            }
+            if !is_valid_skill_id(skill_id) || validate_skill_rel_path(skill_id, rel_path).is_err()
+            {
+                continue;
+            }
+            if let Ok(Some(contents)) =
+                mirrors.read_blob_for_host(git_host, owner, repo, base_sha, &full_path)
+            {
+                git_by_skill
+                    .entry(skill_id.to_string())
+                    .or_default()
+                    .push(SkillFile {
+                        rel_path: rel_path.to_string(),
+                        contents,
+                    });
+            }
+        }
+        for (skill_id, files) in git_by_skill {
+            by_skill.insert(skill_id, (files, false));
         }
     }
 
     let mut bundles = Vec::with_capacity(by_skill.len());
-    for (id, mut files) in by_skill {
+    for (id, (mut files, from_host_config)) in by_skill {
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let digest = canonical_skill_files_sha256(&files);
         bundles.push(SkillBundle {
             entry: SkillManifestEntry {
                 id: id.clone(),
-                path: format!(".tsf/skills/{id}"),
+                path: if from_host_config {
+                    format!("host-config/skills/{id}")
+                } else {
+                    format!(".tsf/skills/{id}")
+                },
                 tier: SkillTier::RunnerCore,
-                version: "repo-base".into(),
+                version: if from_host_config {
+                    "host-config".into()
+                } else {
+                    "repo-base".into()
+                },
                 origin: SkillOrigin::TsfNative,
                 revision: base_sha.to_string(),
-                license: "repo-local".into(),
+                license: if from_host_config {
+                    "host-config".into()
+                } else {
+                    "repo-local".into()
+                },
                 content_sha256: digest,
                 protected: false,
                 model_invocable: true,

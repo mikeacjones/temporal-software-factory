@@ -2144,13 +2144,31 @@ impl RunnerAgentRunExecutor {
             Vec::new()
         };
 
+        let mut effective_immutable_globs = input.immutable_globs.clone();
+        {
+            let repo_git_host = input
+                .git_host
+                .as_deref()
+                .and_then(|raw| tsf_policy::identity::GitHostId::new(raw).ok())
+                .unwrap_or_else(tsf_policy::identity::GitHostId::github);
+            if BareMirrorStore::in_state_dir(&self.cfg.state_dir)
+                .has_host_repo_tsf_toml_for_host(&repo_git_host, &input.owner, &input.repo)
+            {
+                for pat in [".tsf.toml", ".tsf/**"] {
+                    if !effective_immutable_globs.iter().any(|g| g == pat) {
+                        effective_immutable_globs.push(pat.to_string());
+                    }
+                }
+            }
+        }
+
         let broker = HostMcpBroker::new(HostMcpBrokerConfig {
             run_id: input.run_id,
             project_id: input.project_id.clone(),
             role: input.role,
             state_dir: self.cfg.state_dir.clone(),
             max_screenshots,
-            immutable_globs: input.immutable_globs.clone(),
+            immutable_globs: effective_immutable_globs.clone(),
             ledger: Arc::clone(&self.cfg.ledger),
             context_data,
             guest_files: Arc::new(RunnerGuestFileReader::new(
@@ -2706,7 +2724,7 @@ impl RunnerAgentRunExecutor {
                                     && let Err(errs) = validate_wayfinder_committed_paths(
                                         wf_mode,
                                         &gs.changed_paths,
-                                        &input.immutable_globs,
+                                        &effective_immutable_globs,
                                     )
                                 {
                                     if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
@@ -2727,7 +2745,7 @@ impl RunnerAgentRunExecutor {
                                 if simp.changed && !gs.changed_paths.is_empty() {
                                     if let Err(errs) = validate_changed_paths(
                                         &gs.changed_paths,
-                                        &input.immutable_globs,
+                                        &effective_immutable_globs,
                                     ) {
                                         if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
                                             fallback_fault_code = Some(FaultCode::ForbiddenPath);
@@ -2799,7 +2817,7 @@ impl RunnerAgentRunExecutor {
                                 if is_optimized && !gs.changed_paths.is_empty() {
                                     if let Err(errs) = validate_changed_paths(
                                         &gs.changed_paths,
-                                        &input.immutable_globs,
+                                        &effective_immutable_globs,
                                     ) {
                                         if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
                                             fallback_fault_code = Some(FaultCode::ForbiddenPath);

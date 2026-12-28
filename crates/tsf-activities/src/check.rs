@@ -6203,15 +6203,12 @@ pub fn derive_verified_brake_coverage(
         return None;
     }
 
-    // Round 13 P1-1: Use `read_blob_at_verified_commit_from_git_dir` for BOTH head and base
-    // `.tsf.toml` reads so missing/unreadable commits fail closed (`None`), permitting absent
-    // `.tsf.toml` ONLY when the commit and its tree are verified!
-    let head_bytes = tsf_adapters::git_mirror::read_blob_at_verified_commit_from_git_dir(
-        &mirror_path,
-        &input.head_sha,
-        ".tsf.toml",
-    )
-    .ok()??;
+    // Round 13 P1-1: Use `mirrors.read_blob_at_verified_commit` for BOTH head and base
+    // `.tsf.toml` reads so missing/unreadable commits fail closed (`None`) while honoring
+    // host-owned `<repo_configs_dir>/repos/<git_host>/<owner>/<repo>/tsf.toml` overrides!
+    let head_bytes = mirrors
+        .read_blob_at_verified_commit(&input.owner, &input.repo, &input.head_sha, ".tsf.toml")
+        .ok()??;
     if !tsf_adapters::crypto::sha256_hex(&head_bytes).eq_ignore_ascii_case(cfg_sha) {
         return None;
     }
@@ -6230,12 +6227,9 @@ pub fn derive_verified_brake_coverage(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        let base_bytes_opt = tsf_adapters::git_mirror::read_blob_at_verified_commit_from_git_dir(
-            &mirror_path,
-            base_sha,
-            ".tsf.toml",
-        )
-        .ok()?;
+        let base_bytes_opt = mirrors
+            .read_blob_at_verified_commit(&input.owner, &input.repo, base_sha, ".tsf.toml")
+            .ok()?;
         if let Some(base_bytes) = base_bytes_opt {
             let base_str = std::str::from_utf8(&base_bytes).ok()?;
             let base_cfg = RepoConfig::from_toml_str(base_str).ok()?;

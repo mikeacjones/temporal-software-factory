@@ -2986,6 +2986,7 @@ pub fn parameterized_neutral_host_config(
             otlp_endpoint: None,
         },
         lsp_plugins: None,
+        repo_configs_dir: None,
     };
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)

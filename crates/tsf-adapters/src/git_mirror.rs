@@ -366,23 +366,110 @@ pub struct CheckoutStreamSummary {
     pub populated_submodules: Vec<PopulatedSubmodule>,
 }
 
-/// Host bare git mirror store (`<state_dir>/mirrors/`).
+/// Host bare git mirror store (`<state_dir>/mirrors/`), paired with optional host-owned
+/// repository factory config (`<repo_configs_dir>/repos/<git_host>/<owner>/<repo>/{tsf.toml,skills/}`).
 #[derive(Debug, Clone)]
 pub struct BareMirrorStore {
     mirrors_dir: PathBuf,
+    repo_configs_dir: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct HostRepoConfigsDirOnly {
+    #[serde(default)]
+    repo_configs_dir: Option<String>,
+}
+
+fn resolve_repo_configs_dir_for_state_dir(state_dir: &Path) -> PathBuf {
+    let host_toml_path = state_dir.join("host.toml");
+    if let Ok(raw) = fs::read_to_string(&host_toml_path)
+        && let Ok(parsed) = toml::from_str::<HostRepoConfigsDirOnly>(&raw)
+        && let Some(dir) = parsed.repo_configs_dir
+    {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    state_dir.join("config")
 }
 
 impl BareMirrorStore {
     /// Create a store rooted at an explicit `mirrors/` directory.
     pub fn new(mirrors_dir: impl Into<PathBuf>) -> Self {
+        let mirrors_dir = mirrors_dir.into();
+        let repo_configs_dir = mirrors_dir.parent().map(|p| p.join("config"));
         Self {
-            mirrors_dir: mirrors_dir.into(),
+            mirrors_dir,
+            repo_configs_dir,
         }
     }
 
-    /// Create a store rooted at `<state_dir>/mirrors`.
+    /// Create a store rooted at `<state_dir>/mirrors`, resolving host-owned repo configs from
+    /// `host.toml`'s `repo_configs_dir` when configured (defaulting to `<state_dir>/config`).
     pub fn in_state_dir(state_dir: &Path) -> Self {
-        Self::new(state_dir.join("mirrors"))
+        Self {
+            mirrors_dir: state_dir.join("mirrors"),
+            repo_configs_dir: Some(resolve_repo_configs_dir_for_state_dir(state_dir)),
+        }
+    }
+
+    /// Override the host-owned repository config root directory (`repos/<git_host>/<owner>/<repo>`).
+    pub fn with_repo_configs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.repo_configs_dir = Some(dir.into());
+        self
+    }
+
+    /// Compute the host-owned factory config directory for `(git_host, owner, repo)`:
+    /// `<repo_configs_dir>/repos/<git_host>/<owner>/<repo>`.
+    pub fn host_repo_config_dir_for_host(
+        &self,
+        git_host: &GitHostId,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Option<PathBuf>, GitMirrorError> {
+        validate_identifier(git_host.as_str())?;
+        validate_identifier(owner)?;
+        validate_identifier(repo)?;
+        Ok(self.repo_configs_dir.as_ref().map(|root| {
+            root.join("repos")
+                .join(git_host.as_str())
+                .join(owner)
+                .join(repo)
+        }))
+    }
+
+    /// Read a host-owned `tsf.toml` for `(git_host, owner, repo)` if present as a regular file
+    /// under `<repo_configs_dir>/repos/<git_host>/<owner>/<repo>/tsf.toml`.
+    pub fn read_host_repo_tsf_toml_for_host(
+        &self,
+        git_host: &GitHostId,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Option<Vec<u8>>, GitMirrorError> {
+        let Some(repo_cfg_dir) = self.host_repo_config_dir_for_host(git_host, owner, repo)? else {
+            return Ok(None);
+        };
+        let path = repo_cfg_dir.join("tsf.toml");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => Ok(Some(fs::read(&path)?)),
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(GitMirrorError::Io(err)),
+        }
+    }
+
+    /// Return `true` when `(git_host, owner, repo)` has a host-owned `tsf.toml` override.
+    pub fn has_host_repo_tsf_toml_for_host(
+        &self,
+        git_host: &GitHostId,
+        owner: &str,
+        repo: &str,
+    ) -> bool {
+        self.read_host_repo_tsf_toml_for_host(git_host, owner, repo)
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     /// Root `mirrors/` directory path.
@@ -520,6 +607,9 @@ impl BareMirrorStore {
     }
 
     /// Provider-qualified [`Self::read_blob`] (`P4H` P1-1, ADR-0020).
+    ///
+    /// For `.tsf.toml`, checks host-owned `<repo_configs_dir>/repos/<git_host>/<owner>/<repo>/tsf.toml`
+    /// first so target repositories do not need to commit factory configuration into git.
     pub fn read_blob_for_host(
         &self,
         git_host: &GitHostId,
@@ -531,6 +621,11 @@ impl BareMirrorStore {
         let mirror_path = self.repo_mirror_path_for_host(git_host, owner, repo)?;
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
+        }
+        if file_path.trim().trim_start_matches("./") == ".tsf.toml"
+            && let Some(host_bytes) = self.read_host_repo_tsf_toml_for_host(git_host, owner, repo)?
+        {
+            return Ok(Some(host_bytes));
         }
         read_blob_from_git_dir(&mirror_path, rev, file_path)
     }
@@ -588,6 +683,19 @@ impl BareMirrorStore {
         let mirror_path = self.repo_mirror_path_for_host(git_host, owner, repo)?;
         if !mirror_path.exists() {
             return Err(GitMirrorError::MirrorNotFound(mirror_path));
+        }
+        if file_path.trim().trim_start_matches("./") == ".tsf.toml" {
+            let trimmed = commit_sha.trim();
+            if trimmed.is_empty() || !git_commit_exists(&mirror_path, trimmed) {
+                return Err(GitMirrorError::GitCommandFailed {
+                    args: format!("cat-file -e {trimmed}^{{commit}}"),
+                    stderr: format!("commit '{trimmed}' not found in mirror"),
+                });
+            }
+            if let Some(host_bytes) = self.read_host_repo_tsf_toml_for_host(git_host, owner, repo)?
+            {
+                return Ok(Some(host_bytes));
+            }
         }
         read_blob_at_verified_commit_from_git_dir(&mirror_path, commit_sha, file_path)
     }
@@ -2010,5 +2118,132 @@ mod ephemeral_read_tests {
             !msg.contains("tokuser") && !msg.contains("SECRET_PASS") && !msg.contains("evil.example"),
             "P2 #3: error message MUST NOT leak raw config key or embedded credentials, got: {msg}"
         );
+    }
+
+    #[test]
+    fn fix58_host_repo_tsf_toml_and_skills_override_git_and_work_without_in_repo_tsf_files() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let cfg_repo = tmp.path().join("tsf-config");
+        let src_repo = tmp.path().join("clean-sdk");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&src_repo).unwrap();
+
+        // Clean target git repo with ZERO `.tsf.toml` and ZERO `.tsf/skills/`.
+        assert!(
+            Command::new("git")
+                .args(["init", "--initial-branch=main"])
+                .current_dir(&src_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(src_repo.join("README.md"), "# Clean SDK\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "add",
+                    ".",
+                ])
+                .current_dir(&src_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "initial",
+                ])
+                .current_dir(&src_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Configure `host.toml` pointing `repo_configs_dir` to our tracked config dir.
+        fs::write(
+            state_dir.join("host.toml"),
+            format!("repo_configs_dir = {:?}\n", cfg_repo.display().to_string()),
+        )
+        .unwrap();
+        let blood_cfg_dir = cfg_repo.join("repos/github/acme/clean-sdk");
+        fs::create_dir_all(blood_cfg_dir.join("skills/blood")).unwrap();
+        let host_toml_body = "version = 2\n[git]\nbase_branch = \"main\"\n[[checks]]\nname = \"check\"\ntier = \"hermetic\"\ncmd = \"true\"\n";
+        fs::write(blood_cfg_dir.join("tsf.toml"), host_toml_body).unwrap();
+        fs::write(
+            blood_cfg_dir.join("skills/blood/SKILL.md"),
+            "---\nname: blood\n---\nBlood language guide.\n",
+        )
+        .unwrap();
+
+        let store = BareMirrorStore::in_state_dir(&state_dir);
+        let synced = store
+            .sync_repo(&MirrorSyncRequest {
+                owner: "acme".into(),
+                repo: "clean-sdk".into(),
+                remote_url: src_repo.to_string_lossy().into_owned(),
+                auth: GitAuth::None,
+                extra_refspecs: vec![],
+                target_rev: None,
+            })
+            .unwrap();
+
+        // 1. Host `tsf.toml` is returned even though the git repo has NO `.tsf.toml`.
+        assert!(store.has_host_repo_tsf_toml_for_host(
+            &GitHostId::github(),
+            "acme",
+            "clean-sdk"
+        ));
+        let blob = store
+            .read_blob("acme", "clean-sdk", &synced.head_sha, ".tsf.toml")
+            .unwrap()
+            .expect("host tsf.toml must be served");
+        assert_eq!(String::from_utf8(blob).unwrap(), host_toml_body);
+
+        // 2. `read_blob_at_verified_commit` honors host `tsf.toml` on valid commits AND fails closed on unknown SHAs.
+        let verified = store
+            .read_blob_at_verified_commit("acme", "clean-sdk", &synced.head_sha, ".tsf.toml")
+            .unwrap()
+            .expect("verified commit must return host tsf.toml");
+        assert_eq!(String::from_utf8(verified).unwrap(), host_toml_body);
+        assert!(
+            store
+                .read_blob_at_verified_commit(
+                    "acme",
+                    "clean-sdk",
+                    "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                    ".tsf.toml"
+                )
+                .is_err(),
+            "unknown commit SHA must still fail closed"
+        );
+
+        // 3. Host `skills/blood/**` loads cleanly even though git has NO `.tsf/skills/`.
+        let skills = crate::stage_home::extract_repo_base_skills_from_mirror(
+            &store,
+            "acme",
+            "clean-sdk",
+            &synced.head_sha,
+        );
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].entry.id, "blood");
+        assert_eq!(skills[0].entry.version, "host-config");
+        assert_eq!(skills[0].files.len(), 1);
+        assert_eq!(skills[0].files[0].rel_path, "SKILL.md");
     }
 }
