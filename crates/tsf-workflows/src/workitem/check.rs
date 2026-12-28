@@ -767,7 +767,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
     pending: PendingCheck,
-) -> WorkflowResult<()> {
+) -> WorkflowResult<bool> {
     let eff_owner = pending
         .target_owner
         .clone()
@@ -861,7 +861,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
             s.last_fault_code = None;
             s.last_failed_check = None;
         });
-        return Ok(());
+        return Ok(true);
     }
 
     let effective_base_sha = if p2_skip_v2_active
@@ -974,7 +974,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     group_summary_md = md;
                     out
                 }
-                None => return Ok(()),
+                None => return Ok(false),
             },
         };
 
@@ -1044,7 +1044,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     clear_green_check_cache(s);
                 }
             });
-            return Ok(());
+            return Ok(false);
         }
 
         // Happy path: all deterministic checks passed!
@@ -1137,7 +1137,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     }
                 }
             });
-            return Ok(());
+            return Ok(false);
         }
 
         // Host free-SSD floor (< 80 GiB) refusal -> RunnerFault:DiskFloorRefused (0 strikes, tsf:ops + terminal-notifier)
@@ -1197,7 +1197,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     clear_green_check_cache(s);
                 }
             });
-            return Ok(());
+            return Ok(false);
         }
 
         // Evaluate six-gate pre-fix failure triage (Spec §2.3).
@@ -1268,7 +1268,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 )
                 .await?
                 {
-                    None => return Ok(()),
+                    None => return Ok(false),
                     Some((rerun_out, rerun_md)) => {
                         if rerun_md.is_some() {
                             group_summary_md = rerun_md;
@@ -1383,7 +1383,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         }
                     }
                 });
-                return Ok(());
+                return Ok(false);
             }
 
             TriageDecision::RequestBaseCheck { base_sha, .. } => {
@@ -1464,7 +1464,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                                     )
                                     .await?
                                     {
-                                        ChildCheckResult::Cancelled => return Ok(()),
+                                        ChildCheckResult::Cancelled => return Ok(false),
                                         ChildCheckResult::Completed {
                                             output: out,
                                             executed_platform_id,
@@ -1585,7 +1585,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     };
 
                 match base_exec {
-                    None => return Ok(()),
+                    None => return Ok(false),
                     Some((base_out, base_group_summary_md)) => {
                         let (base_result, base_sig, base_conclusion, base_health) =
                             if base_out.passed {
@@ -1771,7 +1771,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         clear_green_check_cache(s);
                     }
                 });
-                return Ok(());
+                return Ok(false);
             }
 
             TriageDecision::WakeRework {
@@ -1870,7 +1870,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         clear_green_check_cache(s);
                     }
                 });
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -1887,7 +1887,7 @@ async fn finalize_climb_check_flow(
     climb_name: &str,
     check_out: ExecuteCheckRunOutput,
     _failure_sig_hash: Option<String>,
-) -> WorkflowResult<()> {
+) -> WorkflowResult<bool> {
     let orch_short = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
@@ -1972,7 +1972,7 @@ async fn finalize_climb_check_flow(
                             )
                             .await?
                             {
-                                ChildCheckResult::Cancelled => return Ok(()),
+                                ChildCheckResult::Cancelled => return Ok(false),
                                 ChildCheckResult::Completed {
                                     output: out,
                                     executed_platform_id,
@@ -2084,7 +2084,7 @@ async fn finalize_climb_check_flow(
             };
 
         let Some(base_out) = base_climb_out else {
-            return Ok(());
+            return Ok(false);
         };
         if !base_out.passed || base_out.climb_measurement.is_none() {
             let reason = if let Some(ref f) = base_out.forbidden_path_failure {
@@ -2158,7 +2158,7 @@ async fn finalize_climb_check_flow(
                 s.last_fault_code = Some(FaultCode::BaseBranchBroken);
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
             });
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(ref measurement) = base_out.climb_measurement {
@@ -2267,5 +2267,5 @@ async fn finalize_climb_check_flow(
         });
     }
 
-    Ok(())
+    Ok(false)
 }

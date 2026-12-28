@@ -2427,7 +2427,8 @@ impl WorkItemWorkflow {
                     s.phase_label = "running_check".into();
                     s.stall_deadline_ms = None;
                 });
-                run_check_with_six_gate_triage(ctx, &input, pending).await?;
+                let skipped_redundant_green_check =
+                    run_check_with_six_gate_triage(ctx, &input, pending).await?;
                 if ctx.state(|s| s.closed) {
                     break;
                 }
@@ -2444,8 +2445,23 @@ impl WorkItemWorkflow {
                     // M5/M6 inserted `AutomatedReview` (`fetch_review_context` -> child `RunWorkflow`
                     // -> `publish_review_effects`) and automated `Rework`.
                     if ctx.patched("m5-post-check-review-and-rework") {
-                        let skip_downstream_after_cancel = check_superseded_or_cancelled
+                        let mut skip_downstream_after_cancel = check_superseded_or_cancelled
                             && ctx.patched("fix-cancelled-check-skip-downstream-v1");
+                        // Fix #44: Brake-only `/tsf retry` can skip a redundant already-green
+                        // `tsf/check` without incrementing `completed_check_runs`; that is NOT a
+                        // cancellation, so still enqueue downstream `AdversarialVerify`/`Review`
+                        // unless an operator rework/check superseded it in the meantime.
+                        if skip_downstream_after_cancel
+                            && skipped_redundant_green_check
+                            && ctx.state(|s| {
+                                s.pending_rework.is_none()
+                                    && s.pending_pr_rework.is_none()
+                                    && s.pending_check.is_none()
+                            })
+                            && ctx.patched("fix-skip-redundant-check-enqueue-downstream-v1")
+                        {
+                            skip_downstream_after_cancel = false;
+                        }
                         let p2b_adversarial = ctx.patched("p2b-post-check-adversarial-verify");
                         let p4h_qualified_review_keys =
                             ctx.patched(P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
