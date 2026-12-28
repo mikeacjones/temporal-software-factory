@@ -222,6 +222,7 @@ impl WorkItemWorkflow {
         self.last_halted_rework = None;
         self.stall_deadline_ms = None;
         self.clean_rebase_carry_forward = None;
+        self.arbiter_only_resume_sha = None;
     }
 
     /// Reset the rework epoch and optionally queue removal of `needs-human`, `tsf:fault`,

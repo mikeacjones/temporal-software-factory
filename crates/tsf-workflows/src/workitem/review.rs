@@ -1161,6 +1161,58 @@ pub(crate) async fn run_automated_review_task(
     else {
         return Ok(());
     };
+    let arbiter_only_resume = ctx.state_mut(|s| {
+        if s.arbiter_only_resume_sha.as_deref() == Some(prepared.context.head_sha.as_str()) {
+            s.arbiter_only_resume_sha = None;
+            true
+        } else {
+            false
+        }
+    });
+    if arbiter_only_resume {
+        let synthetic_run_id = allocate_deterministic_run_id(ctx);
+        let synthetic_out = crate::activities::ExecuteAgentRunOutput {
+            run_id: synthetic_run_id,
+            succeeded: true,
+            harness: None,
+            model: None,
+            observed_model_family: None,
+            rebind_cli_slot: None,
+            proposal: Some(RunProposal::ReviewVerdict(
+                tsf_policy::mcp::ReviewVerdictProposal {
+                    blocking: Vec::new(),
+                    judgement_calls: Vec::new(),
+                },
+            )),
+            failure_bucket: None,
+            fault_code: None,
+            error_detail: None,
+            quota_exhausted_reset_ms: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            bundle_path: None,
+            proposal_path: None,
+            transcript_path: None,
+            hooks_path: None,
+            manifest_path: None,
+            staged_artifact_ids: Vec::new(),
+            discoveries_recorded: 0,
+            num_turns: 0,
+            usage: Default::default(),
+            duration_ms: 0,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+        };
+        return finish_automated_review_run_inner(
+            ctx,
+            input,
+            pending,
+            prepared,
+            ChildAgentResult::Completed(Box::new(synthetic_out)),
+            true,
+        )
+        .await;
+    }
     let agent_res = execute_child_agent_run(
         ctx,
         input,
@@ -1174,7 +1226,7 @@ pub(crate) async fn run_automated_review_task(
         "AutomatedReview superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
     )
     .await?;
-    finish_automated_review_run(ctx, input, pending, prepared, agent_res).await
+    finish_automated_review_run_inner(ctx, input, pending, prepared, agent_res, false).await
 }
 
 pub(crate) async fn finish_automated_review_run(
@@ -1183,6 +1235,17 @@ pub(crate) async fn finish_automated_review_run(
     pending: PendingReview,
     prepared: PreparedAutomatedReview,
     agent_res: ChildAgentResult,
+) -> WorkflowResult<()> {
+    finish_automated_review_run_inner(ctx, input, pending, prepared, agent_res, false).await
+}
+
+async fn finish_automated_review_run_inner(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingReview,
+    prepared: PreparedAutomatedReview,
+    agent_res: ChildAgentResult,
+    arbiter_only_resume: bool,
 ) -> WorkflowResult<()> {
     let PreparedAutomatedReview {
         eff_owner,
@@ -1292,16 +1355,17 @@ pub(crate) async fn finish_automated_review_run(
                         || (!is_companion
                             && s.last_adversarial_conclusion == Some(CheckRunConclusion::Failure))
                 });
-                let can_polish_now = !blocked_by_parallel_adv && polish_choice.is_some();
+                let can_polish_now = !arbiter_only_resume && !blocked_by_parallel_adv && polish_choice.is_some();
                 let defer_handoff_for_arbiter = !blocked_by_parallel_adv
                     && p2_arbiter
                     && is_clean
                     && input.kind.is_ticket_workitem()
                     && !is_paused
-                    && !verdict.judgement_calls.is_empty();
+                    && (!verdict.judgement_calls.is_empty() || arbiter_only_resume);
                 let p4i_external_ci_gate =
                     !is_companion && ctx.patched(super::P4I_EXTERNAL_CI_GATE_PATCH);
-                let initial_handoff_to_human_review = !blocked_by_parallel_adv
+                let initial_handoff_to_human_review = !arbiter_only_resume
+                    && !blocked_by_parallel_adv
                     && input.kind.is_ticket_workitem()
                     && (input.autonomy_mode == AutonomyMode::HumanMerge
                         || force_human_merge
@@ -1312,45 +1376,50 @@ pub(crate) async fn finish_automated_review_run(
                     && !can_polish_now
                     && !p4i_external_ci_gate;
 
-                let pub_out = publish_review_effects(
-                    ctx,
-                    PublishReviewEffectsInput {
-                        run_id: agent_out.run_id,
-                        workitem_id: input.workitem_id.clone(),
-                        project_id: input.project_id.clone(),
-                        owner: eff_owner.clone(),
-                        repo: eff_repo.clone(),
-                        git_host: pending.target_git_host.clone(),
-                        kind: input.kind,
-                        pr_number: context.pr_number,
-                        issue_number: pending.issue_number,
-                        head_sha: context.head_sha.clone(),
-                        base_sha: context.base_sha.clone(),
-                        epoch_id,
-                        pool: input.default_pool,
-                        harness: agent_out.harness,
-                        model: agent_out.model.clone(),
-                        duration_ms: agent_out.duration_ms,
-                        started_at_ms: agent_out.started_at_ms,
-                        finished_at_ms: agent_out.finished_at_ms,
-                        usage: agent_out.usage.clone(),
-                        effect: ReviewEffectKind::Verdict {
-                            verdict: verdict.clone(),
-                            handoff_to_human_review: initial_handoff_to_human_review,
-                            operator_login: operator_login.clone(),
-                        },
-                    },
-                )
-                .await?;
-
-                let conclusion = pub_out.conclusion.unwrap_or(if is_clean {
-                    CheckRunConclusion::Success
+                let (conclusion, mut handoff_merge_conflict) = if arbiter_only_resume {
+                    (CheckRunConclusion::Success, false)
                 } else {
-                    CheckRunConclusion::Failure
-                });
+                    let pub_out = publish_review_effects(
+                        ctx,
+                        PublishReviewEffectsInput {
+                            run_id: agent_out.run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: eff_owner.clone(),
+                            repo: eff_repo.clone(),
+                            git_host: pending.target_git_host.clone(),
+                            kind: input.kind,
+                            pr_number: context.pr_number,
+                            issue_number: pending.issue_number,
+                            head_sha: context.head_sha.clone(),
+                            base_sha: context.base_sha.clone(),
+                            epoch_id,
+                            pool: input.default_pool,
+                            harness: agent_out.harness,
+                            model: agent_out.model.clone(),
+                            duration_ms: agent_out.duration_ms,
+                            started_at_ms: agent_out.started_at_ms,
+                            finished_at_ms: agent_out.finished_at_ms,
+                            usage: agent_out.usage.clone(),
+                            effect: ReviewEffectKind::Verdict {
+                                verdict: verdict.clone(),
+                                handoff_to_human_review: initial_handoff_to_human_review,
+                                operator_login: operator_login.clone(),
+                            },
+                        },
+                    )
+                    .await?;
+                    (
+                        pub_out.conclusion.unwrap_or(if is_clean {
+                            CheckRunConclusion::Success
+                        } else {
+                            CheckRunConclusion::Failure
+                        }),
+                        pub_out.merge_conflict,
+                    )
+                };
 
                 let mut already_handed_off = initial_handoff_to_human_review;
-                let mut handoff_merge_conflict = pub_out.merge_conflict;
                 let mut arbiter_rework_findings: Option<Vec<ReviewFinding>> = None;
                 let mut arbiter_escalated_human = false;
                 let mut arbiter_note: Option<String> = None;
@@ -1630,6 +1699,93 @@ pub(crate) async fn finish_automated_review_run(
                                                 arbiter_escalated_human = true;
                                                 arbiter_note = Some(
                                                     "judgement-call arbiter returned invalid dispositions; degraded gracefully to human review"
+                                                        .into(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(ChildAgentResult::Completed(ref arb_out))
+                                        if arb_out.fault_code == Some(FaultCode::QuotaExhausted)
+                                            && ctx.patched("fix-arbiter-quota-pause-v1") =>
+                                    {
+                                        // Fix #57: Quota exhaustion during the lightweight arbiter must
+                                        // park on `tsf:paused-quota` until reset and resume ONLY the
+                                        // arbiter (never permanently demoting a clean PR to human review!).
+                                        let now_ms = deterministic_workflow_time_ms(ctx);
+                                        let max_wait_ms =
+                                            input.timing.max_quota_pause_secs.saturating_mul(1_000);
+                                        match evaluate_quota_pause(
+                                            now_ms,
+                                            arb_out.quota_exhausted_reset_ms,
+                                            max_wait_ms,
+                                        ) {
+                                            QuotaPauseDecision::SleepUntil {
+                                                resume_at_ms, ..
+                                            } => {
+                                                publish_review_effects(
+                                                    ctx,
+                                                    PublishReviewEffectsInput {
+                                                        run_id: arb_out.run_id,
+                                                        workitem_id: input.workitem_id.clone(),
+                                                        project_id: input.project_id.clone(),
+                                                        owner: eff_owner,
+                                                        repo: eff_repo,
+                                                        git_host: pending.target_git_host.clone(),
+                                                        kind: input.kind,
+                                                        pr_number: context.pr_number,
+                                                        issue_number: pending.issue_number,
+                                                        head_sha: context.head_sha.clone(),
+                                                        base_sha: context.base_sha,
+                                                        epoch_id,
+                                                        pool: input.default_pool,
+                                                        harness: arb_out.harness,
+                                                        model: arb_out.model.clone(),
+                                                        duration_ms: arb_out.duration_ms,
+                                                        started_at_ms: arb_out.started_at_ms,
+                                                        finished_at_ms: arb_out.finished_at_ms,
+                                                        usage: arb_out.usage.clone(),
+                                                        effect: ReviewEffectKind::QuotaPaused {
+                                                            resets_at_ms: Some(resume_at_ms),
+                                                            escalate_needs_human: false,
+                                                            operator_login,
+                                                            reason: "judgement-call arbiter harness quota exhausted; sleeping until quota reset"
+                                                                .into(),
+                                                        },
+                                                    },
+                                                )
+                                                .await?;
+                                                ctx.state_mut(|s| {
+                                                    s.phase_label = "paused_quota".into();
+                                                    s.quota_resume_at_ms = Some(resume_at_ms);
+                                                    s.quota_resume_review = Some(pending);
+                                                    s.arbiter_only_resume_sha =
+                                                        Some(context.head_sha);
+                                                    s.last_fault_code =
+                                                        Some(FaultCode::QuotaExhausted);
+                                                });
+                                                return Ok(());
+                                            }
+                                            QuotaPauseDecision::EscalateNeedsHuman { .. } => {
+                                                if !superseded_blocking_ids.is_empty() {
+                                                    let _ = try_apply_judgement_call_dispositions(
+                                                        ctx,
+                                                        ApplyJudgementCallDispositionsInput {
+                                                            owner: eff_owner.clone(),
+                                                            repo: eff_repo.clone(),
+                                                            pr_number: context.pr_number,
+                                                            head_sha: context.head_sha.clone(),
+                                                            operator_login: operator_login.clone(),
+                                                            dispositions: Vec::new(),
+                                                            superseded_blocking_thread_ids:
+                                                                superseded_blocking_ids,
+                                                        },
+                                                    )
+                                                    .await;
+                                                }
+                                                force_human_merge = true;
+                                                arbiter_escalated_human = true;
+                                                arbiter_note = Some(
+                                                    "judgement-call arbiter quota reset exceeds pause cap; degraded gracefully to human review"
                                                         .into(),
                                                 );
                                             }

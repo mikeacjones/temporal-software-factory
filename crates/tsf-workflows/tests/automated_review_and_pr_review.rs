@@ -267,33 +267,51 @@ impl ScriptedReviewWorkflowActivities {
                         started_at_ms: 2100,
                         finished_at_ms: 2120,
                     }),
-                    Some(Err(fault)) => Ok(ExecuteAgentRunOutput {
-                        run_id: input.run_id,
-                        succeeded: false,
-                        harness: Some(harness),
-                        model: Some(model),
-                        observed_model_family: None,
-                        rebind_cli_slot: None,
-                        proposal: None,
-                        failure_bucket: Some(FailureBucket::TaskFailure),
-                        fault_code: Some(fault),
-                        error_detail: Some(format!("scripted arbiter failure: {}", fault.as_str())),
-                        quota_exhausted_reset_ms: None,
-                        runner_failure: None,
-                        disk_floor_refused: None,
-                        bundle_path: None,
-                        proposal_path: None,
-                        transcript_path: None,
-                        hooks_path: None,
-                        manifest_path: None,
-                        staged_artifact_ids: vec![],
-                        discoveries_recorded: 0,
-                        num_turns: 1,
-                        usage: UsageStats::default(),
-                        duration_ms: 20,
-                        started_at_ms: 2100,
-                        finished_at_ms: 2120,
-                    }),
+                    Some(Err(fault)) => {
+                        let reset_ms = if fault == FaultCode::QuotaExhausted {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as u64;
+                            Some(now_ms + 150)
+                        } else {
+                            None
+                        };
+                        Ok(ExecuteAgentRunOutput {
+                            run_id: input.run_id,
+                            succeeded: false,
+                            harness: Some(harness),
+                            model: Some(model),
+                            observed_model_family: None,
+                            rebind_cli_slot: None,
+                            proposal: None,
+                            failure_bucket: Some(if fault == FaultCode::QuotaExhausted {
+                                FailureBucket::PolicyStop
+                            } else {
+                                FailureBucket::TaskFailure
+                            }),
+                            fault_code: Some(fault),
+                            error_detail: Some(format!(
+                                "scripted arbiter failure: {}",
+                                fault.as_str()
+                            )),
+                            quota_exhausted_reset_ms: reset_ms,
+                            runner_failure: None,
+                            disk_floor_refused: None,
+                            bundle_path: None,
+                            proposal_path: None,
+                            transcript_path: None,
+                            hooks_path: None,
+                            manifest_path: None,
+                            staged_artifact_ids: vec![],
+                            discoveries_recorded: 0,
+                            num_turns: 1,
+                            usage: UsageStats::default(),
+                            duration_ms: 20,
+                            started_at_ms: 2100,
+                            finished_at_ms: 2120,
+                        })
+                    }
                     None => {
                         panic!("unexpected JudgementCallArbiter invocation with empty arbiter_queue")
                     }
@@ -3302,6 +3320,211 @@ async fn human_merge_handoff_merge_conflict_holds_draft_and_triggers_conflict_re
             );
             assert_eq!(snap.completed_review_runs, 2);
             assert!(!state.lock().unwrap().pr_is_draft);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fix57_judgement_call_arbiter_quota_exhausted_pauses_and_resumes_only_arbiter_into_automerge()
+{
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let jc_thread = OpenReviewThread {
+        thread_id: "PRRT_jc_quota_1".into(),
+        path: "src/lib.rs".into(),
+        line: Some(12),
+        author_login: "tsf-factory[bot]".into(),
+        body: "**[Judgement call]** Inline helper could be extracted.".into(),
+        is_resolved: false,
+    };
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([ScriptedCodingReply {
+            harness: HarnessKind::Agy,
+            model: "gemini-4-neon-high".into(),
+            landed_sha: "sha-arbiter-quota-1".into(),
+        }]),
+        review_queue: VecDeque::from([ReviewVerdictProposal {
+            blocking: vec![],
+            judgement_calls: vec![ReviewFinding {
+                repo: "demo".into(),
+                path: "src/lib.rs".into(),
+                start_line: 12,
+                end_line: 14,
+                message: "Inline helper could be extracted.".into(),
+                suggestion: None,
+            }],
+        }]),
+        open_threads_queue: VecDeque::from([
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![jc_thread.clone()],
+                superseded_blocking_threads: vec![],
+                prior_accepted_arbiter_decisions: vec![],
+            },
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![jc_thread],
+                superseded_blocking_threads: vec![],
+                prior_accepted_arbiter_decisions: vec![],
+            },
+        ]),
+        arbiter_queue: VecDeque::from([
+            Err(FaultCode::QuotaExhausted),
+            Ok(JudgementCallDispositionsProposal {
+                summary: "Trade-off is reasonable; accepting after quota reset.".into(),
+                dispositions: vec![JudgementCallDisposition {
+                    thread_id: "PRRT_jc_quota_1".into(),
+                    action: JudgementCallAction::Accept,
+                    reply: "Keeping inline is clearer.".into(),
+                    rework_instruction: None,
+                }],
+            }),
+        ]),
+        pr_is_draft: true,
+        pr_base_sha: "base-000".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 857);
+            let mut wf_input = make_workitem_input(
+                wf_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_input.autonomy_mode = AutonomyMode::AutonomousSquash;
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-857".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(857),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..160 {
+                if !state.lock().unwrap().automerge_calls.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(
+                    st.automerge_calls.len(),
+                    1,
+                    "quota-paused arbiter must wake after reset and proceed to autonomous merge"
+                );
+                let review_runs = st
+                    .observed_agent_inputs
+                    .iter()
+                    .filter(|i| i.role == AgentTaskRole::AutomatedReview)
+                    .count();
+                let arbiter_runs = st
+                    .observed_agent_inputs
+                    .iter()
+                    .filter(|i| i.role == AgentTaskRole::JudgementCallArbiter)
+                    .count();
+                assert_eq!(
+                    review_runs, 1,
+                    "resuming after arbiter quota pause must NOT re-run full AutomatedReview"
+                );
+                assert_eq!(
+                    arbiter_runs, 2,
+                    "JudgementCallArbiter should run twice (initial QuotaExhausted + post-reset success)"
+                );
+                assert!(
+                    st.published_reviews
+                        .iter()
+                        .any(|r| matches!(r.effect, ReviewEffectKind::QuotaPaused { .. })),
+                    "expected ReviewEffectKind::QuotaPaused on arbiter QuotaExhausted"
+                );
+                assert!(
+                    !st.published_reviews
+                        .iter()
+                        .any(|r| matches!(r.effect, ReviewEffectKind::HandoffToHumanReview { .. })),
+                    "quota-paused arbiter must NEVER demote clean PR to human review"
+                );
+            }
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

@@ -392,6 +392,8 @@ pub struct WorkItemCarryOverState {
     pub pending_pr_rework: Option<PendingPrRework>,
     #[serde(default)]
     pub quota_resume_review: Option<PendingReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbiter_only_resume_sha: Option<String>,
     #[serde(default)]
     pub last_review_conclusion: Option<CheckRunConclusion>,
     #[serde(default)]
@@ -1192,6 +1194,7 @@ pub struct WorkItemWorkflow {
     pub(crate) pending_skip_review: Option<PendingSkipReview>,
     pub(crate) pending_pr_rework: Option<PendingPrRework>,
     pub(crate) quota_resume_review: Option<PendingReview>,
+    pub(crate) arbiter_only_resume_sha: Option<String>,
     pub(crate) last_review_conclusion: Option<CheckRunConclusion>,
     pub(crate) last_review_blocking_count: u32,
     pub(crate) last_review_findings: Vec<ReviewFinding>,
@@ -1356,6 +1359,7 @@ impl WorkItemWorkflow {
         self.pending_skip_review = carried.pending_skip_review;
         self.pending_pr_rework = carried.pending_pr_rework;
         self.quota_resume_review = carried.quota_resume_review;
+        self.arbiter_only_resume_sha = carried.arbiter_only_resume_sha;
         self.last_review_conclusion = carried.last_review_conclusion;
         self.last_review_blocking_count = carried.last_review_blocking_count;
         self.last_review_findings = carried.last_review_findings;
@@ -1483,6 +1487,7 @@ impl WorkItemWorkflow {
             pending_skip_review: self.pending_skip_review.clone(),
             pending_pr_rework: self.pending_pr_rework.clone(),
             quota_resume_review: self.quota_resume_review.clone(),
+            arbiter_only_resume_sha: self.arbiter_only_resume_sha.clone(),
             last_review_conclusion: self.last_review_conclusion,
             last_review_blocking_count: self.last_review_blocking_count,
             last_review_findings: self.last_review_findings.clone(),
