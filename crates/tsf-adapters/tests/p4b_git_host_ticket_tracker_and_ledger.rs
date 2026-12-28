@@ -925,6 +925,12 @@ fn github_rulesets_and_protection_floor_reject_missing_integration_id_for_autono
     // 1. Full native rulesets WITH integration_id=77777 pass autonomous_squash.
     let (branch_spec, tags_spec) =
         desired_github_rulesets_from_intent(&auto_intent, Some(77777), MergeMethod::Squash);
+    let pr_gate_spec = tsf_adapters::github_rulesets::desired_github_pr_gate_ruleset(
+        &auto_intent,
+        Some(77777),
+        MergeMethod::Squash,
+    )
+    .expect("companion tsf-default-branch-pr spec");
     assert_eq!(branch_spec.name, DEFAULT_BRANCH_RULESET_NAME);
     assert_eq!(branch_spec.bypass_actors.len(), 1);
     assert_eq!(branch_spec.bypass_actors[0].actor_id, REPOSITORY_ADMIN_ROLE_ID);
@@ -951,6 +957,15 @@ fn github_rulesets_and_protection_floor_reject_missing_integration_id_for_autono
             conditions: tags_spec.conditions.clone(),
             bypass_actors: tags_spec.bypass_actors.clone(),
             rules: tags_spec.rules.clone(),
+        },
+        ExistingGitHubRuleset {
+            id: 3,
+            name: pr_gate_spec.name.clone(),
+            target: pr_gate_spec.target.clone(),
+            enforcement: pr_gate_spec.enforcement.clone(),
+            conditions: pr_gate_spec.conditions.clone(),
+            bypass_actors: pr_gate_spec.bypass_actors.clone(),
+            rules: pr_gate_spec.rules.clone(),
         },
     ];
     let full_report =

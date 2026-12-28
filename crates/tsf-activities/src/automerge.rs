@@ -20,7 +20,8 @@ use tsf_policy::console_contracts_v2::RequiredStatusChecksSnapshot;
 use tsf_adapters::git_host::{ConditionalMergeRequest, GitHost};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
-    CleanHostRebaseOutcome, CleanHostRebaseRequest, rebase_clean_signed_branch_in_mirror,
+    CleanHostRebaseOutcome, CleanHostRebaseRequest, CleanHostSquashOutcome, CleanHostSquashRequest,
+    rebase_clean_signed_branch_in_mirror, squash_clean_signed_branch_in_mirror,
 };
 use tsf_adapters::github::{GitHubAppClient, HumanSurface, OpsFaultReport, TokenScope};
 use tsf_adapters::github_automerge::{
@@ -861,9 +862,159 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
             }
 
             // 5. Synchronous conditional merge with base-anchored `[git].merge_method`
-            //    (`"rebase"` default, `"merge"`, or opt-in `"squash"`) and `expected_head_sha` (`#76`, `#129` P1 #8).
+            //    (`"rebase"` default, `"merge"`, or `"squash"`) and `expected_head_sha` (`#76`, `#129` P1 #8).
+            //
+            // Fix #61: When `[git].merge_method = "squash"` and host SSH signing is configured,
+            // squash the PR branch locally into a single PR-linked (`(#<pr_number>)`) Ed25519
+            // SSH-signed human commit (`Author = human`, `Committer = human`, zero
+            // `tsf-factory[bot]` authorship, portable across git hosts), verify deterministically
+            // with zero-token Stage-2 carry-forward, and fast-forward `base_branch` via
+            // `MergeMethod::Rebase` (`PATCH /git/refs/heads/<base>`, `force: false`).
             let merge_method =
                 self.resolve_repo_merge_method(&input.owner, &input.repo, &input.base_sha);
+            let mut api_merge_method = merge_method;
+            if merge_method == MergeMethod::Squash
+                && !pr.head_ref.is_empty()
+                && !pr.base_ref.is_empty()
+                && let Some(ref cr) = self.clean_rebase
+            {
+                let mirror_path_res = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
+                    .repo_mirror_path(&input.owner, &input.repo);
+                let now_secs = current_unix_secs();
+                let scope = TokenScope::for_repo(&input.repo).with_permission("contents", "write");
+                match (
+                    mirror_path_res,
+                    cr.secret_store.read_secret(&cr.signing_key_account),
+                ) {
+                    (Ok(mirror_path), Ok(pem_bytes)) if mirror_path.exists() => {
+                        if let Ok(pem_str) = std::str::from_utf8(&pem_bytes)
+                            && let Ok(signer) = SshCommitSigner::from_openssh_pem(pem_str)
+                            && let Ok(tok) = cr
+                                .github_app_client
+                                .installation_token(&input.owner, &scope, now_secs)
+                                .await
+                        {
+                            let remote_url = match &cr.git_remote_base_url {
+                                Some(base) => format!(
+                                    "{}/{}/{}.git",
+                                    base.trim_end_matches('/'),
+                                    input.owner,
+                                    input.repo
+                                ),
+                                None => format!(
+                                    "https://github.com/{}/{}.git",
+                                    input.owner, input.repo
+                                ),
+                            };
+                            let squash_req = CleanHostSquashRequest {
+                                mirror_path,
+                                remote_url,
+                                auth: GitAuth::HttpsBearerToken(tok.as_str().to_string().into()),
+                                branch_name: pr.head_ref.clone(),
+                                base_branch: pr.base_ref.clone(),
+                                expected_head_sha: input.head_sha.clone(),
+                                committer_name: cr.committer_name.clone(),
+                                committer_email: cr.committer_email.clone(),
+                                timestamp_secs: now_secs as i64,
+                                pr_number: input.pr_number,
+                                pr_title: pr.title.clone(),
+                                issue_number: input.issue_number,
+                            };
+                            match squash_clean_signed_branch_in_mirror(&squash_req, &signer) {
+                                Ok(CleanHostSquashOutcome::Squashed {
+                                    new_head_sha,
+                                    new_base_sha,
+                                    identical_diff_sha256,
+                                    ..
+                                }) => {
+                                    let carry_forward =
+                                        identical_diff_sha256.map(|diff_sha| {
+                                            CleanRebaseCarryForward {
+                                                prior_head_sha: input.head_sha.clone(),
+                                                new_base_sha: new_base_sha.clone(),
+                                                identical_diff_sha256: diff_sha,
+                                            }
+                                        });
+                                    return Ok(ExecuteAutonomousMergeOutput {
+                                        run_id: input.run_id,
+                                        disposition:
+                                            AutonomousMergeDisposition::SupersededHeadSha {
+                                                observed_head_sha: new_head_sha,
+                                                new_base_sha: Some(new_base_sha),
+                                                clean_rebase_carry_forward: carry_forward,
+                                            },
+                                        pinned_comment_id: None,
+                                    });
+                                }
+                                Ok(CleanHostSquashOutcome::AlreadySquashedAndUpToDate) => {
+                                    // Already a single PR-linked SSH-signed commit directly on top
+                                    // of live base_branch: fast-forward verbatim (zero bot author).
+                                    api_merge_method = MergeMethod::Rebase;
+                                }
+                                Ok(CleanHostSquashOutcome::HeadMoved { observed_head_sha }) => {
+                                    return Ok(ExecuteAutonomousMergeOutput {
+                                        run_id: input.run_id,
+                                        disposition:
+                                            AutonomousMergeDisposition::SupersededHeadSha {
+                                                observed_head_sha,
+                                                new_base_sha: None,
+                                                clean_rebase_carry_forward: None,
+                                            },
+                                        pinned_comment_id: None,
+                                    });
+                                }
+                                Ok(CleanHostSquashOutcome::HasConflicts { detail }) => {
+                                    tracing::info!(
+                                        owner = %input.owner,
+                                        repo = %input.repo,
+                                        pr_number = input.pr_number,
+                                        detail = %detail,
+                                        "clean host squash had conflicts; falling back to Rework"
+                                    );
+                                    return Ok(ExecuteAutonomousMergeOutput {
+                                        run_id: input.run_id,
+                                        disposition: AutonomousMergeDisposition::MergeConflict {
+                                            base_branch: pr.base_ref,
+                                            base_sha: pr.base_sha,
+                                            detail,
+                                        },
+                                        pinned_comment_id: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        owner = %input.owner,
+                                        repo = %input.repo,
+                                        pr_number = input.pr_number,
+                                        error = %err,
+                                        "clean host squash failed; falling back to Rework"
+                                    );
+                                    return Ok(ExecuteAutonomousMergeOutput {
+                                        run_id: input.run_id,
+                                        disposition: AutonomousMergeDisposition::MergeConflict {
+                                            base_branch: pr.base_ref,
+                                            base_sha: pr.base_sha,
+                                            detail: format!("host squash error: {err}"),
+                                        },
+                                        pinned_comment_id: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    (mirror_res, secret_res) => {
+                        tracing::warn!(
+                            owner = %input.owner,
+                            repo = %input.repo,
+                            pr_number = input.pr_number,
+                            mirror_ok = mirror_res.is_ok(),
+                            secret_ok = secret_res.is_ok(),
+                            "clean host squash prerequisites unavailable; falling back to git host merge"
+                        );
+                    }
+                }
+            }
+
             let merge_outcome = self
                 .execute_conditional_merge(
                     &input.owner,
@@ -871,7 +1022,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                     &primary_git_host,
                     input.pr_number,
                     input.head_sha.clone(),
-                    merge_method,
+                    api_merge_method,
                 )
                 .await?;
 
@@ -1054,7 +1205,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                         || lower_msg.contains("behind the base branch")
                         || lower_msg.contains("base branch was modified");
                     if matches!(status, 405 | 409 | 422)
-                        && merge_method == MergeMethod::Rebase
+                        && api_merge_method == MergeMethod::Rebase
                         && is_stale_base_nff
                         && !pr.head_ref.is_empty()
                         && !pr.base_ref.is_empty()
@@ -1089,77 +1240,157 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                             input.owner, input.repo
                                         ),
                                     };
-                                    let rebase_req = CleanHostRebaseRequest {
-                                        mirror_path,
-                                        remote_url,
-                                        auth: GitAuth::HttpsBearerToken(
-                                            tok.as_str().to_string().into(),
-                                        ),
-                                        branch_name: pr.head_ref.clone(),
-                                        base_branch: pr.base_ref.clone(),
-                                        expected_head_sha: input.head_sha.clone(),
-                                        committer_name: cr.committer_name.clone(),
-                                        committer_email: cr.committer_email.clone(),
-                                        timestamp_secs: now_secs as i64,
-                                    };
-                                    match rebase_clean_signed_branch_in_mirror(&rebase_req, &signer)
-                                    {
-                                        Ok(CleanHostRebaseOutcome::Rebased {
-                                            new_head_sha,
-                                            new_base_sha,
-                                            identical_diff_sha256,
-                                            ..
-                                        }) => {
-                                            let carry_forward = identical_diff_sha256.map(|diff_sha| {
-                                                CleanRebaseCarryForward {
-                                                    prior_head_sha: input.head_sha.clone(),
-                                                    new_base_sha: new_base_sha.clone(),
-                                                    identical_diff_sha256: diff_sha,
-                                                }
-                                            });
-                                            return Ok(ExecuteAutonomousMergeOutput {
-                                                run_id: input.run_id,
-                                                disposition:
-                                                    AutonomousMergeDisposition::SupersededHeadSha {
+                                    if merge_method == MergeMethod::Squash {
+                                        let squash_req = CleanHostSquashRequest {
+                                            mirror_path,
+                                            remote_url,
+                                            auth: GitAuth::HttpsBearerToken(
+                                                tok.as_str().to_string().into(),
+                                            ),
+                                            branch_name: pr.head_ref.clone(),
+                                            base_branch: pr.base_ref.clone(),
+                                            expected_head_sha: input.head_sha.clone(),
+                                            committer_name: cr.committer_name.clone(),
+                                            committer_email: cr.committer_email.clone(),
+                                            timestamp_secs: now_secs as i64,
+                                            pr_number: input.pr_number,
+                                            pr_title: pr.title.clone(),
+                                            issue_number: input.issue_number,
+                                        };
+                                        match squash_clean_signed_branch_in_mirror(
+                                            &squash_req,
+                                            &signer,
+                                        ) {
+                                            Ok(CleanHostSquashOutcome::Squashed {
+                                                new_head_sha,
+                                                new_base_sha,
+                                                identical_diff_sha256,
+                                                ..
+                                            }) => {
+                                                let carry_forward =
+                                                    identical_diff_sha256.map(|diff_sha| {
+                                                        CleanRebaseCarryForward {
+                                                            prior_head_sha: input.head_sha.clone(),
+                                                            new_base_sha: new_base_sha.clone(),
+                                                            identical_diff_sha256: diff_sha,
+                                                        }
+                                                    });
+                                                return Ok(ExecuteAutonomousMergeOutput {
+                                                    run_id: input.run_id,
+                                                    disposition: AutonomousMergeDisposition::SupersededHeadSha {
                                                         observed_head_sha: new_head_sha,
                                                         new_base_sha: Some(new_base_sha),
                                                         clean_rebase_carry_forward: carry_forward,
                                                     },
-                                                pinned_comment_id: None,
-                                            });
-                                        }
-                                        Ok(CleanHostRebaseOutcome::HeadMoved {
-                                            observed_head_sha,
-                                        }) => {
-                                            return Ok(ExecuteAutonomousMergeOutput {
-                                                run_id: input.run_id,
-                                                disposition:
-                                                    AutonomousMergeDisposition::SupersededHeadSha {
+                                                    pinned_comment_id: None,
+                                                });
+                                            }
+                                            Ok(CleanHostSquashOutcome::HeadMoved {
+                                                observed_head_sha,
+                                            }) => {
+                                                return Ok(ExecuteAutonomousMergeOutput {
+                                                    run_id: input.run_id,
+                                                    disposition: AutonomousMergeDisposition::SupersededHeadSha {
                                                         observed_head_sha,
                                                         new_base_sha: None,
                                                         clean_rebase_carry_forward: None,
                                                     },
-                                                pinned_comment_id: None,
-                                            });
+                                                    pinned_comment_id: None,
+                                                });
+                                            }
+                                            Ok(CleanHostSquashOutcome::HasConflicts { detail }) => {
+                                                tracing::info!(
+                                                    owner = %input.owner,
+                                                    repo = %input.repo,
+                                                    pr_number = input.pr_number,
+                                                    detail = %detail,
+                                                    "post-race clean host squash had conflicts; falling back to Rework"
+                                                );
+                                            }
+                                            Ok(CleanHostSquashOutcome::AlreadySquashedAndUpToDate) => {}
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    owner = %input.owner,
+                                                    repo = %input.repo,
+                                                    pr_number = input.pr_number,
+                                                    error = %err,
+                                                    "post-race clean host squash failed; falling back to Rework"
+                                                );
+                                            }
                                         }
-                                        Ok(CleanHostRebaseOutcome::HasConflicts { detail }) => {
-                                            tracing::info!(
-                                                owner = %input.owner,
-                                                repo = %input.repo,
-                                                pr_number = input.pr_number,
-                                                detail = %detail,
-                                                "clean host rebase had conflicts; falling back to Rework"
-                                            );
-                                        }
-                                        Ok(CleanHostRebaseOutcome::AlreadyUpToDate) => {}
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                owner = %input.owner,
-                                                repo = %input.repo,
-                                                pr_number = input.pr_number,
-                                                error = %err,
-                                                "clean host rebase failed; falling back to Rework"
-                                            );
+                                    } else {
+                                        let rebase_req = CleanHostRebaseRequest {
+                                            mirror_path,
+                                            remote_url,
+                                            auth: GitAuth::HttpsBearerToken(
+                                                tok.as_str().to_string().into(),
+                                            ),
+                                            branch_name: pr.head_ref.clone(),
+                                            base_branch: pr.base_ref.clone(),
+                                            expected_head_sha: input.head_sha.clone(),
+                                            committer_name: cr.committer_name.clone(),
+                                            committer_email: cr.committer_email.clone(),
+                                            timestamp_secs: now_secs as i64,
+                                        };
+                                        match rebase_clean_signed_branch_in_mirror(&rebase_req, &signer)
+                                        {
+                                            Ok(CleanHostRebaseOutcome::Rebased {
+                                                new_head_sha,
+                                                new_base_sha,
+                                                identical_diff_sha256,
+                                                ..
+                                            }) => {
+                                                let carry_forward = identical_diff_sha256.map(|diff_sha| {
+                                                    CleanRebaseCarryForward {
+                                                        prior_head_sha: input.head_sha.clone(),
+                                                        new_base_sha: new_base_sha.clone(),
+                                                        identical_diff_sha256: diff_sha,
+                                                    }
+                                                });
+                                                return Ok(ExecuteAutonomousMergeOutput {
+                                                    run_id: input.run_id,
+                                                    disposition:
+                                                        AutonomousMergeDisposition::SupersededHeadSha {
+                                                            observed_head_sha: new_head_sha,
+                                                            new_base_sha: Some(new_base_sha),
+                                                            clean_rebase_carry_forward: carry_forward,
+                                                        },
+                                                    pinned_comment_id: None,
+                                                });
+                                            }
+                                            Ok(CleanHostRebaseOutcome::HeadMoved {
+                                                observed_head_sha,
+                                            }) => {
+                                                return Ok(ExecuteAutonomousMergeOutput {
+                                                    run_id: input.run_id,
+                                                    disposition:
+                                                        AutonomousMergeDisposition::SupersededHeadSha {
+                                                            observed_head_sha,
+                                                            new_base_sha: None,
+                                                            clean_rebase_carry_forward: None,
+                                                        },
+                                                    pinned_comment_id: None,
+                                                });
+                                            }
+                                            Ok(CleanHostRebaseOutcome::HasConflicts { detail }) => {
+                                                tracing::info!(
+                                                    owner = %input.owner,
+                                                    repo = %input.repo,
+                                                    pr_number = input.pr_number,
+                                                    detail = %detail,
+                                                    "clean host rebase had conflicts; falling back to Rework"
+                                                );
+                                            }
+                                            Ok(CleanHostRebaseOutcome::AlreadyUpToDate) => {}
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    owner = %input.owner,
+                                                    repo = %input.repo,
+                                                    pr_number = input.pr_number,
+                                                    error = %err,
+                                                    "clean host rebase failed; falling back to Rework"
+                                                );
+                                            }
                                         }
                                     }
                                 }

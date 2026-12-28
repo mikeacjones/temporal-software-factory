@@ -715,21 +715,39 @@ fn p4a_github_ruleset_and_protection_characterization() {
         &["tsf/check", "tsf/automated-review"]
     );
 
-    // 3b. `tsf-default-branch` under `autonomous_squash` (0 approvals, 3 pinned checks including adversarial-verify).
+    // 3b. `tsf-default-branch` under `autonomous_squash` (0 approvals, 3 pinned checks including
+    //     adversarial-verify). With `MergeMethod::Squash` and verified `app_id`, `pull_request`
+    //     splits into `tsf-default-branch-pr` (`["merge", "rebase"]`) so host SSH-signed local
+    //     squash can fast-forward while human maintainers retain UI merge commits (Fix #61).
     let auto_spec = desired_github_default_branch_ruleset(
         RepoRole::Primary,
         AutonomyMode::AutonomousSquash,
         app_id,
         MergeMethod::Squash,
     );
-    let auto_pr = auto_spec
+    assert!(
+        auto_spec.rules.iter().all(|r| r.rule_type != "pull_request"),
+        "tsf-default-branch omits inline pull_request when split to tsf-default-branch-pr for Squash"
+    );
+    let squash_pr_ruleset = tsf_adapters::github_rulesets::desired_github_pr_gate_ruleset(
+        &tsf_policy::protection::ProtectionIntent::for_working_repository(
+            AutonomyMode::AutonomousSquash,
+        ),
+        app_id,
+        MergeMethod::Squash,
+    )
+    .expect("companion tsf-default-branch-pr ruleset for Squash");
+    let auto_pr = squash_pr_ruleset
         .rules
         .iter()
         .find(|r| r.rule_type == "pull_request")
         .and_then(|r| r.parameters.as_ref())
         .expect("pull_request rule");
     assert_eq!(auto_pr["required_approving_review_count"], 0);
-    assert_eq!(auto_pr["allowed_merge_methods"], json!(["squash"]));
+    assert_eq!(
+        auto_pr["allowed_merge_methods"],
+        json!(["merge", "rebase"])
+    );
 
     let auto_checks = auto_spec
         .rules
@@ -755,9 +773,9 @@ fn p4a_github_ruleset_and_protection_characterization() {
     );
 
     // Rebase merge method variant under autonomous_squash splits ONLY `pull_request` into
-    // `tsf-default-branch-pr` (0 approvals + ["rebase"] + Integration bypass for fast-forward of
-    // SSH-signed commits) while keeping `tsf-default-branch` (deletion, non_fast_forward,
-    // required_signatures, required_status_checks) 100% unbypassable (Fix #47).
+    // `tsf-default-branch-pr` (0 approvals + ["merge", "rebase"] + Integration bypass for
+    // fast-forward of SSH-signed commits) while keeping `tsf-default-branch` (deletion,
+    // non_fast_forward, required_signatures, required_status_checks) 100% unbypassable (Fix #47, #61).
     let auto_rebase = desired_github_default_branch_ruleset(
         RepoRole::Primary,
         AutonomyMode::AutonomousSquash,
@@ -787,7 +805,10 @@ fn p4a_github_ruleset_and_protection_characterization() {
         .and_then(|r| r.parameters.as_ref())
         .unwrap();
     assert_eq!(rebase_pr["required_approving_review_count"], 0);
-    assert_eq!(rebase_pr["allowed_merge_methods"], json!(["rebase"]));
+    assert_eq!(
+        rebase_pr["allowed_merge_methods"],
+        json!(["merge", "rebase"])
+    );
 
     // 3c. `public_release` repo ALWAYS requires 1 human approval and ZERO bot status checks!
     let pub_spec = desired_github_default_branch_ruleset(

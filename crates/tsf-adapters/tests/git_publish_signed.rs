@@ -742,3 +742,184 @@ fn clean_host_rebase_signs_disjoint_commits_fails_closed_on_policy_or_conflict_a
         head_b
     );
 }
+
+#[test]
+fn fix61_clean_host_squash_signs_single_pr_linked_commit_carries_forward_and_short_circuits() {
+    use tsf_adapters::git_publish::{
+        CleanHostSquashOutcome, CleanHostSquashRequest, format_pr_linked_squash_subject,
+        squash_clean_signed_branch_in_mirror,
+    };
+
+    assert_eq!(
+        format_pr_linked_squash_subject("feat(workflow): translate history", 38, "feat-history"),
+        "feat(workflow): translate history (#38)"
+    );
+    assert_eq!(
+        format_pr_linked_squash_subject(
+            "feat(workflow): translate history (#38)",
+            38,
+            "feat-history"
+        ),
+        "feat(workflow): translate history (#38)"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let key = generate_ed25519_signing_key("tsf-test").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+
+    let remote_bare = tmp.path().join("remote.git");
+    let work = tmp.path().join("work");
+
+    run_git(
+        tmp.path(),
+        &["init", "--bare", "--initial-branch=main", remote_bare.to_str().unwrap()],
+    );
+    run_git(tmp.path(), &["clone", remote_bare.to_str().unwrap(), work.to_str().unwrap()]);
+    run_git(&work, &["config", "user.name", "Michael Jones"]);
+    run_git(
+        &work,
+        &["config", "user.email", "25686778+mikeacjones@users.noreply.github.com"],
+    );
+    fs::write(work.join("base.txt"), "v1\n").unwrap();
+    run_git(&work, &["add", "base.txt"]);
+    run_git(&work, &["commit", "-m", "initial commit"]);
+    let base1 = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+
+    // Multi-commit PR branch (`feat-multi`) with 2 commits on top of base1.
+    run_git(&work, &["checkout", "-b", "feat-multi"]);
+    fs::write(work.join("feature.txt"), "part 1\n").unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "feat: add part 1"]);
+    fs::write(work.join("feature.txt"), "part 1\npart 2\n").unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "fix: finish part 2"]);
+    let head_multi = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "-u", "origin", "feat-multi"]);
+
+    // Clone bare mirror.
+    let mirror_path = tmp.path().join("mirror.git");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            remote_bare.to_str().unwrap(),
+            mirror_path.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Pass 1: 2 commits on unchanged main -> squashed into 1 SSH-signed commit with (#38) and
+    //    Closes #18, with guaranteed Some(identical_diff_sha256) for zero-token Stage-2 carry-forward.
+    let res1 = squash_clean_signed_branch_in_mirror(
+        &CleanHostSquashRequest {
+            mirror_path: mirror_path.clone(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            branch_name: "feat-multi".into(),
+            base_branch: "main".into(),
+            expected_head_sha: head_multi.clone(),
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_600_000,
+            pr_number: 38,
+            pr_title: "feat(workflow): translate History JSON".into(),
+            issue_number: Some(18),
+        },
+        &signer,
+    )
+    .expect("Pass 1 host squash succeeds");
+    let squashed_sha = match res1 {
+        CleanHostSquashOutcome::Squashed {
+            new_head_sha,
+            new_base_sha,
+            squashed_commit_count,
+            identical_diff_sha256,
+        } => {
+            assert_eq!(new_base_sha, base1);
+            assert_eq!(squashed_commit_count, 2);
+            assert!(
+                identical_diff_sha256.is_some(),
+                "unchanged-base squash must produce identical_diff_sha256 for zero-token carry-forward"
+            );
+            new_head_sha
+        }
+        other => panic!("expected Squashed, got {other:?}"),
+    };
+
+    // Verify exactly 1 commit ahead of main, Ed25519 SSH-signed, Author=Michael Jones, subject ends with (#38).
+    let count = run_git(
+        &remote_bare,
+        &["rev-list", "--count", &format!("{base1}..{squashed_sha}")],
+    );
+    assert_eq!(count, "1");
+    let raw_commit = run_git(&remote_bare, &["cat-file", "commit", &squashed_sha]);
+    assert!(raw_commit.contains("-----BEGIN SSH SIGNATURE-----"));
+    assert!(raw_commit.contains("author Michael Jones <25686778+mikeacjones@users.noreply.github.com>"));
+    assert!(raw_commit.contains("feat(workflow): translate History JSON (#38)"));
+    assert!(raw_commit.contains("Closes #18"));
+
+    // 2. Pass 2 on squashed_sha with unchanged main -> AlreadySquashedAndUpToDate (ready to fast-forward!).
+    let res2 = squash_clean_signed_branch_in_mirror(
+        &CleanHostSquashRequest {
+            mirror_path: mirror_path.clone(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            branch_name: "feat-multi".into(),
+            base_branch: "main".into(),
+            expected_head_sha: squashed_sha.clone(),
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_600_050,
+            pr_number: 38,
+            pr_title: "feat(workflow): translate History JSON".into(),
+            issue_number: Some(18),
+        },
+        &signer,
+    )
+    .expect("Pass 2 short-circuit succeeds");
+    assert_eq!(res2, CleanHostSquashOutcome::AlreadySquashedAndUpToDate);
+
+    // 3. Disjoint advance on main -> re-squashes cleanly onto base2 with identical_diff_sha256 = Some(...)!
+    run_git(&work, &["checkout", "main"]);
+    fs::write(work.join("other.txt"), "sibling PR\n").unwrap();
+    run_git(&work, &["add", "other.txt"]);
+    run_git(&work, &["commit", "-m", "feat: sibling PR (#37)"]);
+    let base2 = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    let res3 = squash_clean_signed_branch_in_mirror(
+        &CleanHostSquashRequest {
+            mirror_path,
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            branch_name: "feat-multi".into(),
+            base_branch: "main".into(),
+            expected_head_sha: squashed_sha,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_600_100,
+            pr_number: 38,
+            pr_title: "feat(workflow): translate History JSON".into(),
+            issue_number: Some(18),
+        },
+        &signer,
+    )
+    .expect("stale-base host squash succeeds");
+    match res3 {
+        CleanHostSquashOutcome::Squashed {
+            new_head_sha,
+            new_base_sha,
+            identical_diff_sha256,
+            ..
+        } => {
+            assert_eq!(new_base_sha, base2);
+            assert!(identical_diff_sha256.is_some());
+            assert_eq!(
+                run_git(&remote_bare, &["rev-list", "--count", &format!("{base2}..{new_head_sha}")]),
+                "1"
+            );
+        }
+        other => panic!("expected Squashed onto base2, got {other:?}"),
+    }
+}

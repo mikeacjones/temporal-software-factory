@@ -1285,6 +1285,120 @@ pub enum CleanHostRebaseOutcome {
     HasConflicts { detail: String },
 }
 
+/// Request for a zero-token, zero-worktree host-side clean single-commit squash of an open PR
+/// branch onto the live tip of `base_branch`, signed in memory with `SshCommitSigner` and linked
+/// to `(#<pr_number>)` (Fix #61).
+#[derive(Debug, Clone)]
+pub struct CleanHostSquashRequest {
+    pub mirror_path: PathBuf,
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub branch_name: String,
+    pub base_branch: String,
+    /// Exact expected remote tip SHA on `refs/heads/<branch_name>` (CAS `--force-with-lease`).
+    pub expected_head_sha: String,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub timestamp_secs: i64,
+    pub pr_number: u64,
+    pub pr_title: String,
+    pub issue_number: Option<u64>,
+}
+
+/// Outcome of [`squash_clean_signed_branch_in_mirror`] (Fix #61).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanHostSquashOutcome {
+    /// Branch squashed cleanly into 1 PR-linked SSH-signed commit onto `new_base_sha` and pushed
+    /// via strict CAS `--force-with-lease`.
+    Squashed {
+        new_head_sha: String,
+        new_base_sha: String,
+        squashed_commit_count: usize,
+        /// `Some(sha256)` iff the squashed diff is byte-for-byte identical to the pre-squash diff,
+        /// touches zero files modified on `old_merge_base..new_base_sha`, and the base advance
+        /// touched no policy/workflow/manifest files (eligible for deterministic-verified Stage-2
+        /// brake carry-forward with zero LLM tokens).
+        identical_diff_sha256: Option<String>,
+    },
+    /// Branch is already a single commit directly on top of live `base_branch` whose subject ends
+    /// with `(#<pr_number>)` (ready for immediate fast-forward merge).
+    AlreadySquashedAndUpToDate,
+    /// Remote PR branch already moved away from `expected_head_sha`.
+    HeadMoved { observed_head_sha: String },
+    /// Squash encountered a genuine merge conflict against live `base_branch`; caller must fall
+    /// back to normal `BaseMergeConflict` `Rework`.
+    HasConflicts { detail: String },
+}
+
+/// Format a PR-linked single-line commit subject `<title> (#<pr_number>)` without duplicating
+/// an existing `(#<pr_number>)` suffix (Fix #61).
+pub fn format_pr_linked_squash_subject(pr_title: &str, pr_number: u64, branch_name: &str) -> String {
+    let trimmed = pr_title.trim();
+    let base = if trimmed.is_empty() {
+        format!("Merge branch '{branch_name}'")
+    } else {
+        trimmed.to_string()
+    };
+    let suffix = format!("(#{pr_number})");
+    if base.ends_with(&suffix) {
+        base
+    } else {
+        format!("{base} {suffix}")
+    }
+}
+
+/// Build the canonical host-signed squash commit message linking `(#<pr_number>)` and optionally
+/// `Closes #<issue_number>` (Fix #61).
+pub fn build_pr_linked_squash_message(
+    pr_title: &str,
+    pr_number: u64,
+    branch_name: &str,
+    issue_number: Option<u64>,
+    commit_subjects: &[String],
+    single_commit_body: Option<&str>,
+) -> String {
+    let subject = format_pr_linked_squash_subject(pr_title, pr_number, branch_name);
+    let mut sections: Vec<String> = vec![subject];
+
+    if commit_subjects.len() > 1 {
+        let mut bullets = Vec::new();
+        for s in commit_subjects {
+            let line = s.trim();
+            if !line.is_empty() {
+                bullets.push(format!("- {line}"));
+            }
+        }
+        if !bullets.is_empty() {
+            sections.push(bullets.join("\n"));
+        }
+    } else if let Some(body) = single_commit_body {
+        let trimmed_body = body.trim();
+        if !trimmed_body.is_empty() {
+            sections.push(trimmed_body.to_string());
+        }
+    }
+
+    if let Some(issue_num) = issue_number {
+        let joined = sections.join("\n\n");
+        let lower = joined.to_ascii_lowercase();
+        let needle_closes = format!("closes #{issue_num}");
+        let needle_fixes = format!("fixes #{issue_num}");
+        let needle_resolves = format!("resolves #{issue_num}");
+        if !lower.contains(&needle_closes)
+            && !lower.contains(&needle_fixes)
+            && !lower.contains(&needle_resolves)
+        {
+            sections.push(format!("Closes #{issue_num}"));
+        }
+    }
+
+    let mut out = sections.join("\n\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 fn is_policy_or_manifest_path(path: &str) -> bool {
     let p = path.trim();
     if p.starts_with(".github/") || p.starts_with(".tsf/") {
@@ -1632,6 +1746,292 @@ pub fn rebase_clean_signed_branch_in_mirror(
         new_head_sha: signed_head_sha,
         new_base_sha: live_base_sha,
         signed_commit_count,
+        identical_diff_sha256,
+    })
+}
+
+/// Squash an open PR branch cleanly into a single PR-linked (`(#<pr_number>)`) Ed25519 SSH-signed
+/// human commit on top of live `base_branch` purely inside the bare mirror (`git merge-tree
+/// --write-tree`), and push with strict CAS `--force-with-lease` (Fix #61).
+///
+/// Portable across GitHub, Forgejo, GitLab, and Gitea with zero bot authorship leaks (`Author =
+/// human`, `Committer = human`, `verified = true`). Returns `AlreadySquashedAndUpToDate` when the
+/// branch is already 1 commit ahead of live `base_branch` with a subject ending in `(#<pr_number>)`
+/// so the caller can immediately fast-forward `base_branch`.
+pub fn squash_clean_signed_branch_in_mirror(
+    req: &CleanHostSquashRequest,
+    signer: &SshCommitSigner,
+) -> Result<CleanHostSquashOutcome, GitPublishError> {
+    if !req.mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
+    }
+    let is_local = is_local_git_url(&req.remote_url);
+    let target_ref = format!("refs/heads/{}", req.branch_name);
+    let base_remote_ref = format!("refs/remotes/origin/{}", req.base_branch);
+    let head_remote_ref = format!("refs/remotes/origin/{}", req.branch_name);
+
+    // 1. Verify remote tip CAS BEFORE fetching/squashing.
+    if let Some(remote_sha) = ls_remote_ref(
+        &req.mirror_path,
+        &req.remote_url,
+        &target_ref,
+        &req.auth,
+        is_local,
+    )? && remote_sha != req.expected_head_sha
+    {
+        return Ok(CleanHostSquashOutcome::HeadMoved {
+            observed_head_sha: remote_sha,
+        });
+    }
+
+    // 2. Fetch live base and head refs into bare mirror under the mirror sync lock.
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path)
+            .map_err(|e| GitPublishError::GitCommandFailed {
+                args: "acquire mirror sync lock for clean host squash".into(),
+                stderr: e.to_string(),
+            })?;
+        let mut fetch_cmd = git_cmd(&req.auth, is_local);
+        fetch_cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            &req.remote_url,
+            &format!("+refs/heads/{}:{base_remote_ref}", req.base_branch),
+            &format!("+refs/heads/{}:{head_remote_ref}", req.branch_name),
+        ]);
+        run_git_checked(fetch_cmd, "fetch base and head refs for clean host squash")?;
+    }
+
+    let Some(live_base_sha) = resolve_ref_in_git_dir(&req.mirror_path, &base_remote_ref) else {
+        return Ok(CleanHostSquashOutcome::HasConflicts {
+            detail: format!("could not resolve live base ref '{base_remote_ref}'"),
+        });
+    };
+    let live_head_sha = resolve_ref_in_git_dir(&req.mirror_path, &head_remote_ref);
+    if let Some(ref observed) = live_head_sha
+        && observed != &req.expected_head_sha
+    {
+        return Ok(CleanHostSquashOutcome::HeadMoved {
+            observed_head_sha: observed.clone(),
+        });
+    }
+
+    // 3. Compute old merge-base and inspect commits ahead of merge-base.
+    let old_merge_base = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "merge-base",
+            &live_base_sha,
+            &req.expected_head_sha,
+        ]);
+        run_git_checked(cmd, "merge-base for clean host squash")?
+            .trim()
+            .to_string()
+    };
+
+    let rev_list_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "rev-list",
+            "--reverse",
+            &format!("{old_merge_base}..{}", req.expected_head_sha),
+        ]);
+        run_git_checked(cmd, "rev-list for clean host squash")?
+    };
+    let commits: Vec<String> = rev_list_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.is_empty() {
+        return Ok(CleanHostSquashOutcome::HasConflicts {
+            detail: "PR branch has zero commits ahead of merge-base".into(),
+        });
+    }
+
+    let pr_suffix = format!("(#{})", req.pr_number);
+    if old_merge_base == live_base_sha && commits.len() == 1 {
+        let single_subject = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["log", "-1", "--format=%s", &req.expected_head_sha]);
+            run_git_checked(cmd, "read single commit subject for clean host squash")?
+        };
+        if single_subject.trim_end().ends_with(&pr_suffix) {
+            return Ok(CleanHostSquashOutcome::AlreadySquashedAndUpToDate);
+        }
+    }
+
+    // 4. Compute the final squashed tree directly in the bare mirror.
+    let merged_tree = if old_merge_base == live_base_sha {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["rev-parse", &format!("{}^{{tree}}", req.expected_head_sha)]);
+        run_git_checked(cmd, "rev-parse expected_head_sha tree")?
+            .trim()
+            .to_string()
+    } else {
+        let mut mt_cmd = git_cmd(&GitAuth::None, false);
+        mt_cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "merge-tree",
+            "--write-tree",
+            &format!("--merge-base={old_merge_base}"),
+            &live_base_sha,
+            &req.expected_head_sha,
+        ]);
+        let mt_out = mt_cmd.output()?;
+        if !mt_out.status.success() {
+            let stdout_str = String::from_utf8_lossy(&mt_out.stdout);
+            let stderr_str = String::from_utf8_lossy(&mt_out.stderr);
+            return Ok(CleanHostSquashOutcome::HasConflicts {
+                detail: format!(
+                    "merge-tree conflict squashing PR #{}: {} {}",
+                    req.pr_number,
+                    stdout_str.lines().take(6).collect::<Vec<_>>().join(" | "),
+                    stderr_str.trim()
+                ),
+            });
+        }
+        String::from_utf8_lossy(&mt_out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+
+    if merged_tree.len() != 40 || !merged_tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(CleanHostSquashOutcome::HasConflicts {
+            detail: format!("unexpected squash tree hash: '{merged_tree}'"),
+        });
+    }
+
+    let base_tree = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["rev-parse", &format!("{live_base_sha}^{{tree}}")]);
+        run_git_checked(cmd, "rev-parse live_base_sha tree")?
+            .trim()
+            .to_string()
+    };
+    if merged_tree == base_tree {
+        return Ok(CleanHostSquashOutcome::HasConflicts {
+            detail: "squashed PR tree is identical to live base_branch (empty diff)".into(),
+        });
+    }
+
+    // 5. Collect commit subjects / single-commit body and build PR-linked SSH-signed commit.
+    let mut commit_subjects = Vec::with_capacity(commits.len());
+    for sha in &commits {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["log", "-1", "--format=%s", sha]);
+        let subj = run_git_checked(cmd, "read commit subject for clean host squash")?;
+        commit_subjects.push(subj.trim().to_string());
+    }
+    let single_commit_body = if commits.len() == 1 {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["log", "-1", "--format=%b", &commits[0]]);
+        Some(run_git_checked(cmd, "read single commit body for clean host squash")?)
+    } else {
+        None
+    };
+
+    let message = build_pr_linked_squash_message(
+        &req.pr_title,
+        req.pr_number,
+        &req.branch_name,
+        req.issue_number,
+        &commit_subjects,
+        single_commit_body.as_deref(),
+    );
+
+    let meta = CommitMetadata {
+        tree: merged_tree,
+        parents: vec![live_base_sha.clone()],
+        author_name: req.committer_name.clone(),
+        author_email: req.committer_email.clone(),
+        author_timestamp_secs: req.timestamp_secs,
+        author_tz: "+0000".into(),
+        committer_name: req.committer_name.clone(),
+        committer_email: req.committer_email.clone(),
+        committer_timestamp_secs: req.timestamp_secs,
+        committer_tz: "+0000".into(),
+        message,
+    };
+    let signed_head_sha = signer.write_signed_commit(&req.mirror_path, &meta)?;
+
+    // 6. Push guarded by strict CAS `--force-with-lease=refs/heads/<branch>:<expected_head_sha>`.
+    let lease_arg = format!("--force-with-lease={target_ref}:{}", req.expected_head_sha);
+    let refspec = format!("{signed_head_sha}:{target_ref}");
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args(["push", "--quiet", &lease_arg, &req.remote_url, &refspec]);
+    let push_out = push_cmd.output()?;
+    if !push_out.status.success() {
+        let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
+        if let Ok(Some(observed)) = ls_remote_ref(
+            &req.mirror_path,
+            &req.remote_url,
+            &target_ref,
+            &req.auth,
+            is_local,
+        ) && observed != req.expected_head_sha
+        {
+            return Ok(CleanHostSquashOutcome::HeadMoved {
+                observed_head_sha: observed,
+            });
+        }
+        return Err(GitPublishError::ParentTipMismatch {
+            branch: req.branch_name.clone(),
+            expected: Some(req.expected_head_sha.clone()),
+            stderr,
+        });
+    }
+
+    // Best-effort update local mirror ref under sync lock.
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path).ok();
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["update-ref", &target_ref, &signed_head_sha])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+    }
+
+    // 7. Compute fail-closed Brake carry-forward eligibility (identical to Fix #50):
+    //    - byte-for-byte identical binary diff against respective base,
+    //    - 100% disjoint changed paths vs base advance (trivially true when base did not move),
+    //    - base advance touched zero policy/workflow/manifest files.
+    let old_diff = git_diff_bytes(&req.mirror_path, &old_merge_base, &req.expected_head_sha)?;
+    let new_diff = git_diff_bytes(&req.mirror_path, &live_base_sha, &signed_head_sha)?;
+    let old_diff_sha = crate::crypto::sha256_hex(&old_diff);
+    let new_diff_sha = crate::crypto::sha256_hex(&new_diff);
+    let base_paths = git_diff_name_set(&req.mirror_path, &old_merge_base, &live_base_sha)?;
+    let pr_paths = git_diff_name_set(&req.mirror_path, &old_merge_base, &req.expected_head_sha)?;
+    let policy_touched = base_paths.iter().any(|p| is_policy_or_manifest_path(p));
+    let identical_diff_sha256 =
+        if old_diff_sha == new_diff_sha && base_paths.is_disjoint(&pr_paths) && !policy_touched {
+            Some(new_diff_sha)
+        } else {
+            None
+        };
+
+    Ok(CleanHostSquashOutcome::Squashed {
+        new_head_sha: signed_head_sha,
+        new_base_sha: live_base_sha,
+        squashed_commit_count: commits.len(),
         identical_diff_sha256,
     })
 }

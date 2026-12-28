@@ -170,9 +170,12 @@ pub struct RunnerConfig {
 ///   `human_merge` PRs (`gh pr merge --merge`), GitHub attributes the GitHub-signed merge commit
 ///   to the human merger (`Author = human`, `Committer = GitHub`) with zero `tsf-factory[bot]` in
 ///   history even when `base_branch` has moved ahead under `required_signatures`.
-/// - `squash`: Opt-in squash merge. Note that GitHub's REST `merge_method: "squash"` always
-///   attributes the squash commit's Git `Author` to the PR opener (`tsf-factory[bot]` on
-///   App-opened PRs) and replaces the SSH signature with GitHub's `web-flow` signature.
+/// - `squash`: Host-signed single-commit squash + fast-forward (`Fix #61`). When SSH signing is
+///   configured, the host squashes the PR branch locally into one Ed25519 SSH-signed human commit
+///   titled `<PR title> (#<pr_number>)` (`Author = human`, `Committer = human`, zero
+///   `tsf-factory[bot]` authorship, portable across GitHub/Forgejo/GitLab), verifies the diff
+///   deterministically with zero-token Stage-2 carry-forward, and fast-forwards `base_branch`.
+///   Falls back to git-host squash API only when host signing is unconfigured.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeMethod {

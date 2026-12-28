@@ -317,6 +317,12 @@ fn github_protection_report_evaluates_autonomy_protection_floor_fail_closed() {
         Some(424242),
         MergeMethod::Squash,
     );
+    let pr_gate = tsf_adapters::github_rulesets::desired_github_pr_gate_ruleset(
+        &intent,
+        Some(424242),
+        MergeMethod::Squash,
+    )
+    .expect("companion tsf-default-branch-pr ruleset for autonomous_squash + squash");
     let tags = desired_github_immutable_tags_ruleset();
 
     let installed = vec![
@@ -337,6 +343,15 @@ fn github_protection_report_evaluates_autonomy_protection_floor_fail_closed() {
             conditions: tags.conditions.clone(),
             bypass_actors: tags.bypass_actors.clone(),
             rules: tags.rules.clone(),
+        },
+        ExistingGitHubRuleset {
+            id: 3,
+            name: pr_gate.name.clone(),
+            target: pr_gate.target.clone(),
+            enforcement: pr_gate.enforcement.clone(),
+            conditions: pr_gate.conditions.clone(),
+            bypass_actors: pr_gate.bypass_actors.clone(),
+            rules: pr_gate.rules.clone(),
         },
     ];
 
@@ -622,7 +637,7 @@ fn autonomous_rebase_splits_pr_gate_ruleset_and_verifies_fail_closed() {
     assert_eq!(pr_gate_spec.rules[0].rule_type, "pull_request");
     assert_eq!(
         pr_gate_spec.rules[0].parameters.as_ref().unwrap()["allowed_merge_methods"],
-        json!(["rebase"])
+        json!(["merge", "rebase"])
     );
     assert_eq!(
         serde_json::to_value(&pr_gate_spec.bypass_actors).unwrap(),
@@ -767,7 +782,8 @@ fn autonomous_rebase_splits_pr_gate_ruleset_and_verifies_fail_closed() {
         NativeGuaranteeLevel::VerifiedNative
     );
 
-    // 6. Non-split modes: HumanMerge+Rebase and AutonomousSquash+Squash keep pull_request inline.
+    // 6. Squash also uses split tsf-default-branch-pr (host SSH-signed local squash + fast-forward,
+    //    Fix #61), while HumanMerge+Rebase and AutonomousSquash+Merge keep pull_request inline.
     assert!(
         desired_github_pr_gate_ruleset(
             &ProtectionIntent::for_working_repository(AutonomyMode::HumanMerge),
@@ -776,5 +792,11 @@ fn autonomous_rebase_splits_pr_gate_ruleset_and_verifies_fail_closed() {
         )
         .is_none()
     );
-    assert!(desired_github_pr_gate_ruleset(&intent, Some(app_id), MergeMethod::Squash).is_none());
+    assert!(desired_github_pr_gate_ruleset(&intent, Some(app_id), MergeMethod::Merge).is_none());
+    let squash_pr_gate = desired_github_pr_gate_ruleset(&intent, Some(app_id), MergeMethod::Squash)
+        .expect("companion tsf-default-branch-pr expected for autonomous_squash + squash (Fix #61)");
+    assert_eq!(
+        squash_pr_gate.rules[0].parameters.as_ref().unwrap()["allowed_merge_methods"],
+        json!(["merge", "rebase"])
+    );
 }

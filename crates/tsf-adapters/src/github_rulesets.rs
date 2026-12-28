@@ -119,7 +119,7 @@ fn split_pr_gate_integration_id(
     if intent.default_branch_pr_only
         && intent.required_approving_review_count == 0
         && intent.require_signed_commits
-        && merge_method == MergeMethod::Rebase
+        && matches!(merge_method, MergeMethod::Rebase | MergeMethod::Squash)
     {
         app_integration_id.filter(|id| *id > 0)
     } else {
@@ -128,15 +128,20 @@ fn split_pr_gate_integration_id(
 }
 
 /// Build the optional companion `tsf-default-branch-pr` Ruleset for `autonomous_squash` +
-/// `merge_method = "rebase"` repositories (Fix #47).
+/// `merge_method = "rebase"` or `"squash"` repositories (Fix #47, Fix #61).
 ///
 /// GitHub's `PUT /pulls/{n}/merge` with `merge_method: "rebase"` always rejects with HTTP 405
-/// on branches enforcing `required_signatures`. Splitting ONLY the `pull_request` rule into
-/// `tsf-default-branch-pr` with `Integration(app_id, always)` lets `tsf-factory[bot]`
-/// fast-forward already-SSH-signed human commits onto `~DEFAULT_BRANCH` via
-/// `PATCH /git/refs/heads/<base>` (`force: false`) while keeping `tsf-default-branch`
-/// (`deletion`, `non_fast_forward`, `required_signatures`, `required_status_checks`) 100%
-/// unbypassable.
+/// on branches enforcing `required_signatures`, and GitHub's server-side `merge_method: "squash"`
+/// attributes the squashed commit to `tsf-factory[bot]` on App-opened PRs. Splitting ONLY the
+/// `pull_request` rule into `tsf-default-branch-pr` with `Integration(app_id, always)` lets
+/// `tsf-factory[bot]` fast-forward already-SSH-signed human commits (rebased or host-squashed
+/// with `(#N)` PR linkage) onto `~DEFAULT_BRANCH` via `PATCH /git/refs/heads/<base>`
+/// (`force: false`) while keeping `tsf-default-branch` (`deletion`, `non_fast_forward`,
+/// `required_signatures`, `required_status_checks`) 100% unbypassable.
+///
+/// Allows `["merge", "rebase"]` so human maintainers can always click **Create a merge commit**
+/// in GitHub UI on human-merged PRs (`Author = human`, `Verified`, PR-linked) without being
+/// deadlocked by GitHub's refusal to run unsigned UI rebases under `required_signatures` (Fix #61).
 pub fn desired_github_pr_gate_ruleset(
     intent: &ProtectionIntent,
     app_integration_id: Option<u64>,
@@ -173,7 +178,7 @@ pub fn desired_github_pr_gate_ruleset(
                 "require_code_owner_review": false,
                 "require_last_push_approval": false,
                 "required_review_thread_resolution": intent.require_review_thread_resolution,
-                "allowed_merge_methods": ["rebase"],
+                "allowed_merge_methods": ["merge", "rebase"],
             })),
         }],
     })
