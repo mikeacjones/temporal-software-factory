@@ -201,7 +201,12 @@ pub fn linux_cache_volume_mounts(cache: RunnerCache) -> &'static [(&'static str,
         ],
         RunnerCache::Sccache => &[("tsf-cache-sccache", "/home/runner/.cache/sccache")],
         RunnerCache::Zig => &[("tsf-cache-zig", "/home/runner/.cache/zig")],
-        RunnerCache::Blood => &[("tsf-cache-blood", "/home/runner/.cache/blood")],
+        // Fix #45 (ADR-0005): NEVER mount `~/.cache/blood` as a shared cross-container volume —
+        // Blood stores mutable per-workspace incremental DBs under `~/.cache/blood/v1/ws/<hash>/`
+        // with PID-based staging dirs (`k2.init.<pid>`) that collide with ENOENT when concurrent
+        // containers compile `/workspace/<repo>`. Share only downloaded packages (`~/.blood/pkg`),
+        // keeping `~/.cache/blood` isolated per container (just like Cargo never mounts `target/`).
+        RunnerCache::Blood => &[("tsf-cache-blood-pkg", "/home/runner/.blood/pkg")],
         RunnerCache::Gomod => &[("tsf-cache-gomod", "/home/runner/go/pkg/mod")],
         RunnerCache::Pnpm => &[("tsf-cache-pnpm", "/home/runner/.local/share/pnpm/store")],
         RunnerCache::Npm => &[("tsf-cache-npm", "/home/runner/.npm")],

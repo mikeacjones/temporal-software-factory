@@ -499,3 +499,13 @@ exit 0
     );
 }
 
+#[test]
+fn blood_cache_mounts_only_downloaded_packages_never_mutable_workspace_store() {
+    let mounts = tsf_adapters::runner::linux_cache_volume_mounts(RunnerCache::Blood);
+    assert_eq!(mounts, &[("tsf-cache-blood-pkg", "/home/runner/.blood/pkg")]);
+    assert!(
+        mounts.iter().all(|(_, guest)| !guest.contains(".cache/blood")),
+        "Fix #45: ~/.cache/blood contains mutable per-workspace stores and must never be shared across containers"
+    );
+}
+

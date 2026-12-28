@@ -69,7 +69,8 @@ pub fn macos_cache_guest_paths(cache: RunnerCache) -> &'static [(&'static str, &
         ],
         RunnerCache::Sccache => &[("sccache", "/Users/admin/.cache/sccache")],
         RunnerCache::Zig => &[("zig", "/Users/admin/.cache/zig")],
-        RunnerCache::Blood => &[("blood", "/Users/admin/.cache/blood")],
+        // Fix #45: Share only `~/.blood/pkg` (downloaded package cache), never mutable `~/.cache/blood`.
+        RunnerCache::Blood => &[("blood-pkg", "/Users/admin/.blood/pkg")],
         RunnerCache::Gomod => &[("gomod", "/Users/admin/go/pkg/mod")],
         RunnerCache::Pnpm => &[("pnpm", "/Users/admin/Library/pnpm/store")],
         RunnerCache::Npm => &[("npm", "/Users/admin/.npm")],
