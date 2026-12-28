@@ -2606,6 +2606,10 @@ async fn finish_automated_review_run_inner(
                     && !verdict.blocking.is_empty()
                     && ctx.patched("fix-merge-parallel-stage2-review-findings-into-rework-v1");
                 let now_ms = deterministic_workflow_time_ms(ctx);
+                let autonomous_wayfinder_docs_pr = input.kind == WorkItemKind::PrReview
+                    && input.autonomy_mode == AutonomyMode::AutonomousSquash
+                    && tsf_policy::readiness::is_wayfinder_docs_branch(Some(&context.head_branch))
+                    && ctx.patched("fix-autonomous-wayfinder-docs-pr-merge-v1");
 
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
@@ -2643,6 +2647,49 @@ async fn finish_automated_review_run_inner(
 
                     match input.kind {
                         WorkItemKind::PrReview => {
+                            if autonomous_wayfinder_docs_pr && is_clean && !is_companion {
+                                let eligible = p2d_automerge
+                                    && is_eligible_for_autonomous_squash_merge(
+                                        &AutonomousMergeEligibilityInput {
+                                            autonomy_mode: input.autonomy_mode,
+                                            kind: input.kind,
+                                            force_human_merge: s.force_human_merge,
+                                            head_branch: Some(&context.head_branch),
+                                            pr_body: None,
+                                            paused: s.paused,
+                                            halted: s.halted,
+                                            check_conclusion: s.last_check_conclusion,
+                                            adversarial_conclusion: s.last_adversarial_conclusion,
+                                            review_conclusion: Some(conclusion),
+                                        },
+                                    );
+                                if eligible && p4i_external_ci_gate {
+                                    s.pending_external_ci_gate = Some(super::PendingExternalCiGate {
+                                        pr_number: context.pr_number,
+                                        head_sha: context.head_sha.clone(),
+                                        base_sha: Some(context.base_sha.clone()),
+                                        issue_number: None,
+                                        handoff_mode:
+                                            super::ExternalCiHandoffMode::AutonomousMerge,
+                                        started_at_ms: now_ms,
+                                        next_poll_at_ms: now_ms,
+                                        status_comment_posted: false,
+                                    });
+                                    s.phase_label = "awaiting_external_ci".into();
+                                    s.stall_deadline_ms = None;
+                                    return;
+                                } else if eligible {
+                                    s.pending_automerge = Some(PendingAutonomousMerge {
+                                        pr_number: context.pr_number,
+                                        head_sha: context.head_sha.clone(),
+                                        base_sha: Some(context.base_sha.clone()),
+                                        issue_number: None,
+                                    });
+                                    s.phase_label = "ready_to_autonomous_merge".into();
+                                    s.stall_deadline_ms = None;
+                                    return;
+                                }
+                            }
                             // Standalone ticketless human PRs are strictly report-only after cold review!
                             s.phase_label = "report_only_idle".into();
                             s.stall_deadline_ms = None;

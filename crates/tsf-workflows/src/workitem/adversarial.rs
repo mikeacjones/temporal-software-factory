@@ -741,6 +741,12 @@ pub(crate) async fn run_adversarial_stage1_task(
                 pending.pr_number,
                 &pending.head_sha,
             );
+            let autonomous_wayfinder_docs_pr = input.kind == WorkItemKind::PrReview
+                && input.autonomy_mode == AutonomyMode::AutonomousSquash
+                && ctx.state(|s| {
+                    tsf_policy::readiness::is_wayfinder_docs_branch(s.branch_name.as_deref())
+                })
+                && ctx.patched("fix-autonomous-wayfinder-docs-pr-merge-v1");
             ctx.state_mut(|s| {
                 s.consecutive_runner_faults = 0;
                 s.halted = false;
@@ -819,7 +825,8 @@ pub(crate) async fn run_adversarial_stage1_task(
                         }
                     }
                     WorkItemKind::PrReview => {
-                        let should_review = !s.pr_is_draft || s.has_tsf_review_label;
+                        let should_review =
+                            !s.pr_is_draft || s.has_tsf_review_label || autonomous_wayfinder_docs_pr;
                         if input.enable_implement_execution
                             && should_review
                             && !s.reviewed_keys.contains(&rev_key)
@@ -837,6 +844,32 @@ pub(crate) async fn run_adversarial_stage1_task(
                                 },
                                 p4h_companion_downstream_queues,
                             );
+                        } else if autonomous_wayfinder_docs_pr
+                            && !is_companion
+                            && p2d_automerge
+                            && is_eligible_for_autonomous_squash_merge(
+                                &AutonomousMergeEligibilityInput {
+                                    autonomy_mode: input.autonomy_mode,
+                                    kind: input.kind,
+                                    force_human_merge: s.force_human_merge,
+                                    head_branch: s.branch_name.as_deref(),
+                                    pr_body: None,
+                                    paused: s.paused,
+                                    halted: s.halted,
+                                    check_conclusion: s.last_check_conclusion,
+                                    adversarial_conclusion: s.last_adversarial_conclusion,
+                                    review_conclusion: s.last_review_conclusion,
+                                },
+                            )
+                        {
+                            s.phase_label = "ready_to_autonomous_merge".into();
+                            s.stall_deadline_ms = None;
+                            s.pending_automerge = Some(PendingAutonomousMerge {
+                                pr_number: pending.pr_number,
+                                head_sha: pending.head_sha,
+                                base_sha: Some(base_sha),
+                                issue_number: None,
+                            });
                         } else {
                             s.phase_label = "report_only_idle".into();
                         }
@@ -1333,6 +1366,14 @@ pub(crate) async fn finish_adversarial_stage2_run(
                     let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
                     let p4h_companion_downstream_queues =
                         ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                    let autonomous_wayfinder_docs_pr = input.kind == WorkItemKind::PrReview
+                        && input.autonomy_mode == AutonomyMode::AutonomousSquash
+                        && ctx.state(|s| {
+                            tsf_policy::readiness::is_wayfinder_docs_branch(
+                                s.branch_name.as_deref(),
+                            )
+                        })
+                        && ctx.patched("fix-autonomous-wayfinder-docs-pr-merge-v1");
                     let now_ms = deterministic_workflow_time_ms(ctx);
                     let live_adv_key = scoped_adversarial_idempotency_key_with_host(
                         key_host,
@@ -1434,7 +1475,9 @@ pub(crate) async fn finish_adversarial_stage2_run(
                                 }
                             }
                             WorkItemKind::PrReview => {
-                                let should_review = !s.pr_is_draft || s.has_tsf_review_label;
+                                let should_review = !s.pr_is_draft
+                                    || s.has_tsf_review_label
+                                    || autonomous_wayfinder_docs_pr;
                                 if input.enable_implement_execution
                                     && should_review
                                     && !s.reviewed_keys.contains(&rev_key)
@@ -1452,6 +1495,32 @@ pub(crate) async fn finish_adversarial_stage2_run(
                                         },
                                         p4h_companion_downstream_queues,
                                     );
+                                } else if autonomous_wayfinder_docs_pr
+                                    && !is_companion
+                                    && p2d_automerge
+                                    && is_eligible_for_autonomous_squash_merge(
+                                        &AutonomousMergeEligibilityInput {
+                                            autonomy_mode: input.autonomy_mode,
+                                            kind: input.kind,
+                                            force_human_merge: s.force_human_merge,
+                                            head_branch: s.branch_name.as_deref(),
+                                            pr_body: None,
+                                            paused: s.paused,
+                                            halted: s.halted,
+                                            check_conclusion: s.last_check_conclusion,
+                                            adversarial_conclusion: s.last_adversarial_conclusion,
+                                            review_conclusion: s.last_review_conclusion,
+                                        },
+                                    )
+                                {
+                                    s.phase_label = "ready_to_autonomous_merge".into();
+                                    s.stall_deadline_ms = None;
+                                    s.pending_automerge = Some(PendingAutonomousMerge {
+                                        pr_number: stage2_ctx.pr_number,
+                                        head_sha: stage2_ctx.head_sha,
+                                        base_sha: Some(stage2_ctx.base_sha),
+                                        issue_number: None,
+                                    });
                                 } else {
                                     s.phase_label = "report_only_idle".into();
                                 }

@@ -311,10 +311,26 @@ fn autonomous_squash_eligibility_requires_all_three_green_brakes_and_excludes_fo
         }
     ));
 
-    // Excluded on standalone `PrReview` or `HumanMerge` projects.
+    // Excluded on standalone human `PrReview` or `HumanMerge` projects,
+    // but permitted on `wayfinder/*` docs PRs under `AutonomousSquash` when all 3 Brakes pass (Fix #62c).
     assert!(!is_eligible_for_autonomous_squash_merge(
         &AutonomousMergeEligibilityInput {
             kind: WorkItemKind::PrReview,
+            ..base.clone()
+        }
+    ));
+    assert!(is_eligible_for_autonomous_squash_merge(
+        &AutonomousMergeEligibilityInput {
+            kind: WorkItemKind::PrReview,
+            head_branch: Some("wayfinder/issue-1-feat-core"),
+            ..base.clone()
+        }
+    ));
+    assert!(!is_eligible_for_autonomous_squash_merge(
+        &AutonomousMergeEligibilityInput {
+            autonomy_mode: AutonomyMode::HumanMerge,
+            kind: WorkItemKind::PrReview,
+            head_branch: Some("wayfinder/issue-1-feat-core"),
             ..base.clone()
         }
     ));

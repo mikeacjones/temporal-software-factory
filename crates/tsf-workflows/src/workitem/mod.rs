@@ -2287,6 +2287,7 @@ impl WorkItemWorkflow {
             let mailbox_companion_queues =
                 ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
                     && ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+            let epoch_before_mailbox = ctx.state(|s| s.epoch_id);
             ctx.state_mut(|s| {
                 s.process_mailbox_with_rework_opts(
                     checks_enabled,
@@ -2297,6 +2298,20 @@ impl WorkItemWorkflow {
                     mailbox_companion_queues,
                 );
             });
+            // Fix #62b: When a mailbox trigger starts a new epoch (e.g. `/tsf retry` or a fresh
+            // human push/review), clear any stale transient `force_human_merge` latch from an
+            // earlier epoch while always preserving `force_human_merge = true` for Retro PRs
+            // (and allowing `Check` to re-latch it if the current diff still relaxes `.tsf.toml`).
+            let should_clear_transient_fhm = ctx.state(|s| {
+                s.epoch_id > epoch_before_mailbox
+                    && s.force_human_merge
+                    && !tsf_policy::readiness::is_retro_branch_or_pr(s.branch_name.as_deref(), None)
+            }) && ctx.patched("fix-reset-transient-force-human-merge-v1");
+            if should_clear_transient_fhm {
+                ctx.state_mut(|s| {
+                    s.force_human_merge = false;
+                });
+            }
 
             if ctx.state(|s| s.closed) {
                 break;
@@ -2510,6 +2525,14 @@ impl WorkItemWorkflow {
                             ctx.patched(P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
                         let p4h_companion_downstream_queues =
                             ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                        let autonomous_wayfinder_docs_pr = initial_kind == WorkItemKind::PrReview
+                            && input.autonomy_mode == AutonomyMode::AutonomousSquash
+                            && ctx.state(|s| {
+                                tsf_policy::readiness::is_wayfinder_docs_branch(
+                                    s.branch_name.as_deref(),
+                                )
+                            })
+                            && ctx.patched("fix-autonomous-wayfinder-docs-pr-merge-v1");
                         let mut retry_automerge_candidate: Option<(u64, String, Option<String>)> =
                             None;
                         let mut pre_brake_simplify_candidate: Option<PendingSimplify> = None;
@@ -2661,14 +2684,16 @@ impl WorkItemWorkflow {
                                         }
                                     }
                                     WorkItemKind::PrReview => {
-                                        let should_review =
-                                            !s.pr_is_draft || s.has_tsf_review_label;
+                                        let should_review = !s.pr_is_draft
+                                            || s.has_tsf_review_label
+                                            || autonomous_wayfinder_docs_pr;
                                         if implement_enabled
                                             && should_review
                                             && let (Some(pr), Some(sha)) = (pr_num, head_sha)
                                         {
-                                            let require_adv =
-                                                p2b_adversarial && s.adversarial_enabled;
+                                            let require_adv = p2b_adversarial
+                                                && (s.adversarial_enabled
+                                                    || autonomous_wayfinder_docs_pr);
                                             let key_host = p4h_qualified_review_keys
                                                 .then_some(checked_target_git_host.as_deref())
                                                 .flatten();
@@ -2722,6 +2747,18 @@ impl WorkItemWorkflow {
                                                     },
                                                     p4h_companion_downstream_queues,
                                                 );
+                                            } else if autonomous_wayfinder_docs_pr
+                                                && !checked_is_companion
+                                                && matches!(
+                                                    s.last_review_conclusion,
+                                                    Some(
+                                                        CheckRunConclusion::Success
+                                                            | CheckRunConclusion::Neutral
+                                                    )
+                                                )
+                                            {
+                                                retry_automerge_candidate =
+                                                    Some((pr, sha, base_sha));
                                             } else {
                                                 s.phase_label = "report_only_idle".into();
                                                 s.stall_deadline_ms = None;

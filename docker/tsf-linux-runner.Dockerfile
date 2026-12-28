@@ -80,7 +80,7 @@ RUN usermod -l runner -d /home/runner -m ubuntu \
         /home/runner/.cargo/git \
         /home/runner/.cache/sccache \
         /home/runner/.cache/zig \
-        /home/runner/.cache/blood \
+        /home/runner/.cache/blood/v1/pkgs \
         /home/runner/.blood \
         /home/runner/.cache/uv \
         /home/runner/go/pkg/mod \

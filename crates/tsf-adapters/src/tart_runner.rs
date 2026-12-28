@@ -69,8 +69,9 @@ pub fn macos_cache_guest_paths(cache: RunnerCache) -> &'static [(&'static str, &
         ],
         RunnerCache::Sccache => &[("sccache", "/Users/admin/.cache/sccache")],
         RunnerCache::Zig => &[("zig", "/Users/admin/.cache/zig")],
-        // Fix #45: Share only `~/.blood/pkg` (downloaded package cache), never mutable `~/.cache/blood`.
-        RunnerCache::Blood => &[("blood-pkg", "/Users/admin/.blood/pkg")],
+        // Fix #45 + #62a: Share only Blood's content-addressed package cache (`~/.cache/blood/v1/pkgs`),
+        // never mutable per-workspace `~/.cache/blood/v1/ws/`.
+        RunnerCache::Blood => &[("blood-pkg", "/Users/admin/.cache/blood/v1/pkgs")],
         RunnerCache::Gomod => &[("gomod", "/Users/admin/go/pkg/mod")],
         RunnerCache::Pnpm => &[("pnpm", "/Users/admin/Library/pnpm/store")],
         RunnerCache::Npm => &[("npm", "/Users/admin/.npm")],

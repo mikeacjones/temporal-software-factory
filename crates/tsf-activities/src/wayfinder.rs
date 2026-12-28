@@ -1116,7 +1116,10 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                                 input.issue_number,
                                                 turn.markdown_body.trim()
                                             ),
-                                            draft: true,
+                                            // Fix #62c: Under `autonomous_squash`, open Wayfinder
+                                            // docs PRs ready so they flow cleanly through the 3
+                                            // automated Brakes and Fix #61 host-signed squash merge.
+                                            draft: *autonomy_mode != AutonomyMode::AutonomousSquash,
                                         },
                                     )
                                     .await

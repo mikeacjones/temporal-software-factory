@@ -1532,9 +1532,19 @@ pub struct AutonomousMergeEligibilityInput<'a> {
     pub review_conclusion: Option<CheckRunConclusion>,
 }
 
+/// Return `true` when `head_branch` is a Wayfinder docs/research branch (`wayfinder/...`)
+/// whose commits are strictly scoped by policy to `docs/**`, `GLOSSARY.md`, and `PARITY.md`
+/// (Fix #62c).
+pub fn is_wayfinder_docs_branch(head_branch: Option<&str>) -> bool {
+    head_branch
+        .map(str::trim)
+        .is_some_and(|b| b.starts_with("wayfinder/"))
+}
+
 /// Return `true` strictly when a PR is eligible for unattended `autonomous_squash` merge:
 /// - `autonomy_mode == AutonomyMode::AutonomousSquash`,
-/// - `kind == WorkItemKind::Delivery` (covering `delivery` and `climb` PRs),
+/// - `kind == WorkItemKind::Delivery` (covering `delivery` and `climb` PRs) OR
+///   `kind == WorkItemKind::PrReview` on a Wayfinder docs branch (`wayfinder/...`, Fix #62c),
 /// - `force_human_merge == false` and NOT a `Retro` PR (`tsf/retro-*` / `<!-- tsf-retro -->`),
 /// - Work item is neither `paused` nor `halted`, and
 /// - All three automated Brakes (`tsf/check`, `tsf/adversarial-verify`, `tsf/automated-review`)
@@ -1545,7 +1555,9 @@ pub fn is_eligible_for_autonomous_squash_merge(
     if input.autonomy_mode != AutonomyMode::AutonomousSquash {
         return false;
     }
-    if input.kind != WorkItemKind::Delivery {
+    let allowed_kind = input.kind == WorkItemKind::Delivery
+        || (input.kind == WorkItemKind::PrReview && is_wayfinder_docs_branch(input.head_branch));
+    if !allowed_kind {
         return false;
     }
     if input.force_human_merge || input.paused || input.halted {
