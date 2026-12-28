@@ -275,6 +275,8 @@ struct IssueDependenciesSummaryApi {
 
 #[derive(Debug, Deserialize)]
 struct IssueDetailApi {
+    #[serde(default)]
+    id: u64,
     number: u64,
     title: String,
     #[serde(default)]
@@ -1153,6 +1155,17 @@ pub trait HumanSurface: Send + Sync {
         unimplemented_surface_future("get_issue")
     }
 
+    /// Resolve a GitHub issue's numeric database `id` (required by `add_blocked_by_dependency`
+    /// when wiring cross-epic `external_blocked_by` issue numbers, Fix #60).
+    fn get_issue_database_id<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn list_issue_comments<'a>(
         &'a self,
         _owner: &'a str,
@@ -1705,6 +1718,38 @@ impl HumanSurface for GitHubAppClient {
                 labels: parsed.labels.into_iter().map(|l| l.name).collect(),
                 summary_blocked_by: parsed.issue_dependencies_summary.map(|s| s.blocked_by),
             })
+        })
+    }
+
+    fn get_issue_database_id<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("issues", "read")
+                .with_permission("pull_requests", "read");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+            let resp = self
+                .http
+                .get(format!(
+                    "{}/repos/{owner}/{repo}/issues/{issue_number}",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            if resp.status().as_u16() == 404 {
+                return Ok(None);
+            }
+            let resp = check_github_response(resp, now_secs).await?;
+            let parsed: IssueDetailApi = resp.json().await?;
+            Ok((parsed.id > 0).then_some(parsed.id))
         })
     }
 

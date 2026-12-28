@@ -39,6 +39,7 @@ fn valid_child(id: &str, title: &str, depends_on: Vec<&str>) -> ChildSpec {
         title: title.into(),
         body_md: format!("Vertical slice specification for `{id}`."),
         depends_on: depends_on.into_iter().map(str::to_string).collect(),
+        external_blocked_by: Vec::new(),
         contract: Some(sample_contract(&format!("cargo test {id}"))),
     }
 }
@@ -79,6 +80,7 @@ fn submit_proposal_decompose_plan_rejects_cycles_duplicate_slugs_missing_contrac
                     title: format!("Slice {i}"),
                     body_md: format!("Body for slice {i}"),
                     depends_on: deps,
+                    external_blocked_by: Vec::new(),
                     contract: Some(sample_contract("cargo test --workspace")),
                 }
             })
@@ -439,4 +441,139 @@ fn fix56_rejects_forbidden_workflow_and_agents_must_touch_globs_in_decompose_exp
             .any(|e| e.contains("ForbiddenPath") && e.contains(".github/workflows/samples.yml")),
         "expected ScoutReport ForbiddenPath error, got: {scout_errs:?}"
     );
+}
+
+#[test]
+fn fix60_rejects_run_scoped_immutable_globs_in_must_touch_globs_and_validates_external_blocked_by()
+{
+    let host_owned_immutable = vec![".tsf.toml".to_string(), ".tsf/**".to_string()];
+
+    // 1. DecomposePlan child targeting `.tsf.toml` or `.tsf/skills/**` is rejected when
+    //    run-scoped immutable globs include host-owned config paths.
+    let mut bad_tsf_child = valid_child("samples-harness", "Add samples harness", vec![]);
+    bad_tsf_child.contract.as_mut().unwrap().must_touch_globs = vec![
+        "scripts/run-samples.sh".into(),
+        ".tsf.toml".into(),
+        ".tsf/skills/blood/SKILL.md".into(),
+    ];
+    let bad_plan = RunProposal::DecomposePlan(DecomposePlanProposal {
+        rationale_md: Some("Samples plan".into()),
+        children: vec![bad_tsf_child],
+    });
+    let imm_errs = tsf_policy::mcp::validate_proposal_must_touch_globs_against_immutable(
+        &bad_plan,
+        &host_owned_immutable,
+    )
+    .expect_err("must reject must_touch_globs matching run-scoped immutable_globs");
+    assert!(
+        imm_errs
+            .iter()
+            .any(|e| e.contains("ForbiddenPath") && e.contains(".tsf.toml")),
+        "expected .tsf.toml rejection, got: {imm_errs:?}"
+    );
+    assert!(
+        imm_errs
+            .iter()
+            .any(|e| e.contains("ForbiddenPath") && e.contains(".tsf/skills/blood/SKILL.md")),
+        "expected .tsf/skills/blood/SKILL.md rejection, got: {imm_errs:?}"
+    );
+
+    // 2. ExploreProposal, ScoutReport, and WayfinderTurn also reject immutable must_touch_globs.
+    let mut bad_contract = sample_contract("blood test");
+    bad_contract.must_touch_globs = vec![".tsf.toml".into()];
+
+    let explore_proposal = RunProposal::ExploreProposal(tsf_policy::mcp::ExploreProposal {
+        outcome: tsf_policy::mcp::ExploreOutcome::ReadyWithFindings,
+        findings_md: "Ready".into(),
+        repro_cmd: None,
+        contract: Some(bad_contract.clone()),
+        close_reason: None,
+    });
+    assert!(
+        tsf_policy::mcp::validate_proposal_must_touch_globs_against_immutable(
+            &explore_proposal,
+            &host_owned_immutable,
+        )
+        .is_err()
+    );
+
+    let scout_proposal = RunProposal::ScoutReport(tsf_policy::mcp::ScoutReportProposal {
+        status: tsf_policy::mcp::ScoutStatus::ProposeTickets,
+        reason: None,
+        next_cursor_json: Some("{}".into()),
+        tickets: vec![tsf_policy::mcp::ProposedTicket {
+            dedupe_key: "config:tsf".into(),
+            title: "Touch tsf config".into(),
+            body_md: "Edit config".into(),
+            labels: Vec::new(),
+            contract: bad_contract.clone(),
+        }],
+    });
+    assert!(
+        tsf_policy::mcp::validate_proposal_must_touch_globs_against_immutable(
+            &scout_proposal,
+            &host_owned_immutable,
+        )
+        .is_err()
+    );
+
+    let mut bad_wf_ticket = valid_child("live-samples", "Live samples", vec![]);
+    bad_wf_ticket.contract = Some(bad_contract);
+    let wayfinder_proposal = RunProposal::WayfinderTurn(tsf_policy::mcp::WayfinderTurnProposal {
+        action: tsf_policy::mcp::WayfinderAction::ResolveTicket,
+        markdown_body: "Map done".into(),
+        new_tickets: vec![bad_wf_ticket],
+        child_modes: std::collections::BTreeMap::new(),
+        map_ready_for_decompose: true,
+    });
+    assert!(
+        tsf_policy::mcp::validate_proposal_must_touch_globs_against_immutable(
+            &wayfinder_proposal,
+            &host_owned_immutable,
+        )
+        .is_err()
+    );
+
+    // 3. Clean paths pass when run-scoped immutable_globs only locks `.tsf.toml` & `.tsf/**`.
+    let clean_plan = RunProposal::DecomposePlan(DecomposePlanProposal {
+        rationale_md: None,
+        children: vec![valid_child("samples-core", "Samples core", vec![])],
+    });
+    tsf_policy::mcp::validate_proposal_must_touch_globs_against_immutable(
+        &clean_plan,
+        &host_owned_immutable,
+    )
+    .expect("clean src/** must_touch_globs should pass");
+
+    // 4. ChildSpec.external_blocked_by accepts positive unique issue numbers and rejects <= 0 or duplicates.
+    let mut ext_ok = valid_child("tier-b-runner", "Tier B live runner", vec![]);
+    ext_ok.external_blocked_by = vec![1, 2, 4, 5];
+    validate_decompose_dag(&DecomposePlanProposal {
+        rationale_md: None,
+        children: vec![ext_ok],
+    })
+    .expect("positive unique external_blocked_by should pass");
+
+    let mut ext_non_pos = valid_child("tier-b-bad-zero", "Zero blocker", vec![]);
+    ext_non_pos.external_blocked_by = vec![0, -3];
+    let zero_errs = validate_decompose_dag(&DecomposePlanProposal {
+        rationale_md: None,
+        children: vec![ext_non_pos],
+    })
+    .expect_err("non-positive external_blocked_by must fail");
+    assert!(zero_errs.iter().any(|e| e.contains("external_blocked_by")));
+
+    let mut ext_dup = valid_child("tier-b-dup", "Duplicate blocker", vec![]);
+    ext_dup.external_blocked_by = vec![4, 4];
+    let dup_errs = validate_decompose_dag(&DecomposePlanProposal {
+        rationale_md: None,
+        children: vec![ext_dup],
+    })
+    .expect_err("duplicate external_blocked_by must fail");
+    assert!(dup_errs.iter().any(|e| e.contains("duplicate")));
+
+    // 5. Generated MCP JSON schema still has zero uint64 formats after adding external_blocked_by: Vec<i64>.
+    let schema_json = submit_proposal_json_schema();
+    assert!(!schema_json.contains("uint64"));
+    assert!(schema_json.contains("external_blocked_by"));
 }

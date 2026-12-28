@@ -39,7 +39,8 @@ use tsf_policy::mcp::{
     RecordDiscoveryParams, RunProposal, StageArtifactParams, SubmitProposalParams,
     allowed_context_streams_for_role, can_call_tool, can_read_context_stream,
     detect_artifact_format, format_role_mcp_instructions, validate_changed_paths,
-    validate_proposal_structure, validate_required_screenshots, validate_tsf_toml_update,
+    validate_proposal_must_touch_globs_against_immutable, validate_proposal_structure,
+    validate_required_screenshots, validate_tsf_toml_update,
 };
 
 use crate::crypto::sha256_hex;
@@ -1283,6 +1284,16 @@ impl HostMcpBroker {
             if joined.contains("PermissionDenied") {
                 return Err(McpError::invalid_params(joined, None));
             }
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "proposal validation failed — fix and call submit_proposal again: {joined}"
+            ))]));
+        }
+
+        if let Err(errs) = validate_proposal_must_touch_globs_against_immutable(
+            &proposal,
+            &self.inner.immutable_globs,
+        ) {
+            let joined = errs.join("; ");
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "proposal validation failed — fix and call submit_proposal again: {joined}"
             ))]));

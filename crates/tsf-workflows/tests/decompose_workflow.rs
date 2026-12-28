@@ -222,6 +222,7 @@ impl DecomposeTestActivities {
                         title: "Slice 1".into(),
                         body_md: "Spec 1".into(),
                         depends_on: vec![],
+                        external_blocked_by: Vec::new(),
                         contract: Some(sample_contract("cargo test slice_1")),
                     },
                     ChildSpec {
@@ -229,6 +230,7 @@ impl DecomposeTestActivities {
                         title: "Slice 2".into(),
                         body_md: "Spec 2".into(),
                         depends_on: vec![],
+                        external_blocked_by: Vec::new(),
                         contract: Some(sample_contract("cargo test slice_2")),
                     },
                     ChildSpec {
@@ -236,6 +238,7 @@ impl DecomposeTestActivities {
                         title: "Slice 3".into(),
                         body_md: "Spec 3".into(),
                         depends_on: vec!["slice-1".into(), "slice-2".into()],
+                        external_blocked_by: Vec::new(),
                         contract: Some(sample_contract("cargo test slice_3")),
                     },
                 ],

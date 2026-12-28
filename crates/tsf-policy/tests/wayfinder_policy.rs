@@ -119,6 +119,7 @@ fn wayfinder_turn_validates_numbered_questions_child_dag_contracts_and_research_
             title: "Research: SQLite WAL fsync throughput on Apple Silicon".into(),
             body_md: "Benchmark primary-source SQLite WAL durability docs.".into(),
             depends_on: vec![],
+            external_blocked_by: Vec::new(),
             contract: None,
         }],
         child_modes: BTreeMap::new(),
@@ -147,6 +148,7 @@ fn wayfinder_turn_validates_numbered_questions_child_dag_contracts_and_research_
             title: "Build SQLite storage engine".into(),
             body_md: "Implement WAL engine.".into(),
             depends_on: vec![],
+            external_blocked_by: Vec::new(),
             contract: None,
         }],
         child_modes: BTreeMap::from([(
@@ -173,6 +175,7 @@ fn wayfinder_turn_validates_numbered_questions_child_dag_contracts_and_research_
                 title: "Implement SQLite WAL schema v1".into(),
                 body_md: "Deliver initial schema.".into(),
                 depends_on: vec!["grill-retention".into()],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract()),
             },
             ChildSpec {
@@ -180,6 +183,7 @@ fn wayfinder_turn_validates_numbered_questions_child_dag_contracts_and_research_
                 title: "Decision: Retention pruning cadence".into(),
                 body_md: "Lock retention tiers.".into(),
                 depends_on: vec!["spike-fts5".into()],
+                external_blocked_by: Vec::new(),
                 contract: None,
             },
             ChildSpec {
@@ -187,6 +191,7 @@ fn wayfinder_turn_validates_numbered_questions_child_dag_contracts_and_research_
                 title: "Investigate SQLite FTS5 tokenizer trade-offs".into(),
                 body_md: "Cite SQLite primary docs.".into(),
                 depends_on: vec![],
+                external_blocked_by: Vec::new(),
                 contract: None,
             },
         ],
@@ -281,6 +286,7 @@ fn wayfinder_commit_paths_markers_destination_spec_and_prompt_packet_enforce_bou
         title: "Research: FTS5".into(),
         body_md: "Investigate FTS5 ranking.".into(),
         depends_on: vec![],
+        external_blocked_by: Vec::new(),
         contract: None,
     };
     let research_body = render_wayfinder_child_issue_body(
@@ -301,6 +307,7 @@ fn wayfinder_commit_paths_markers_destination_spec_and_prompt_packet_enforce_bou
         title: "Implement schema".into(),
         body_md: "Deliver schema.".into(),
         depends_on: vec!["spike-fts5".into()],
+        external_blocked_by: Vec::new(),
         contract: Some(impl_contract.clone()),
     };
     let impl_body = render_wayfinder_child_issue_body(

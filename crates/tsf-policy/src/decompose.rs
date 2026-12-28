@@ -141,6 +141,19 @@ pub fn topological_order_children(plan: &DecomposePlanProposal) -> Result<Vec<us
             errors.push(format!("children[{idx}].body_md must not be empty"));
         }
 
+        let mut seen_ext_blockers = BTreeSet::new();
+        for &ext_num in &child.external_blocked_by {
+            if ext_num <= 0 {
+                errors.push(format!(
+                    "children[{idx}] ('{raw_id}'): external_blocked_by issue number must be > 0 (got {ext_num})"
+                ));
+            } else if !seen_ext_blockers.insert(ext_num) {
+                errors.push(format!(
+                    "children[{idx}] ('{raw_id}'): duplicate external_blocked_by issue #{ext_num}"
+                ));
+            }
+        }
+
         match &child.contract {
             None => {
                 errors.push(format!(
@@ -678,18 +691,22 @@ pub fn build_decompose_system_prompt(
     format!(
         "You are executing the read-only Decompose Task (heavy --effort high) for {owner}/{repo} \
 parent spec issue #{parent_issue_number} at base {base_sha}. \
-Inspect /workspace/{repo} (including GLOSSARY.md, docs/adr/, and .tsf.toml), /run/context/workitem.md, \
+Inspect /workspace/{repo} (including GLOSSARY.md, docs/adr/, and .tsf.toml or /run/context/tsf.toml), /run/context/workitem.md, \
 and slice the specification into 1..=25 acyclic, vertical-slice ChildSpec nodes. \
 Every ChildSpec MUST use a unique lowercase slug id ([a-z0-9][a-z0-9_-]*), preserve any existing \
-reconciled sub-issue node=<slug> ids when updating a plan, declare minimal depends_on slugs, and \
+reconciled sub-issue node=<slug> ids when updating a plan, declare minimal depends_on sibling slugs, \
+declare external_blocked_by (existing GitHub issue numbers outside this plan that must close before \
+this child can start, e.g. cross-epic prerequisites), and \
 include a complete VerificationContract (expected_change_kind, >= 1 non-empty executable verifications, \
 must_touch_globs / must_not_modify_globs invariance boundaries, explicit target filepaths and public \
 interfaces whenever downstream children depend on it, and balanced positive/negative behavioral_criteria). \
 Host-enforced ForbiddenPath guardrails: (1) agent runs may NEVER modify `.github/workflows/**` or `.agents/**`, \
 so NEVER put `.github/workflows/**` in must_touch_globs or require editing workflow YAML in a ChildSpec — wire \
-new verification through repo scripts or additive `.tsf.toml` `[[checks]]` and note any human-only CI workflow \
-hook as a manual follow-up; (2) under `autonomous_squash`, `.tsf.toml` edits may ONLY append new `[[checks]]` \
-steps and may NEVER modify/relax existing `[[checks]]` commands or widen `[adversarial].allow_untested_globs`. \
+new verification through repo scripts or additive checks and note any human-only CI workflow \
+hook as a manual follow-up; (2) when factory config is host-owned (`/run/context/tsf.toml`), NEVER put \
+`.tsf.toml` or `.tsf/**` in must_touch_globs or require editing them; for repo-local `.tsf.toml` under \
+`autonomous_squash`, edits may ONLY append new `[[checks]]` steps and may NEVER modify/relax existing \
+`[[checks]]` commands or widen `[adversarial].allow_untested_globs`. \
 Do NOT create git commits; finish by calling submit_proposal(DecomposePlan)."
     )
 }

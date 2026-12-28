@@ -908,6 +908,7 @@ impl AgentRunExecutor for StubWayfinderAgentExecutor {
                                             title: "Research: SQLite WAL checkpoint fsync guarantees".into(),
                                             body_md: "Verify primary SQLite WAL checkpoint documentation.".into(),
                                             depends_on: vec![],
+                                            external_blocked_by: Vec::new(),
                                             contract: None,
                                         },
                                         ChildSpec {
@@ -915,6 +916,7 @@ impl AgentRunExecutor for StubWayfinderAgentExecutor {
                                             title: "Research: Temporal Continue-As-New history limits".into(),
                                             body_md: "Verify primary Temporal Continue-As-New thresholds.".into(),
                                             depends_on: vec![],
+                                            external_blocked_by: Vec::new(),
                                             contract: None,
                                         },
                                         ChildSpec {
@@ -922,6 +924,7 @@ impl AgentRunExecutor for StubWayfinderAgentExecutor {
                                             title: "Grilling: Storage & ADR-0001 boundary".into(),
                                             body_md: "Stress-test single-writer SQLite WAL storage invariants.".into(),
                                             depends_on: vec![],
+                                            external_blocked_by: Vec::new(),
                                             contract: None,
                                         },
                                     ],
@@ -1027,6 +1030,7 @@ impl AgentRunExecutor for StubWayfinderAgentExecutor {
                             title: "Implement Checkpoint Ledger SQLite WAL store".into(),
                             body_md: "Deliver `Checkpoint Ledger` per ADR-0001.".into(),
                             depends_on: vec![],
+                            external_blocked_by: Vec::new(),
                             contract: Some(sample_contract("cargo test -- wal")),
                         },
                         ChildSpec {
@@ -1034,6 +1038,7 @@ impl AgentRunExecutor for StubWayfinderAgentExecutor {
                             title: "Wire 500-event Continue-As-New workflow guard".into(),
                             body_md: "Trigger proactive Continue-As-New at 500 events.".into(),
                             depends_on: vec!["wal-store".into()],
+                            external_blocked_by: Vec::new(),
                             contract: Some(sample_contract("cargo test -- can")),
                         },
                     ],

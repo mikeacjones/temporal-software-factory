@@ -268,6 +268,7 @@ fn decompose_dag_cycle_and_scout_report_validation() {
                 title: "A".into(),
                 body_md: "body".into(),
                 depends_on: vec!["b".into()],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract.clone()),
             },
             ChildSpec {
@@ -275,6 +276,7 @@ fn decompose_dag_cycle_and_scout_report_validation() {
                 title: "B".into(),
                 body_md: "body".into(),
                 depends_on: vec!["a".into()],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract.clone()),
             },
         ],
@@ -289,6 +291,7 @@ fn decompose_dag_cycle_and_scout_report_validation() {
                 title: "A".into(),
                 body_md: "body".into(),
                 depends_on: vec![],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract.clone()),
             },
             ChildSpec {
@@ -296,6 +299,7 @@ fn decompose_dag_cycle_and_scout_report_validation() {
                 title: "B".into(),
                 body_md: "body".into(),
                 depends_on: vec!["a".into()],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract),
             },
         ],

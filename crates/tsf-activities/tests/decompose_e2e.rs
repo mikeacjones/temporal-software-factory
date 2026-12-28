@@ -1028,6 +1028,7 @@ async fn human_merge_decompose_reconciles_retry_without_duplicates_promotes_on_a
                 title: "Slice A (Frontier 1)".into(),
                 body_md: "Implement public seam A in `src/a.rs`.".into(),
                 depends_on: vec![],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract("cargo test slice_a")),
             },
             ChildSpec {
@@ -1035,6 +1036,7 @@ async fn human_merge_decompose_reconciles_retry_without_duplicates_promotes_on_a
                 title: "Slice B (Frontier 2)".into(),
                 body_md: "Implement public seam B in `src/b.rs`.".into(),
                 depends_on: vec![],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract("cargo test slice_b")),
             },
             ChildSpec {
@@ -1042,6 +1044,7 @@ async fn human_merge_decompose_reconciles_retry_without_duplicates_promotes_on_a
                 title: "Slice C (Frontier 3)".into(),
                 body_md: "Implement independent slice C in `src/c.rs`.".into(),
                 depends_on: vec![],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract("cargo test slice_c")),
             },
             ChildSpec {
@@ -1049,6 +1052,7 @@ async fn human_merge_decompose_reconciles_retry_without_duplicates_promotes_on_a
                 title: "Slice D (Blocked by A & B)".into(),
                 body_md: "Compose seam A and seam B in `src/d.rs`.".into(),
                 depends_on: vec!["slice-a".into(), "slice-b".into()],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract("cargo test slice_d")),
             },
         ],
@@ -1475,6 +1479,7 @@ async fn autonomous_squash_decompose_wires_blocked_by_before_applying_tsf_ready_
                 title: "Root Slice".into(),
                 body_md: "Root slice body".into(),
                 depends_on: vec![],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract("cargo test root_slice")),
             },
             ChildSpec {
@@ -1482,6 +1487,7 @@ async fn autonomous_squash_decompose_wires_blocked_by_before_applying_tsf_ready_
                 title: "Dependent Slice".into(),
                 body_md: "Dependent slice body".into(),
                 depends_on: vec!["root-slice".into()],
+                external_blocked_by: Vec::new(),
                 contract: Some(sample_contract("cargo test dependent_slice")),
             },
         ],

@@ -2230,6 +2230,7 @@ role = "primary"
                 title: "Step A".into(),
                 body_md: "First step".into(),
                 depends_on: vec![],
+                external_blocked_by: Vec::new(),
                 contract: Some(contract.clone()),
             },
             ChildSpec {
@@ -2237,6 +2238,7 @@ role = "primary"
                 title: "Step B".into(),
                 body_md: "Depends on Step A".into(),
                 depends_on: vec!["step-a".into()],
+                external_blocked_by: Vec::new(),
                 contract: Some(contract),
             },
         ],
@@ -3007,6 +3009,7 @@ base_url = "https://git.local"
             title: "Step A".into(),
             body_md: "Body".into(),
             depends_on: vec![],
+            external_blocked_by: Vec::new(),
             contract: Some(contract),
         }],
     };
@@ -4502,6 +4505,7 @@ base_url = "https://git.local"
             title: "First step".into(),
             body_md: "Do first step".into(),
             depends_on: Vec::new(),
+            external_blocked_by: Vec::new(),
             contract: Some(VerificationContract {
                 expected_change_kind: ChangeKind::NewFeature,
                 verifications: vec![ContractCheck {

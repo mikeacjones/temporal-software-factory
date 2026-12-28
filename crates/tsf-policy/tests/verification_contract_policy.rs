@@ -1310,6 +1310,7 @@ fn verification_contract_marker_escapes_and_parses_embedded_html_comment_delimit
         title: "Docs and parity".into(),
         body_md: legacy_body,
         depends_on: Vec::new(),
+        external_blocked_by: Vec::new(),
         contract: Some(contract.clone()),
     };
     let rendered_child = render_decomposed_child_issue_body(52, &child, &contract, &[804, 805]);

@@ -1172,13 +1172,22 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                             let target_label = kind.initial_label(*autonomy_mode);
                             let contract_sha256 =
                                 child.contract.as_ref().map(compute_contract_sha256);
-                            let blocker_issue_numbers: Vec<u64> = child
+                            let mut blocker_issue_numbers: Vec<u64> = child
                                 .depends_on
                                 .iter()
                                 .filter_map(|dep| {
                                     resolved_by_slug.get(dep).map(|(s, _, _)| s.number)
                                 })
                                 .collect();
+                            for &ext_num in &child.external_blocked_by {
+                                if let Ok(n) = u64::try_from(ext_num)
+                                    && n > 0
+                                    && n != input.issue_number
+                                    && !blocker_issue_numbers.contains(&n)
+                                {
+                                    blocker_issue_numbers.push(n);
+                                }
+                            }
                             let stamped_body = render_wayfinder_child_issue_body(
                                 input.issue_number,
                                 child,
@@ -1308,9 +1317,10 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                         }
 
                         // Pass 2: Wire native `blocked_by` edges using numeric database `issue.id`.
+                        let mut external_issue_db_ids: BTreeMap<u64, Option<u64>> = BTreeMap::new();
                         for item in &ordered {
                             let child = &turn.new_tickets[item.child_index];
-                            if child.depends_on.is_empty() {
+                            if child.depends_on.is_empty() && child.external_blocked_by.is_empty() {
                                 continue;
                             }
                             let (child_summary, _, _) = &resolved_by_slug[&child.id];
@@ -1329,11 +1339,11 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                         err,
                                     )
                                 })?;
-                            let existing_ids: BTreeSet<u64> =
+                            let mut existing_ids: BTreeSet<u64> =
                                 existing_blockers.iter().map(|b| b.id).collect();
                             for dep_slug in &child.depends_on {
                                 let (blocker, _, _) = &resolved_by_slug[dep_slug];
-                                if !existing_ids.contains(&blocker.id) {
+                                if existing_ids.insert(blocker.id) {
                                     self.pace_before_next_mutation(&mut did_first_mutation)
                                         .await;
                                     self.cfg
@@ -1348,6 +1358,57 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                         .map_err(|err| {
                                             github_error_to_activity_error(
                                                 "add_blocked_by_dependency(wayfinder)",
+                                                err,
+                                            )
+                                        })?;
+                                }
+                            }
+                            for &ext_num_i64 in &child.external_blocked_by {
+                                let Ok(ext_num) = u64::try_from(ext_num_i64) else {
+                                    continue;
+                                };
+                                if ext_num == 0
+                                    || ext_num == child_summary.number
+                                    || ext_num == input.issue_number
+                                {
+                                    continue;
+                                }
+                                let cached_id = if let Some(&entry) =
+                                    external_issue_db_ids.get(&ext_num)
+                                {
+                                    entry
+                                } else {
+                                    let fetched = self
+                                        .cfg
+                                        .github
+                                        .get_issue_database_id(&input.owner, &input.repo, ext_num)
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "get_issue_database_id(wayfinder)",
+                                                err,
+                                            )
+                                        })?;
+                                    external_issue_db_ids.insert(ext_num, fetched);
+                                    fetched
+                                };
+                                if let Some(ext_db_id) = cached_id
+                                    && existing_ids.insert(ext_db_id)
+                                {
+                                    self.pace_before_next_mutation(&mut did_first_mutation)
+                                        .await;
+                                    self.cfg
+                                        .github
+                                        .add_blocked_by_dependency(
+                                            &input.owner,
+                                            &input.repo,
+                                            child_summary.number,
+                                            ext_db_id,
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "add_blocked_by_dependency(wayfinder_external)",
                                                 err,
                                             )
                                         })?;

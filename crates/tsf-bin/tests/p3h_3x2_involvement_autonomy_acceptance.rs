@@ -707,6 +707,7 @@ impl AgentRunExecutor for P3hAgentExecutor {
                                 title: "Child A (root of chain)".into(),
                                 body_md: "Implement root slice A".into(),
                                 depends_on: vec![],
+                                external_blocked_by: Vec::new(),
                                 contract: Some(sample_contract("cargo test child_a")),
                             },
                             ChildSpec {
@@ -714,6 +715,7 @@ impl AgentRunExecutor for P3hAgentExecutor {
                                 title: "Child B (blocked_by Child A)".into(),
                                 body_md: "Implement dependent slice B".into(),
                                 depends_on: vec!["child-a".into()],
+                                external_blocked_by: Vec::new(),
                                 contract: Some(sample_contract("cargo test child_b")),
                             },
                             ChildSpec {
@@ -721,6 +723,7 @@ impl AgentRunExecutor for P3hAgentExecutor {
                                 title: "Child C (independent parallel branch)".into(),
                                 body_md: "Implement independent parallel slice C".into(),
                                 depends_on: vec![],
+                                external_blocked_by: Vec::new(),
                                 contract: Some(sample_contract("cargo test child_c")),
                             },
                         ],

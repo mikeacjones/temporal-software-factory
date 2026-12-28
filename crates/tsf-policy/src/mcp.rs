@@ -871,6 +871,10 @@ pub struct ChildSpec {
     pub body_md: String,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Optional cross-epic GitHub issue numbers (`> 0`) outside this plan that must close before
+    /// this child unblocks (`blocked_by` dependencies wired alongside `depends_on`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_blocked_by: Vec<i64>,
     /// Mandatory immutable `VerificationContract` stamped onto the child sub-issue (`#49`, ADR-0013).
     #[serde(default)]
     pub contract: Option<VerificationContract>,
@@ -1767,6 +1771,88 @@ pub fn validate_must_touch_globs_not_forbidden(globs: &[String]) -> Result<(), V
             ));
         }
     }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validate that every `VerificationContract.must_touch_globs` entry inside a planning proposal
+/// (`DecomposePlan`, `ExploreProposal`, `ScoutReport`, `WayfinderTurn`) does not target any
+/// run-scoped `immutable_globs` pattern (including `.tsf.toml` and `.tsf/**` when the repository
+/// uses host-owned `tsf-config`, Fix #60).
+pub fn validate_proposal_must_touch_globs_against_immutable(
+    proposal: &RunProposal,
+    immutable_globs: &[String],
+) -> Result<(), Vec<String>> {
+    if immutable_globs.is_empty() {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    let mut check_globs = |label: &str, globs: &[String]| {
+        for (idx, raw_glob) in globs.iter().enumerate() {
+            let trimmed = raw_glob.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let branches =
+                expand_glob_braces(trimmed).unwrap_or_else(|_| vec![trimmed.to_string()]);
+            if branches.is_empty() {
+                continue;
+            }
+            if let Some(imm) = immutable_globs.iter().find(|imm_pat| {
+                let imm_norm = imm_pat.trim().trim_start_matches("./");
+                !imm_norm.is_empty()
+                    && branches.iter().all(|b| {
+                        let norm = b.trim().trim_start_matches("./");
+                        norm == imm_norm || glob_match(imm_norm, norm)
+                    })
+            }) {
+                errors.push(format!(
+                    "{label}: VerificationContract.must_touch_globs[{idx}] ('{raw_glob}') targets ForbiddenPath / immutable glob '{imm}': coding agents cannot create or modify this path (host-owned factory config lives outside the target repo). Remove it from must_touch_globs."
+                ));
+            }
+        }
+    };
+
+    match proposal {
+        RunProposal::DecomposePlan(plan) => {
+            for (idx, child) in plan.children.iter().enumerate() {
+                if let Some(ref contract) = child.contract {
+                    check_globs(
+                        &format!("children[{idx}] ('{}')", child.id),
+                        &contract.must_touch_globs,
+                    );
+                }
+            }
+        }
+        RunProposal::ExploreProposal(exp) => {
+            if let Some(ref contract) = exp.contract {
+                check_globs("ExploreProposal", &contract.must_touch_globs);
+            }
+        }
+        RunProposal::ScoutReport(report) => {
+            for (idx, t) in report.tickets.iter().enumerate() {
+                check_globs(
+                    &format!("ScoutReport.tickets[{idx}]"),
+                    &t.contract.must_touch_globs,
+                );
+            }
+        }
+        RunProposal::WayfinderTurn(turn) => {
+            for (idx, child) in turn.new_tickets.iter().enumerate() {
+                if let Some(ref contract) = child.contract {
+                    check_globs(
+                        &format!("WayfinderTurn.new_tickets[{idx}] ('{}')", child.id),
+                        &contract.must_touch_globs,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {

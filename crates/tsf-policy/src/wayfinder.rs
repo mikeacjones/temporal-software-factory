@@ -419,6 +419,20 @@ pub fn order_wayfinder_children(
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (child_idx, child) in turn.new_tickets.iter().enumerate() {
+        let mut seen_ext_blockers = BTreeSet::new();
+        for &ext_num in &child.external_blocked_by {
+            if ext_num <= 0 {
+                errors.push(format!(
+                    "child '{}' external_blocked_by issue number must be > 0 (got {ext_num})",
+                    child.id
+                ));
+            } else if !seen_ext_blockers.insert(ext_num) {
+                errors.push(format!(
+                    "child '{}' lists duplicate external_blocked_by issue #{ext_num}",
+                    child.id
+                ));
+            }
+        }
         let mut seen_deps = BTreeSet::new();
         for dep in &child.depends_on {
             if dep == &child.id {

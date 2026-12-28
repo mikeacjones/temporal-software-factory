@@ -611,6 +611,7 @@ impl FeatureTestActivities {
                             title: "Child A (root frontier)".into(),
                             body_md: "Implement root slice A".into(),
                             depends_on: vec![],
+                            external_blocked_by: Vec::new(),
                             contract: Some(sample_contract("cargo test child_a")),
                         },
                         ChildSpec {
@@ -618,6 +619,7 @@ impl FeatureTestActivities {
                             title: "Child B (depends on A)".into(),
                             body_md: "Implement dependent slice B".into(),
                             depends_on: vec!["child-a".into()],
+                            external_blocked_by: Vec::new(),
                             contract: Some(sample_contract("cargo test child_b")),
                         },
                     ],

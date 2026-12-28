@@ -75,7 +75,8 @@ use tsf_policy::inception::InceptionOwner;
 use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
 use tsf_policy::mcp::{
     AgentTaskRole, DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams, WayfinderAction,
-    validate_changed_paths, validate_proposal_structure, validate_required_screenshots,
+    validate_changed_paths, validate_proposal_must_touch_globs_against_immutable,
+    validate_proposal_structure, validate_required_screenshots,
     validate_tsf_toml_update,
 };
 use tsf_policy::skills::{LspPluginsConfig, SkillResolutionProfile};
@@ -1885,7 +1886,19 @@ impl RunnerAgentRunExecutor {
                 )
             };
 
-        let effective_system_prompt = if input.role.is_cold_brake() {
+        let repo_git_host_for_ctx = input
+            .git_host
+            .as_deref()
+            .and_then(|raw| tsf_policy::identity::GitHostId::new(raw).ok())
+            .unwrap_or_else(tsf_policy::identity::GitHostId::github);
+        let host_owned_tsf_toml = BareMirrorStore::in_state_dir(&self.cfg.state_dir)
+            .read_host_repo_tsf_toml_for_host(&repo_git_host_for_ctx, &input.owner, &input.repo)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let host_tsf_ctx_path = format!("{guest_run_dir}/context/tsf.toml");
+
+        let mut effective_system_prompt = if input.role.is_cold_brake() {
             let base_dir = format!("{guest_run_dir}/context/base-instructions");
             if input.system_prompt.contains(&base_dir)
                 && input.system_prompt.contains("docs/agents")
@@ -1907,8 +1920,18 @@ impl RunnerAgentRunExecutor {
         } else {
             input.system_prompt.clone()
         };
+        if host_owned_tsf_toml.is_some() {
+            effective_system_prompt.push_str(&format!(
+                "\n\n## Host-Owned Factory Configuration\n\
+                 This repository's factory configuration is host-owned and staged read-only at \
+                 `{host_tsf_ctx_path}`. Do NOT create or modify `.tsf.toml` or `.tsf/**` inside \
+                 `/workspace/{}` (and never include `.tsf.toml` or `.tsf/**` in \
+                 `VerificationContract.must_touch_globs`).",
+                input.repo
+            ));
+        }
 
-        for (path, content, mode) in [
+        let mut staged_files: Vec<(&str, String, &str)> = vec![
             (
                 claude_settings_path.as_str(),
                 build_claude_settings_json_for_hooks_path(&hooks_ndjson_path),
@@ -1928,7 +1951,12 @@ impl RunnerAgentRunExecutor {
                 proposal_schema_json.clone(),
                 "0644",
             ),
-        ] {
+        ];
+        if let Some(host_toml) = host_owned_tsf_toml {
+            staged_files.push((host_tsf_ctx_path.as_str(), host_toml, "0444"));
+        }
+
+        for (path, content, mode) in staged_files {
             if let Err(err) = self
                 .cfg
                 .runner
@@ -2577,7 +2605,13 @@ impl RunnerAgentRunExecutor {
                     .map(|p| p.proposal)
                     .or_else(|_| extract_fallback_proposal::<RunProposal>(&harness_result));
             match parsed_fallback {
-                Ok(prop) => match validate_proposal_structure(input.role, &prop, &staged_ids_set) {
+                Ok(prop) => match validate_proposal_structure(input.role, &prop, &staged_ids_set)
+                    .and_then(|()| {
+                        validate_proposal_must_touch_globs_against_immutable(
+                            &prop,
+                            &effective_immutable_globs,
+                        )
+                    }) {
                     Ok(()) => {
                         let mut collision_errs = Vec::new();
                         if let RunProposal::InceptionSlugs(ref slugs) = prop {

@@ -3316,26 +3316,36 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             }
                         }
 
-                        // If any child has blockers, stamp concrete `#blocker` numbers into its
-                        // body via an idempotent second `TicketTracker::reconcile_plan` pass so
-                        // live ticket bodies match the frozen DAG digest.
+                        // If any child has blockers (intra-plan or cross-epic external_blocked_by),
+                        // stamp concrete `#blocker` numbers into its body via an idempotent second
+                        // `TicketTracker::reconcile_plan` pass so live ticket bodies match the
+                        // frozen DAG digest.
                         let mut restamp_items = Vec::new();
                         for &child_idx in &order {
                             let child = &plan.children[child_idx];
-                            if child.depends_on.is_empty() {
+                            if child.depends_on.is_empty() && child.external_blocked_by.is_empty() {
                                 continue;
                             }
                             let contract = child
                                 .contract
                                 .as_ref()
                                 .expect("topological_order_children verified contract presence");
-                            let blocker_issue_numbers: Vec<u64> = child
+                            let mut blocker_issue_numbers: Vec<u64> = child
                                 .depends_on
                                 .iter()
                                 .filter_map(|dep_slug| {
                                     resolved_by_slug.get(dep_slug).map(|s| s.number)
                                 })
                                 .collect();
+                            for &ext_num in &child.external_blocked_by {
+                                if let Ok(n) = u64::try_from(ext_num)
+                                    && n > 0
+                                    && n != input.parent_issue_number
+                                    && !blocker_issue_numbers.contains(&n)
+                                {
+                                    blocker_issue_numbers.push(n);
+                                }
+                            }
                             if blocker_issue_numbers.is_empty() {
                                 continue;
                             }
@@ -3380,7 +3390,9 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                 })?;
                             for &child_idx in &order {
                                 let child = &plan.children[child_idx];
-                                if child.depends_on.is_empty() {
+                                if child.depends_on.is_empty()
+                                    && child.external_blocked_by.is_empty()
+                                {
                                     continue;
                                 }
                                 if let Some(entry) = resolved_by_slug.get_mut(&child.id) {
@@ -3402,6 +3414,89 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             }
                         }
 
+                        // Wire native GitHub `blocked_by` edges for cross-epic `external_blocked_by`
+                        // references (Fix #60), since `TicketTracker::reconcile_plan` only links
+                        // intra-plan `stable_key` dependencies.
+                        let mut external_issue_db_ids: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+                        let mut did_first_ext_mutation = false;
+                        for &child_idx in &order {
+                            let child = &plan.children[child_idx];
+                            if child.external_blocked_by.is_empty() {
+                                continue;
+                            }
+                            let Some(child_summary) = resolved_by_slug.get(&child.id) else {
+                                continue;
+                            };
+                            let existing_blockers = self
+                                .cfg
+                                .github
+                                .list_blocked_by_dependencies(
+                                    &input.owner,
+                                    &input.repo,
+                                    child_summary.number,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error(
+                                        "list_blocked_by_dependencies(external)",
+                                        err,
+                                    )
+                                })?;
+                            let mut existing_blocker_ids: BTreeSet<u64> =
+                                existing_blockers.iter().map(|b| b.id).collect();
+                            for &ext_num_i64 in &child.external_blocked_by {
+                                let Ok(ext_num) = u64::try_from(ext_num_i64) else {
+                                    continue;
+                                };
+                                if ext_num == 0
+                                    || ext_num == child_summary.number
+                                    || ext_num == input.parent_issue_number
+                                {
+                                    continue;
+                                }
+                                let cached_id = if let Some(&entry) =
+                                    external_issue_db_ids.get(&ext_num)
+                                {
+                                    entry
+                                } else {
+                                    let fetched = self
+                                        .cfg
+                                        .github
+                                        .get_issue_database_id(&input.owner, &input.repo, ext_num)
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "get_issue_database_id(external)",
+                                                err,
+                                            )
+                                        })?;
+                                    external_issue_db_ids.insert(ext_num, fetched);
+                                    fetched
+                                };
+                                if let Some(ext_db_id) = cached_id
+                                    && existing_blocker_ids.insert(ext_db_id)
+                                {
+                                    self.pace_before_next_mutation(&mut did_first_ext_mutation)
+                                        .await;
+                                    self.cfg
+                                        .github
+                                        .add_blocked_by_dependency(
+                                            &input.owner,
+                                            &input.repo,
+                                            child_summary.number,
+                                            ext_db_id,
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "add_blocked_by_dependency(external)",
+                                                err,
+                                            )
+                                        })?;
+                                }
+                            }
+                        }
+
                         for &child_idx in &order {
                             let child = &plan.children[child_idx];
                             let contract = child
@@ -3409,13 +3504,22 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                 .as_ref()
                                 .expect("topological_order_children verified contract presence");
                             let contract_sha256 = compute_contract_sha256(contract);
-                            let blocker_issue_numbers: Vec<u64> = child
+                            let mut blocker_issue_numbers: Vec<u64> = child
                                 .depends_on
                                 .iter()
                                 .filter_map(|dep_slug| {
                                     resolved_by_slug.get(dep_slug).map(|s| s.number)
                                 })
                                 .collect();
+                            for &ext_num in &child.external_blocked_by {
+                                if let Ok(n) = u64::try_from(ext_num)
+                                    && n > 0
+                                    && n != input.parent_issue_number
+                                    && !blocker_issue_numbers.contains(&n)
+                                {
+                                    blocker_issue_numbers.push(n);
+                                }
+                            }
                             let Some(summary) = resolved_by_slug.get(&child.id) else {
                                 return Err(ActivityError::Application(Box::new(
                                     ApplicationFailure::non_retryable(format!(
@@ -3467,13 +3571,22 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                 .expect("topological_order_children verified contract presence");
                             let contract_sha256 = compute_contract_sha256(contract);
 
-                            let blocker_issue_numbers: Vec<u64> = child
+                            let mut blocker_issue_numbers: Vec<u64> = child
                                 .depends_on
                                 .iter()
                                 .filter_map(|dep_slug| {
                                     resolved_by_slug.get(dep_slug).map(|s| s.number)
                                 })
                                 .collect();
+                            for &ext_num in &child.external_blocked_by {
+                                if let Ok(n) = u64::try_from(ext_num)
+                                    && n > 0
+                                    && n != input.parent_issue_number
+                                    && !blocker_issue_numbers.contains(&n)
+                                {
+                                    blocker_issue_numbers.push(n);
+                                }
+                            }
 
                             let stamped_body = render_decomposed_child_issue_body(
                                 input.parent_issue_number,
@@ -3595,9 +3708,10 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         }
 
                         // Pass 2: Wire native `blocked_by` dependency edges using numeric database `issue.id`!
+                        let mut external_issue_db_ids: BTreeMap<u64, Option<u64>> = BTreeMap::new();
                         for &child_idx in &order {
                             let child = &plan.children[child_idx];
-                            if child.depends_on.is_empty() {
+                            if child.depends_on.is_empty() && child.external_blocked_by.is_empty() {
                                 continue;
                             }
                             let child_summary = &resolved_by_slug[&child.id];
@@ -3616,12 +3730,12 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                         err,
                                     )
                                 })?;
-                            let existing_blocker_ids: BTreeSet<u64> =
+                            let mut existing_blocker_ids: BTreeSet<u64> =
                                 existing_blockers.iter().map(|b| b.id).collect();
 
                             for dep_slug in &child.depends_on {
                                 let blocker = &resolved_by_slug[dep_slug];
-                                if !existing_blocker_ids.contains(&blocker.id) {
+                                if existing_blocker_ids.insert(blocker.id) {
                                     self.pace_before_next_mutation(&mut did_first_mutation)
                                         .await;
                                     self.cfg
@@ -3636,6 +3750,58 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                         .map_err(|err| {
                                             github_error_to_activity_error(
                                                 "add_blocked_by_dependency",
+                                                err,
+                                            )
+                                        })?;
+                                }
+                            }
+
+                            for &ext_num_i64 in &child.external_blocked_by {
+                                let Ok(ext_num) = u64::try_from(ext_num_i64) else {
+                                    continue;
+                                };
+                                if ext_num == 0
+                                    || ext_num == child_summary.number
+                                    || ext_num == input.parent_issue_number
+                                {
+                                    continue;
+                                }
+                                let cached_id = if let Some(&entry) =
+                                    external_issue_db_ids.get(&ext_num)
+                                {
+                                    entry
+                                } else {
+                                    let fetched = self
+                                        .cfg
+                                        .github
+                                        .get_issue_database_id(&input.owner, &input.repo, ext_num)
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "get_issue_database_id",
+                                                err,
+                                            )
+                                        })?;
+                                    external_issue_db_ids.insert(ext_num, fetched);
+                                    fetched
+                                };
+                                if let Some(ext_db_id) = cached_id
+                                    && existing_blocker_ids.insert(ext_db_id)
+                                {
+                                    self.pace_before_next_mutation(&mut did_first_mutation)
+                                        .await;
+                                    self.cfg
+                                        .github
+                                        .add_blocked_by_dependency(
+                                            &input.owner,
+                                            &input.repo,
+                                            child_summary.number,
+                                            ext_db_id,
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            github_error_to_activity_error(
+                                                "add_blocked_by_dependency(external)",
                                                 err,
                                             )
                                         })?;
@@ -5351,6 +5517,7 @@ mod plan_auth_executor_tests {
                     title: "Root A".into(),
                     body_md: "Do A".into(),
                     depends_on: vec![],
+                    external_blocked_by: Vec::new(),
                     contract: Some(contract("cargo test a")),
                 },
                 ChildSpec {
@@ -5358,6 +5525,7 @@ mod plan_auth_executor_tests {
                     title: "Dep B".into(),
                     body_md: "Do B".into(),
                     depends_on: vec!["root-a".into()],
+                    external_blocked_by: Vec::new(),
                     contract: Some(contract("cargo test b")),
                 },
             ],
@@ -6052,6 +6220,7 @@ mod plan_auth_executor_tests {
                     title: "Root A".into(),
                     body_md: "Do A".into(),
                     depends_on: vec![],
+                    external_blocked_by: Vec::new(),
                     contract: Some(mk_contract("cargo test a")),
                 },
                 ChildSpec {
@@ -6059,6 +6228,7 @@ mod plan_auth_executor_tests {
                     title: "Root Parked".into(),
                     body_md: "Do Parked".into(),
                     depends_on: vec![],
+                    external_blocked_by: Vec::new(),
                     contract: Some(mk_contract("cargo test p")),
                 },
                 ChildSpec {
@@ -6066,6 +6236,7 @@ mod plan_auth_executor_tests {
                     title: "Dep C".into(),
                     body_md: "Do C".into(),
                     depends_on: vec!["root-a".into()],
+                    external_blocked_by: Vec::new(),
                     contract: Some(mk_contract("cargo test c")),
                 },
             ],
@@ -6438,6 +6609,7 @@ mod plan_auth_executor_tests {
                     title: "Node A".into(),
                     body_md: "Do A".into(),
                     depends_on: vec![],
+                    external_blocked_by: Vec::new(),
                     contract: Some(mk_contract("echo a")),
                 },
                 ChildSpec {
@@ -6445,6 +6617,7 @@ mod plan_auth_executor_tests {
                     title: "Node B".into(),
                     body_md: "Do B".into(),
                     depends_on: vec!["a".into()],
+                    external_blocked_by: Vec::new(),
                     contract: Some(mk_contract("echo b")),
                 },
             ],

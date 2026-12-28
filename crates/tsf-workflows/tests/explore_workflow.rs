@@ -2231,6 +2231,7 @@ async fn explore_needs_wayfinder_spec_chains_through_wayfinder_into_decompose() 
                     title: "Add transformer policy AST".into(),
                     body_md: "Implement pure AST types.".into(),
                     depends_on: Vec::new(),
+                    external_blocked_by: Vec::new(),
                     contract: Some(sample_contract(
                         ChangeKind::NewFeature,
                         "cargo test policy_ast",
@@ -2241,6 +2242,7 @@ async fn explore_needs_wayfinder_spec_chains_through_wayfinder_into_decompose() 
                     title: "Wire transformer activity executor".into(),
                     body_md: "Execute AST in activity.".into(),
                     depends_on: vec!["policy-ast".into()],
+                    external_blocked_by: Vec::new(),
                     contract: Some(sample_contract(
                         ChangeKind::NewFeature,
                         "cargo test activity_exec",
@@ -2415,6 +2417,7 @@ async fn explore_needs_decompose_routes_directly_to_decompose() {
                     title: "Add audit export schema".into(),
                     body_md: "Add pure types.".into(),
                     depends_on: Vec::new(),
+                    external_blocked_by: Vec::new(),
                     contract: Some(sample_contract(
                         ChangeKind::NewFeature,
                         "cargo test audit_schema",
@@ -2425,6 +2428,7 @@ async fn explore_needs_decompose_routes_directly_to_decompose() {
                     title: "Add audit export CLI subcommand".into(),
                     body_md: "Wire CLI output.".into(),
                     depends_on: vec!["audit-schema".into()],
+                    external_blocked_by: Vec::new(),
                     contract: Some(sample_contract(
                         ChangeKind::NewFeature,
                         "cargo test audit_cli",

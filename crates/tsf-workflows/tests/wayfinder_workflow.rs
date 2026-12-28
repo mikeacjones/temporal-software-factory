@@ -346,6 +346,7 @@ impl WayfinderTestActivities {
                             title: "Research: SQLite WAL fsync".into(),
                             body_md: "Cite SQLite WAL docs.".into(),
                             depends_on: vec![],
+                            external_blocked_by: Vec::new(),
                             contract: None,
                         }],
                         child_modes: BTreeMap::from([(
@@ -372,6 +373,7 @@ impl WayfinderTestActivities {
                     title: "Deliver slice 1".into(),
                     body_md: "Vertical slice 1".into(),
                     depends_on: vec![],
+                    external_blocked_by: Vec::new(),
                     contract: Some(sample_contract()),
                 }],
             }),
