@@ -531,7 +531,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         head_branch: head_branch.clone(),
                         head_sha: head_sha.clone(),
                         conflicted_files,
-                        rebase_allowed: rebase_allowed && pr_draft,
+                        rebase_allowed,
                     }
                 }
 

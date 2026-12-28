@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::capacity::LeasePriority;
+use tsf_policy::config::AutonomyMode;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::harness::{RoutingTier, preferred_cli_slot};
 use tsf_policy::implement::compute_issue_body_sha256;
@@ -21,7 +22,7 @@ use tsf_policy::review::infer_coding_model_family;
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
     FetchReworkContextInput, FetchReworkContextOutput, ImplementEffectKind, OrchestratorActivities,
-    PublishImplementEffectsInput,
+    PublishImplementEffectsInput, ReworkTriggerSpec,
 };
 use crate::run::{RunAgentTaskInput, pr_head_checkout_target};
 
@@ -113,18 +114,26 @@ pub(crate) async fn run_rework_task(
         s.stall_deadline_ms = None;
     });
 
-    // Only allow `--force-with-lease` history rewrite if requested AND PR is still a pre-review Draft!
-    let allow_rebase = pending.allow_force_with_lease_rebase && context.pr_is_draft;
+    // Determine whether `--force-with-lease` rebase onto `origin/<base_branch>` is permitted (Fix #48).
+    let allow_rebase =
+        allow_rework_force_with_lease_rebase(&pending, context.pr_is_draft, input.autonomy_mode);
     let commit_rule = if allow_rebase {
-        "Pre-review Draft PR conflict resolution: you may rebase cleanly onto base_sha or author a merge commit, leaving a clean working tree."
+        "Rebase allowed: you may cleanly rebase onto the latest base branch (the host verifies CAS `--force-with-lease` and SSH-signs all rebased commits) or author append-only commit(s), leaving a clean working tree."
     } else {
-        "Author strictly append-only commit(s) on top of the current PR HEAD (never amend, reset, or rewrite existing commits), leaving a clean working tree."
+        "Author strictly append-only commit(s) on top of the current PR HEAD (never run `git rebase`, `git commit --amend`, or `git reset` on existing commits), leaving a clean working tree."
     };
     let base_ref_note = if !context.base_branch.is_empty() {
-        format!(
-            " `origin/{}` is staged locally in the container if rebasing or merging the latest base branch is needed to resolve merge conflicts.",
-            context.base_branch
-        )
+        if allow_rebase {
+            format!(
+                " `origin/{}` is staged locally in the container so you can rebase cleanly onto the latest base branch.",
+                context.base_branch
+            )
+        } else {
+            format!(
+                " `origin/{}` is staged locally in the container if merging the latest base branch (`git merge`, not `git rebase`) is needed.",
+                context.base_branch
+            )
+        }
     } else {
         String::new()
     };
@@ -441,4 +450,155 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         CodingRetryTarget::Rework(Box::new(pending)),
     )
     .await
+}
+
+/// Decide whether `--force-with-lease` history rewrite (clean rebase onto `origin/<base_branch>`)
+/// is permitted for a `Rework` Run (Fix #48).
+///
+/// Permits CAS-guarded `--force-with-lease` rebase for:
+/// 1. `BaseMergeConflict` on Draft PRs OR under `AutonomyMode::AutonomousSquash` (where
+///    `execute_autonomous_merge` may have already undrafted the PR right before hitting HTTP 422
+///    non-fast-forward on `merge_method = "rebase"`),
+/// 2. `OperatorSlashRework` when the operator explicitly asks to rebase,
+/// 3. `ExternalCiFailed` on Draft PRs or under `AutonomyMode::AutonomousSquash` (e.g. rebasing
+///    onto a base-branch CI workflow fix).
+///
+/// All other rework triggers (human review changes requested, automated review fixes, check
+/// failures) remain strictly append-only so human commit-by-commit diffs stay stable.
+pub(crate) fn allow_rework_force_with_lease_rebase(
+    pending: &PendingRework,
+    pr_is_draft: bool,
+    autonomy_mode: AutonomyMode,
+) -> bool {
+    match &pending.trigger {
+        ReworkTriggerSpec::BaseMergeConflict { rebase_allowed } => {
+            (*rebase_allowed || pending.allow_force_with_lease_rebase)
+                && (pr_is_draft || autonomy_mode == AutonomyMode::AutonomousSquash)
+        }
+        ReworkTriggerSpec::OperatorSlashRework {
+            instructions: Some(instr),
+            ..
+        } if instr.to_ascii_lowercase().contains("rebase") => true,
+        ReworkTriggerSpec::ExternalCiFailed { .. }
+            if pr_is_draft || autonomy_mode == AutonomyMode::AutonomousSquash =>
+        {
+            true
+        }
+        _ => pending.allow_force_with_lease_rebase && pr_is_draft,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_pending(trigger: ReworkTriggerSpec, allow_flag: bool) -> PendingRework {
+        PendingRework {
+            pr_number: 30,
+            issue_number: Some(25),
+            trigger,
+            attempt_in_epoch: 1,
+            max_attempts_in_epoch: 3,
+            allow_force_with_lease_rebase: allow_flag,
+        }
+    }
+
+    #[test]
+    fn rework_rebase_policy_permits_autonomous_conflicts_operator_rebase_and_draft_ci() {
+        // 1. BaseMergeConflict after automerge undrafted the PR under autonomous_squash -> allowed!
+        let conflict = mk_pending(
+            ReworkTriggerSpec::BaseMergeConflict {
+                rebase_allowed: true,
+            },
+            true,
+        );
+        assert!(allow_rework_force_with_lease_rebase(
+            &conflict,
+            false,
+            AutonomyMode::AutonomousSquash
+        ));
+        assert!(allow_rework_force_with_lease_rebase(
+            &conflict,
+            true,
+            AutonomyMode::HumanMerge
+        ));
+        // Non-draft PR under human_merge remains strictly append-only.
+        assert!(!allow_rework_force_with_lease_rebase(
+            &conflict,
+            false,
+            AutonomyMode::HumanMerge
+        ));
+
+        // 2. Explicit `/tsf rework ... rebase ...` -> allowed even if pending flag was false.
+        let op_rebase = mk_pending(
+            ReworkTriggerSpec::OperatorSlashRework {
+                instructions: Some("Please rebase onto latest main (7e3313b).".into()),
+                active_blocking_findings: Vec::new(),
+            },
+            false,
+        );
+        assert!(allow_rework_force_with_lease_rebase(
+            &op_rebase,
+            true,
+            AutonomyMode::AutonomousSquash
+        ));
+        assert!(allow_rework_force_with_lease_rebase(
+            &op_rebase,
+            false,
+            AutonomyMode::HumanMerge
+        ));
+
+        // 3. Regular `/tsf rework` without rebase -> strictly append-only.
+        let op_normal = mk_pending(
+            ReworkTriggerSpec::OperatorSlashRework {
+                instructions: Some("Fix the typo in README".into()),
+                active_blocking_findings: Vec::new(),
+            },
+            false,
+        );
+        assert!(!allow_rework_force_with_lease_rebase(
+            &op_normal,
+            true,
+            AutonomyMode::AutonomousSquash
+        ));
+
+        // 4. ExternalCiFailed on Draft PR or autonomous_squash -> rebase allowed.
+        let ext_ci = mk_pending(
+            ReworkTriggerSpec::ExternalCiFailed {
+                head_sha: "abc".into(),
+                failed_checks: Vec::new(),
+            },
+            false,
+        );
+        assert!(allow_rework_force_with_lease_rebase(
+            &ext_ci,
+            true,
+            AutonomyMode::HumanMerge
+        ));
+        assert!(allow_rework_force_with_lease_rebase(
+            &ext_ci,
+            false,
+            AutonomyMode::AutonomousSquash
+        ));
+        assert!(!allow_rework_force_with_lease_rebase(
+            &ext_ci,
+            false,
+            AutonomyMode::HumanMerge
+        ));
+
+        // 5. HumanChangesRequested remains strictly append-only.
+        let human_cr = mk_pending(
+            ReworkTriggerSpec::HumanChangesRequested {
+                review_id: 1,
+                reviewer: "mikeacjones".into(),
+                summary_body_hint: None,
+            },
+            false,
+        );
+        assert!(!allow_rework_force_with_lease_rebase(
+            &human_cr,
+            true,
+            AutonomyMode::AutonomousSquash
+        ));
+    }
 }

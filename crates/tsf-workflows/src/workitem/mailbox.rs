@@ -185,13 +185,21 @@ impl WorkItemWorkflow {
             },
         };
 
+        let allow_rebase = matches!(
+            &trigger,
+            ReworkTriggerSpec::OperatorSlashRework {
+                instructions: Some(instr),
+                ..
+            } if instr.to_ascii_lowercase().contains("rebase")
+        );
+
         PendingRework {
             pr_number,
             issue_number,
             trigger,
             attempt_in_epoch: 0,
             max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
-            allow_force_with_lease_rebase: false,
+            allow_force_with_lease_rebase: allow_rebase,
         }
     }
 
@@ -315,7 +323,11 @@ impl WorkItemWorkflow {
         } else {
             self.conflict_rework_attempts_in_epoch =
                 self.conflict_rework_attempts_in_epoch.saturating_add(1);
-            let rebase_allowed = self.pr_is_draft;
+            // Allow `--force-with-lease` rebase on Draft PRs AND under `autonomous_squash`
+            // (where `execute_autonomous_merge` may have already undrafted the PR right before
+            // hitting a non-fast-forward 422 on `merge_method = "rebase"`, Fix #48).
+            let rebase_allowed =
+                self.pr_is_draft || self.autonomy_mode == Some(AutonomyMode::AutonomousSquash);
             self.phase_label = "rework_queued".into();
             self.pending_rework = Some(PendingRework {
                 pr_number: pr_num,
