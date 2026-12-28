@@ -1282,6 +1282,7 @@ fn is_executable_check_or_test_path(raw_path: &str) -> bool {
         || lower.contains("check")
         || lower.ends_with(".sh")
         || lower.ends_with(".zig")
+        || lower.ends_with(".blood")
         || lower.ends_with(".rs")
         || lower.ends_with(".swift")
         || lower.ends_with(".py")

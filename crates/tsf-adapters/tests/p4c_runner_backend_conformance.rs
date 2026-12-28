@@ -2936,3 +2936,29 @@ esac
         "expected explicit Tart guest continuation error, got: {err_2}"
     );
 }
+
+#[test]
+fn docker_capability_probe_supports_blood_and_pinned_blood_versions() {
+    use tsf_adapters::runner_backend::{DockerCapabilityProbeKind, docker_capability_probe_kind};
+
+    assert_eq!(
+        docker_capability_probe_kind("blood", "linux", "arm64"),
+        DockerCapabilityProbeKind::ShellProbe("command -v blood >/dev/null 2>&1".into())
+    );
+    assert_eq!(
+        docker_capability_probe_kind("blood-0-0-25", "linux", "arm64"),
+        DockerCapabilityProbeKind::ShellProbe(
+            "blood --version 2>/dev/null | grep -Eq '^blood 0\\.0\\.25( |$)'".into()
+        )
+    );
+    assert_eq!(
+        docker_capability_probe_kind("blood-0-0", "linux", "arm64"),
+        DockerCapabilityProbeKind::ShellProbe(
+            "blood --version 2>/dev/null | grep -Eq '^blood 0\\.0(\\.[0-9]+)*( |$)'".into()
+        )
+    );
+    assert_eq!(
+        docker_capability_probe_kind("blood-nightly", "linux", "arm64"),
+        DockerCapabilityProbeKind::Unprobed
+    );
+}

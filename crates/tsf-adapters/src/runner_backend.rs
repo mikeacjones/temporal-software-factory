@@ -522,7 +522,7 @@ pub fn parse_docker_image_inspect_output(raw: &str) -> Option<DockerImageMetadat
 /// platform's own verified OS/arch) and real version/channel-specific runtime probes (`rust`
 /// stable-only, `rust-nightly`, `rust-beta`, `rust-1-80-0`, `python3`, `python-3-13`, `node`,
 /// `node22`, `node-22-14-0`, `go`, `go-1-23`, `java`, `java-21`, `ruby`, `ruby-3-3`, `zig`,
-/// `playwright-chromium`). Any unfamiliar capability returns
+/// `blood`, `blood-0-0-25`, `playwright-chromium`). Any unfamiliar capability returns
 /// [`DockerCapabilityProbeKind::Unprobed`] and fails closed.
 pub fn docker_capability_probe_kind(
     cap: &str,
@@ -553,6 +553,9 @@ pub fn docker_capability_probe_kind(
             "rustc --version 2>/dev/null | grep -Eq '^rustc [0-9]+\\.[0-9]+\\.[0-9]+-beta(\\.[0-9]+)?( |$)'".into(),
         ),
         "zig" => DockerCapabilityProbeKind::ShellProbe("command -v zig >/dev/null 2>&1".into()),
+        "blood" => {
+            DockerCapabilityProbeKind::ShellProbe("command -v blood >/dev/null 2>&1".into())
+        }
         "python3" => {
             DockerCapabilityProbeKind::ShellProbe("command -v python3 >/dev/null 2>&1".into())
         }
@@ -667,6 +670,19 @@ pub fn docker_capability_probe_kind(
                 };
                 return DockerCapabilityProbeKind::ShellProbe(format!(
                     "ruby --version 2>/dev/null | grep -Eq '{regex}'"
+                ));
+            }
+            if let Some(ver_slug) = cap.strip_prefix("blood-")
+                && let Some(parts) = parse_dashed_version_segments(ver_slug)
+            {
+                let escaped = parts.join("\\.");
+                let regex = if parts.len() >= 3 {
+                    format!("^blood {escaped}( |$)")
+                } else {
+                    format!("^blood {escaped}(\\.[0-9]+)*( |$)")
+                };
+                return DockerCapabilityProbeKind::ShellProbe(format!(
+                    "blood --version 2>/dev/null | grep -Eq '{regex}'"
                 ));
             }
             DockerCapabilityProbeKind::Unprobed

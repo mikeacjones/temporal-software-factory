@@ -169,8 +169,8 @@ pub fn is_climb_branch_or_pr(head_branch: Option<&str>, pr_body: Option<&str>) -
 /// Extract repository-relative script or fixture paths referenced inside `metric_cmd`.
 pub fn extract_metric_cmd_script_paths(metric_cmd: &str) -> Vec<String> {
     const KNOWN_EXTS: &[&str] = &[
-        ".sh", ".bash", ".zsh", ".py", ".zig", ".rs", ".ts", ".js", ".mjs", ".rb", ".pl", ".awk",
-        ".jq", ".toml", ".json", ".yaml", ".yml", ".csv", ".txt", ".sql",
+        ".sh", ".bash", ".zsh", ".py", ".zig", ".blood", ".rs", ".ts", ".js", ".mjs", ".rb", ".pl",
+        ".awk", ".jq", ".toml", ".json", ".yaml", ".yml", ".csv", ".txt", ".sql",
     ];
     let mut paths = BTreeSet::new();
     let tokens = split_shell_tokens(metric_cmd);
