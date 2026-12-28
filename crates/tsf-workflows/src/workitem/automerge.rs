@@ -162,6 +162,10 @@ pub(crate) async fn run_autonomous_merge_task(
                 };
                 s.active_head_sha = Some(observed_head_sha.clone());
                 if checks_enabled && !s.paused && !s.halted {
+                    // Record `last_auto_checked_sha` so GitHub's imminent `pull_request: synchronize`
+                    // webhook for our own host clean rebase push does not enqueue a duplicate Check
+                    // on the exact same SHA (Fix #54).
+                    s.last_auto_checked_sha = Some(observed_head_sha.clone());
                     s.pending_check = Some(PendingCheck {
                         head_sha: observed_head_sha,
                         base_sha: s.last_base_sha.clone(),
