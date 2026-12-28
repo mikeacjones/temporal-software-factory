@@ -587,6 +587,7 @@ async fn check_and_adversarial_gate0_reconcile_missing_egress_guard_automaticall
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Chore),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )

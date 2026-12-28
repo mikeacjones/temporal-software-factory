@@ -1268,6 +1268,7 @@ async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runne
         .detect_nondeterministic_futures(true)
         .register_workflow::<RunWorkflow>()
         .unwrap()
+        .register_activities(TimeoutStage1Activities)
         .build();
     let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
         .register_activities(acts)
@@ -1312,6 +1313,7 @@ async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runne
                             contract_sha256: None,
                             change_kind_hint: Some(ChangeKind::Bugfix),
                             autonomy_mode: AutonomyMode::HumanMerge,
+                            resolved_plan: None,
                         }),
                         coordinator_workflow_id: None,
                         timing,
@@ -1368,6 +1370,7 @@ async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runne
                             contract_sha256: None,
                             change_kind_hint: Some(ChangeKind::Bugfix),
                             autonomy_mode: AutonomyMode::HumanMerge,
+                            resolved_plan: None,
                         }),
                         coordinator_workflow_id: None,
                         timing: hb_timing,

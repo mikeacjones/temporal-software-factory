@@ -544,7 +544,18 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         ))
     });
 
-    let docker = DockerRunner::new(DockerRunnerConfig::default());
+    let mut docker_cfg = DockerRunnerConfig::default();
+    if std::env::var_os(tsf_adapters::runner::LINUX_RUNNER_IMAGE_ENV).is_none()
+        && let Some(hc) = &host_cfg
+        && let Some(primary_image) = hc
+            .effective_runner_platforms()
+            .into_iter()
+            .filter(|p| p.adapter == tsf_policy::config::RunnerAdapterKind::Docker)
+            .find_map(|p| p.image)
+    {
+        docker_cfg.image = primary_image;
+    }
+    let docker = DockerRunner::new(docker_cfg);
     let mut check_cfg =
         RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
     let mut adv_cfg = tsf_activities::adversarial::RunnerAdversarialStage1Config::new(
@@ -561,6 +572,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     check_cfg.ledger = shared_ledger.clone();
     adv_cfg.ledger = shared_ledger.clone();
     check_cfg.runner_backend_registry = runner_backend_registry.clone();
+    adv_cfg.runner_backend_registry = runner_backend_registry.clone();
 
     let mut linux_reap_exec = RunnerReapOrphanExecutor::new(docker.clone(), cache_dir.clone());
     if let Some(ref reg) = runner_backend_registry {
@@ -603,6 +615,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     macos_check_cfg.ledger = shared_ledger.clone();
     macos_adv_cfg.ledger = shared_ledger.clone();
     macos_check_cfg.runner_backend_registry = runner_backend_registry.clone();
+    macos_adv_cfg.runner_backend_registry = runner_backend_registry.clone();
     let mut macos_reap_exec = RunnerReapOrphanExecutor::new(tart.clone(), cache_dir.clone());
     if let Some(ref reg) = runner_backend_registry {
         macos_reap_exec = macos_reap_exec.with_runner_backend_registry(Arc::clone(reg));

@@ -104,6 +104,7 @@ async fn execute_child_adversarial_run(
             contract_sha256,
             change_kind_hint,
             autonomy_mode: input.autonomy_mode,
+            resolved_plan: None,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,

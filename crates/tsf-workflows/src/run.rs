@@ -62,6 +62,12 @@ pub const NEON_CLAUDE_OPUS_5_6_MEDIUM_ROUTING_PATCH: &str =
 /// (Spec §3.3, ADR-0021).
 pub const P4C_RESOLVED_EXECUTION_PLAN_PATCH: &str = "p4c_resolved_execution_plan_v1";
 
+/// Temporal patch ID activating `ResolveExecutionPlan` before capacity admission for
+/// `RunTaskKind::AdversarialStage1` so Stage-1 0-token adversarial checks run on the
+/// exact verified `host.toml` runner platform/image admitted for the repo (Fix #43).
+pub const ADVERSARIAL_STAGE1_RESOLVED_EXECUTION_PLAN_PATCH: &str =
+    "fix-adversarial-stage1-resolved-execution-plan-v1";
+
 /// ApplicationFailure `type_name` emitted by Runner activities when live platform/image
 /// revisions drift from the admitted `ResolvedExecutionPlan` (Spec §3.3).
 pub const STALE_EXECUTION_PLAN_ERROR_TYPE: &str = "StaleExecutionPlan";
@@ -259,6 +265,9 @@ pub struct RunAdversarialStage1TaskInput {
     pub change_kind_hint: Option<ChangeKind>,
     #[serde(default = "default_autonomy_mode")]
     pub autonomy_mode: AutonomyMode,
+    /// Optional pre-resolved immutable execution plan (Fix #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_plan: Option<ResolvedExecutionPlan>,
 }
 
 /// Concrete activity work performed by one `RunWorkflow` execution (`run/<ulid>`).
@@ -1241,6 +1250,285 @@ impl RunWorkflow {
             }
 
             RunTaskKind::AdversarialStage1(req) => {
+                if ctx.patched(ADVERSARIAL_STAGE1_RESOLVED_EXECUTION_PLAN_PATCH) {
+                    let mut pre_resolved = req.resolved_plan.clone();
+                    for attempt in 0..=MAX_STALE_EXECUTION_PLAN_READMISSIONS {
+                        let plan = if attempt == 0
+                            && let Some(p) = pre_resolved.take()
+                        {
+                            p
+                        } else {
+                            match resolve_execution_plan_activity(
+                                ctx,
+                                ResolveExecutionPlanInput {
+                                    run_id: input.run_id,
+                                    workitem_id: input.workitem_id.clone(),
+                                    project_id: input.project_id.clone(),
+                                    owner: Some(req.owner.clone()),
+                                    repo: Some(req.repo.clone()),
+                                    git_host: req.git_host.clone(),
+                                    commit_sha: Some(req.head_sha.clone()),
+                                    base_sha: Some(req.base_sha.clone()),
+                                    task_kind: ExecutionPlanTaskKind::Check,
+                                    task_name: None,
+                                    check_group_name: None,
+                                    fallback_pool: req.pool,
+                                    requested_timeout_minutes: req.timeout_minutes,
+                                    explicit_requirements: None,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(out) => out.plan,
+                                Err(err) => {
+                                    let msg = format!(
+                                        "ResolveExecutionPlan failed: {}",
+                                        format_error_chain(&err)
+                                    );
+                                    return Ok(RunWorkflowOutput {
+                                        run_id: input.run_id,
+                                        succeeded: false,
+                                        effects_published: false,
+                                        lease_released: false,
+                                        reaped_on_drain: false,
+                                        runner_output: None,
+                                        error_summary: Some(msg.clone()),
+                                        check_outcome: None,
+                                        agent_outcome: None,
+                                        adversarial_stage1_outcome: Some(
+                                            synthetic_adversarial_failure(
+                                                input.run_id,
+                                                RunnerFailureKind::StartFailed,
+                                                msg,
+                                            ),
+                                        ),
+                                        cancelled: false,
+                                        executed_platform_id: None,
+                                    });
+                                }
+                            }
+                        };
+
+                        if attempt > 0 {
+                            ctx.state_mut(|s| {
+                                s.lease_granted = false;
+                                s.granted_cli_slot = None;
+                            });
+                        }
+
+                        let executed_platform_id = Some(plan.platform_id.0.clone());
+                        let runner_queue = plan.task_queue.clone();
+                        let capacity_group = Some(plan.capacity_group.0.clone());
+                        let memory_mib = u32::try_from(plan.allocation.memory_mib).ok();
+
+                        // 1. Request budgeted P1 lease (0 CLI slots) with admitted capacity_group + memory_mib.
+                        if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
+                            let lease_req = LeaseRequest {
+                                run_id: input.run_id,
+                                pool: req.pool,
+                                cli_slot: None,
+                                fallback_cli_slot: None,
+                                workitem_id: input.workitem_id.clone(),
+                                project_id: input.project_id.clone(),
+                                max_project_workitems: req.max_project_workitems,
+                                priority: req.priority,
+                                maintenance_barrier: false,
+                                trusted_macos_release: false,
+                                capacity_group,
+                                memory_mib,
+                            };
+                            match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                                LeaseAcquireOutcome::Acquired => {}
+                                LeaseAcquireOutcome::Cancelled => {
+                                    return Ok(cancelled_before_lease_output(input.run_id));
+                                }
+                                LeaseAcquireOutcome::SignalFailed(err_msg) => {
+                                    return Ok(RunWorkflowOutput {
+                                        run_id: input.run_id,
+                                        succeeded: false,
+                                        effects_published: false,
+                                        lease_released: false,
+                                        reaped_on_drain: false,
+                                        runner_output: None,
+                                        error_summary: Some(err_msg.clone()),
+                                        check_outcome: None,
+                                        agent_outcome: None,
+                                        adversarial_stage1_outcome: Some(
+                                            synthetic_adversarial_failure(
+                                                input.run_id,
+                                                RunnerFailureKind::StartFailed,
+                                                err_msg,
+                                            ),
+                                        ),
+                                        cancelled: false,
+                                        executed_platform_id: None,
+                                    });
+                                }
+                            }
+                        }
+
+                        // 2. Execute Stage-1 0-token `ExecuteAdversarialStage1Run` on admitted plan.
+                        let adv_input = ExecuteAdversarialStage1Input {
+                            run_id: input.run_id,
+                            workitem_id: input.workitem_id.clone().unwrap_or_default(),
+                            project_id: input.project_id.clone(),
+                            owner: req.owner.clone(),
+                            repo: req.repo.clone(),
+                            git_host: req.git_host.clone(),
+                            base_sha: req.base_sha.clone(),
+                            head_sha: req.head_sha.clone(),
+                            pool: req.pool,
+                            timeout_minutes: plan.timeout_minutes.or(req.timeout_minutes),
+                            extra_refspecs: req.extra_refspecs.clone(),
+                            checkout_target: req.checkout_target.clone(),
+                            verification_contract: req.verification_contract.clone(),
+                            contract_sha256: req.contract_sha256.clone(),
+                            change_kind_hint: req.change_kind_hint,
+                            autonomy_mode: req.autonomy_mode,
+                            resolved_plan: Some(plan),
+                        };
+
+                        let adv_opts = ActivityOptions::with_start_to_close_timeout(
+                            input.timing.run_timeout(),
+                        )
+                        .task_queue(runner_queue.clone())
+                        .heartbeat_timeout(input.timing.heartbeat_timeout())
+                        .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                        .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+                        .build();
+
+                        let adv_res = ctx
+                            .execute_activity(
+                                RunnerActivities::execute_adversarial_stage1_run,
+                                adv_input,
+                                adv_opts,
+                            )
+                            .await;
+
+                        if let Err(ref err) = adv_res
+                            && !ctx.cancellation_token().is_cancelled()
+                            && is_stale_execution_plan_error(err)
+                        {
+                            let lease_released = release_coordinator_lease(
+                                ctx,
+                                input.coordinator_workflow_id.as_deref(),
+                                input.run_id,
+                            )
+                            .await;
+                            if attempt < MAX_STALE_EXECUTION_PLAN_READMISSIONS {
+                                continue;
+                            }
+                            let msg = format!(
+                                "StaleExecutionPlan persisted after {MAX_STALE_EXECUTION_PLAN_READMISSIONS} re-admissions: {}",
+                                format_error_chain(err)
+                            );
+                            return Ok(RunWorkflowOutput {
+                                run_id: input.run_id,
+                                succeeded: false,
+                                effects_published: false,
+                                lease_released,
+                                reaped_on_drain: false,
+                                runner_output: None,
+                                error_summary: Some(msg.clone()),
+                                check_outcome: None,
+                                agent_outcome: None,
+                                adversarial_stage1_outcome: Some(synthetic_adversarial_failure(
+                                    input.run_id,
+                                    RunnerFailureKind::StartFailed,
+                                    msg,
+                                )),
+                                cancelled: false,
+                                executed_platform_id: None,
+                            });
+                        }
+
+                        let (
+                            succeeded,
+                            reaped_on_drain,
+                            cancelled,
+                            adv_outcome,
+                            error_summary,
+                            cleanup_confirmed,
+                        ) = match adv_res {
+                            Ok(out) => {
+                                let ok = out.passed;
+                                (ok, false, false, Some(out), None, true)
+                            }
+                            Err(err) => {
+                                if ctx.cancellation_token().is_cancelled() {
+                                    (
+                                        false,
+                                        false,
+                                        true,
+                                        None,
+                                        Some("cancelled: superseded head_sha".into()),
+                                        true,
+                                    )
+                                } else {
+                                    let msg = format_error_chain(&err);
+                                    let is_timeout = is_activity_timeout_error(&err, &msg);
+                                    let reaped = !is_timeout
+                                        && matches!(
+                                            classify_activity_fault_code(&err),
+                                            Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
+                                        );
+                                    let (mut failure_kind, removed) =
+                                        reap_orphan_runner_for_platform(
+                                            ctx,
+                                            &runner_queue,
+                                            input.run_id,
+                                            req.pool,
+                                            executed_platform_id.clone(),
+                                            msg.clone(),
+                                        )
+                                        .await;
+                                    if !removed {
+                                        failure_kind = RunnerFailureKind::CleanupFailed;
+                                    } else if is_timeout
+                                        && failure_kind == RunnerFailureKind::RunnerReaped
+                                    {
+                                        failure_kind = RunnerFailureKind::TimeoutExceeded;
+                                    }
+                                    let synth_out = synthetic_adversarial_failure(
+                                        input.run_id,
+                                        failure_kind,
+                                        msg.clone(),
+                                    );
+                                    (false, reaped, false, Some(synth_out), Some(msg), removed)
+                                }
+                            }
+                        };
+
+                        // 3. Release capacity lease ONLY when Runner cleanup is confirmed.
+                        let lease_released = if cleanup_confirmed {
+                            release_coordinator_lease(
+                                ctx,
+                                input.coordinator_workflow_id.as_deref(),
+                                input.run_id,
+                            )
+                            .await
+                        } else {
+                            false
+                        };
+
+                        return Ok(RunWorkflowOutput {
+                            run_id: input.run_id,
+                            succeeded,
+                            effects_published: false,
+                            lease_released,
+                            reaped_on_drain,
+                            runner_output: None,
+                            error_summary,
+                            check_outcome: None,
+                            agent_outcome: None,
+                            adversarial_stage1_outcome: adv_outcome,
+                            cancelled,
+                            executed_platform_id,
+                        });
+                    }
+                    unreachable!("stale execution plan re-admission loop always returns");
+                }
+
                 let runner_queue = task_queue_for_pool(req.pool);
 
                 // 1. Request budgeted P1 lease (0 CLI slots) from CapacityCoordinatorWorkflow.
@@ -1305,6 +1593,7 @@ impl RunWorkflow {
                     contract_sha256: req.contract_sha256.clone(),
                     change_kind_hint: req.change_kind_hint,
                     autonomy_mode: req.autonomy_mode,
+                    resolved_plan: None,
                 };
 
                 let adv_opts =

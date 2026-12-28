@@ -620,6 +620,7 @@ probe = "autonomous_only"
 struct LocalSandboxRunner {
     workspace_root: std::path::PathBuf,
     start_calls: Mutex<usize>,
+    started_images: Mutex<Vec<String>>,
     executed_scripts: Mutex<Vec<String>>,
     streamed_files: Mutex<Vec<(String, usize)>>,
     sticky_oom_killed: Arc<std::sync::atomic::AtomicBool>,
@@ -631,6 +632,7 @@ impl LocalSandboxRunner {
         Self {
             workspace_root: root,
             start_calls: Mutex::new(0),
+            started_images: Mutex::new(Vec::new()),
             executed_scripts: Mutex::new(Vec::new()),
             streamed_files: Mutex::new(Vec::new()),
             sticky_oom_killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -639,6 +641,7 @@ impl LocalSandboxRunner {
 
     fn reset_recordings(&self) {
         *self.start_calls.lock().unwrap() = 0;
+        self.started_images.lock().unwrap().clear();
         self.executed_scripts.lock().unwrap().clear();
         self.streamed_files.lock().unwrap().clear();
         self.sticky_oom_killed
@@ -672,6 +675,7 @@ impl Runner for LocalSandboxRunner {
         spec: &'a RunnerContainerSpec,
     ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
         *self.start_calls.lock().unwrap() += 1;
+        self.started_images.lock().unwrap().push(spec.image.clone());
         self.sticky_oom_killed
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let name = spec.run_id.runner_name();
@@ -1391,6 +1395,7 @@ fi
                 contract_sha256: Some(contract_sha.clone()),
                 change_kind_hint: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1420,6 +1425,7 @@ fi
                 contract_sha256: None,
                 change_kind_hint: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1454,6 +1460,7 @@ fi
                 contract_sha256: Some(contract_sha.clone()),
                 change_kind_hint: None,
                 autonomy_mode: AutonomyMode::AutonomousSquash,
+                resolved_plan: None,
             },
             None,
         )
@@ -1562,6 +1569,7 @@ fi
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Bugfix),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1592,6 +1600,7 @@ fi
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::NewFeature),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1623,6 +1632,7 @@ fi
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Refactor),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1918,6 +1928,7 @@ fi
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Refactor),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -1954,6 +1965,7 @@ fi
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Bugfix),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -2162,6 +2174,7 @@ echo "All ${count} tests passed."
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Bugfix),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -2199,6 +2212,7 @@ echo "All ${count} tests passed."
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Bugfix),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -2274,6 +2288,7 @@ echo "All ${count} tests passed."
                 contract_sha256: None,
                 change_kind_hint: Some(ChangeKind::Bugfix),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -2423,6 +2438,7 @@ probe = "never"
                 contract_sha256: Some("sha-oom-fix".into()),
                 change_kind_hint: Some(ChangeKind::Bugfix),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -2459,6 +2475,7 @@ probe = "never"
                 contract_sha256: Some("sha-oom-broken".into()),
                 change_kind_hint: Some(ChangeKind::Bugfix),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                resolved_plan: None,
             },
             None,
         )
@@ -2468,5 +2485,241 @@ probe = "never"
     assert_eq!(
         res_head_oom.runner_failure,
         Some(tsf_policy::triage::RunnerFailureKind::RunnerOom)
+    );
+}
+
+#[tokio::test]
+async fn adversarial_stage1_launches_admitted_resolved_plan_image_and_fails_closed_on_drift() {
+    use std::collections::BTreeSet;
+    use tsf_adapters::runner_backend::{
+        AdmittedExecutionPlan, BoxRunnerBackendFuture, CancellationToken, CleanupOutcome,
+        ExecutionOutcome, ResourceOwnership, RunnerBackend, RunnerBackendRegistry, RunnerWorkload,
+    };
+    use tsf_policy::config::{RunnerAdapterKind, RunnerArch, RunnerOs, RunnerPlatformConfig};
+    use tsf_policy::execution_plan::{
+        CapacityGroupId, PlatformId, ResolvedExecutionPlan, ResourceAllocation,
+        RunnerCapabilities, RunnerCapability, RunnerIsolationProfile,
+    };
+
+    struct FakeVerifiedBackend {
+        cfg: RunnerPlatformConfig,
+        caps: RunnerCapabilities,
+    }
+
+    impl RunnerBackend for FakeVerifiedBackend {
+        fn platform_id(&self) -> &PlatformId {
+            &self.cfg.id
+        }
+
+        fn platform_config(&self) -> &RunnerPlatformConfig {
+            &self.cfg
+        }
+
+        fn inspect(&self) -> BoxRunnerBackendFuture<'_, RunnerCapabilities> {
+            let caps = self.caps.clone();
+            Box::pin(async move { Ok(caps) })
+        }
+
+        fn execute(
+            &self,
+            _admitted: &AdmittedExecutionPlan,
+            _workload: RunnerWorkload,
+            _cancel: CancellationToken,
+        ) -> BoxRunnerBackendFuture<'_, ExecutionOutcome> {
+            Box::pin(async { unreachable!("execute not used by adversarial_stage1") })
+        }
+
+        fn reconcile(
+            &self,
+            _ownership: &ResourceOwnership,
+        ) -> BoxRunnerBackendFuture<'_, CleanupOutcome> {
+            Box::pin(async { unreachable!("reconcile not used by adversarial_stage1") })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let remote_bare = tmp.path().join("remote.git");
+    run_git(tmp.path(), &["init", "--bare", remote_bare.to_str().unwrap()]);
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    run_git(&seed, &["init", "-b", "main"]);
+    run_git(&seed, &["config", "user.name", "Test"]);
+    run_git(&seed, &["config", "user.email", "test@example.com"]);
+    std::fs::write(
+        seed.join(".tsf.toml"),
+        "version = 1\n[runner]\npool = \"linux-standard\"\ntimeout_minutes = 5\n[git]\nbase_branch = \"main\"\n[[checks]]\nname = \"unit\"\ntier = \"hermetic\"\ncmd = \"sh run_unit.sh\"\n[adversarial]\nenabled = true\nprobe = \"always\"\ntest_globs = [\"tests/**\"]\n",
+    )
+    .unwrap();
+    std::fs::write(seed.join("run_unit.sh"), "echo '1 passed; 0 failed'\nexit 0\n").unwrap();
+    std::fs::create_dir_all(seed.join("src")).unwrap();
+    std::fs::write(seed.join("src/lib.blood"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    std::fs::create_dir_all(seed.join("tests")).unwrap();
+    std::fs::write(seed.join("tests/base_test.sh"), "exit 0\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "base"]);
+    let base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["remote", "add", "origin", remote_bare.to_str().unwrap()]);
+    run_git(&seed, &["push", "origin", "main"]);
+
+    std::fs::write(seed.join("src/lib.blood"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    std::fs::write(seed.join("run_unit.sh"), "echo '2 passed; 0 failed'\nexit 0\n").unwrap();
+    std::fs::write(seed.join("tests/new_test.sh"), "exit 0\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "feat"]);
+    let head_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", "origin", "HEAD:refs/heads/feat"]);
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo-blood".into(),
+            remote_url: remote_bare.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let admitted_image =
+        "tsf-linux-runner@sha256:e2d569774216cf03cb1eac501a17b1b44b5f349885c491fca5902d17798f5b9d";
+    let platform_id = PlatformId("studio-linux-base".into());
+    let platform_cfg = RunnerPlatformConfig {
+        id: platform_id.clone(),
+        adapter: RunnerAdapterKind::Docker,
+        runtime: Some("orbstack".into()),
+        image: Some(admitted_image.into()),
+        allow_mutable_tag: false,
+        base_image: None,
+        capacity_group: "studio-linux".into(),
+        os: RunnerOs::Linux,
+        arch: RunnerArch::Arm64,
+        isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+        capabilities: BTreeSet::from(["linux".into(), "arm64".into(), "blood".into()]),
+    };
+    let live_caps = RunnerCapabilities {
+        platform_id: platform_id.clone(),
+        os: "linux".into(),
+        arch: "arm64".into(),
+        isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+        capabilities: BTreeSet::from([
+            RunnerCapability::new("linux").unwrap(),
+            RunnerCapability::new("arm64").unwrap(),
+            RunnerCapability::new("blood").unwrap(),
+        ]),
+        platform_revision: "sha256:plat-rev-1".into(),
+        image_revision: "sha256:e2d569774216cf03cb1eac501a17b1b44b5f349885c491fca5902d17798f5b9d"
+            .into(),
+        verified: true,
+        diagnostics: Vec::new(),
+    };
+    let mut registry = RunnerBackendRegistry::new();
+    registry.register(Arc::new(FakeVerifiedBackend {
+        cfg: platform_cfg,
+        caps: live_caps.clone(),
+    }));
+    let registry = Arc::new(registry);
+
+    let local_runner = Arc::new(LocalSandboxRunner::new(tmp.path().join("sandbox-blood")));
+    let runner: Arc<dyn Runner> = local_runner.clone();
+    let mut cfg = RunnerAdversarialStage1Config::new(state_dir, cache_dir, runner)
+        .with_runner_backend_registry(Arc::clone(&registry));
+    cfg.free_ssd_floor_gib = 0;
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    let adv_exec = RunnerAdversarialStage1Executor::new(cfg);
+
+    let plan = ResolvedExecutionPlan {
+        platform_id: platform_id.clone(),
+        platform_revision: live_caps.platform_revision.clone(),
+        image_revision: live_caps.image_revision.clone(),
+        capabilities: BTreeSet::from([RunnerCapability::new("blood").unwrap()]),
+        allocation: ResourceAllocation {
+            memory_mib: 8192,
+            vcpus: 4,
+            ephemeral_disk_gib: None,
+        },
+        capacity_group: CapacityGroupId("studio-linux".into()),
+        task_queue: "runner-linux".into(),
+        isolation: RunnerIsolationProfile::ContainerEgressGuarded,
+        timeout_minutes: Some(15),
+        model_candidates: Vec::new(),
+    };
+
+    // 1. Valid admitted plan launches the exact platform image (NOT fallback `local-sandbox`!).
+    let out = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_830_000_000, 1),
+                workitem_id: "workitem/demo-blood/1".into(),
+                project_id: "demo-blood".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo-blood".into(),
+                git_host: None,
+                base_sha: base_sha.clone(),
+                head_sha: head_sha.clone(),
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: None,
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::NewFeature),
+                autonomy_mode: AutonomyMode::AutonomousSquash,
+                resolved_plan: Some(plan.clone()),
+            },
+            None,
+        )
+        .await
+        .expect("admitted plan should execute cleanly");
+    assert_eq!(
+        local_runner.started_images.lock().unwrap().as_slice(),
+        &[admitted_image.to_string()],
+        "AdversarialStage1 MUST launch the admitted platform image rather than fallback runner.image(); out={out:?}"
+    );
+
+    // 2. Drifted image revision fails closed with StaleExecutionPlan BEFORE starting any container.
+    local_runner.reset_recordings();
+    let mut stale_plan = plan;
+    stale_plan.image_revision = "sha256:stale-old-digest".into();
+    let err = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_830_000_000, 2),
+                workitem_id: "workitem/demo-blood/2".into(),
+                project_id: "demo-blood".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo-blood".into(),
+                git_host: None,
+                base_sha,
+                head_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: None,
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::NewFeature),
+                autonomy_mode: AutonomyMode::AutonomousSquash,
+                resolved_plan: Some(stale_plan),
+            },
+            None,
+        )
+        .await
+        .expect_err("drifted image revision must fail closed with StaleExecutionPlan");
+    let err_dbg = format!("{err:?}");
+    assert!(
+        err_dbg.contains("image_revision") || err_dbg.contains("drift") || err_dbg.contains("StaleExecutionPlan"),
+        "expected drift error, got: {err_dbg}"
+    );
+    assert_eq!(
+        *local_runner.start_calls.lock().unwrap(),
+        0,
+        "drifted execution plan must never start a container"
     );
 }

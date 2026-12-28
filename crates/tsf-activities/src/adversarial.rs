@@ -26,6 +26,7 @@ use tsf_adapters::reaper::wipe_active_run_dir;
 use tsf_adapters::runner::{
     RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError, write_check_archive_zst,
 };
+use tsf_adapters::runner_backend::{RunnerBackend, RunnerBackendRegistry};
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::ticket_tracker::{TicketTracker, TicketUpdate, TicketUpdateKind};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
@@ -68,6 +69,7 @@ use tsf_workflows::activities::{
 };
 
 use crate::check::{DEFAULT_FREE_SSD_FLOOR_GIB, RUNNER_HEARTBEAT_INTERVAL};
+use crate::execution_plan::stale_execution_plan_activity_error;
 use crate::implement::{
     ResolvedProjectProviderBindings, git_host_error_to_activity_error,
     resolve_project_provider_bindings, ticket_tracker_error_to_activity_error,
@@ -139,6 +141,9 @@ pub struct RunnerAdversarialStage1Config {
     /// Optional shared `RunsLedger` handle for reading/writing `executed_test_count_cache` (`#84`).
     /// When `None`, falls back to opening `<state_dir>/runs-ledger.db`.
     pub ledger: Option<Arc<Mutex<RunsLedger>>>,
+    /// Optional host-owned [`RunnerBackendRegistry`] for verifying admitted `ResolvedExecutionPlan`
+    /// platform/image revisions and launching the exact admitted platform image (Fix #43).
+    pub runner_backend_registry: Option<Arc<RunnerBackendRegistry>>,
 }
 
 impl RunnerAdversarialStage1Config {
@@ -155,7 +160,16 @@ impl RunnerAdversarialStage1Config {
             sync_mirror_before_checkout: true,
             simctl_boot_timeout: Duration::from_secs(SIMCTL_BOOTSTATUS_TIMEOUT_SECS),
             ledger: None,
+            runner_backend_registry: None,
         }
+    }
+
+    pub fn with_runner_backend_registry(
+        mut self,
+        registry: Arc<RunnerBackendRegistry>,
+    ) -> Self {
+        self.runner_backend_registry = Some(registry);
+        self
     }
 }
 
@@ -261,9 +275,40 @@ impl RunnerAdversarialStage1Executor {
             }
         }
 
+        // 1b. Fail-closed live revision verification against admitted `ResolvedExecutionPlan`
+        //     BEFORE starting any Runner (Fix #43, matching `ExecuteCheckRun`).
+        let admitted_backend: Option<Arc<dyn RunnerBackend>> = if let (Some(plan), Some(registry)) = (
+            input.resolved_plan.as_ref(),
+            self.cfg.runner_backend_registry.as_ref(),
+        ) {
+            let Some(backend) = registry.get(&plan.platform_id) else {
+                hb_guard.stop();
+                return Err(stale_execution_plan_activity_error(format!(
+                    "admitted platform '{}' not found in RunnerBackendRegistry",
+                    plan.platform_id
+                )));
+            };
+            let live_caps = backend.inspect().await.map_err(|err| {
+                hb_guard.stop();
+                stale_execution_plan_activity_error(format!(
+                    "failed to inspect admitted platform '{}': {err}",
+                    plan.platform_id
+                ))
+            })?;
+            if let Err(drift_err) = plan.verify_matches_live(&live_caps) {
+                hb_guard.stop();
+                return Err(stale_execution_plan_activity_error(drift_err.to_string()));
+            }
+            Some(Arc::clone(backend))
+        } else {
+            None
+        };
+
         // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet`
         //    SUID, reconciling volatile rules once if missing (`#77`).
-        if self.cfg.verify_egress_guard {
+        //    When an admitted `RunnerBackend` was verified above, `backend.inspect()` already
+        //    verified egress guard isolation for that platform.
+        if self.cfg.verify_egress_guard && admitted_backend.is_none() {
             match ensure_egress_guard(self.cfg.runner.as_ref()).await {
                 Ok(()) => {}
                 Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail)) => {
@@ -756,11 +801,21 @@ impl RunnerAdversarialStage1Executor {
                 }
             }
 
+            let container_image = admitted_backend
+                .as_ref()
+                .and_then(|b| {
+                    b.platform_config()
+                        .image
+                        .clone()
+                        .or_else(|| b.platform_config().base_image.clone())
+                })
+                .unwrap_or_else(|| self.cfg.runner.image().to_string());
+
             let container_spec = RunnerContainerSpec {
                 run_id: input.run_id,
                 workitem_id: Some(input.workitem_id.clone()),
                 pool: head_cfg.runner.pool,
-                image: self.cfg.runner.image().to_string(),
+                image: container_image,
                 caches: head_cfg.runner.caches.clone(),
                 env: container_env,
             };

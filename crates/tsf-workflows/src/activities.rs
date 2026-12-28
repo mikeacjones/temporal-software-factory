@@ -1981,6 +1981,9 @@ pub struct ExecuteAdversarialStage1Input {
     pub change_kind_hint: Option<ChangeKind>,
     #[serde(default = "default_autonomy_mode")]
     pub autonomy_mode: AutonomyMode,
+    /// Optional admitted immutable execution plan resolved before capacity admission (Fix #43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_plan: Option<ResolvedExecutionPlan>,
 }
 
 /// Structured output returned by `RunnerActivities::execute_adversarial_stage1_run` (`#46` AC 4).
