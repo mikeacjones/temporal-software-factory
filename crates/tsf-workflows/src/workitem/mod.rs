@@ -2467,6 +2467,8 @@ impl WorkItemWorkflow {
                             ctx.patched(P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
                         let p4h_companion_downstream_queues =
                             ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                        let mut retry_automerge_candidate: Option<(u64, String, Option<String>)> =
+                            None;
                         ctx.state_mut(|s| {
                             if s.paused || skip_downstream_after_cancel {
                                 return;
@@ -2555,17 +2557,23 @@ impl WorkItemWorkflow {
                                                     CheckRunConclusion::Success
                                                         | CheckRunConclusion::Neutral
                                                 )
-                                            ) && (input.autonomy_mode
-                                                == AutonomyMode::HumanMerge
-                                                || s.force_human_merge)
-                                            {
-                                                s.phase_label = "awaiting_human_review".into();
-                                                s.stall_deadline_ms =
-                                                    compute_review_stall_deadline_ms(
-                                                        now_ms,
-                                                        input.timing.stall_deadline_secs,
-                                                    );
-                                                s.stall_reminded = false;
+                                            ) {
+                                                if input.autonomy_mode == AutonomyMode::HumanMerge
+                                                    || s.force_human_merge
+                                                {
+                                                    s.phase_label = "awaiting_human_review".into();
+                                                    s.stall_deadline_ms =
+                                                        compute_review_stall_deadline_ms(
+                                                            now_ms,
+                                                            input.timing.stall_deadline_secs,
+                                                        );
+                                                    s.stall_reminded = false;
+                                                } else if !checked_is_companion
+                                                    && s.active_climb_name.is_none()
+                                                {
+                                                    retry_automerge_candidate =
+                                                        Some((pr, sha, base_sha));
+                                                }
                                             }
                                         }
                                     }
@@ -2665,6 +2673,45 @@ impl WorkItemWorkflow {
                                 s.stall_deadline_ms = None;
                             }
                         });
+                        // Fix #46: On `/tsf retry` when Check + Adversarial + Review already passed
+                        // on `head_sha` under `autonomous_squash` (e.g. after recovering from an
+                        // `AutonomyDemoted` pause or transient merge error), re-enter the external
+                        // CI gate -> autonomous merge path instead of dropping to `idle`.
+                        if let Some((pr, sha, base_sha)) = retry_automerge_candidate
+                            && ctx.patched("fix-retry-enqueue-automerge-when-all-brakes-green-v1")
+                        {
+                            ctx.state_mut(|s| {
+                                let eligible =
+                                    tsf_policy::readiness::is_eligible_for_autonomous_squash_merge(
+                                        &tsf_policy::readiness::AutonomousMergeEligibilityInput {
+                                            autonomy_mode: input.autonomy_mode,
+                                            kind: input.kind,
+                                            force_human_merge: s.force_human_merge,
+                                            head_branch: s.branch_name.as_deref(),
+                                            pr_body: None,
+                                            paused: s.paused,
+                                            halted: s.halted,
+                                            check_conclusion: s.last_check_conclusion,
+                                            adversarial_conclusion: s.last_adversarial_conclusion,
+                                            review_conclusion: s.last_review_conclusion,
+                                        },
+                                    );
+                                if eligible {
+                                    s.pending_external_ci_gate = Some(PendingExternalCiGate {
+                                        pr_number: pr,
+                                        head_sha: sha,
+                                        base_sha,
+                                        issue_number: s.resolve_issue_number(None),
+                                        handoff_mode: ExternalCiHandoffMode::AutonomousMerge,
+                                        started_at_ms: now_ms,
+                                        next_poll_at_ms: now_ms,
+                                        status_comment_posted: false,
+                                    });
+                                    s.phase_label = "awaiting_external_ci".into();
+                                    s.stall_deadline_ms = None;
+                                }
+                            });
+                        }
                     } else if implement_enabled && initial_kind.is_ticket_workitem() {
                         ctx.state_mut(|s| {
                             if s.last_check_conclusion == Some(CheckRunConclusion::Success)
