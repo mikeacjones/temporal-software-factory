@@ -95,6 +95,18 @@ pub(crate) async fn run_autonomous_merge_task(
     let now_ms = deterministic_workflow_time_ms(ctx);
     let checks_enabled = input.enable_check_execution || input.coordinator_workflow_id.is_some();
 
+    let dedupe_superseded_check = matches!(
+        &out.disposition,
+        AutonomousMergeDisposition::SupersededHeadSha { observed_head_sha, .. }
+            if !observed_head_sha.is_empty()
+                && ctx.state(|s| {
+                    s.active_head_sha.as_deref() != Some(observed_head_sha.as_str())
+                        && checks_enabled
+                        && !s.paused
+                        && !s.halted
+                })
+    ) && ctx.patched("fix-superseded-head-sha-record-last-auto-checked-v1");
+
     ctx.state_mut(|s| match out.disposition {
         AutonomousMergeDisposition::Merged {
             merge_commit_sha, ..
@@ -164,8 +176,10 @@ pub(crate) async fn run_autonomous_merge_task(
                 if checks_enabled && !s.paused && !s.halted {
                     // Record `last_auto_checked_sha` so GitHub's imminent `pull_request: synchronize`
                     // webhook for our own host clean rebase push does not enqueue a duplicate Check
-                    // on the exact same SHA (Fix #54).
-                    s.last_auto_checked_sha = Some(observed_head_sha.clone());
+                    // on the exact same SHA (Fix #54, replay-gated).
+                    if dedupe_superseded_check {
+                        s.last_auto_checked_sha = Some(observed_head_sha.clone());
+                    }
                     s.pending_check = Some(PendingCheck {
                         head_sha: observed_head_sha,
                         base_sha: s.last_base_sha.clone(),

@@ -1201,17 +1201,25 @@ pub(crate) async fn run_check_with_six_gate_triage(
         }
 
         // Evaluate six-gate pre-fix failure triage (Spec §2.3).
-        // Defense-in-depth (Fix #54): `DuplicateFailureSignature` only applies once `Rework` has
-        // actually attempted at least one fix in the current epoch (`rework_attempts_in_epoch > 0`),
-        // so a redundant Check on the same unchanged SHA before Rework can never halt at 0 attempts.
-        let (seen_sigs, consec_faults) = ctx.state(|s| {
-            let sigs = if s.rework_attempts_in_epoch > 0 {
-                s.seen_signatures_in_epoch.clone()
-            } else {
-                std::collections::BTreeSet::new()
-            };
-            (sigs, s.consecutive_runner_faults)
+        // Defense-in-depth (Fix #54, replay-gated): `DuplicateFailureSignature` only applies once
+        // `Rework` has actually attempted at least one fix in the current epoch
+        // (`rework_attempts_in_epoch > 0`), so a redundant Check on the same unchanged SHA before
+        // Rework can never halt at 0 attempts.
+        let (seen_sigs_raw, consec_faults, rework_attempts_in_epoch) = ctx.state(|s| {
+            (
+                s.seen_signatures_in_epoch.clone(),
+                s.consecutive_runner_faults,
+                s.rework_attempts_in_epoch,
+            )
         });
+        let seen_sigs = if rework_attempts_in_epoch == 0
+            && !seen_sigs_raw.is_empty()
+            && ctx.patched("fix-dup-sig-requires-rework-attempt-v1")
+        {
+            std::collections::BTreeSet::new()
+        } else {
+            seen_sigs_raw
+        };
 
         let effective_base_cache =
             if effective_base_sha.is_none() && base_check_cache.is_none() {
