@@ -2723,3 +2723,137 @@ async fn adversarial_stage1_launches_admitted_resolved_plan_image_and_fails_clos
         "drifted execution plan must never start a container"
     );
 }
+
+#[tokio::test]
+async fn adversarial_stage1_runs_preflight_commands_before_head_and_base_checks() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let remotes_dir = tmp.path().join("remotes");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let remote_bare = remotes_dir.join("mikeacjones").join("demo-preflight.git");
+    std::fs::create_dir_all(&remote_bare).unwrap();
+    run_git(&remote_bare, &["init", "--bare", "--initial-branch=main"]);
+
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(seed.join("src")).unwrap();
+    std::fs::create_dir_all(seed.join("tests")).unwrap();
+    run_git(&seed, &["init", "--initial-branch=main"]);
+    let tsf_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 10
+[git]
+base_branch = "main"
+branch_prefix = ""
+[preflight]
+commands = ["if [ -f package.lock ]; then mkdir -p .pkg-cache && echo verified > .pkg-cache/verify.receipt; fi"]
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "sh tests/run.sh"
+[adversarial]
+enabled = true
+test_globs = ["tests/**"]
+probe = "always"
+"#;
+    std::fs::write(seed.join(".tsf.toml"), tsf_toml).unwrap();
+    std::fs::write(seed.join("src/base.txt"), "base\n").unwrap();
+    std::fs::write(
+        seed.join("tests/run.sh"),
+        "#!/bin/sh\nset -e\nif [ -f tests/feat_test.sh ]; then sh tests/feat_test.sh; fi\necho 'test result: ok. 2 passed; 0 failed; 0 ignored;'\n",
+    )
+    .unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "base"]);
+    let base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+    );
+    run_git(&seed, &["push", "origin", "main"]);
+
+    // PR commit adds package.lock + feature + test requiring preflight-hydrated receipt.
+    std::fs::write(seed.join("package.lock"), "verify=0.1.0\n").unwrap();
+    std::fs::write(seed.join("src/feat.txt"), "feature\n").unwrap();
+    std::fs::write(
+        seed.join("tests/feat_test.sh"),
+        "#!/bin/sh\nset -e\ntest -f .pkg-cache/verify.receipt\ntest -f src/feat.txt\necho 'test result: ok. 3 passed; 0 failed; 0 ignored;'\n",
+    )
+    .unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "feat: add locked test dep"]);
+    let head_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", "origin", "HEAD:refs/heads/feat-locked-dep"]);
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo-preflight".into(),
+            remote_url: remote_bare.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let runner: Arc<dyn Runner> =
+        Arc::new(LocalSandboxRunner::new(tmp.path().join("sandbox-pf")));
+    let mut cfg = RunnerAdversarialStage1Config::new(state_dir, cache_dir, runner);
+    cfg.free_ssd_floor_gib = 0;
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    let adv_exec = RunnerAdversarialStage1Executor::new(cfg);
+
+    let contract = VerificationContract {
+        expected_change_kind: ChangeKind::NewFeature,
+        verifications: vec![ContractCheck {
+            name: "feat-locked-tests".into(),
+            cmd: "sh tests/feat_test.sh".into(),
+            tier: CheckTier::Hermetic,
+            expect_fail_on_base: true,
+        }],
+        must_touch_globs: vec!["src/**".into()],
+        must_not_modify_globs: Vec::new(),
+        behavioral_criteria: Vec::new(),
+    };
+
+    let out = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_840_000_000, 1),
+                workitem_id: "workitem/demo-preflight/16".into(),
+                project_id: "demo-preflight".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo-preflight".into(),
+                git_host: None,
+                base_sha,
+                head_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                checkout_target: None,
+                verification_contract: Some(contract),
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::NewFeature),
+                autonomy_mode: AutonomyMode::AutonomousSquash,
+                resolved_plan: None,
+            },
+            None,
+        )
+        .await
+        .expect("stage1 with preflight hydration should execute cleanly");
+
+    assert!(
+        out.passed,
+        "Stage-1 must run [preflight].commands before head checks/contract verifications; out={out:?}"
+    );
+    assert!(out.preflight_failure.is_none());
+    assert_eq!(out.expect_fail_on_base_results.len(), 1);
+    assert!(out.expect_fail_on_base_results[0].passed_on_head);
+    assert!(out.expect_fail_on_base_results[0].failed_on_base);
+}

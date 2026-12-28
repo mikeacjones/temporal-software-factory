@@ -46,7 +46,9 @@ use tsf_policy::adversarial::{
     stage1_checks_hash,
 };
 use tsf_policy::capacity::runner_pool_as_str;
-use tsf_policy::config::{AutonomyMode, CheckStepConfig, RepoConfig, RunnerPool};
+use tsf_policy::config::{
+    AutonomyMode, CheckStepConfig, PreflightConfig, RepoConfig, RunnerPool,
+};
 use tsf_policy::contract::{evaluate_base_anchored_repo_config, prepend_greppable_error_summary};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
@@ -910,7 +912,38 @@ impl RunnerAdversarialStage1Executor {
                     }
                 }
 
-                if need_phase_a_checks && runner_failure.is_none() && cancelled_err.is_none() {
+                if runner_failure.is_none()
+                    && preflight_failure.is_none()
+                    && cancelled_err.is_none()
+                    && (need_phase_a_checks || has_expect_fail_checks)
+                {
+                    match run_stage1_preflight_commands(
+                        head_cfg.preflight.as_ref(),
+                        "head",
+                        CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: "",
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx_and_drain: ctx_and_drain.as_ref(),
+                        },
+                        &mut full_log,
+                    )
+                    .await
+                    {
+                        Ok(Some(pf_err)) => preflight_failure = Some(pf_err),
+                        Ok(None) => {}
+                        Err(act_err) => cancelled_err = Some(act_err),
+                    }
+                }
+
+                if need_phase_a_checks
+                    && runner_failure.is_none()
+                    && preflight_failure.is_none()
+                    && cancelled_err.is_none()
+                {
                     match run_checks_and_count_tests(
                         &head_stage1_checks,
                         "head",
@@ -950,6 +983,7 @@ impl RunnerAdversarialStage1Executor {
                 if need_phase_a
                     && has_expect_fail_checks
                     && runner_failure.is_none()
+                    && preflight_failure.is_none()
                     && cancelled_err.is_none()
                     && let Some(ref contract) = input.verification_contract
                 {
@@ -1001,6 +1035,12 @@ impl RunnerAdversarialStage1Executor {
 
             // 7b. Phase B — Measure `base_executed_tests` on clean `base_sha` (unless cache hit)
             //     and run every `expect_fail_on_base = true` contract check on clean `base_sha`.
+            let base_preflight_cfg = base_repo_cfg
+                .as_ref()
+                .unwrap_or(&head_cfg)
+                .preflight
+                .as_ref();
+            let mut ran_base_preflight = false;
             if need_phase_b
                 && runner_failure.is_none()
                 && preflight_failure.is_none()
@@ -1034,7 +1074,38 @@ impl RunnerAdversarialStage1Executor {
                     }
                 }
 
-                if need_phase_b_checks && runner_failure.is_none() && cancelled_err.is_none() {
+                if runner_failure.is_none()
+                    && preflight_failure.is_none()
+                    && cancelled_err.is_none()
+                    && (need_phase_b_checks || has_expect_fail_checks)
+                {
+                    match run_stage1_preflight_commands(
+                        base_preflight_cfg,
+                        "base",
+                        CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: "",
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx_and_drain: ctx_and_drain.as_ref(),
+                        },
+                        &mut full_log,
+                    )
+                    .await
+                    {
+                        Ok(Some(pf_err)) => preflight_failure = Some(pf_err),
+                        Ok(None) => ran_base_preflight = true,
+                        Err(act_err) => cancelled_err = Some(act_err),
+                    }
+                }
+
+                if need_phase_b_checks
+                    && runner_failure.is_none()
+                    && preflight_failure.is_none()
+                    && cancelled_err.is_none()
+                {
                     match run_checks_and_count_tests(
                         &base_stage1_checks,
                         "base",
@@ -1072,6 +1143,7 @@ impl RunnerAdversarialStage1Executor {
 
                 if has_expect_fail_checks
                     && runner_failure.is_none()
+                    && preflight_failure.is_none()
                     && cancelled_err.is_none()
                     && let Some(ref contract) = input.verification_contract
                 {
@@ -1195,7 +1267,37 @@ impl RunnerAdversarialStage1Executor {
                         input.verification_contract.as_ref(),
                     );
 
-                    if runner_failure.is_none() && cancelled_err.is_none() {
+                    if !ran_base_preflight
+                        && runner_failure.is_none()
+                        && preflight_failure.is_none()
+                        && cancelled_err.is_none()
+                    {
+                        match run_stage1_preflight_commands(
+                            base_preflight_cfg,
+                            "base-overlay",
+                            CancellableExecParams {
+                                runner: &self.cfg.runner,
+                                container_name: &container_name,
+                                workdir: Some(&workdir),
+                                script: "",
+                                cache_dir: &self.cfg.cache_dir,
+                                active_lease: &active_lease,
+                                ctx_and_drain: ctx_and_drain.as_ref(),
+                            },
+                            &mut full_log,
+                        )
+                        .await
+                        {
+                            Ok(Some(pf_err)) => preflight_failure = Some(pf_err),
+                            Ok(None) => {}
+                            Err(act_err) => cancelled_err = Some(act_err),
+                        }
+                    }
+
+                    if runner_failure.is_none()
+                        && preflight_failure.is_none()
+                        && cancelled_err.is_none()
+                    {
                         for (step_name, cmd) in &verification_cmds {
                             match exec_cancellable_params(CancellableExecParams {
                                 runner: &self.cfg.runner,
@@ -3578,6 +3680,48 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
             }
         })
     }
+}
+
+async fn run_stage1_preflight_commands(
+    preflight: Option<&PreflightConfig>,
+    phase_label: &str,
+    base_params: CancellableExecParams<'_>,
+    full_log: &mut String,
+) -> Result<Option<PreflightFailure>, ActivityError> {
+    let Some(pf) = preflight else {
+        return Ok(None);
+    };
+    for pf_cmd in &pf.commands {
+        if pf_cmd.trim().is_empty() {
+            continue;
+        }
+        let out = exec_cancellable_params(CancellableExecParams {
+            runner: base_params.runner,
+            container_name: base_params.container_name,
+            workdir: base_params.workdir,
+            script: pf_cmd,
+            cache_dir: base_params.cache_dir,
+            active_lease: base_params.active_lease,
+            ctx_and_drain: base_params.ctx_and_drain,
+        })
+        .await?;
+        if out.exit_code == Some(0) {
+            full_log.push_str(&format!(
+                "[preflight:{phase_label}] `{pf_cmd}` OK\n{}",
+                out.combined_output
+            ));
+        } else {
+            full_log.push_str(&format!(
+                "[preflight:{phase_label}] `{pf_cmd}` FAILED (exit {:?}):\n{}\n",
+                out.exit_code, out.combined_output
+            ));
+            return Ok(Some(PreflightFailure::PreflightCommandFailed {
+                command: pf_cmd.clone(),
+                detail: truncate_tail(&out.combined_output, 1024),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 async fn run_checks_and_count_tests(
