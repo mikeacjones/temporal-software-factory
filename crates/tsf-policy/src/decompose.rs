@@ -158,6 +158,13 @@ pub fn topological_order_children(plan: &DecomposePlanProposal) -> Result<Vec<us
                         errors.push(format!("children[{idx}] ('{raw_id}'): {cerr}"));
                     }
                 }
+                if let Err(fp_errs) =
+                    crate::mcp::validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
+                {
+                    for ferr in fp_errs {
+                        errors.push(format!("children[{idx}] ('{raw_id}'): {ferr}"));
+                    }
+                }
                 for (b_idx, crit) in contract.behavioral_criteria.iter().enumerate() {
                     if crit.trim().is_empty() {
                         errors.push(format!(
@@ -678,6 +685,11 @@ reconciled sub-issue node=<slug> ids when updating a plan, declare minimal depen
 include a complete VerificationContract (expected_change_kind, >= 1 non-empty executable verifications, \
 must_touch_globs / must_not_modify_globs invariance boundaries, explicit target filepaths and public \
 interfaces whenever downstream children depend on it, and balanced positive/negative behavioral_criteria). \
+Host-enforced ForbiddenPath guardrails: (1) agent runs may NEVER modify `.github/workflows/**` or `.agents/**`, \
+so NEVER put `.github/workflows/**` in must_touch_globs or require editing workflow YAML in a ChildSpec — wire \
+new verification through repo scripts or additive `.tsf.toml` `[[checks]]` and note any human-only CI workflow \
+hook as a manual follow-up; (2) under `autonomous_squash`, `.tsf.toml` edits may ONLY append new `[[checks]]` \
+steps and may NEVER modify/relax existing `[[checks]]` commands or widen `[adversarial].allow_untested_globs`. \
 Do NOT create git commits; finish by calling submit_proposal(DecomposePlan)."
     )
 }

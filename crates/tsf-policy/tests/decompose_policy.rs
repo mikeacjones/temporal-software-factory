@@ -355,3 +355,88 @@ fn decompose_prompt_packet_caps_at_32_kib_includes_discoveries_and_existing_subi
     assert!(packet.markdown.contains("#101"));
     assert!(packet.markdown.contains("VerificationContract"));
 }
+
+#[test]
+fn fix56_rejects_forbidden_workflow_and_agents_must_touch_globs_in_decompose_explore_and_scout() {
+    // 1. DecomposePlan child with `.github/workflows/ci.yml` or brace-expanded workflow paths is rejected.
+    let mut bad_wf_child = valid_child("samples-ci", "Wire samples CI", vec![]);
+    bad_wf_child.contract.as_mut().unwrap().must_touch_globs = vec![
+        "scripts/run-samples.sh".into(),
+        ".github/workflows/ci.yml".into(),
+    ];
+    let wf_errs = validate_decompose_dag(&DecomposePlanProposal {
+        rationale_md: Some("Samples plan".into()),
+        children: vec![bad_wf_child],
+    })
+    .unwrap_err();
+    assert!(
+        wf_errs
+            .iter()
+            .any(|e| e.contains("ForbiddenPath") && e.contains(".github/workflows/ci.yml")),
+        "expected ForbiddenPath rejection for workflow must_touch_globs, got: {wf_errs:?}"
+    );
+
+    // 2. Brace-expanded workflow glob and `.agents/**` glob are both rejected.
+    let brace_errs = tsf_policy::mcp::validate_must_touch_globs_not_forbidden(&[
+        "./.github/workflows/{ci.yml,samples.yml}".into(),
+        ".agents/skills/foo.md".into(),
+    ])
+    .unwrap_err();
+    assert_eq!(brace_errs.len(), 2, "expected 2 errors, got: {brace_errs:?}");
+    assert!(brace_errs[0].contains(".github/workflows/**"));
+    assert!(brace_errs[1].contains(".agents/**"));
+
+    // 3. Valid `.github/CODEOWNERS` and repo scripts pass cleanly.
+    tsf_policy::mcp::validate_must_touch_globs_not_forbidden(&[
+        ".github/CODEOWNERS".into(),
+        "scripts/run-samples.sh".into(),
+        ".tsf.toml".into(),
+    ])
+    .expect("non-workflow paths should be permitted");
+
+    // 4. ExploreProposal(ReadyWithFindings) and ScoutReport reject forbidden workflow must_touch_globs.
+    let mut bad_contract = sample_contract("cargo test");
+    bad_contract.must_touch_globs = vec![".github/workflows/samples.yml".into()];
+    let explore_errs = validate_proposal_structure(
+        AgentTaskRole::Explore,
+        &RunProposal::ExploreProposal(tsf_policy::mcp::ExploreProposal {
+            outcome: tsf_policy::mcp::ExploreOutcome::ReadyWithFindings,
+            findings_md: "Ready with workflow edit".into(),
+            repro_cmd: None,
+            contract: Some(bad_contract.clone()),
+            close_reason: None,
+        }),
+        &BTreeSet::new(),
+    )
+    .unwrap_err();
+    assert!(
+        explore_errs
+            .iter()
+            .any(|e| e.contains("ForbiddenPath") && e.contains(".github/workflows/samples.yml")),
+        "expected ExploreProposal ForbiddenPath error, got: {explore_errs:?}"
+    );
+
+    let scout_errs = validate_proposal_structure(
+        AgentTaskRole::Scout,
+        &RunProposal::ScoutReport(tsf_policy::mcp::ScoutReportProposal {
+            status: tsf_policy::mcp::ScoutStatus::ProposeTickets,
+            reason: None,
+            next_cursor_json: Some("{}".into()),
+            tickets: vec![tsf_policy::mcp::ProposedTicket {
+                dedupe_key: "ci:samples".into(),
+                title: "Add CI samples job".into(),
+                body_md: "Wire CI.".into(),
+                labels: Vec::new(),
+                contract: bad_contract,
+            }],
+        }),
+        &BTreeSet::new(),
+    )
+    .unwrap_err();
+    assert!(
+        scout_errs
+            .iter()
+            .any(|e| e.contains("ForbiddenPath") && e.contains(".github/workflows/samples.yml")),
+        "expected ScoutReport ForbiddenPath error, got: {scout_errs:?}"
+    );
+}

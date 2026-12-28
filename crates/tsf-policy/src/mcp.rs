@@ -1223,6 +1223,11 @@ pub fn validate_proposal_structure(
                         if let Err(c_errs) = contract.validate() {
                             errors.extend(c_errs);
                         }
+                        if let Err(fp_errs) =
+                            validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
+                        {
+                            errors.extend(fp_errs);
+                        }
                         if contract.verifications.is_empty() {
                             errors.push(
                                 "ExploreProposal VerificationContract.verifications must contain at least 1 executable ContractCheck"
@@ -1243,10 +1248,15 @@ pub fn validate_proposal_structure(
                     }
                 },
                 ExploreOutcome::NeedsClarification => {
-                    if let Some(contract) = &exp.contract
-                        && let Err(c_errs) = contract.validate()
-                    {
-                        errors.extend(c_errs);
+                    if let Some(contract) = &exp.contract {
+                        if let Err(c_errs) = contract.validate() {
+                            errors.extend(c_errs);
+                        }
+                        if let Err(fp_errs) =
+                            validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
+                        {
+                            errors.extend(fp_errs);
+                        }
                     }
                 }
                 ExploreOutcome::NeedsWayfinderSpec | ExploreOutcome::NeedsDecompose => {
@@ -1256,10 +1266,15 @@ pub fn validate_proposal_structure(
                                 .into(),
                         );
                     }
-                    if let Some(contract) = &exp.contract
-                        && let Err(c_errs) = contract.validate()
-                    {
-                        errors.extend(c_errs);
+                    if let Some(contract) = &exp.contract {
+                        if let Err(c_errs) = contract.validate() {
+                            errors.extend(c_errs);
+                        }
+                        if let Err(fp_errs) =
+                            validate_must_touch_globs_not_forbidden(&contract.must_touch_globs)
+                        {
+                            errors.extend(fp_errs);
+                        }
                     }
                 }
             }
@@ -1332,6 +1347,13 @@ pub fn validate_proposal_structure(
                         if let Err(contract_errs) = t.contract.validate() {
                             for ce in contract_errs {
                                 errors.push(format!("ScoutReport.tickets[{idx}].contract: {ce}"));
+                            }
+                        }
+                        if let Err(fp_errs) =
+                            validate_must_touch_globs_not_forbidden(&t.contract.must_touch_globs)
+                        {
+                            for fe in fp_errs {
+                                errors.push(format!("ScoutReport.tickets[{idx}].contract: {fe}"));
                             }
                         }
                     }
@@ -1704,6 +1726,47 @@ pub fn validate_changed_paths(
         }
     }
 
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validate that a `VerificationContract.must_touch_globs` list authored by `Explore`, `Decompose`,
+/// or `Scout` never mandates touching an agent-forbidden path (`.github/workflows/**` or
+/// `.agents/**`) that `validate_changed_paths` unconditionally rejects with `ForbiddenPath` (Fix #56).
+pub fn validate_must_touch_globs_not_forbidden(globs: &[String]) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for (idx, raw_glob) in globs.iter().enumerate() {
+        let trimmed = raw_glob.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let branches = expand_glob_braces(trimmed).unwrap_or_else(|_| vec![trimmed.to_string()]);
+        if branches.is_empty() {
+            continue;
+        }
+        let all_workflows = branches.iter().all(|b| {
+            let norm = b.trim().trim_start_matches("./");
+            norm == ".github/workflows" || norm.starts_with(".github/workflows/")
+        });
+        if all_workflows {
+            errors.push(format!(
+                "VerificationContract.must_touch_globs[{idx}] ('{raw_glob}') targets ForbiddenPath '.github/workflows/**': agent runs may not modify GitHub Actions workflow files. Remove workflow files from must_touch_globs (wire verification via repo scripts or additive .tsf.toml [[checks]], and note any manual CI workflow update for human maintainers in the ticket body)."
+            ));
+            continue;
+        }
+        let all_agents = branches.iter().all(|b| {
+            let norm = b.trim().trim_start_matches("./");
+            norm == ".agents" || norm.starts_with(".agents/")
+        });
+        if all_agents {
+            errors.push(format!(
+                "VerificationContract.must_touch_globs[{idx}] ('{raw_glob}') targets ForbiddenPath '.agents/**': ephemeral harness directories must not be committed."
+            ));
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
