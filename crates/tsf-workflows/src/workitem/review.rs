@@ -1424,7 +1424,18 @@ async fn finish_automated_review_run_inner(
                 let mut arbiter_escalated_human = false;
                 let mut arbiter_note: Option<String> = None;
 
-                if p2_arbiter && is_clean && input.kind.is_ticket_workitem() && !is_paused {
+                // Fix #59: Skip `JudgementCallArbiter` when parallel Stage-2 `AdversarialVerify`
+                // already failed/queued `Rework` on this SHA (`blocked_by_parallel_adv`), avoiding
+                // wasted arbiter runs and preventing `arbiter_rework_findings` from overwriting
+                // `s.pending_rework` or double-charging `rework_attempts_in_epoch`.
+                let skip_arbiter_for_parallel_adv = blocked_by_parallel_adv
+                    && ctx.patched("fix-skip-arbiter-when-parallel-adv-blocked-v1");
+                if p2_arbiter
+                    && !skip_arbiter_for_parallel_adv
+                    && is_clean
+                    && input.kind.is_ticket_workitem()
+                    && !is_paused
+                {
                     match try_fetch_open_review_threads(
                         ctx,
                         FetchOpenReviewThreadsInput {
