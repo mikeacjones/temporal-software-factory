@@ -79,6 +79,9 @@ struct RegressionTestState {
     fail_next_review_auth: bool,
     review_started: Arc<AtomicBool>,
     review_cancelled: Arc<AtomicUsize>,
+    block_check_sha: Option<String>,
+    blocked_check_started: Arc<AtomicBool>,
+    observed_review_head_shas: Vec<String>,
     pr_head_sha: String,
     pr_base_sha: String,
     pr_number: u64,
@@ -103,9 +106,30 @@ impl ScriptedRegressionActivities {
     #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
     async fn execute_check_run(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: ExecuteCheckRunInput,
     ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+        let (should_block, blocked_started) = {
+            let st = self.state.lock().unwrap();
+            (
+                !input.is_base_check
+                    && st.block_check_sha.as_deref() == Some(input.head_sha.as_str()),
+                st.blocked_check_started.clone(),
+            )
+        };
+        if should_block {
+            blocked_started.store(true, Ordering::SeqCst);
+            loop {
+                tokio::select! {
+                    _ = ctx.cancelled() => {
+                        return Err(ActivityError::Cancelled { details: None });
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                        let _ = ctx.record_heartbeat("checking").await;
+                    }
+                }
+            }
+        }
         let (passed, runner_failure) = {
             let mut st = self.state.lock().unwrap();
             if !input.is_base_check {
@@ -205,7 +229,10 @@ impl ScriptedRegressionActivities {
             }
             AgentTaskRole::AutomatedReview => {
                 let (should_block, review_started, review_cancelled) = {
-                    let st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(sha) = input.head_sha.clone() {
+                        st.observed_review_head_shas.push(sha);
+                    }
                     (
                         st.block_review_until_cancelled,
                         st.review_started.clone(),
@@ -2331,6 +2358,212 @@ async fn external_ci_cancelled_holds_draft_without_spurious_rework_until_rerun_g
             );
             assert!(st.external_ci_inspect_calls >= 2);
             drop(st);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+/// Regression (Fix #39): when `/tsf rework` cancels an in-flight `Check` run after an earlier
+/// SHA already passed `Check` (`last_check_conclusion == Some(Success)`), the workflow MUST NOT
+/// enqueue downstream `Adversarial` or `AutomatedReview` for the cancelled/unchecked SHA and
+/// MUST proceed directly to `Rework`.
+#[tokio::test]
+async fn slash_rework_cancelling_check_skips_stale_downstream_verification_and_runs_rework() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+
+    let sha1 = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111".to_string();
+    let sha2 = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222".to_string();
+    let sha3 = "cccc3333cccc3333cccc3333cccc3333cccc3333".to_string();
+
+    let blocked_check_started = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(RegressionTestState {
+        implement_proposals: VecDeque::from([
+            RunProposal::CodeChange(CodeChangeProposal {
+                pr_title: "feat: initial pass".into(),
+                summary_md: "Impl.".into(),
+                evidence_md: "Tested.".into(),
+                merge_danger_md: "Low.".into(),
+                change_kind: ChangeKind::NewFeature,
+                review_replies: vec![],
+            }),
+            RunProposal::CodeChange(CodeChangeProposal {
+                pr_title: "fix: rework pass".into(),
+                summary_md: "Reworked.".into(),
+                evidence_md: "Tested.".into(),
+                merge_danger_md: "Low.".into(),
+                change_kind: ChangeKind::Bugfix,
+                review_replies: vec![],
+            }),
+        ]),
+        publish_code_change_behavior: Some(PublishCodeChangeBehavior::Succeed {
+            head_sha: sha1.clone(),
+            pr_number: 844,
+        }),
+        check_outcomes: VecDeque::from([(true, None), (true, None)]),
+        external_ci_evaluations: VecDeque::from([
+            InspectExternalCiOutput {
+                evaluation: ExternalCiEvaluation::AllGreen { passed_count: 6 },
+                pr_closed: false,
+                observed_head_sha: Some(sha1.clone()),
+            },
+            InspectExternalCiOutput {
+                evaluation: ExternalCiEvaluation::AllGreen { passed_count: 6 },
+                pr_closed: false,
+                observed_head_sha: Some(sha3.clone()),
+            },
+        ]),
+        block_check_sha: Some(sha2.clone()),
+        blocked_check_started: blocked_check_started.clone(),
+        ..Default::default()
+    }));
+
+    let (mut orch_worker, mut runner_worker, orch_sd, runner_sd) = spawn_workers(
+        &env,
+        ScriptedRegressionActivities {
+            state: Arc::clone(&state),
+        },
+    );
+    let client = env.client().clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wi_id = workitem_issue_workflow_id("mikeacjones", "demo", 799);
+            let mut ready_sig = make_signal("d-ready-799", "issues", "labeled", Some(799), None);
+            ready_sig.label = Some("tsf:ready".into());
+            ready_sig.has_tsf_ready_label = Some(true);
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wi_id),
+                    WorkItemWorkflow::on_trigger,
+                    ready_sig,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wi_id).build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Wait for sha1 to complete Check + Review -> awaiting_human_review.
+            for _ in 0..120 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review"
+                    && snap.active_head_sha.as_deref() == Some(sha1.as_str())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // 2. Push sha2 (blocked in Check) and wait until Check is actively running on sha2.
+            {
+                let mut st = state.lock().unwrap();
+                st.publish_code_change_behavior = Some(PublishCodeChangeBehavior::Succeed {
+                    head_sha: sha3.clone(),
+                    pr_number: 844,
+                });
+            }
+            let mut sync_sig =
+                make_signal("d-sync-sha2", "pull_request", "synchronize", Some(799), Some(844));
+            sync_sig.head_sha = Some(sha2.clone());
+            handle
+                .signal(WorkItemWorkflow::on_trigger, sync_sig, WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+
+            for _ in 0..100 {
+                if blocked_check_started.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                blocked_check_started.load(Ordering::SeqCst),
+                "Check on sha2 must have started before /tsf rework"
+            );
+
+            // 3. Post `/tsf rework` while Check on sha2 is in flight!
+            let mut rw_sig =
+                make_signal("d-slash-rework-799", "issue_comment", "created", Some(799), Some(844));
+            rw_sig.comment_body = Some("/tsf rework fix musl runtime_test failure".into());
+            handle
+                .signal(WorkItemWorkflow::on_trigger, rw_sig, WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+
+            // 4. Workflow MUST skip Review/Adversarial for cancelled sha2, run Rework -> sha3 -> handoff.
+            let mut landed_sha3 = false;
+            for _ in 0..150 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review"
+                    && snap.active_head_sha.as_deref() == Some(sha3.as_str())
+                {
+                    landed_sha3 = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(landed_sha3, "rework after cancelled Check must land sha3 cleanly");
+
+            let observed_reviews = state.lock().unwrap().observed_review_head_shas.clone();
+            assert!(
+                !observed_reviews.iter().any(|s| s == &sha2),
+                "cancelled/unchecked sha2 MUST NEVER be sent to AutomatedReview! observed={observed_reviews:?}"
+            );
+            assert!(
+                observed_reviews.iter().any(|s| s == &sha3),
+                "reworked sha3 must be reviewed after passing Check; observed={observed_reviews:?}"
+            );
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

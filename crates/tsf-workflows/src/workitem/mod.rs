@@ -2422,6 +2422,7 @@ impl WorkItemWorkflow {
                 let checked_head_sha = pending.head_sha.clone();
                 let checked_base_sha = pending.base_sha.clone();
 
+                let completed_checks_before = ctx.state(|s| s.completed_check_runs);
                 ctx.state_mut(|s| {
                     s.phase_label = "running_check".into();
                     s.stall_deadline_ms = None;
@@ -2430,6 +2431,12 @@ impl WorkItemWorkflow {
                 if ctx.state(|s| s.closed) {
                     break;
                 }
+                let check_superseded_or_cancelled = ctx.state(|s| {
+                    s.completed_check_runs == completed_checks_before
+                        || s.pending_rework.is_some()
+                        || s.pending_pr_rework.is_some()
+                        || s.pending_check.is_some()
+                });
                 if implement_enabled || rework_enabled {
                     let now_ms = deterministic_workflow_time_ms(ctx);
                     // ADR-0008 `AutoUpgrade` replay safety: `main` v1 scheduled an immediate
@@ -2437,13 +2444,15 @@ impl WorkItemWorkflow {
                     // M5/M6 inserted `AutomatedReview` (`fetch_review_context` -> child `RunWorkflow`
                     // -> `publish_review_effects`) and automated `Rework`.
                     if ctx.patched("m5-post-check-review-and-rework") {
+                        let skip_downstream_after_cancel = check_superseded_or_cancelled
+                            && ctx.patched("fix-cancelled-check-skip-downstream-v1");
                         let p2b_adversarial = ctx.patched("p2b-post-check-adversarial-verify");
                         let p4h_qualified_review_keys =
                             ctx.patched(P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
                         let p4h_companion_downstream_queues =
                             ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                         ctx.state_mut(|s| {
-                            if s.paused {
+                            if s.paused || skip_downstream_after_cancel {
                                 return;
                             }
                             if s.last_check_conclusion == Some(CheckRunConclusion::Success)
