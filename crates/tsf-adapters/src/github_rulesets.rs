@@ -23,6 +23,13 @@ use crate::gh_rulesets::{GhCliRulesetClient, GhRulesetsError};
 /// Default-branch protection Ruleset name enforced on every onboarded GitHub repository.
 pub const DEFAULT_BRANCH_RULESET_NAME: &str = "tsf-default-branch";
 
+/// Companion PR-gate Ruleset name used under `autonomous_squash` + `merge_method = "rebase"`
+/// so `tsf-factory[bot]` can bypass ONLY the GitHub PR-merge-button wrapper to perform a
+/// server-verified fast-forward `PATCH /git/refs/heads/<base>` of SSH-signed human commits,
+/// while `tsf-default-branch` keeps `deletion`, `non_fast_forward`, `required_signatures`,
+/// and source-pinned `required_status_checks` 100% unbypassable (Fix #47).
+pub const DEFAULT_BRANCH_PR_RULESET_NAME: &str = "tsf-default-branch-pr";
+
 /// Immutable tag protection Ruleset name enforced on every onboarded GitHub repository.
 pub const IMMUTABLE_TAGS_RULESET_NAME: &str = "tsf-immutable-tags";
 
@@ -104,10 +111,84 @@ pub enum GitHubImmutableReleasesAction {
     AlreadyEnabled,
 }
 
+fn split_pr_gate_integration_id(
+    intent: &ProtectionIntent,
+    app_integration_id: Option<u64>,
+    merge_method: MergeMethod,
+) -> Option<u64> {
+    if intent.default_branch_pr_only
+        && intent.required_approving_review_count == 0
+        && intent.require_signed_commits
+        && merge_method == MergeMethod::Rebase
+    {
+        app_integration_id.filter(|id| *id > 0)
+    } else {
+        None
+    }
+}
+
+/// Build the optional companion `tsf-default-branch-pr` Ruleset for `autonomous_squash` +
+/// `merge_method = "rebase"` repositories (Fix #47).
+///
+/// GitHub's `PUT /pulls/{n}/merge` with `merge_method: "rebase"` always rejects with HTTP 405
+/// on branches enforcing `required_signatures`. Splitting ONLY the `pull_request` rule into
+/// `tsf-default-branch-pr` with `Integration(app_id, always)` lets `tsf-factory[bot]`
+/// fast-forward already-SSH-signed human commits onto `~DEFAULT_BRANCH` via
+/// `PATCH /git/refs/heads/<base>` (`force: false`) while keeping `tsf-default-branch`
+/// (`deletion`, `non_fast_forward`, `required_signatures`, `required_status_checks`) 100%
+/// unbypassable.
+pub fn desired_github_pr_gate_ruleset(
+    intent: &ProtectionIntent,
+    app_integration_id: Option<u64>,
+    merge_method: MergeMethod,
+) -> Option<GitHubRulesetSpec> {
+    let app_id = split_pr_gate_integration_id(intent, app_integration_id, merge_method)?;
+    Some(GitHubRulesetSpec {
+        name: DEFAULT_BRANCH_PR_RULESET_NAME.into(),
+        target: "branch".into(),
+        enforcement: "active".into(),
+        conditions: RulesetConditions {
+            ref_name: RefNameCondition {
+                include: vec!["~DEFAULT_BRANCH".into()],
+                exclude: Vec::new(),
+            },
+        },
+        bypass_actors: vec![
+            BypassActor {
+                actor_id: REPOSITORY_ADMIN_ROLE_ID,
+                actor_type: "RepositoryRole".into(),
+                bypass_mode: "pull_request".into(),
+            },
+            BypassActor {
+                actor_id: app_id,
+                actor_type: "Integration".into(),
+                bypass_mode: "always".into(),
+            },
+        ],
+        rules: vec![RulesetRule {
+            rule_type: "pull_request".into(),
+            parameters: Some(json!({
+                "required_approving_review_count": intent.required_approving_review_count,
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": false,
+                "require_last_push_approval": false,
+                "required_review_thread_resolution": intent.require_review_thread_resolution,
+                "allowed_merge_methods": ["rebase"],
+            })),
+        }],
+    })
+}
+
 /// Translate portable [`ProtectionIntent`] into GitHub's `tsf-default-branch` and optional
 /// `tsf-immutable-tags` ruleset payloads (ADR-0020, Spec §2.4).
 ///
-/// - Never grants `tsf-factory[bot]` bypass access; only `RepositoryRole: 5` (`pull_request`).
+/// - Never grants `tsf-factory[bot]` bypass access on `tsf-default-branch`; only
+///   `RepositoryRole: 5` (`pull_request`).
+/// - Under `autonomous_squash` + `merge_method = "rebase"` with a verified `app_integration_id`,
+///   moves ONLY `pull_request` to [`desired_github_pr_gate_ruleset`] (`tsf-default-branch-pr`)
+///   so `tsf-factory[bot]` can fast-forward SSH-signed commits while `tsf-default-branch`
+///   continues enforcing `deletion`, `non_fast_forward`, `required_signatures`, and
+///   source-pinned `required_status_checks` with zero App bypass (Fix #47).
 /// - Pins every required status check to `app_integration_id` when `Some(id > 0)`; omitting
 ///   `app_integration_id` omits `"integration_id"` in the payload, which [`build_github_protection_report`]
 ///   explicitly flags as `integration_id_verified = false` so `autonomous_squash` fails closed.
@@ -116,6 +197,8 @@ pub fn desired_github_rulesets_from_intent(
     app_integration_id: Option<u64>,
     merge_method: MergeMethod,
 ) -> (GitHubRulesetSpec, Option<GitHubRulesetSpec>) {
+    let split_pr_gate =
+        split_pr_gate_integration_id(intent, app_integration_id, merge_method).is_some();
     let allowed_merge_methods = if intent.required_approving_review_count == 0 {
         json!([merge_method.as_str()])
     } else if merge_method == MergeMethod::Squash {
@@ -146,7 +229,7 @@ pub fn desired_github_rulesets_from_intent(
             parameters: None,
         });
     }
-    if intent.default_branch_pr_only {
+    if intent.default_branch_pr_only && !split_pr_gate {
         rules.push(RulesetRule {
             rule_type: "pull_request".into(),
             parameters: Some(json!({
@@ -344,11 +427,64 @@ pub fn build_github_protection_report(
         }
     });
 
+    let pr_gate_ruleset = installed_rulesets.iter().find(|r| {
+        r.name == DEFAULT_BRANCH_PR_RULESET_NAME
+            && r.target == "branch"
+            && r.enforcement == "active"
+            && r.conditions
+                .ref_name
+                .include
+                .iter()
+                .any(|inc| inc == "~DEFAULT_BRANCH")
+    });
+
     let (default_branch_protection, signed_commits, review_thread_resolution) =
         if let Some(rs) = default_branch_ruleset {
             let has_deletion = rs.rules.iter().any(|r| r.rule_type == "deletion");
             let has_non_ff = rs.rules.iter().any(|r| r.rule_type == "non_fast_forward");
-            let pr_rule = rs.rules.iter().find(|r| r.rule_type == "pull_request");
+            let inline_pr_rule = rs.rules.iter().find(|r| r.rule_type == "pull_request");
+            let companion_pr_rule = if inline_pr_rule.is_none()
+                && intent.required_approving_review_count == 0
+                && let Some(pr_rs) = pr_gate_ruleset
+            {
+                let scope_ok = pr_rs.conditions.ref_name.exclude.is_empty();
+                let only_pr_rule =
+                    !pr_rs.rules.is_empty() && pr_rs.rules.iter().all(|r| r.rule_type == "pull_request");
+                let bypass_ok = pr_rs.bypass_actors.iter().all(|actor| {
+                    is_allowed_default_branch_bypass_actor(actor)
+                        || expected_int_id.is_some_and(|exp| {
+                            actor.actor_type == "Integration"
+                                && actor.actor_id == exp
+                                && actor.bypass_mode == "always"
+                        })
+                });
+                if !scope_ok {
+                    diagnostics.push(format!(
+                        "tsf-default-branch-pr ruleset has non-empty ref_name.exclude ({:?})",
+                        pr_rs.conditions.ref_name.exclude
+                    ));
+                }
+                if !only_pr_rule {
+                    diagnostics.push(
+                        "tsf-default-branch-pr ruleset must contain only the pull_request rule"
+                            .into(),
+                    );
+                }
+                if !bypass_ok {
+                    diagnostics.push(format!(
+                        "tsf-default-branch-pr ruleset contains unauthorized bypass_actors ({:?})",
+                        pr_rs.bypass_actors
+                    ));
+                }
+                if scope_ok && only_pr_rule && bypass_ok {
+                    pr_rs.rules.iter().find(|r| r.rule_type == "pull_request")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let pr_rule = inline_pr_rule.or(companion_pr_rule);
             let pr_approvals_ok = pr_rule
                 .and_then(|r| r.parameters.as_ref())
                 .and_then(|p| p.get("required_approving_review_count"))
@@ -576,9 +712,21 @@ pub fn reconcile_github_protections_via_cli(
 ) -> Result<ProtectionReport, GhRulesetsError> {
     let (desired_branch, desired_tags) =
         desired_github_rulesets_from_intent(intent, app_integration_id, merge_method);
+    let desired_pr_gate = desired_github_pr_gate_ruleset(intent, app_integration_id, merge_method);
 
     let mut installed = fetch_existing_github_rulesets(client, owner, repo)?;
     let branch_action = plan_github_ruleset_reconciliation(&installed, &desired_branch);
+    let pr_gate_action = desired_pr_gate
+        .as_ref()
+        .map(|spec| plan_github_ruleset_reconciliation(&installed, spec));
+    let obsolete_pr_gate_id = if desired_pr_gate.is_none() {
+        installed
+            .iter()
+            .find(|r| r.name == DEFAULT_BRANCH_PR_RULESET_NAME)
+            .map(|r| r.id)
+    } else {
+        None
+    };
     let tags_action = desired_tags
         .as_ref()
         .map(|spec| plan_github_ruleset_reconciliation(&installed, spec));
@@ -588,6 +736,12 @@ pub fn reconcile_github_protections_via_cli(
 
     if !dry_run {
         apply_github_ruleset_action(client, owner, repo, branch_action)?;
+        if let Some(action) = pr_gate_action {
+            apply_github_ruleset_action(client, owner, repo, action)?;
+        } else if let Some(id) = obsolete_pr_gate_id {
+            let ep = format!("repos/{owner}/{repo}/rulesets/{id}");
+            let _ = client.api_request("DELETE", &ep, None)?;
+        }
         if let Some(action) = tags_action {
             apply_github_ruleset_action(client, owner, repo, action)?;
         }
@@ -631,7 +785,10 @@ fn fetch_existing_github_rulesets(
 
     let mut out = Vec::new();
     for item in summaries {
-        if item.name != DEFAULT_BRANCH_RULESET_NAME && item.name != IMMUTABLE_TAGS_RULESET_NAME {
+        if item.name != DEFAULT_BRANCH_RULESET_NAME
+            && item.name != DEFAULT_BRANCH_PR_RULESET_NAME
+            && item.name != IMMUTABLE_TAGS_RULESET_NAME
+        {
             continue;
         }
         let detail_ep = format!("repos/{owner}/{repo}/rulesets/{}", item.id);

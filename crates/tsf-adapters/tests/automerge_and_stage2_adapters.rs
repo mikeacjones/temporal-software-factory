@@ -295,6 +295,195 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
     }
 }
 
+#[tokio::test]
+async fn github_automerge_rebase_falls_back_to_strict_fast_forward_on_signed_commit_405() {
+    use axum::routing::{get, patch};
+
+    #[derive(Default)]
+    struct MockFastForwardState {
+        pr_state: String,
+        pr_head_sha: String,
+        ff_status: u16,
+        ff_body: Value,
+        recorded_ff_patches: Vec<(String, Value)>,
+        recorded_deleted_refs: Vec<String>,
+    }
+
+    let state = Arc::new(Mutex::new(MockFastForwardState {
+        pr_state: "open".to_string(),
+        pr_head_sha: "signed_head_1111".to_string(),
+        ff_status: 200,
+        ff_body: json!({ "ref": "refs/heads/main", "object": { "sha": "signed_head_1111" } }),
+        recorded_ff_patches: Vec::new(),
+        recorded_deleted_refs: Vec::new(),
+    }));
+
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_automerge_ff_token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/pulls/{num}/merge",
+            put(|| async {
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    Json(json!({
+                        "message": "Base branch requires signed commits. Rebase merges cannot be automatically signed by GitHub"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/pulls/{num}",
+            get(|State(st): State<Arc<Mutex<MockFastForwardState>>>| async move {
+                let g = st.lock().unwrap();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "state": g.pr_state,
+                        "head": { "ref": "feat/core-bridge", "sha": g.pr_head_sha },
+                        "base": { "ref": "main", "sha": "base_0000" }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/git/refs/heads/{*ref_name}",
+            patch(
+                |State(st): State<Arc<Mutex<MockFastForwardState>>>,
+                 AxumPath((_o, _r, ref_name)): AxumPath<(String, String, String)>,
+                 Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    g.recorded_ff_patches.push((ref_name, body));
+                    let status = StatusCode::from_u16(g.ff_status).unwrap();
+                    (status, Json(g.ff_body.clone()))
+                },
+            )
+            .delete(
+                |State(st): State<Arc<Mutex<MockFastForwardState>>>,
+                 AxumPath((_o, _r, ref_name)): AxumPath<(String, String, String)>| async move {
+                    st.lock().unwrap().recorded_deleted_refs.push(ref_name);
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .with_state(Arc::clone(&state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secrets = Arc::new(InMemorySecretStore::default());
+    secrets
+        .set_secret("gh-app-pem", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".to_string(),
+        GitHubAppConfig {
+            app_id: 901,
+            app_slug: "tsf-factory".to_string(),
+            installation_id: 77,
+            private_key_keychain_account: "gh-app-pem".to_string(),
+            webhook_secret_keychain_account: "gh-hook-sec".to_string(),
+        },
+    );
+    let client = GitHubAppClient::new(apps, secrets)
+        .unwrap()
+        .with_api_base_url(format!("http://{addr}"));
+
+    // 1. Happy path: 405 signed-commit rebase refusal -> GET PR -> PATCH refs/heads/main (force=false) -> Merged + head branch deleted.
+    let res1 = client
+        .merge_pull_request_squash(
+            "mikeacjones",
+            "temporal-sdk-blood",
+            31,
+            &SquashMergePullRequestRequest {
+                sha: "signed_head_1111".to_string(),
+                commit_title: None,
+                commit_message: None,
+                merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res1,
+        SquashMergePullRequestOutcome::Merged { ref sha, .. } if sha == "signed_head_1111"
+    ));
+    {
+        let g = state.lock().unwrap();
+        assert_eq!(g.recorded_ff_patches.len(), 1);
+        assert_eq!(g.recorded_ff_patches[0].0, "main");
+        assert_eq!(g.recorded_ff_patches[0].1["sha"], "signed_head_1111");
+        assert_eq!(g.recorded_ff_patches[0].1["force"], false);
+        assert_eq!(g.recorded_deleted_refs, vec!["feat/core-bridge".to_string()]);
+    }
+
+    // 2. Race guard: head moved before PATCH -> HeadShaMismatch without issuing PATCH.
+    {
+        let mut g = state.lock().unwrap();
+        g.pr_head_sha = "newer_head_2222".to_string();
+    }
+    let res2 = client
+        .merge_pull_request_squash(
+            "mikeacjones",
+            "temporal-sdk-blood",
+            31,
+            &SquashMergePullRequestRequest {
+                sha: "signed_head_1111".to_string(),
+                commit_title: None,
+                commit_message: None,
+                merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res2,
+        SquashMergePullRequestOutcome::HeadShaMismatch { status: 409, .. }
+    ));
+    assert_eq!(state.lock().unwrap().recorded_ff_patches.len(), 1);
+
+    // 3. Base advanced (not a fast-forward): PATCH 422 -> NotMergeable -> triggers rebase rework cleanly.
+    {
+        let mut g = state.lock().unwrap();
+        g.pr_head_sha = "signed_head_1111".to_string();
+        g.ff_status = 422;
+        g.ff_body = json!({ "message": "Update is not a fast forward" });
+    }
+    let res3 = client
+        .merge_pull_request_squash(
+            "mikeacjones",
+            "temporal-sdk-blood",
+            31,
+            &SquashMergePullRequestRequest {
+                sha: "signed_head_1111".to_string(),
+                commit_title: None,
+                commit_message: None,
+                merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res3,
+        SquashMergePullRequestOutcome::NotMergeable { status: 422, ref message }
+            if message.contains("not a fast forward")
+    ));
+}
+
 #[test]
 fn stage2_mcp_config_grants_strictly_read_only_ui_runtime_tools_and_omits_uninstalled_playwright() {
     // 1. Non-UI diff on macOS Xcode -> NO mobilebuildmcp and NO playwright!

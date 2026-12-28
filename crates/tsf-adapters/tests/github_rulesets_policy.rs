@@ -577,3 +577,204 @@ fn human_merge_ruleset_disallows_squash_unless_explicitly_configured_in_tsf_toml
         serde_json::json!(["squash", "rebase", "merge"])
     );
 }
+
+#[test]
+fn autonomous_rebase_splits_pr_gate_ruleset_and_verifies_fail_closed() {
+    use tsf_adapters::github_rulesets::{
+        BypassActor, DEFAULT_BRANCH_PR_RULESET_NAME, RulesetRule, desired_github_pr_gate_ruleset,
+    };
+
+    let intent = ProtectionIntent::for_working_repository(AutonomyMode::AutonomousSquash);
+    let app_id = 6139565;
+
+    // 1. Under autonomous_squash + rebase + verified app_id:
+    //    - tsf-default-branch omits `pull_request` and keeps ZERO Integration bypass actors.
+    //    - tsf-default-branch-pr holds ONLY `pull_request` with Integration(app_id, always).
+    let branch_spec = desired_github_default_branch_ruleset(
+        RepoRole::Primary,
+        AutonomyMode::AutonomousSquash,
+        Some(app_id),
+        MergeMethod::Rebase,
+    );
+    assert!(
+        !branch_spec.rules.iter().any(|r| r.rule_type == "pull_request"),
+        "tsf-default-branch must delegate pull_request to tsf-default-branch-pr under autonomous_squash + rebase"
+    );
+    assert!(
+        branch_spec.rules.iter().any(|r| r.rule_type == "required_signatures")
+            && branch_spec.rules.iter().any(|r| r.rule_type == "non_fast_forward")
+            && branch_spec.rules.iter().any(|r| r.rule_type == "deletion")
+            && branch_spec.rules.iter().any(|r| r.rule_type == "required_status_checks")
+    );
+    assert_eq!(
+        serde_json::to_value(&branch_spec.bypass_actors).unwrap(),
+        json!([{
+            "actor_id": 5,
+            "actor_type": "RepositoryRole",
+            "bypass_mode": "pull_request"
+        }])
+    );
+
+    let pr_gate_spec = desired_github_pr_gate_ruleset(&intent, Some(app_id), MergeMethod::Rebase)
+        .expect("companion tsf-default-branch-pr ruleset expected");
+    assert_eq!(pr_gate_spec.name, DEFAULT_BRANCH_PR_RULESET_NAME);
+    assert_eq!(pr_gate_spec.rules.len(), 1);
+    assert_eq!(pr_gate_spec.rules[0].rule_type, "pull_request");
+    assert_eq!(
+        pr_gate_spec.rules[0].parameters.as_ref().unwrap()["allowed_merge_methods"],
+        json!(["rebase"])
+    );
+    assert_eq!(
+        serde_json::to_value(&pr_gate_spec.bypass_actors).unwrap(),
+        json!([
+            {
+                "actor_id": 5,
+                "actor_type": "RepositoryRole",
+                "bypass_mode": "pull_request"
+            },
+            {
+                "actor_id": app_id,
+                "actor_type": "Integration",
+                "bypass_mode": "always"
+            }
+        ])
+    );
+
+    let tags_spec = desired_github_immutable_tags_ruleset();
+    let installed_branch = ExistingGitHubRuleset {
+        id: 10,
+        name: branch_spec.name,
+        target: branch_spec.target,
+        enforcement: branch_spec.enforcement,
+        conditions: branch_spec.conditions,
+        bypass_actors: branch_spec.bypass_actors,
+        rules: branch_spec.rules,
+    };
+    let installed_pr_gate = ExistingGitHubRuleset {
+        id: 11,
+        name: pr_gate_spec.name,
+        target: pr_gate_spec.target,
+        enforcement: pr_gate_spec.enforcement,
+        conditions: pr_gate_spec.conditions,
+        bypass_actors: pr_gate_spec.bypass_actors,
+        rules: pr_gate_spec.rules,
+    };
+    let installed_tags = ExistingGitHubRuleset {
+        id: 12,
+        name: tags_spec.name,
+        target: tags_spec.target,
+        enforcement: tags_spec.enforcement,
+        conditions: tags_spec.conditions,
+        bypass_actors: tags_spec.bypass_actors,
+        rules: tags_spec.rules,
+    };
+
+    // 2. Live protection floor verifies VerifiedNative + eligible == true when all 3 rulesets match.
+    let ok_report = build_github_protection_report(
+        &intent,
+        &[
+            installed_branch.clone(),
+            installed_pr_gate.clone(),
+            installed_tags.clone(),
+        ],
+        Some(true),
+        Some(app_id),
+    );
+    assert_eq!(
+        ok_report.default_branch_protection,
+        NativeGuaranteeLevel::VerifiedNative
+    );
+    assert_eq!(ok_report.signed_commits, NativeGuaranteeLevel::VerifiedNative);
+    assert_eq!(ok_report.required_checks, NativeGuaranteeLevel::VerifiedNative);
+    assert_eq!(ok_report.immutable_tags, NativeGuaranteeLevel::VerifiedNative);
+    assert_eq!(
+        ok_report.review_thread_resolution,
+        NativeGuaranteeLevel::VerifiedNative
+    );
+    let ok_eval =
+        evaluate_protection_floor(&intent, &ok_report, AutonomyMode::AutonomousSquash, false);
+    assert!(ok_eval.eligible, "blocking reasons: {:?}", ok_eval.blocking_reasons);
+
+    // 3. Fail-closed: missing companion tsf-default-branch-pr downgrades default_branch_protection.
+    let missing_pr = build_github_protection_report(
+        &intent,
+        &[installed_branch.clone(), installed_tags.clone()],
+        Some(true),
+        Some(app_id),
+    );
+    assert_ne!(
+        missing_pr.default_branch_protection,
+        NativeGuaranteeLevel::VerifiedNative
+    );
+    assert!(
+        !evaluate_protection_floor(&intent, &missing_pr, AutonomyMode::AutonomousSquash, true)
+            .eligible
+    );
+
+    // 4. Fail-closed: unauthorized Integration bypass on tsf-default-branch itself is rejected.
+    let mut bypassed_branch = installed_branch.clone();
+    bypassed_branch.bypass_actors.push(BypassActor {
+        actor_id: app_id,
+        actor_type: "Integration".into(),
+        bypass_mode: "always".into(),
+    });
+    let bypassed_report = build_github_protection_report(
+        &intent,
+        &[
+            bypassed_branch,
+            installed_pr_gate.clone(),
+            installed_tags.clone(),
+        ],
+        Some(true),
+        Some(app_id),
+    );
+    assert_ne!(
+        bypassed_report.default_branch_protection,
+        NativeGuaranteeLevel::VerifiedNative
+    );
+
+    // 5. Fail-closed: extra non-PR rule or unexpected Integration on tsf-default-branch-pr is rejected.
+    let mut polluted_pr = installed_pr_gate.clone();
+    polluted_pr.rules.push(RulesetRule {
+        rule_type: "required_signatures".into(),
+        parameters: None,
+    });
+    let polluted_report = build_github_protection_report(
+        &intent,
+        &[installed_branch.clone(), polluted_pr, installed_tags.clone()],
+        Some(true),
+        Some(app_id),
+    );
+    assert_ne!(
+        polluted_report.default_branch_protection,
+        NativeGuaranteeLevel::VerifiedNative
+    );
+
+    let mut wrong_app_pr = installed_pr_gate;
+    wrong_app_pr.bypass_actors.push(BypassActor {
+        actor_id: 9999999,
+        actor_type: "Integration".into(),
+        bypass_mode: "always".into(),
+    });
+    let wrong_app_report = build_github_protection_report(
+        &intent,
+        &[installed_branch, wrong_app_pr, installed_tags],
+        Some(true),
+        Some(app_id),
+    );
+    assert_ne!(
+        wrong_app_report.default_branch_protection,
+        NativeGuaranteeLevel::VerifiedNative
+    );
+
+    // 6. Non-split modes: HumanMerge+Rebase and AutonomousSquash+Squash keep pull_request inline.
+    assert!(
+        desired_github_pr_gate_ruleset(
+            &ProtectionIntent::for_working_repository(AutonomyMode::HumanMerge),
+            Some(app_id),
+            MergeMethod::Rebase,
+        )
+        .is_none()
+    );
+    assert!(desired_github_pr_gate_ruleset(&intent, Some(app_id), MergeMethod::Squash).is_none());
+}

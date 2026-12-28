@@ -754,14 +754,33 @@ fn p4a_github_ruleset_and_protection_characterization() {
         ]
     );
 
-    // Rebase merge method variant under autonomous_squash preserves 0 approvals + ["rebase"].
+    // Rebase merge method variant under autonomous_squash splits ONLY `pull_request` into
+    // `tsf-default-branch-pr` (0 approvals + ["rebase"] + Integration bypass for fast-forward of
+    // SSH-signed commits) while keeping `tsf-default-branch` (deletion, non_fast_forward,
+    // required_signatures, required_status_checks) 100% unbypassable (Fix #47).
     let auto_rebase = desired_github_default_branch_ruleset(
         RepoRole::Primary,
         AutonomyMode::AutonomousSquash,
         app_id,
         MergeMethod::Rebase,
     );
-    let rebase_pr = auto_rebase
+    assert!(
+        auto_rebase.rules.iter().all(|r| r.rule_type != "pull_request"),
+        "tsf-default-branch omits inline pull_request when split to tsf-default-branch-pr"
+    );
+    assert!(
+        auto_rebase.rules.iter().any(|r| r.rule_type == "required_signatures"),
+        "tsf-default-branch retains required_signatures"
+    );
+    let rebase_pr_ruleset = tsf_adapters::github_rulesets::desired_github_pr_gate_ruleset(
+        &tsf_policy::protection::ProtectionIntent::for_working_repository(
+            AutonomyMode::AutonomousSquash,
+        ),
+        app_id,
+        MergeMethod::Rebase,
+    )
+    .expect("companion tsf-default-branch-pr ruleset");
+    let rebase_pr = rebase_pr_ruleset
         .rules
         .iter()
         .find(|r| r.rule_type == "pull_request")

@@ -21,9 +21,10 @@ use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
 use crate::gh_operator::{GhCliOperatorClient, GhOperatorError, OperatorGitHubClient};
 use crate::github_rulesets::{
-    DEFAULT_BRANCH_RULESET_NAME, ExistingGitHubRuleset, GitHubImmutableReleasesAction,
-    GitHubRulesetAction, IMMUTABLE_TAGS_RULESET_NAME, build_github_protection_report,
-    desired_github_default_branch_ruleset, desired_github_immutable_tags_ruleset,
+    DEFAULT_BRANCH_PR_RULESET_NAME, DEFAULT_BRANCH_RULESET_NAME, ExistingGitHubRuleset,
+    GitHubImmutableReleasesAction, GitHubRulesetAction, IMMUTABLE_TAGS_RULESET_NAME,
+    build_github_protection_report, desired_github_default_branch_ruleset,
+    desired_github_immutable_tags_ruleset, desired_github_pr_gate_ruleset,
     plan_github_immutable_releases, plan_github_ruleset_reconciliation,
 };
 
@@ -742,9 +743,28 @@ impl GhCliRulesetClient {
             req.app_integration_id,
             req.merge_method,
         );
+        let intent = match req.role {
+            RepoRole::PublicRelease => ProtectionIntent::for_public_release(),
+            RepoRole::Primary | RepoRole::CompanionWorking => {
+                ProtectionIntent::for_working_repository(req.autonomy_mode)
+            }
+        };
+        let desired_pr_gate =
+            desired_github_pr_gate_ruleset(&intent, req.app_integration_id, req.merge_method);
         let desired_tags = desired_github_immutable_tags_ruleset();
 
         let branch_action = plan_github_ruleset_reconciliation(&existing, &desired_branch);
+        let pr_gate_action = desired_pr_gate
+            .as_ref()
+            .map(|spec| plan_github_ruleset_reconciliation(&existing, spec));
+        let obsolete_pr_gate_id = if desired_pr_gate.is_none() {
+            existing
+                .iter()
+                .find(|r| r.name == DEFAULT_BRANCH_PR_RULESET_NAME)
+                .map(|r| r.id)
+        } else {
+            None
+        };
         let tags_action = plan_github_ruleset_reconciliation(&existing, &desired_tags);
 
         let currently_immutable = self.get_immutable_releases_enabled(&req.owner, &req.repo)?;
@@ -757,6 +777,20 @@ impl GhCliRulesetClient {
             branch_action,
             req.dry_run,
         )?;
+        if let Some(action) = pr_gate_action {
+            let _ = self.execute_ruleset_action(
+                &req.owner,
+                &req.repo,
+                DEFAULT_BRANCH_PR_RULESET_NAME,
+                action,
+                req.dry_run,
+            )?;
+        } else if let Some(id) = obsolete_pr_gate_id
+            && !req.dry_run
+        {
+            let endpoint = format!("repos/{}/{}/rulesets/{id}", req.owner, req.repo);
+            let _ = self.run_gh_api("DELETE", &endpoint, None)?;
+        }
         let immutable_tags = self.execute_ruleset_action(
             &req.owner,
             &req.repo,
@@ -1498,6 +1532,7 @@ impl GhCliRulesetClient {
         let mut full_rulesets = Vec::new();
         for summary in summaries {
             if summary.name != DEFAULT_BRANCH_RULESET_NAME
+                && summary.name != DEFAULT_BRANCH_PR_RULESET_NAME
                 && summary.name != IMMUTABLE_TAGS_RULESET_NAME
             {
                 continue;

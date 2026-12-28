@@ -73,9 +73,146 @@ fn is_head_sha_mismatch_message(message: &str) -> bool {
         || (lower.contains("expected") && lower.contains("head"))
 }
 
+fn is_rebase_signed_commit_refusal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("rebase merges cannot be automatically signed")
+        || (lower.contains("requires signed commits") && lower.contains("rebase"))
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestRefApi {
+    #[serde(rename = "ref")]
+    ref_name: String,
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestFastForwardMetaApi {
+    state: String,
+    head: PullRequestRefApi,
+    base: PullRequestRefApi,
+}
+
 impl GitHubAppClient {
+    /// Fast-forward `refs/heads/{base_branch}` strictly to `expected_head_sha` (`force: false`)
+    /// when GitHub's `PUT /pulls/{n}/merge` (`merge_method: "rebase"`) refuses with HTTP 405
+    /// because the base branch enforces `required_signatures` (Fix #47).
+    ///
+    /// Preserves the exact SSH-signed human commits (`Author = human`, `verified = true`, zero
+    /// `tsf-factory[bot]` commits) while GitHub's `tsf-default-branch` Ruleset enforces
+    /// `deletion`, `non_fast_forward`, `required_signatures`, and source-pinned
+    /// `required_status_checks` server-side with zero App bypass.
+    async fn fast_forward_signed_pr_onto_base(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        expected_head_sha: &str,
+        token: &str,
+        now_secs: u64,
+    ) -> Result<SquashMergePullRequestOutcome, GitHubError> {
+        // 1. Re-read live PR state/head/base to verify expected_head_sha atomically before ref update.
+        let pr_resp = self
+            .http
+            .get(format!(
+                "{}/repos/{owner}/{repo}/pulls/{pr_number}",
+                self.api_base_url
+            ))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let pr_resp = check_github_response(pr_resp, now_secs).await?;
+        let pr: PullRequestFastForwardMetaApi = pr_resp.json().await?;
+
+        if !pr.state.eq_ignore_ascii_case("open") {
+            return Ok(SquashMergePullRequestOutcome::NotMergeable {
+                status: 405,
+                message: format!("Pull request #{pr_number} is '{}' (not open)", pr.state),
+            });
+        }
+        if pr.head.sha != expected_head_sha {
+            return Ok(SquashMergePullRequestOutcome::HeadShaMismatch {
+                status: 409,
+                message: format!(
+                    "Head branch was modified (expected {expected_head_sha}, observed {})",
+                    pr.head.sha
+                ),
+            });
+        }
+
+        // 2. Strict non-forced fast-forward `PATCH /repos/{owner}/{repo}/git/refs/heads/{base_ref}`.
+        let base_ref_encoded = pr.base.ref_name.trim_start_matches("refs/heads/");
+        let ff_resp = self
+            .http
+            .patch(format!(
+                "{}/repos/{owner}/{repo}/git/refs/heads/{base_ref_encoded}",
+                self.api_base_url
+            ))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&serde_json::json!({
+                "sha": expected_head_sha,
+                "force": false,
+            }))
+            .send()
+            .await?;
+
+        let ff_status = ff_resp.status().as_u16();
+        if ff_status == 200 {
+            // Best-effort cleanup of the merged head branch (GitHub may also auto-delete it).
+            let head_ref_trimmed = pr.head.ref_name.trim_start_matches("refs/heads/");
+            if !head_ref_trimmed.is_empty() && head_ref_trimmed != base_ref_encoded {
+                let _ = self
+                    .http
+                    .delete(format!(
+                        "{}/repos/{owner}/{repo}/git/refs/heads/{head_ref_trimmed}",
+                        self.api_base_url
+                    ))
+                    .bearer_auth(token)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                    .send()
+                    .await;
+            }
+            return Ok(SquashMergePullRequestOutcome::Merged {
+                sha: expected_head_sha.to_string(),
+                message: format!(
+                    "Fast-forwarded SSH-signed PR #{pr_number} head onto '{base_ref_encoded}'"
+                ),
+            });
+        }
+
+        if matches!(ff_status, 405 | 409 | 422) {
+            let headers = ff_resp.headers().clone();
+            let raw_body = ff_resp.text().await.unwrap_or_default();
+            if let Some(retry_after) = compute_retry_delay(ff_status, &headers, now_secs) {
+                return Err(GitHubError::RateLimited {
+                    status: ff_status,
+                    retry_after,
+                    message: raw_body,
+                });
+            }
+            let message = extract_error_message(&raw_body);
+            return Ok(SquashMergePullRequestOutcome::NotMergeable {
+                status: ff_status,
+                message,
+            });
+        }
+
+        let _ = check_github_response(ff_resp, now_secs).await?;
+        unreachable!("non-200 response handled by check_github_response")
+    }
+
     /// Execute `PUT /repos/{owner}/{repo}/pulls/{pr_number}/merge` with the configured
     /// `merge_method` (`"rebase"`, `"merge"`, or `"squash"`) and `sha: req.sha` (`#52` AC 3, `#76`).
+    ///
+    /// When `merge_method == MergeMethod::Rebase` hits GitHub's HTTP 405 `"Base branch requires
+    /// signed commits. Rebase merges cannot be automatically signed by GitHub"`, automatically
+    /// falls back to a server-verified fast-forward ref update preserving the SSH-signed human
+    /// commits (Fix #47).
     pub async fn put_pull_request_squash_merge(
         &self,
         owner: &str,
@@ -152,6 +289,21 @@ impl GitHubAppClient {
                 });
             }
             let message = extract_error_message(&raw_body);
+            if status == 405
+                && effective_method == MergeMethod::Rebase
+                && is_rebase_signed_commit_refusal(&message)
+            {
+                return self
+                    .fast_forward_signed_pr_onto_base(
+                        owner,
+                        repo,
+                        pr_number,
+                        &req.sha,
+                        token.as_str(),
+                        now_secs,
+                    )
+                    .await;
+            }
             if status == 409 && is_head_sha_mismatch_message(&message) {
                 return Ok(SquashMergePullRequestOutcome::HeadShaMismatch { status, message });
             }
