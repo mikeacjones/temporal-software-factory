@@ -2629,9 +2629,11 @@ async fn post_review_simplify_noop_and_changed_loop_through_full_reverification(
                 .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                 .await
                 .unwrap();
+            // Fix #52: Pre-brake Simplify runs before AutomatedReview so a clean simplified PR
+            // runs Check twice (pre- and post-simplify) and heavy AutomatedReview strictly ONCE!
             assert_eq!(snap_b.phase_label, "awaiting_human_review");
             assert_eq!(snap_b.completed_check_runs, 2);
-            assert_eq!(snap_b.completed_review_runs, 2);
+            assert_eq!(snap_b.completed_review_runs, 1);
             assert_eq!(snap_b.completed_simplify_runs, 1);
             assert_eq!(snap_b.simplify_passes_this_epoch, 1);
             assert_eq!(snap_b.active_head_sha.as_deref(), Some("sha-simp-2"));
@@ -2831,9 +2833,10 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
                 .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                 .await
                 .unwrap();
+            // Fix #52: Pre-brake Simplify runs once (cap = 1) before AutomatedReview -> 1 review total!
             assert_eq!(snap_a.phase_label, "awaiting_human_review");
             assert_eq!(snap_a.completed_check_runs, 2);
-            assert_eq!(snap_a.completed_review_runs, 2);
+            assert_eq!(snap_a.completed_review_runs, 1);
             assert_eq!(snap_a.completed_simplify_runs, 1);
             assert_eq!(snap_a.simplify_passes_this_epoch, 1);
             assert_eq!(snap_a.active_head_sha.as_deref(), Some("sha-cap-2"));

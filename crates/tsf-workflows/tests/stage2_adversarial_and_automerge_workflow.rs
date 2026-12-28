@@ -880,20 +880,24 @@ async fn stage2_cold_ui_counterexample_wakes_rework_then_survived_and_clean_revi
                     other => panic!("expected AdversarialFailed rework trigger, got: {other:?}"),
                 }
 
-                // Cold review under `autonomous_squash` published with `handoff_to_human_review == false`
+                // Cold review under `autonomous_squash` ran in parallel with Stage-2
+                // `AdversarialVerify` on both the initial counterexample SHA and the fixed SHA
+                // (Fix #53), both published with `handoff_to_human_review == false`
                 // (zero reviewer request noise before `ExecuteAutonomousMerge`)!
-                assert_eq!(g.published_reviews.len(), 1);
-                match &g.published_reviews[0].effect {
-                    ReviewEffectKind::Verdict {
-                        handoff_to_human_review,
-                        ..
-                    } => {
-                        assert!(
-                            !*handoff_to_human_review,
-                            "autonomous_squash must not request human review handoff"
-                        );
+                assert_eq!(g.published_reviews.len(), 2);
+                for published in &g.published_reviews {
+                    match &published.effect {
+                        ReviewEffectKind::Verdict {
+                            handoff_to_human_review,
+                            ..
+                        } => {
+                            assert!(
+                                !*handoff_to_human_review,
+                                "autonomous_squash must not request human review handoff"
+                            );
+                        }
+                        other => panic!("expected ReviewEffectKind::Verdict, got: {other:?}"),
                     }
-                    other => panic!("expected ReviewEffectKind::Verdict, got: {other:?}"),
                 }
 
                 // `ExecuteAutonomousMerge` ran synchronously on `head_fixed_2222`!

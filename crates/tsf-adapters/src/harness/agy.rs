@@ -192,6 +192,42 @@ pub fn parse_agy_stderr_error(stderr: &str) -> Option<AgyStderrError> {
     None
 }
 
+fn is_agy_transient_network_error(msg: &str, stderr: &str, num_turns: u32) -> bool {
+    let lower_msg = msg.to_ascii_lowercase();
+    let lower_stderr = stderr.to_ascii_lowercase();
+    let combined = format!("{lower_msg}\n{lower_stderr}");
+    // Offline OAuth / token exchange timeout emits `"authentication failed or timed out"` with
+    // `num_turns == 0` and no structured `UNAUTHENTICATED`/`PERMISSION_DENIED` AGY_ERROR status.
+    if num_turns == 0 && lower_msg.contains("authentication failed or timed out") {
+        return true;
+    }
+    [
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "no route to host",
+        "name resolution",
+        "could not resolve host",
+        "dns error",
+        "temporary failure in name resolution",
+        "tls handshake",
+        "broken pipe",
+        "unexpected eof",
+        "socket hang up",
+        "econnreset",
+        "etimedout",
+        "eai_again",
+        "enotfound",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
 fn contract_parse_failure(result: &mut HarnessResult, message: impl Into<String>) -> HarnessResult {
     result.outcome = HarnessOutcome::Failure(HarnessFailure::with_bucket(
         FailureBucket::RunnerFault,
@@ -453,6 +489,13 @@ impl Harness for AgyHarness {
                     FaultCode::TimeoutExceeded,
                     msg,
                 ),
+                _ if is_agy_transient_network_error(&msg, &input.stderr, out.num_turns) => {
+                    HarnessFailure::with_bucket(
+                        FailureBucket::TransientInfra,
+                        FaultCode::NetworkBlip,
+                        msg,
+                    )
+                }
                 _ => HarnessFailure::with_bucket(
                     FailureBucket::RunnerFault,
                     FaultCode::ContractParseFailed,

@@ -164,6 +164,197 @@ pub(crate) async fn execute_child_agent_run(
     }
 }
 
+/// Launch and await two read-only child Agent `RunWorkflow`s concurrently (e.g., Stage-2
+/// `AdversarialVerify` + cold `AutomatedReview` on the exact same immutable `head_sha`, Fix #53)
+/// using deterministic `race_biased` polling while still honouring mailbox cancellation signals.
+pub(crate) async fn execute_parallel_child_agent_runs(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    task_a: RunAgentTaskInput,
+    task_b: RunAgentTaskInput,
+    active_run_a: ActiveChildRun<'_>,
+    active_run_b: ActiveChildRun<'_>,
+    cancel_reason: &'static str,
+) -> WorkflowResult<(ChildAgentResult, ChildAgentResult)> {
+    let role_a = task_a.role;
+    let role_b = task_b.role;
+
+    let run_id_a = allocate_deterministic_run_id(ctx);
+    let token_a = WorkflowCancellationToken::new();
+    let started_a = ctx
+        .start_child_workflow(
+            RunWorkflow::run,
+            RunWorkflowInput {
+                run_id: run_id_a,
+                workitem_id: Some(input.workitem_id.clone()),
+                project_id: input.project_id.clone(),
+                task_kind: RunTaskKind::Agent(task_a),
+                coordinator_workflow_id: input.coordinator_workflow_id.clone(),
+                timing: input.timing,
+            },
+            ChildWorkflowOptions::builder()
+                .workflow_id(run_id_a.workflow_id())
+                .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
+                .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
+                .cancellation_token(token_a.clone())
+                .build(),
+        )
+        .await?;
+
+    let run_id_b = allocate_deterministic_run_id(ctx);
+    let token_b = WorkflowCancellationToken::new();
+    let started_b = ctx
+        .start_child_workflow(
+            RunWorkflow::run,
+            RunWorkflowInput {
+                run_id: run_id_b,
+                workitem_id: Some(input.workitem_id.clone()),
+                project_id: input.project_id.clone(),
+                task_kind: RunTaskKind::Agent(task_b),
+                coordinator_workflow_id: input.coordinator_workflow_id.clone(),
+                timing: input.timing,
+            },
+            ChildWorkflowOptions::builder()
+                .workflow_id(run_id_b.workflow_id())
+                .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
+                .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
+                .cancellation_token(token_b.clone())
+                .build(),
+        )
+        .await?;
+
+    let mut fut_a = pin!(started_a.result());
+    let mut fut_b = pin!(started_b.result());
+    let mut res_a: Option<ChildAgentResult> = None;
+    let mut res_b: Option<ChildAgentResult> = None;
+    let mut cancelled_by_parent = false;
+
+    let classify = |ctx: &mut WorkflowContext<WorkItemWorkflow>,
+                    role: AgentTaskRole,
+                    child_res: Result<crate::run::RunWorkflowOutput, _>|
+     -> ChildAgentResult {
+        match child_res {
+            Ok(run_out) => {
+                if run_out.cancelled {
+                    record_cancelled_agent_run(ctx, role);
+                    ChildAgentResult::Cancelled
+                } else if let Some(agent_out) = run_out.agent_outcome {
+                    ChildAgentResult::Completed(Box::new(agent_out))
+                } else {
+                    ChildAgentResult::Cancelled
+                }
+            }
+            Err(_) => ChildAgentResult::Cancelled,
+        }
+    };
+
+    loop {
+        if res_a.is_some() && res_b.is_some() {
+            return Ok((res_a.take().unwrap(), res_b.take().unwrap()));
+        }
+        if cancelled_by_parent {
+            if res_a.is_none() {
+                let _ = (&mut fut_a).await;
+                record_cancelled_agent_run(ctx, role_a);
+                res_a = Some(ChildAgentResult::Cancelled);
+            }
+            if res_b.is_none() {
+                let _ = (&mut fut_b).await;
+                record_cancelled_agent_run(ctx, role_b);
+                res_b = Some(ChildAgentResult::Cancelled);
+            }
+            return Ok((
+                res_a.unwrap_or(ChildAgentResult::Cancelled),
+                res_b.unwrap_or(ChildAgentResult::Cancelled),
+            ));
+        }
+
+        let mailbox_triggered = match (res_a.is_none(), res_b.is_none()) {
+            (true, true) => {
+                match race_biased(
+                    race_biased(&mut fut_a, &mut fut_b),
+                    ctx.wait_condition(|s| !s.mailbox.is_empty() || s.closed),
+                )
+                .await
+                {
+                    RaceOutcome::First(RaceOutcome::First(out_a)) => {
+                        res_a = Some(classify(ctx, role_a, out_a));
+                        false
+                    }
+                    RaceOutcome::First(RaceOutcome::Second(out_b)) => {
+                        res_b = Some(classify(ctx, role_b, out_b));
+                        false
+                    }
+                    RaceOutcome::Second(_) => true,
+                }
+            }
+            (true, false) => {
+                match race_biased(
+                    &mut fut_a,
+                    ctx.wait_condition(|s| !s.mailbox.is_empty() || s.closed),
+                )
+                .await
+                {
+                    RaceOutcome::First(out_a) => {
+                        res_a = Some(classify(ctx, role_a, out_a));
+                        false
+                    }
+                    RaceOutcome::Second(_) => true,
+                }
+            }
+            (false, true) => {
+                match race_biased(
+                    &mut fut_b,
+                    ctx.wait_condition(|s| !s.mailbox.is_empty() || s.closed),
+                )
+                .await
+                {
+                    RaceOutcome::First(out_b) => {
+                        res_b = Some(classify(ctx, role_b, out_b));
+                        false
+                    }
+                    RaceOutcome::Second(_) => true,
+                }
+            }
+            (false, false) => false,
+        };
+
+        if mailbox_triggered {
+            let checks_enabled =
+                input.enable_check_execution || input.coordinator_workflow_id.is_some();
+            let provider_qualified_cancel =
+                ctx.patched(super::P4H_PROVIDER_QUALIFIED_CANCEL_PATCH);
+            let companion_queues = ctx.state(|s| s.mailbox_needs_companion_downstream_queues())
+                && ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+            let active_for_cancel = if res_a.is_none() {
+                active_run_a
+            } else {
+                active_run_b
+            };
+            let should_cancel = ctx.state_mut(|s| {
+                s.process_mailbox_with_rework_opts_v2(
+                    checks_enabled,
+                    input.enable_implement_execution,
+                    input.enable_rework_execution,
+                    active_for_cancel,
+                    provider_qualified_cancel,
+                    companion_queues,
+                    false,
+                )
+            });
+            if should_cancel {
+                if res_a.is_none() {
+                    token_a.cancel_with_reason(cancel_reason);
+                }
+                if res_b.is_none() {
+                    token_b.cancel_with_reason(cancel_reason);
+                }
+                cancelled_by_parent = true;
+            }
+        }
+    }
+}
+
 fn record_cancelled_agent_run(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     role: AgentTaskRole,

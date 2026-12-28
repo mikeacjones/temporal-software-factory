@@ -552,6 +552,21 @@ pub struct WorkItemCarryOverState {
     /// Single-use clean host rebase carry-forward eligibility state (Fix #50).
     #[serde(default)]
     pub clean_rebase_carry_forward: Option<CleanRebaseCarryForwardState>,
+    /// Pre-brake `Simplify` pass queued after first green `Check` (Fix #52).
+    #[serde(default)]
+    pub pending_simplify: Option<PendingSimplify>,
+}
+
+/// Queued pre-brake `Simplify` pass executed after `Check` passes and before heavy Stage-2
+/// `AdversarialVerify` / `AutomatedReview` Brakes so clean PRs pay the Brake cost once (Fix #52).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSimplify {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
 }
 
 /// Single-use carry-forward proof attached when a zero-token host clean rebase produces a
@@ -1268,6 +1283,7 @@ pub struct WorkItemWorkflow {
     pub(crate) last_green_check_perf_sha: Option<String>,
     pub(crate) last_green_check_toolchain_fp: Option<String>,
     pub(crate) clean_rebase_carry_forward: Option<CleanRebaseCarryForwardState>,
+    pub(crate) pending_simplify: Option<PendingSimplify>,
     // Phase 3 Feature Request planning, cross-model DecisionArbiter, HumanOnlyBlocker & frontier state (ADR-0019)
     pub(crate) feature_planning: Option<FeaturePlanningState>,
 }
@@ -1418,6 +1434,7 @@ impl WorkItemWorkflow {
         self.last_green_check_perf_sha = carried.last_green_check_perf_sha;
         self.last_green_check_toolchain_fp = carried.last_green_check_toolchain_fp;
         self.clean_rebase_carry_forward = carried.clean_rebase_carry_forward;
+        self.pending_simplify = carried.pending_simplify;
         if self.feature_planning.is_none() {
             self.feature_planning = carried.feature_planning;
         }
@@ -1545,6 +1562,7 @@ impl WorkItemWorkflow {
             last_green_check_toolchain_fp: self.last_green_check_toolchain_fp.clone(),
             feature_planning: self.feature_planning.clone(),
             clean_rebase_carry_forward: self.clean_rebase_carry_forward.clone(),
+            pending_simplify: self.pending_simplify.clone(),
         }
     }
 
@@ -1654,6 +1672,7 @@ impl WorkItemWorkflow {
     /// newly introduced companion downstream queues, which are empty on `f776baa` replay).
     pub(crate) fn clear_pending_verification_for_pause(&mut self) {
         self.pending_check = None;
+        self.pending_simplify = None;
         self.pending_companion_checks.clear();
         self.pending_adversarial = None;
         self.pending_companion_adversarials.clear();
@@ -1673,6 +1692,7 @@ impl WorkItemWorkflow {
         companion_downstream_queues: bool,
     ) {
         self.pending_check = None;
+        self.pending_simplify = None;
         self.pending_adversarial = None;
         self.pending_adversarial_stage2 = None;
         self.pending_automerge = None;
@@ -1693,6 +1713,7 @@ impl WorkItemWorkflow {
         companion_downstream_queues: bool,
     ) {
         self.pending_check = None;
+        self.pending_simplify = None;
         self.pending_adversarial = None;
         self.pending_review = None;
         if companion_downstream_queues {
@@ -2486,6 +2507,7 @@ impl WorkItemWorkflow {
                             ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
                         let mut retry_automerge_candidate: Option<(u64, String, Option<String>)> =
                             None;
+                        let mut pre_brake_simplify_candidate: Option<PendingSimplify> = None;
                         ctx.state_mut(|s| {
                             if s.paused || skip_downstream_after_cancel {
                                 return;
@@ -2540,6 +2562,45 @@ impl WorkItemWorkflow {
                                                 &sha,
                                             );
                                             let already_rev = s.reviewed_keys.contains(&rev_key);
+                                            let is_retro = tsf_policy::readiness::is_retro_branch_or_pr(
+                                                s.branch_name.as_deref(),
+                                                None,
+                                            );
+                                            let has_eligible_perf_guard = s
+                                                .last_perf_evidence
+                                                .as_ref()
+                                                .is_some_and(|ev| {
+                                                    ev.optimize_enabled
+                                                        && (ev.head_sha.trim().is_empty()
+                                                            || ev.head_sha.trim() == sha)
+                                                        && (!ev.eligible_optimize_guards.is_empty()
+                                                            || ev
+                                                                .results
+                                                                .iter()
+                                                                .any(|r| r.optimize_eligible))
+                                                });
+                                            let can_pre_brake_simplify = !checked_is_companion
+                                                && input.enable_implement_execution
+                                                && input.enable_rework_execution
+                                                && !is_retro
+                                                && s.active_climb_name.is_none()
+                                                && !s.polish_attempted_this_epoch
+                                                && !has_eligible_perf_guard
+                                                && s.simplify_passes_this_epoch
+                                                    < MAX_SIMPLIFY_PASSES_PER_EPOCH
+                                                && !s.simplified_keys.contains(&rev_key)
+                                                && s.clean_rebase_carry_forward.is_none()
+                                                && !already_adv
+                                                && !already_rev;
+                                            if can_pre_brake_simplify {
+                                                pre_brake_simplify_candidate =
+                                                    Some(PendingSimplify {
+                                                        pr_number: pr,
+                                                        head_sha: sha.clone(),
+                                                        base_sha: base_sha.clone(),
+                                                        issue_number: s.resolve_issue_number(None),
+                                                    });
+                                            }
                                             if require_adv && !already_adv {
                                                 s.enqueue_pending_adversarial(
                                                     PendingAdversarial {
@@ -2690,6 +2751,18 @@ impl WorkItemWorkflow {
                                 s.stall_deadline_ms = None;
                             }
                         });
+                        // Fix #52: Run `Simplify` BEFORE the heavy Stage-2 `AdversarialVerify` and
+                        // `AutomatedReview` Brakes so clean PRs simplify once after green `Check`
+                        // and only pay the heavy Brake cost a single time instead of twice.
+                        if let Some(simp) = pre_brake_simplify_candidate
+                            && ctx.patched("fix-pre-brake-simplify-v1")
+                        {
+                            ctx.state_mut(|s| {
+                                s.pending_adversarial = None;
+                                s.pending_review = None;
+                                s.pending_simplify = Some(simp);
+                            });
+                        }
                         // Fix #46: On `/tsf retry` when Check + Adversarial + Review already passed
                         // on `head_sha` under `autonomous_squash` (e.g. after recovering from an
                         // `AutonomyDemoted` pause or transient merge error), re-enter the external
@@ -2750,6 +2823,16 @@ impl WorkItemWorkflow {
                 continue;
             }
 
+            // 2.9. Pre-brake `Simplify` pass (`Fix #52`): runs after green `Check` and BEFORE
+            //      heavy `AdversarialVerify` / `AutomatedReview` Brakes so clean PRs only verify once.
+            if let Some(pending_simp) = ctx.state_mut(|s| s.pending_simplify.take()) {
+                review::run_pre_brake_simplify_task(ctx, &input, pending_simp).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+
             // 3a. Operator `/tsf skip-verify <reason>` (`human_merge` Projects only, `#46` AC 4)
             //     and Stage-1 `0`-token `Adversarial verification` Brake (`tsf/adversarial-verify`, P1 lease).
             if let Some(skip_adv) = ctx.state_mut(|s| {
@@ -2787,6 +2870,137 @@ impl WorkItemWorkflow {
                     && (s.quota_resume_review.is_some()
                         || s.quota_resume_adversarial_stage2.is_some())
             }) && ctx.patched(P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+
+            // 3a.5. Parallel Stage-2 `AdversarialVerify` + cold `AutomatedReview` on the exact same
+            //       immutable primary `head_sha` (Fix #53) — both are strictly read-only cold audits.
+            if let Some((pending_adv_s2, pending_rev)) = ctx.state_mut(|s| {
+                if suspend_verification_for_quota {
+                    return None;
+                }
+                let can_parallel = match (&s.pending_adversarial_stage2, &s.pending_review) {
+                    (Some(a), Some(r)) => {
+                        !a.is_companion(&input.owner, &input.repo)
+                            && !r.is_companion(&input.owner, &input.repo)
+                            && a.pr_number == r.pr_number
+                            && a.head_sha == r.head_sha
+                    }
+                    _ => false,
+                };
+                if can_parallel {
+                    Some((
+                        s.pending_adversarial_stage2.take().unwrap(),
+                        s.pending_review.take().unwrap(),
+                    ))
+                } else {
+                    None
+                }
+            }) {
+                let adv_prep =
+                    adversarial::prepare_adversarial_stage2_run(ctx, &input, &pending_adv_s2)
+                        .await?;
+                let rev_prep =
+                    review::prepare_automated_review_run(ctx, &input, &pending_rev).await?;
+                match (adv_prep, rev_prep) {
+                    (Some((prep_adv, task_adv)), Some((prep_rev, task_rev))) => {
+                        ctx.state_mut(|s| {
+                            s.phase_label = "running_parallel_brakes".into();
+                            s.stall_deadline_ms = None;
+                        });
+                        let (adv_res, rev_res) =
+                            agent_lifecycle::execute_parallel_child_agent_runs(
+                                ctx,
+                                &input,
+                                task_adv,
+                                task_rev,
+                                agent_lifecycle::ActiveChildRun::Adversarial {
+                                    owner: &prep_adv.eff_owner,
+                                    repo: &prep_adv.eff_repo,
+                                    git_host: pending_adv_s2.target_git_host.as_deref(),
+                                    head_sha: &prep_adv.stage2_ctx.head_sha,
+                                },
+                                agent_lifecycle::ActiveChildRun::Review {
+                                    owner: &prep_rev.eff_owner,
+                                    repo: &prep_rev.eff_repo,
+                                    git_host: pending_rev.target_git_host.as_deref(),
+                                    head_sha: &prep_rev.context.head_sha,
+                                },
+                                "Parallel Stage-2 Brakes superseded by newer head_sha, /tsf pause, or workitem closed",
+                            )
+                            .await?;
+                        adversarial::finish_adversarial_stage2_run(
+                            ctx,
+                            &input,
+                            pending_adv_s2,
+                            prep_adv,
+                            adv_res,
+                            true,
+                        )
+                        .await?;
+                        if !ctx.state(|s| s.closed) {
+                            review::finish_automated_review_run(
+                                ctx,
+                                &input,
+                                pending_rev,
+                                prep_rev,
+                                rev_res,
+                            )
+                            .await?;
+                        }
+                    }
+                    (Some((prep_adv, task_adv)), None) => {
+                        let adv_res = agent_lifecycle::execute_child_agent_run(
+                            ctx,
+                            &input,
+                            task_adv,
+                            agent_lifecycle::ActiveChildRun::Adversarial {
+                                owner: &prep_adv.eff_owner,
+                                repo: &prep_adv.eff_repo,
+                                git_host: pending_adv_s2.target_git_host.as_deref(),
+                                head_sha: &prep_adv.stage2_ctx.head_sha,
+                            },
+                            "AdversarialVerify Stage-2 superseded by newer head_sha, /tsf pause, or workitem closed",
+                        )
+                        .await?;
+                        adversarial::finish_adversarial_stage2_run(
+                            ctx,
+                            &input,
+                            pending_adv_s2,
+                            prep_adv,
+                            adv_res,
+                            false,
+                        )
+                        .await?;
+                    }
+                    (None, Some((prep_rev, task_rev))) => {
+                        let rev_res = agent_lifecycle::execute_child_agent_run(
+                            ctx,
+                            &input,
+                            task_rev,
+                            agent_lifecycle::ActiveChildRun::Review {
+                                owner: &prep_rev.eff_owner,
+                                repo: &prep_rev.eff_repo,
+                                git_host: pending_rev.target_git_host.as_deref(),
+                                head_sha: &prep_rev.context.head_sha,
+                            },
+                            "AutomatedReview superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
+                        )
+                        .await?;
+                        review::finish_automated_review_run(
+                            ctx,
+                            &input,
+                            pending_rev,
+                            prep_rev,
+                            rev_res,
+                        )
+                        .await?;
+                    }
+                    (None, None) => {}
+                }
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
 
             if let Some(pending_adv_s2) = ctx.state_mut(|s| {
                 if suspend_verification_for_quota {
@@ -2868,6 +3082,7 @@ impl WorkItemWorkflow {
                         && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
                         && s.pending_implement.is_none()
+                        && s.pending_simplify.is_none()
                         && s.pending_explore.is_none()
                         && s.pending_decompose.is_none()
                         && s.pending_approve_plan.is_none()
@@ -3555,6 +3770,7 @@ impl WorkItemWorkflow {
         !self.mailbox.is_empty()
             || !self.pending_lifecycle_effects.is_empty()
             || self.pending_check.is_some()
+            || self.pending_simplify.is_some()
             || !self.pending_companion_checks.is_empty()
             || self.pending_adversarial.is_some()
             || !self.pending_companion_adversarials.is_empty()

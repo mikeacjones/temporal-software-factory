@@ -621,6 +621,22 @@ pub(crate) async fn run_adversarial_stage1_task(
 
                 let p4h_companion_downstream_queues =
                     ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+                let parallel_brakes = !is_companion
+                    && input.enable_implement_execution
+                    && input.kind.is_ticket_workitem()
+                    && ctx.state(|s| {
+                        let rev_key = scoped_review_idempotency_key_with_host(
+                            key_host,
+                            pending.target_owner.as_deref(),
+                            pending.target_repo.as_deref(),
+                            &input.owner,
+                            &input.repo,
+                            pending.pr_number,
+                            &pending.head_sha,
+                        );
+                        !s.paused && !s.reviewed_keys.contains(&rev_key)
+                    })
+                    && ctx.patched("fix-parallel-stage2-adversarial-and-review-v1");
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
                     s.halted = false;
@@ -630,14 +646,37 @@ pub(crate) async fn run_adversarial_stage1_task(
                         s.phase_label = "paused_by_operator".into();
                         return;
                     }
-                    s.phase_label = "running_adversarial_stage2".into();
+                    s.phase_label = if parallel_brakes {
+                        "running_parallel_brakes".into()
+                    } else {
+                        "running_adversarial_stage2".into()
+                    };
+                    let pr_num = pending.pr_number;
+                    let head_sha = pending.head_sha.clone();
+                    let issue_num = pending.issue_number;
+                    let base_sha_opt = Some(base_sha);
                     s.enqueue_pending_adversarial_stage2(
                         PendingAdversarial {
-                            base_sha: Some(base_sha),
+                            base_sha: base_sha_opt.clone(),
                             ..pending
                         },
                         p4h_companion_downstream_queues,
                     );
+                    if parallel_brakes {
+                        s.enqueue_pending_review(
+                            PendingReview {
+                                pr_number: pr_num,
+                                head_sha,
+                                base_sha: base_sha_opt,
+                                issue_number: issue_num.or_else(|| s.resolve_issue_number(None)),
+                                force: false,
+                                target_owner: None,
+                                target_repo: None,
+                                target_git_host: None,
+                            },
+                            p4h_companion_downstream_queues,
+                        );
+                    }
                 });
                 return Ok(());
             }
@@ -1031,14 +1070,21 @@ async fn fetch_adversarial_stage2_context(
     Ok(res)
 }
 
-/// Execute Stage-2 cross-family cold `Adversarial verification` (`AgentTaskRole::AdversarialVerify`,
-/// `RoutingTier::CrossFamilyBrake`, `--effort high`, P2 lease, zero committed probe edits, and
-/// read-only live Simulator / headless Playwright UI runtime probing) (`#52` AC 1, Spec §2.1 #6).
-pub(crate) async fn run_adversarial_stage2_task(
+/// Prepared Stage-2 `AdversarialVerify` context & task input ready for either serial or
+/// parallel execution alongside cold `AutomatedReview` (Fix #53).
+pub(crate) struct PreparedAdversarialStage2 {
+    pub eff_owner: String,
+    pub eff_repo: String,
+    pub is_companion: bool,
+    pub p4h_qualified_review_keys: bool,
+    pub stage2_ctx: FetchAdversarialStage2ContextOutput,
+}
+
+pub(crate) async fn prepare_adversarial_stage2_run(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
-    pending: PendingAdversarial,
-) -> WorkflowResult<()> {
+    pending: &PendingAdversarial,
+) -> WorkflowResult<Option<(PreparedAdversarialStage2, RunAgentTaskInput)>> {
     let eff_owner = pending
         .target_owner
         .clone()
@@ -1063,7 +1109,7 @@ pub(crate) async fn run_adversarial_stage2_task(
         &pending.head_sha,
     );
     if !pending.force && ctx.state(|s| s.adversarial_verified_keys.contains(&idem_key)) {
-        return Ok(());
+        return Ok(None);
     }
 
     let stage2_ctx = fetch_adversarial_stage2_context(
@@ -1158,20 +1204,65 @@ pub(crate) async fn run_adversarial_stage2_task(
         resolved_plan: None,
     };
 
-    let mut agent_out = match execute_child_agent_run(
+    Ok(Some((
+        PreparedAdversarialStage2 {
+            eff_owner,
+            eff_repo,
+            is_companion,
+            p4h_qualified_review_keys,
+            stage2_ctx,
+        },
+        agent_task,
+    )))
+}
+
+/// Execute Stage-2 cross-family cold `Adversarial verification` (`AgentTaskRole::AdversarialVerify`,
+/// `RoutingTier::CrossFamilyBrake`, `--effort high`, P2 lease, zero committed probe edits, and
+/// read-only live Simulator / headless Playwright UI runtime probing) (`#52` AC 1, Spec §2.1 #6).
+pub(crate) async fn run_adversarial_stage2_task(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingAdversarial,
+) -> WorkflowResult<()> {
+    let Some((prepared, agent_task)) = prepare_adversarial_stage2_run(ctx, input, &pending).await?
+    else {
+        return Ok(());
+    };
+    let agent_res = execute_child_agent_run(
         ctx,
         input,
         agent_task,
         ActiveChildRun::Adversarial {
-            owner: &eff_owner,
-            repo: &eff_repo,
+            owner: &prepared.eff_owner,
+            repo: &prepared.eff_repo,
             git_host: pending.target_git_host.as_deref(),
-            head_sha: &stage2_ctx.head_sha,
+            head_sha: &prepared.stage2_ctx.head_sha,
         },
         "AdversarialVerify Stage-2 superseded by newer head_sha, /tsf pause, or workitem closed",
     )
-    .await?
-    {
+    .await?;
+    finish_adversarial_stage2_run(ctx, input, pending, prepared, agent_res, false).await
+}
+
+pub(crate) async fn finish_adversarial_stage2_run(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingAdversarial,
+    prepared: PreparedAdversarialStage2,
+    agent_res: ChildAgentResult,
+    suppress_review_enqueue: bool,
+) -> WorkflowResult<()> {
+    let PreparedAdversarialStage2 {
+        eff_owner,
+        eff_repo,
+        is_companion,
+        p4h_qualified_review_keys,
+        stage2_ctx,
+    } = prepared;
+    let key_host = p4h_qualified_review_keys
+        .then_some(pending.target_git_host.as_deref())
+        .flatten();
+    let mut agent_out = match agent_res {
         ChildAgentResult::Completed(out) => *out,
         ChildAgentResult::Cancelled => return Ok(()),
     };
@@ -1276,21 +1367,23 @@ pub(crate) async fn run_adversarial_stage2_task(
                             WorkItemKind::Delivery | WorkItemKind::Planning => {
                                 if input.enable_implement_execution {
                                     if !s.reviewed_keys.contains(&rev_key) {
-                                        s.enqueue_pending_review(
-                                            PendingReview {
-                                                pr_number: stage2_ctx.pr_number,
-                                                head_sha: stage2_ctx.head_sha,
-                                                base_sha: Some(stage2_ctx.base_sha),
-                                                issue_number: pending
-                                                    .issue_number
-                                                    .or_else(|| s.resolve_issue_number(None)),
-                                                force: false,
-                                                target_owner: pending.target_owner,
-                                                target_repo: pending.target_repo,
-                                                target_git_host: pending.target_git_host,
-                                            },
-                                            p4h_companion_downstream_queues,
-                                        );
+                                        if !suppress_review_enqueue {
+                                            s.enqueue_pending_review(
+                                                PendingReview {
+                                                    pr_number: stage2_ctx.pr_number,
+                                                    head_sha: stage2_ctx.head_sha,
+                                                    base_sha: Some(stage2_ctx.base_sha),
+                                                    issue_number: pending
+                                                        .issue_number
+                                                        .or_else(|| s.resolve_issue_number(None)),
+                                                    force: false,
+                                                    target_owner: pending.target_owner,
+                                                    target_repo: pending.target_repo,
+                                                    target_git_host: pending.target_git_host,
+                                                },
+                                                p4h_companion_downstream_queues,
+                                            );
+                                        }
                                     } else if matches!(
                                         s.last_review_conclusion,
                                         Some(

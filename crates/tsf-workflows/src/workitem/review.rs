@@ -427,11 +427,415 @@ async fn try_apply_judgement_call_dispositions(
     .map_err(Box::new)
 }
 
-pub(crate) async fn run_automated_review_task(
+    pub(crate) async fn run_pre_brake_simplify_task(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
-    pending: PendingReview,
+    pending: super::PendingSimplify,
 ) -> WorkflowResult<()> {
+    let eff_owner = input.owner.clone();
+    let eff_repo = input.repo.clone();
+    let p4h_qualified_review_keys = ctx.patched(super::P4H_PROVIDER_QUALIFIED_REVIEW_KEYS_PATCH);
+    let p2b_adversarial = ctx.patched("p2b-post-check-adversarial-verify");
+    let p4h_companion_downstream_queues = ctx.patched(super::P4H_COMPANION_DOWNSTREAM_QUEUES_PATCH);
+    let key_host: Option<&str> = None;
+
+    let idem_key = super::scoped_review_idempotency_key_with_host(
+        key_host,
+        None,
+        None,
+        &input.owner,
+        &input.repo,
+        pending.pr_number,
+        &pending.head_sha,
+    );
+    let should_skip = ctx.state(|s| {
+        s.paused
+            || s.halted
+            || s.closed
+            || s.simplified_keys.contains(&idem_key)
+            || s.simplify_passes_this_epoch >= MAX_SIMPLIFY_PASSES_PER_EPOCH
+            || s.active_head_sha.as_deref() != Some(pending.head_sha.as_str())
+    });
+    if should_skip {
+        return Ok(());
+    }
+
+    let epoch_id = ctx.state(|s| s.epoch_id);
+    let context = fetch_review_context(
+        ctx,
+        FetchReviewContextInput {
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: eff_owner.clone(),
+            repo: eff_repo.clone(),
+            git_host: None,
+            kind: input.kind,
+            pr_number: pending.pr_number,
+            issue_number: pending.issue_number,
+            head_sha_hint: Some(pending.head_sha.clone()),
+            base_sha_hint: pending.base_sha.clone(),
+        },
+    )
+    .await?;
+
+    let live_idem_key = super::scoped_review_idempotency_key_with_host(
+        if p4h_qualified_review_keys { key_host } else { None },
+        None,
+        None,
+        &input.owner,
+        &input.repo,
+        context.pr_number,
+        &context.head_sha,
+    );
+
+    if context.head_branch.is_empty() {
+        enqueue_brakes_after_pre_simplify(
+            ctx,
+            input,
+            &context,
+            &live_idem_key,
+            p2b_adversarial,
+            p4h_companion_downstream_queues,
+            false,
+            false,
+        );
+        return Ok(());
+    }
+
+    ctx.state_mut(|s| {
+        s.phase_label = "simplifying_diff".into();
+        s.stall_deadline_ms = None;
+        s.last_pr_number = Some(context.pr_number);
+        if let Some(iss) = pending.issue_number {
+            s.last_issue_number = Some(iss);
+        }
+        s.active_head_sha = Some(context.head_sha.clone());
+        s.last_base_sha = Some(context.base_sha.clone());
+        s.branch_name = Some(context.head_branch.clone());
+    });
+
+    let (simplify_system_prompt, simplify_user_prompt) = build_simplify_prompt(
+        &eff_owner,
+        &eff_repo,
+        context.pr_number,
+        &context.base_sha,
+        &context.head_sha,
+        &context.pr_title,
+        &context.prompt_packet_md,
+    );
+    let simplify_tier = RoutingTier::Standard;
+    let simplify_extra_refspecs = vec![format!(
+        "+refs/heads/{}:refs/heads/{}",
+        context.head_branch, context.head_branch
+    )];
+    let simplify_checkout_target = Some(pr_head_checkout_target_for_host(
+        None,
+        &eff_owner,
+        &eff_repo,
+        context.pr_number,
+        Some(context.head_sha.clone()),
+    ));
+    let simplify_task = RunAgentTaskInput {
+        owner: eff_owner.clone(),
+        repo: eff_repo.clone(),
+        git_host: None,
+        role: AgentTaskRole::Simplify,
+        tier: simplify_tier,
+        base_sha: context.base_sha.clone(),
+        head_sha: Some(context.head_sha.clone()),
+        system_prompt: simplify_system_prompt,
+        prompt: simplify_user_prompt.clone(),
+        context_markdown: Some(simplify_user_prompt),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs: simplify_extra_refspecs,
+        checkout_target: simplify_checkout_target,
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot(simplify_tier)),
+        broker_context: Box::new(context.broker_context.clone()),
+        priority: LeasePriority::P2,
+        max_project_workitems: input.max_project_workitems,
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: input.autonomy_mode,
+        resolved_plan: None,
+    };
+
+    match execute_child_agent_run(
+        ctx,
+        input,
+        simplify_task,
+        ActiveChildRun::Review {
+            owner: &eff_owner,
+            repo: &eff_repo,
+            git_host: None,
+            head_sha: &context.head_sha,
+        },
+        "Pre-brake Simplify superseded by newer head_sha, /tsf pause, or workitem closed",
+    )
+    .await
+    {
+        Ok(ChildAgentResult::Cancelled) => return Ok(()),
+        Ok(ChildAgentResult::Completed(simplify_out)) if simplify_out.succeeded => {
+            match simplify_out.proposal.clone() {
+                Some(RunProposal::SimplifyOutcome(prop)) if !prop.changed => {
+                    enqueue_brakes_after_pre_simplify(
+                        ctx,
+                        input,
+                        &context,
+                        &live_idem_key,
+                        p2b_adversarial,
+                        p4h_companion_downstream_queues,
+                        true,
+                        false,
+                    );
+                }
+                Some(RunProposal::SimplifyOutcome(prop)) if prop.changed => {
+                    let mut summary_md = prop.summary.trim().to_string();
+                    if !prop.changes_made.is_empty() {
+                        summary_md.push_str("\n\nChanges:\n");
+                        for item in &prop.changes_made {
+                            summary_md.push_str("- ");
+                            summary_md.push_str(item.trim());
+                            summary_md.push('\n');
+                        }
+                    }
+                    let issue_opt = pending.issue_number;
+                    let effective_issue_number = issue_opt.unwrap_or(context.pr_number);
+                    let change_kind = ctx
+                        .state(|s| s.last_proposed_change_kind)
+                        .unwrap_or(ChangeKind::Refactor);
+                    let cc = CodeChangeProposal {
+                        pr_title: context.pr_title.clone(),
+                        summary_md,
+                        evidence_md:
+                            "Automated pre-brake Simplify pass applied net-less-code cleanup before running heavy verification Brakes."
+                                .into(),
+                        merge_danger_md:
+                            "Behavior-preserving simplification verified by clean-room tsf/check, AdversarialVerify, and AutomatedReview."
+                                .into(),
+                        change_kind,
+                        review_replies: Vec::new(),
+                    };
+                    match try_publish_implement_effects(
+                        ctx,
+                        PublishImplementEffectsInput {
+                            run_id: simplify_out.run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: eff_owner.clone(),
+                            repo: eff_repo.clone(),
+                            issue_number: effective_issue_number,
+                            epoch_id,
+                            pool: input.default_pool,
+                            task_role: Some(AgentTaskRole::Simplify),
+                            harness: simplify_out.harness,
+                            model: simplify_out.model.clone(),
+                            duration_ms: simplify_out.duration_ms,
+                            started_at_ms: simplify_out.started_at_ms,
+                            finished_at_ms: simplify_out.finished_at_ms,
+                            usage: simplify_out.usage.clone(),
+                            effect: ImplementEffectKind::CodeChange {
+                                proposal: Box::new(cc),
+                                base_branch: context.base_branch.clone(),
+                                base_sha: context.base_sha.clone(),
+                                branch_name: context.head_branch.clone(),
+                                expected_remote_tip: Some(context.head_sha.clone()),
+                                bundle_path: simplify_out.bundle_path.clone(),
+                                proposal_path: simplify_out.proposal_path.clone(),
+                                staged_artifact_ids: simplify_out.staged_artifact_ids.clone(),
+                                immutable_globs: Vec::new(),
+                                task_role: Some(AgentTaskRole::Simplify),
+                                pr_number_hint: Some(context.pr_number),
+                                allow_force_with_lease_rebase: false,
+                                verification_contract: None,
+                                contract_sha256: None,
+                                autonomy_mode: input.autonomy_mode,
+                            },
+                        },
+                    )
+                    .await
+                    {
+                        Ok(pub_out) if pub_out.published_pr && pub_out.head_sha.is_some() => {
+                            let new_head_sha = pub_out.head_sha.clone().unwrap_or_default();
+                            let new_base_sha = pub_out
+                                .base_sha
+                                .clone()
+                                .unwrap_or_else(|| context.base_sha.clone());
+                            let pr_num = pub_out.pr_number.unwrap_or(context.pr_number);
+                            let coding_family = infer_coding_model_family(
+                                simplify_out.harness,
+                                simplify_out.model.as_deref(),
+                            );
+                            let new_idem_key = super::scoped_review_idempotency_key_with_host(
+                                if p4h_qualified_review_keys { key_host } else { None },
+                                None,
+                                None,
+                                &input.owner,
+                                &input.repo,
+                                pr_num,
+                                &new_head_sha,
+                            );
+                            ctx.state_mut(|s| {
+                                s.consecutive_runner_faults = 0;
+                                s.simplified_keys.insert(live_idem_key);
+                                s.simplified_keys.insert(new_idem_key);
+                                s.completed_simplify_runs =
+                                    s.completed_simplify_runs.saturating_add(1);
+                                s.simplify_passes_this_epoch =
+                                    s.simplify_passes_this_epoch.saturating_add(1);
+                                s.force_human_merge |= pub_out.force_human_merge;
+                                s.active_head_sha = Some(new_head_sha.clone());
+                                s.last_auto_checked_sha = Some(new_head_sha.clone());
+                                s.last_base_sha = Some(new_base_sha.clone());
+                                s.last_pr_number = Some(pr_num);
+                                s.last_coding_family = Some(coding_family);
+                                s.halted = false;
+                                s.last_fault_code = None;
+                                if s.paused {
+                                    s.phase_label = "paused_by_operator".into();
+                                    s.stall_deadline_ms = None;
+                                } else {
+                                    s.phase_label = "queued_check".into();
+                                    s.stall_deadline_ms = None;
+                                    s.pending_check = Some(PendingCheck {
+                                        head_sha: new_head_sha,
+                                        base_sha: Some(new_base_sha),
+                                        pr_number: Some(pr_num),
+                                        issue_number: issue_opt,
+                                        target_owner: None,
+                                        target_repo: None,
+                                        target_git_host: None,
+                                        refresh_verification_contract: false,
+                                    });
+                                }
+                            });
+                        }
+                        Ok(_) | Err(_) => {
+                            enqueue_brakes_after_pre_simplify(
+                                ctx,
+                                input,
+                                &context,
+                                &live_idem_key,
+                                p2b_adversarial,
+                                p4h_companion_downstream_queues,
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    enqueue_brakes_after_pre_simplify(
+                        ctx,
+                        input,
+                        &context,
+                        &live_idem_key,
+                        p2b_adversarial,
+                        p4h_companion_downstream_queues,
+                        false,
+                        true,
+                    );
+                }
+            }
+        }
+        Ok(ChildAgentResult::Completed(_)) | Err(_) => {
+            enqueue_brakes_after_pre_simplify(
+                ctx,
+                input,
+                &context,
+                &live_idem_key,
+                p2b_adversarial,
+                p4h_companion_downstream_queues,
+                false,
+                true,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_brakes_after_pre_simplify(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    context: &FetchReviewContextOutput,
+    live_idem_key: &str,
+    p2b_adversarial: bool,
+    p4h_companion_downstream_queues: bool,
+    count_completed_simplify: bool,
+    degraded_force_human_merge: bool,
+) {
+    ctx.state_mut(|s| {
+        s.simplified_keys.insert(live_idem_key.to_string());
+        if count_completed_simplify {
+            s.completed_simplify_runs = s.completed_simplify_runs.saturating_add(1);
+        }
+        if degraded_force_human_merge {
+            s.force_human_merge = true;
+        }
+        if s.paused || s.halted || s.closed {
+            return;
+        }
+        let require_adv = p2b_adversarial
+            && (s.adversarial_enabled
+                || input.autonomy_mode == AutonomyMode::AutonomousSquash
+                || s.active_climb_name.is_some());
+        if require_adv {
+            s.enqueue_pending_adversarial(
+                super::PendingAdversarial {
+                    pr_number: context.pr_number,
+                    head_sha: context.head_sha.clone(),
+                    base_sha: Some(context.base_sha.clone()),
+                    issue_number: s.resolve_issue_number(None),
+                    force: false,
+                    target_owner: None,
+                    target_repo: None,
+                    target_git_host: None,
+                },
+                p4h_companion_downstream_queues,
+            );
+        } else {
+            s.enqueue_pending_review(
+                PendingReview {
+                    pr_number: context.pr_number,
+                    head_sha: context.head_sha.clone(),
+                    base_sha: Some(context.base_sha.clone()),
+                    issue_number: s.resolve_issue_number(None),
+                    force: false,
+                    target_owner: None,
+                    target_repo: None,
+                    target_git_host: None,
+                },
+                p4h_companion_downstream_queues,
+            );
+        }
+    });
+}
+
+/// Prepared cold `AutomatedReview` context & task input ready for either serial or parallel
+/// execution alongside Stage-2 `AdversarialVerify` (Fix #53).
+pub(crate) struct PreparedAutomatedReview {
+    pub eff_owner: String,
+    pub eff_repo: String,
+    pub is_companion: bool,
+    pub operator_login: String,
+    pub epoch_id: u32,
+    pub live_idem_key: String,
+    pub coded_by: ModelFamily,
+    pub routing_policy: RoutingPolicyVersion,
+    pub context: FetchReviewContextOutput,
+}
+
+pub(crate) async fn prepare_automated_review_run(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: &PendingReview,
+) -> WorkflowResult<Option<(PreparedAutomatedReview, RunAgentTaskInput)>> {
     let eff_owner = pending
         .target_owner
         .clone()
@@ -456,7 +860,7 @@ pub(crate) async fn run_automated_review_task(
         &pending.head_sha,
     );
     if !pending.force && ctx.state(|s| s.reviewed_keys.contains(&idem_key)) {
-        return Ok(());
+        return Ok(None);
     }
 
     // Fix #50: Clean host rebase Brake carry-forward — if a 0-token clean host rebase produced a
@@ -564,7 +968,7 @@ pub(crate) async fn run_automated_review_task(
                 s.stall_deadline_ms = None;
             }
         });
-        return Ok(());
+        return Ok(None);
     }
 
     let operator_login = ctx.state(|s| s.operator_login.clone());
@@ -648,7 +1052,7 @@ pub(crate) async fn run_automated_review_task(
         skip
     };
     if skip_draft_standalone {
-        return Ok(());
+        return Ok(None);
     }
 
     ctx.state_mut(|s| {
@@ -732,20 +1136,66 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         resolved_plan: None,
     };
 
-    let mut agent_out = match execute_child_agent_run(
+    Ok(Some((
+        PreparedAutomatedReview {
+            eff_owner,
+            eff_repo,
+            is_companion,
+            operator_login,
+            epoch_id,
+            live_idem_key,
+            coded_by,
+            routing_policy,
+            context,
+        },
+        agent_task,
+    )))
+}
+
+pub(crate) async fn run_automated_review_task(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingReview,
+) -> WorkflowResult<()> {
+    let Some((prepared, agent_task)) = prepare_automated_review_run(ctx, input, &pending).await?
+    else {
+        return Ok(());
+    };
+    let agent_res = execute_child_agent_run(
         ctx,
         input,
         agent_task,
         ActiveChildRun::Review {
-            owner: &eff_owner,
-            repo: &eff_repo,
+            owner: &prepared.eff_owner,
+            repo: &prepared.eff_repo,
             git_host: pending.target_git_host.as_deref(),
-            head_sha: &context.head_sha,
+            head_sha: &prepared.context.head_sha,
         },
         "AutomatedReview superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
     )
-    .await?
-    {
+    .await?;
+    finish_automated_review_run(ctx, input, pending, prepared, agent_res).await
+}
+
+pub(crate) async fn finish_automated_review_run(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingReview,
+    prepared: PreparedAutomatedReview,
+    agent_res: ChildAgentResult,
+) -> WorkflowResult<()> {
+    let PreparedAutomatedReview {
+        eff_owner,
+        eff_repo,
+        is_companion,
+        operator_login,
+        epoch_id,
+        live_idem_key,
+        coded_by,
+        routing_policy,
+        context,
+    } = prepared;
+    let mut agent_out = match agent_res {
         ChildAgentResult::Completed(out) => *out,
         ChildAgentResult::Cancelled => return Ok(()),
     };
@@ -835,15 +1285,24 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         && simplify_passes < MAX_SIMPLIFY_PASSES_PER_EPOCH;
                     can_simplify_now.then_some(PostReviewPolishChoice::Simplify)
                 };
-                let can_polish_now = polish_choice.is_some();
-                let defer_handoff_for_arbiter = p2_arbiter
+                let blocked_by_parallel_adv = ctx.state(|s| {
+                    s.pending_rework.is_some()
+                        || s.halted
+                        || s.quota_resume_at_ms.is_some()
+                        || (!is_companion
+                            && s.last_adversarial_conclusion == Some(CheckRunConclusion::Failure))
+                });
+                let can_polish_now = !blocked_by_parallel_adv && polish_choice.is_some();
+                let defer_handoff_for_arbiter = !blocked_by_parallel_adv
+                    && p2_arbiter
                     && is_clean
                     && input.kind.is_ticket_workitem()
                     && !is_paused
                     && !verdict.judgement_calls.is_empty();
                 let p4i_external_ci_gate =
                     !is_companion && ctx.patched(super::P4I_EXTERNAL_CI_GATE_PATCH);
-                let initial_handoff_to_human_review = input.kind.is_ticket_workitem()
+                let initial_handoff_to_human_review = !blocked_by_parallel_adv
+                    && input.kind.is_ticket_workitem()
                     && (input.autonomy_mode == AutonomyMode::HumanMerge
                         || force_human_merge
                         || is_retro)
@@ -1926,7 +2385,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 }
 
                 let is_paused_now = ctx.state(|s| s.paused);
-                let handoff_to_human_review = input.kind.is_ticket_workitem()
+                let handoff_to_human_review = !blocked_by_parallel_adv
+                    && input.kind.is_ticket_workitem()
                     && (input.autonomy_mode == AutonomyMode::HumanMerge
                         || force_human_merge
                         || is_retro)
@@ -2018,6 +2478,12 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             s.stall_deadline_ms = None;
                         }
                         WorkItemKind::Delivery | WorkItemKind::Planning => {
+                            if blocked_by_parallel_adv {
+                                // Parallel Stage-2 `AdversarialVerify` already queued `Rework`,
+                                // halted, or paused for quota on this SHA; preserve its state
+                                // without double-charging `rework_attempts_in_epoch` or handing off.
+                                return;
+                            }
                             if is_clean {
                                 s.halted = false;
                                 s.last_fault_code = None;

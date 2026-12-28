@@ -253,3 +253,22 @@ fn agy_empty_or_malformed_ndjson_fails_closed_as_contract_parse_failed() {
         assert_eq!(failure.fault_code, FaultCode::ContractParseFailed);
     }
 }
+
+#[test]
+fn agy_offline_auth_or_network_timeout_classifies_as_retryable_network_blip() {
+    let offline_result = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}"#;
+    let res = AgyHarness.parse_run(&HarnessRunOutput::stdout_only(offline_result, Some(1)));
+    let failure = res.failure().expect("expected NetworkBlip failure");
+    assert_eq!(failure.bucket, FailureBucket::TransientInfra);
+    assert_eq!(failure.fault_code, FaultCode::NetworkBlip);
+
+    // Explicit structured UNAUTHENTICATED AGY_ERROR must STILL fail closed as AuthFailed!
+    let mut auth_out = HarnessRunOutput::stdout_only(offline_result, Some(1));
+    auth_out.stderr =
+        r#"AGY_ERROR: {"status":"UNAUTHENTICATED","short_error":"invalid token","retryable":false}"#
+            .to_string();
+    let auth_res = AgyHarness.parse_run(&auth_out);
+    let auth_failure = auth_res.failure().expect("expected AuthFailed");
+    assert_eq!(auth_failure.bucket, FailureBucket::PolicyStop);
+    assert_eq!(auth_failure.fault_code, FaultCode::AuthFailed);
+}
