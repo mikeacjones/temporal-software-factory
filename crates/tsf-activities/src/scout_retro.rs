@@ -132,6 +132,8 @@ struct StagingRefCleanup {
 
 impl Drop for StagingRefCleanup {
     fn drop(&mut self) {
+        let _sync_lock =
+            tsf_adapters::git_mirror::MirrorSyncLockGuard::acquire(&self.mirror_path).ok();
         let _ = Command::new("git")
             .arg("--git-dir")
             .arg(&self.mirror_path)
@@ -195,15 +197,20 @@ impl RetroBaseSweepRunner for DisposableRunnerRetroBaseSweep {
                 ref_name: staging_ref.clone(),
             };
 
-            let fetch_out = Command::new("git")
-                .arg("--git-dir")
-                .arg(&mirror_path)
-                .args(["fetch", "--quiet", "--no-tags", "--force"])
-                .arg(&bundle_path)
-                .arg(format!("HEAD:{staging_ref}"))
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .map_err(|e| format!("git fetch bundle for retro sweep failed: {e}"))?;
+            let fetch_out = {
+                let _sync_lock =
+                    tsf_adapters::git_mirror::MirrorSyncLockGuard::acquire(&mirror_path)
+                        .map_err(|e| format!("acquire mirror sync lock: {e}"))?;
+                Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&mirror_path)
+                    .args(["fetch", "--quiet", "--no-tags", "--force"])
+                    .arg(&bundle_path)
+                    .arg(format!("HEAD:{staging_ref}"))
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .output()
+                    .map_err(|e| format!("git fetch bundle for retro sweep failed: {e}"))?
+            };
             if !fetch_out.status.success() {
                 return Err(format!(
                     "git fetch bundle for retro sweep exited non-zero: {}",

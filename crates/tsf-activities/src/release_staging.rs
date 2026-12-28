@@ -2752,7 +2752,12 @@ impl ReleaseStagingExecutor for OrchestratorReleaseStagingExecutor {
                     &clean_version_blocking,
                 );
 
-                run_git_bare(&mirror_path, &["update-ref", &target_ref, &signed_commit_sha])?;
+                {
+                    let _sync_lock =
+                        tsf_adapters::git_mirror::MirrorSyncLockGuard::acquire(&mirror_path)
+                            .map_err(|e| non_retryable(format!("acquire mirror sync lock: {e}")))?;
+                    run_git_bare(&mirror_path, &["update-ref", &target_ref, &signed_commit_sha])?;
+                }
                 push_ref_cas_primary(
                     &mirror_path,
                     &remote_url,
@@ -2762,10 +2767,14 @@ impl ReleaseStagingExecutor for OrchestratorReleaseStagingExecutor {
                     &target_ref,
                     expected_remote_sha.as_deref(),
                 )?;
-                let _ = run_git_bare(
-                    &mirror_path,
-                    &["update-ref", &published_tracker_ref, &signed_commit_sha],
-                );
+                {
+                    let _sync_lock =
+                        tsf_adapters::git_mirror::MirrorSyncLockGuard::acquire(&mirror_path).ok();
+                    let _ = run_git_bare(
+                        &mirror_path,
+                        &["update-ref", &published_tracker_ref, &signed_commit_sha],
+                    );
+                }
 
                 Ok(StagedGitMetadata {
                     skipped_empty_diff: false,

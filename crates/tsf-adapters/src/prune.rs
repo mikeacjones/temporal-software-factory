@@ -457,6 +457,8 @@ pub async fn prune_caches_and_archives(
                         if let Ok(mirror_path) = mirrors.repo_mirror_path(&repo.owner, &repo.name)
                             && mirror_path.exists()
                         {
+                            let _sync_lock =
+                                crate::git_mirror::MirrorSyncLockGuard::acquire(&mirror_path).ok();
                             let _ = Command::new("git")
                                 .arg("--git-dir")
                                 .arg(&mirror_path)

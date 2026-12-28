@@ -129,6 +129,7 @@ struct StagingRefGuard {
 
 impl Drop for StagingRefGuard {
     fn drop(&mut self) {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&self.mirror_path).ok();
         let _ = Command::new("git")
             .arg("--git-dir")
             .arg(&self.mirror_path)
@@ -344,14 +345,21 @@ pub fn inspect_bundle_changed_paths(
         ref_name: staging_ref.clone(),
     };
 
-    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
-    fetch_cmd
-        .arg("--git-dir")
-        .arg(mirror_path)
-        .args(["fetch", "--quiet", "--no-tags", "--force"])
-        .arg(bundle_path)
-        .arg(format!("HEAD:{staging_ref}"));
-    run_git_checked(fetch_cmd, "fetch bundle into preflight staging ref")?;
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(mirror_path)
+            .map_err(|e| GitPublishError::GitCommandFailed {
+                args: "acquire mirror sync lock for preflight fetch".into(),
+                stderr: e.to_string(),
+            })?;
+        let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+        fetch_cmd
+            .arg("--git-dir")
+            .arg(mirror_path)
+            .args(["fetch", "--quiet", "--no-tags", "--force"])
+            .arg(bundle_path)
+            .arg(format!("HEAD:{staging_ref}"));
+        run_git_checked(fetch_cmd, "fetch bundle into preflight staging ref")?;
+    }
 
     let effective_base_sha =
         resolve_effective_base_in_git_dir(mirror_path, base_branch, &staging_ref, base_sha);
@@ -401,14 +409,21 @@ pub fn inspect_bundle_against_base(
         ref_name: staging_ref.clone(),
     };
 
-    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
-    fetch_cmd
-        .arg("--git-dir")
-        .arg(mirror_path)
-        .args(["fetch", "--quiet", "--no-tags", "--force"])
-        .arg(bundle_path)
-        .arg(format!("HEAD:{staging_ref}"));
-    run_git_checked(fetch_cmd, "fetch bundle into contract preflight staging ref")?;
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(mirror_path)
+            .map_err(|e| GitPublishError::GitCommandFailed {
+                args: "acquire mirror sync lock for contract preflight fetch".into(),
+                stderr: e.to_string(),
+            })?;
+        let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+        fetch_cmd
+            .arg("--git-dir")
+            .arg(mirror_path)
+            .args(["fetch", "--quiet", "--no-tags", "--force"])
+            .arg(bundle_path)
+            .arg(format!("HEAD:{staging_ref}"));
+        run_git_checked(fetch_cmd, "fetch bundle into contract preflight staging ref")?;
+    }
 
     let effective_base_sha =
         resolve_effective_base_in_git_dir(mirror_path, base_branch, &staging_ref, base_sha);
@@ -472,14 +487,21 @@ pub fn publish_bundle_signed_and_guarded(
     };
 
     // 1. Unbundle HEAD from the Runner's git bundle directly into bare mirror staging ref.
-    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
-    fetch_cmd
-        .arg("--git-dir")
-        .arg(&req.mirror_path)
-        .args(["fetch", "--quiet", "--no-tags", "--force"])
-        .arg(&req.bundle_path)
-        .arg(format!("HEAD:{staging_ref}"));
-    run_git_checked(fetch_cmd, "fetch bundle into staging ref")?;
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path)
+            .map_err(|e| GitPublishError::GitCommandFailed {
+                args: "acquire mirror sync lock for staging fetch".into(),
+                stderr: e.to_string(),
+            })?;
+        let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+        fetch_cmd
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["fetch", "--quiet", "--no-tags", "--force"])
+            .arg(&req.bundle_path)
+            .arg(format!("HEAD:{staging_ref}"));
+        run_git_checked(fetch_cmd, "fetch bundle into staging ref")?;
+    }
 
     // 2. Enumerate commits in chronological order and enforce append-only Rework vs pre-review rebase.
     let effective_base_sha = resolve_effective_base_in_git_dir(
@@ -624,6 +646,11 @@ pub fn publish_bundle_signed_and_guarded(
 
     // Point staging ref at signed HEAD so push can reference it cleanly.
     {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path)
+            .map_err(|e| GitPublishError::GitCommandFailed {
+                args: "acquire mirror sync lock for staging update-ref".into(),
+                stderr: e.to_string(),
+            })?;
         let mut cmd = git_cmd(&GitAuth::None, false);
         cmd.arg("--git-dir")
             .arg(&req.mirror_path)
@@ -636,7 +663,9 @@ pub fn publish_bundle_signed_and_guarded(
         ls_remote_ref(&req.mirror_path, &req.remote_url, &target_ref, &req.auth, is_local)
         && remote_sha == signed_head_sha
     {
-        // Keep local bare mirror ref updated so subsequent local Check runs can find it immediately.
+        // Keep local bare mirror ref updated under the per-mirror sync lock so concurrent
+        // `git fetch --prune origin` never races on `refs/heads/<branch>` (`cannot lock ref`).
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path).ok();
         let _ = Command::new("git")
             .arg("--git-dir")
             .arg(&req.mirror_path)
@@ -686,13 +715,17 @@ pub fn publish_bundle_signed_and_guarded(
         });
     }
 
-    // Update local bare mirror's branch ref so immediate follow-on Check sees `signed_head_sha`.
-    let _ = Command::new("git")
-        .arg("--git-dir")
-        .arg(&req.mirror_path)
-        .args(["update-ref", &target_ref, &signed_head_sha])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
+    // Update local bare mirror's branch ref under the per-mirror sync lock so concurrent
+    // `git fetch --prune origin` never races on `refs/heads/<branch>` (`cannot lock ref`).
+    {
+        let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&req.mirror_path).ok();
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["update-ref", &target_ref, &signed_head_sha])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+    }
 
     Ok(BundlePublishResult {
         head_sha: signed_head_sha,

@@ -1150,15 +1150,17 @@ fn normalize_posix_relative(parent_path: &str, rel: &str) -> String {
 }
 
 /// Exclusive per-mirror OS `flock(LOCK_EX)` guard on sibling `<mirror_path>.sync.lock`
-/// serializing concurrent `clone --mirror` and `fetch --prune` operations across both
-/// threads in the worker process and separate CLI/daemon processes.
-struct MirrorSyncLockGuard {
+/// serializing concurrent `clone --mirror`, `fetch --prune`, and local bare-mirror
+/// `update-ref` / staging-ref mutations across both threads in the worker process and
+/// separate CLI/daemon processes.
+pub struct MirrorSyncLockGuard {
     file: File,
 }
 
 impl MirrorSyncLockGuard {
-    fn acquire(mirror_path: &Path) -> Result<Self, GitMirrorError> {
-        let mut lock_os = mirror_path.as_os_str().to_os_string();
+    pub fn acquire(mirror_path: &Path) -> Result<Self, GitMirrorError> {
+        let abs_mirror = abs_path(mirror_path)?;
+        let mut lock_os = abs_mirror.as_os_str().to_os_string();
         lock_os.push(".sync.lock");
         let lock_path = PathBuf::from(lock_os);
         if let Some(parent) = lock_path.parent() {

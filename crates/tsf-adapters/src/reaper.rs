@@ -1617,6 +1617,8 @@ pub fn list_bare_mirror_staging_refs(mirrors_dir: &Path) -> Result<Vec<StagingRe
 
 /// Delete a single bare-mirror staging ref (`git --git-dir <mirror> update-ref -d <ref>`).
 pub fn delete_bare_mirror_staging_ref(entry: &StagingRefEntry) -> Result<(), ReaperError> {
+    let _sync_lock = crate::git_mirror::MirrorSyncLockGuard::acquire(&entry.mirror_path)
+        .map_err(|e| ReaperError::Backend(format!("acquire mirror sync lock: {e}")))?;
     let output = Command::new("git")
         .arg("--git-dir")
         .arg(&entry.mirror_path)

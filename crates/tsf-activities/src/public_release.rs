@@ -2450,10 +2450,24 @@ fn write_local_staging_commit(
 }
 
 fn update_git_ref(mirror_path: &Path, ref_name: &str, sha: &str) -> Result<(), ActivityError> {
+    let _sync_lock = tsf_adapters::git_mirror::MirrorSyncLockGuard::acquire(mirror_path).map_err(
+        |e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "acquire mirror sync lock: {e}"
+            ))))
+        },
+    )?;
     run_git_in_bare(mirror_path, &["update-ref", ref_name, sha]).map(|_| ())
 }
 
 fn delete_git_ref(mirror_path: &Path, ref_name: &str) -> Result<(), ActivityError> {
+    let _sync_lock = tsf_adapters::git_mirror::MirrorSyncLockGuard::acquire(mirror_path).map_err(
+        |e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "acquire mirror sync lock: {e}"
+            ))))
+        },
+    )?;
     run_git_in_bare(mirror_path, &["update-ref", "-d", ref_name]).map(|_| ())
 }
 

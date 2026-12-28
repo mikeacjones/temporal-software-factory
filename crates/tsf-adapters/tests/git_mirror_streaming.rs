@@ -767,7 +767,7 @@ fn concurrent_sync_repo_calls_serialize_on_per_mirror_flock_without_ref_lock_rac
         git(&work, &["commit", "-m", &format!("v{round}")]);
         let sha = git(&work, &["rev-parse", "HEAD"]);
         git(&work, &["push", "origin", "main"]);
-        git(&work, &["push", "--force", "origin", &format!("HEAD:refs/pull/820/head")]);
+        git(&work, &["push", "--force", "origin", "HEAD:refs/pull/820/head"]);
 
         let barrier = Arc::new(Barrier::new(6));
         let mut handles = Vec::new();
@@ -795,5 +795,98 @@ fn concurrent_sync_repo_calls_serialize_on_per_mirror_flock_without_ref_lock_rac
                 .expect("fetch thread panicked")
                 .expect("concurrent fetch --prune must not fail with cannot lock ref");
         }
+    }
+}
+
+#[test]
+fn mirror_sync_lock_guard_serializes_concurrent_update_ref_and_fetch_prune() {
+    use std::sync::{Arc, Barrier};
+    use tsf_adapters::git_mirror::MirrorSyncLockGuard;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let remote = tmp.path().join("remote.git");
+    init_bare_repo(&remote);
+
+    let work = tmp.path().join("work");
+    clone_work(&remote, &work);
+    fs::write(work.join("README.md"), "v1\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "-m", "v1"]);
+    git(&work, &["push", "origin", "HEAD:refs/heads/feature"]);
+    let sha_v1 = git(&work, &["rev-parse", "HEAD"]);
+
+    let store = Arc::new(BareMirrorStore::in_state_dir(&state_dir));
+    let remote_url = remote.to_str().unwrap().to_string();
+    let mirror_path = store
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "publish-fetch-race".into(),
+            remote_url: remote_url.clone(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: Some("refs/heads/feature".into()),
+        })
+        .expect("initial mirror sync")
+        .mirror_path;
+
+    // Advance remote branch across multiple rounds while concurrent threads race
+    // `sync_repo` (`git fetch --prune origin`) against `MirrorSyncLockGuard`-guarded
+    // bare-mirror `git update-ref` writes (as performed by `git_publish`).
+    let mut prev_sha = sha_v1;
+    for round in 2..=6 {
+        fs::write(work.join("README.md"), format!("v{round}\n")).unwrap();
+        git(&work, &["add", "README.md"]);
+        git(&work, &["commit", "-m", &format!("v{round}")]);
+        let new_sha = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["push", "origin", "HEAD:refs/heads/feature"]);
+
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+        for idx in 0..5 {
+            let store = Arc::clone(&store);
+            let remote_url = remote_url.clone();
+            let mirror_path = mirror_path.clone();
+            let barrier = Arc::clone(&barrier);
+            let target_sha = if idx % 2 == 0 {
+                new_sha.clone()
+            } else {
+                prev_sha.clone()
+            };
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if idx < 3 {
+                    store
+                        .sync_repo(&MirrorSyncRequest {
+                            owner: "mikeacjones".into(),
+                            repo: "publish-fetch-race".into(),
+                            remote_url,
+                            auth: GitAuth::None,
+                            extra_refspecs: vec![],
+                            target_rev: Some("refs/heads/feature".into()),
+                        })
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    let _guard = MirrorSyncLockGuard::acquire(&mirror_path)
+                        .map_err(|e| e.to_string())?;
+                    // Object may not be fetched yet if writer runs first; update-ref on an
+                    // already-fetched parent SHA still exercises ref-lock serialization.
+                    let _ = Command::new("git")
+                        .arg("--git-dir")
+                        .arg(&mirror_path)
+                        .args(["update-ref", "refs/heads/feature", &target_sha])
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .output();
+                    Ok(())
+                }
+            }));
+        }
+        for h in handles {
+            h.join()
+                .expect("worker thread panicked")
+                .expect("serialized fetch --prune and update-ref must not fail with cannot lock ref");
+        }
+        prev_sha = new_sha;
     }
 }
