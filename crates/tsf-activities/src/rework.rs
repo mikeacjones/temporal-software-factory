@@ -311,7 +311,14 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
             //    accumulated Stage-2 invariants from persisted `proposal.json` artifacts (ADR-0027),
             //    and hydrate `check.log.zst` for `HostMcpBroker::get_check_log`.
             let now_ms = current_unix_ms();
-            let (discoveries, prior_attempts, accumulated_invariants, mut check_logs) = {
+            let (
+                discoveries,
+                prior_attempts,
+                accumulated_invariants,
+                prior_structural_pivots,
+                prior_step_back_notes,
+                mut check_logs,
+            ) = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 let disc_rows = guard
                     .list_active_discoveries(&input.project_id, now_ms, MAX_DISCOVERIES_COUNT)
@@ -347,10 +354,34 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 let mut rollups = Vec::new();
                 let mut invariants: Vec<AccumulatedInvariantEntry> = Vec::new();
                 let mut seen_invariant_keys: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut prior_pivots = 0u32;
+                let mut step_back_notes: Vec<String> = Vec::new();
                 let mut logs = BTreeMap::new();
                 for r in &recent_runs {
                     let epoch_u32 = u32::try_from(r.epoch_id.max(1)).unwrap_or(1);
                     let mut extracted_summary: Option<String> = None;
+
+                    if r.task == "design_step_back"
+                        && let Some(RunProposal::DesignStepBackVerdict(verdict)) =
+                            read_run_proposal_json(&self.state_dir, &r.run_ulid)
+                    {
+                        if verdict.action == tsf_policy::rework::DesignStepBackAction::StructuralPivot
+                        {
+                            prior_pivots = prior_pivots.saturating_add(1);
+                        }
+                        let sha_short = r
+                            .head_sha
+                            .as_deref()
+                            .map(|s| &s[..s.len().min(8)])
+                            .unwrap_or("unknown");
+                        let rationale_preview: String =
+                            verdict.rationale.trim().chars().take(200).collect();
+                        step_back_notes.push(format!(
+                            "[epoch {epoch_u32} | `{sha_short}`] `{}` (rip_outs={}): {rationale_preview}",
+                            verdict.action.as_str(),
+                            verdict.rip_out_targets.len()
+                        ));
+                    }
 
                     if matches!(
                         r.task.as_str(),
@@ -409,7 +440,14 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                         logs.insert(format!("check-{short}"), decoded);
                     }
                 }
-                (discoveries, rollups, invariants, logs)
+                (
+                    discoveries,
+                    rollups,
+                    invariants,
+                    prior_pivots,
+                    step_back_notes,
+                    logs,
+                )
             };
 
             // 3. Build STRICTLY the single active failure packet + active PR thread items.
@@ -702,8 +740,18 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                 active_failure,
                 ActiveFailurePacket::BaseMergeConflict { .. }
             );
-            let structural_drift =
+            let mut structural_drift =
                 compute_git_structural_drift(&mirror_dir, &base_sha, &head_sha);
+            if let Some(ref mut d) = structural_drift {
+                d.prior_structural_pivots = prior_structural_pivots;
+                d.prior_step_back_notes = prior_step_back_notes;
+            } else if prior_structural_pivots > 0 || !prior_step_back_notes.is_empty() {
+                structural_drift = Some(StructuralDriftTelemetry {
+                    prior_structural_pivots,
+                    prior_step_back_notes,
+                    ..Default::default()
+                });
+            }
             let thrash_detected = detect_subsystem_thrash(&accumulated_invariants).is_some()
                 || structural_drift.as_ref().is_some_and(|d| d.drift_warning);
             let effective_rework_mode = match input.rework_mode {

@@ -390,14 +390,14 @@ pub service Workflow {}\n\
         reslice_guidance: None,
     };
     assert!(defer_verdict.validate().is_ok());
-    let (downgraded, note) = enforce_design_step_back_guardrails(&defer_verdict, true, false);
+    let (downgraded, note) = enforce_design_step_back_guardrails(&defer_verdict, true, false, 0, false);
     assert_eq!(downgraded, DesignStepBackAction::TargetedPatch);
     assert!(note.is_some());
-    let (allowed, no_note) = enforce_design_step_back_guardrails(&defer_verdict, true, true);
+    let (allowed, no_note) = enforce_design_step_back_guardrails(&defer_verdict, true, true, 0, false);
     assert_eq!(allowed, DesignStepBackAction::DeferAsFollowUp);
     assert!(no_note.is_none());
 
-    // Role lock & StructuralPivot guidance rendering.
+    // Role lock, consecutive-pivot escalation cap (Fix #79), & StructuralPivot guidance rendering.
     let pivot = DesignStepBackVerdictProposal {
         action: DesignStepBackAction::StructuralPivot,
         rationale: "Speculative rollback machine grew 2.57x with +18 structs".into(),
@@ -408,6 +408,12 @@ pub service Workflow {}\n\
         follow_up_body_md: None,
         reslice_guidance: None,
     };
+    let (piv_ok, piv_note) = enforce_design_step_back_guardrails(&pivot, true, false, 1, true);
+    assert_eq!(piv_ok, DesignStepBackAction::StructuralPivot);
+    assert!(piv_note.is_none());
+    let (piv_cap, piv_cap_note) = enforce_design_step_back_guardrails(&pivot, true, false, 2, true);
+    assert_eq!(piv_cap, DesignStepBackAction::ReSliceTicket);
+    assert!(piv_cap_note.is_some());
     validate_proposal_structure(
         AgentTaskRole::DesignStepBack,
         &RunProposal::DesignStepBackVerdict(pivot.clone()),

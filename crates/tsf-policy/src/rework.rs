@@ -77,6 +77,13 @@ pub struct StructuralDriftTelemetry {
     /// or `>= 5` net-new internal type definitions were added solely during rework passes.
     pub drift_warning: bool,
     pub summary: String,
+    /// Number of prior `DesignStepBack` runs on this work item that already emitted
+    /// `StructuralPivot` (ADR-0029 Fix #79: enforces consecutive-pivot convergence brake).
+    #[serde(default)]
+    pub prior_structural_pivots: u32,
+    /// Concise 1-line summaries of prior `DesignStepBack` verdicts on this work item.
+    #[serde(default)]
+    pub prior_step_back_notes: Vec<String>,
 }
 
 /// Count top-level type/service/trait/class declarations in a source file across common
@@ -229,6 +236,8 @@ pub fn compute_structural_drift(
         total_net_new_source_types,
         drift_warning,
         summary,
+        prior_structural_pivots: 0,
+        prior_step_back_notes: Vec::new(),
     }
 }
 
@@ -265,6 +274,16 @@ pub fn render_structural_drift_markdown(drift: &StructuralDriftTelemetry) -> Str
                 f64::from(f.churn_ratio_x100) / 100.0,
                 f.net_new_types()
             );
+        }
+    }
+    if !drift.prior_step_back_notes.is_empty() {
+        let _ = writeln!(
+            &mut out,
+            "\n### Prior Design Step-Back History (`prior_structural_pivots = {}`)\n",
+            drift.prior_structural_pivots
+        );
+        for (idx, note) in drift.prior_step_back_notes.iter().take(6).enumerate() {
+            let _ = writeln!(&mut out, "{}. {}", idx + 1, note);
         }
     }
     out.push('\n');
@@ -389,14 +408,20 @@ impl DesignStepBackVerdictProposal {
 }
 
 /// Pure deterministic policy guardrail for [`DesignStepBackVerdictProposal`]:
-/// `DeferAsFollowUp` is ONLY honored when the trigger is `AdversarialFailed` AND
-/// `automated_review_clean == true`. Otherwise it is deterministically downgraded to
-/// `TargetedPatch` so the agent can never bypass a failing `AutomatedReview` or non-adversarial
-/// failure (ADR-0029).
+/// 1. `DeferAsFollowUp` is ONLY honored when the trigger is `AdversarialFailed` AND
+///    `automated_review_clean == true`. Otherwise it is deterministically downgraded to
+///    `TargetedPatch` so the agent can never bypass a failing `AutomatedReview` or non-adversarial
+///    failure (ADR-0029).
+/// 2. `StructuralPivot` is capped at `2` prior attempts while `drift_warning == true`: if
+///    `prior_structural_pivots >= 2 && drift_warning`, emitting another local `StructuralPivot`
+///    is deterministically escalated to `ReSliceTicket` so the factory cannot loop on local
+///    pivots forever without changing the ticket's seam/scope (Fix #79).
 pub fn enforce_design_step_back_guardrails(
     verdict: &DesignStepBackVerdictProposal,
     is_adversarial_trigger: bool,
     automated_review_clean: bool,
+    prior_structural_pivots: u32,
+    drift_warning: bool,
 ) -> (DesignStepBackAction, Option<String>) {
     if verdict.action == DesignStepBackAction::DeferAsFollowUp
         && (!is_adversarial_trigger || !automated_review_clean)
@@ -407,6 +432,17 @@ pub fn enforce_design_step_back_guardrails(
                 "Policy guardrail downgraded `defer_as_follow_up` -> `targeted_patch` because `AutomatedReview` is not clean or the failure is not a Stage-2 adversarial probe."
                     .into(),
             ),
+        );
+    }
+    if verdict.action == DesignStepBackAction::StructuralPivot
+        && prior_structural_pivots >= 2
+        && drift_warning
+    {
+        return (
+            DesignStepBackAction::ReSliceTicket,
+            Some(format!(
+                "Policy guardrail escalated `structural_pivot` -> `re_slice_ticket` because {prior_structural_pivots} prior local structural pivots already failed to halt structural drift on this PR."
+            )),
         );
     }
     (verdict.action, None)
@@ -474,6 +510,8 @@ pub fn build_design_step_back_prompts(
     base_sha: &str,
     is_adversarial_trigger: bool,
     automated_review_clean: bool,
+    prior_structural_pivots: u32,
+    drift_warning: bool,
     rework_context_md: &str,
 ) -> (String, String) {
     let defer_clause = if is_adversarial_trigger && automated_review_clean {
@@ -481,17 +519,24 @@ pub fn build_design_step_back_prompts(
     } else {
         "- `action = \"defer_as_follow_up\"`: NOT ELIGIBLE on this turn (`AutomatedReview` is not clean or trigger is not a standalone Stage-2 adversarial probe; choosing it will be downgraded to `targeted_patch`)."
     };
+    let pivot_clause = if prior_structural_pivots >= 2 && drift_warning {
+        format!(
+            "- `action = \"structural_pivot\"`: CAP REACHED ({prior_structural_pivots} prior `structural_pivot` attempts ALREADY failed to converge while structural drift remains high; choosing `structural_pivot` again will be deterministically escalated to `re_slice_ticket`). Prefer `re_slice_ticket` with a clean seam/vertical-slice proposal unless a genuine small `targeted_patch` or eligible `defer_as_follow_up` resolves the remaining issue."
+        )
+    } else {
+        "- `action = \"structural_pivot\"`: The PR is accumulating epicycles, speculative workaround structs, or high rework churn on a shallow/leaky seam. List concrete `rip_out_targets` to delete and provide `replacement_architecture` describing the simpler, deeper invariant/module boundary that eliminates the whole bug class.".to_string()
+    };
 
     let system_prompt = format!(
         "You are the fast, read-only Architectural Design Step-Back Reviewer (`design_step_back`, ADR-0029) for {owner}/{repo} PR #{pr_number} (`{head_branch}` at `{head_sha}`, base `{base_branch}` at `{base_sha}`). \
 Before launching another heavy coding Rework container, step back and evaluate whether this Stage-2 failure is a localized bug OR a symptom of a shallow seam, speculative epicycle state machine, or over-scoped ticket. \
-Read /run/context/workitem.md (including Structural Drift Telemetry, Active Failure Packet, and Accumulated Stage-2 Invariants), inspect the relevant source files read-only, and apply `codebase-design` (deep modules vs shallow seams/epicycles). \
+Read /run/context/workitem.md (including Structural Drift Telemetry, Prior Design Step-Back History, Active Failure Packet, and Accumulated Stage-2 Invariants), inspect the relevant source files read-only, and apply `codebase-design` (deep modules vs shallow seams/epicycles). \
 Do NOT edit files or run long build/test suites — this is a fast architectural triage turn. \
 Submit `submit_proposal(DesignStepBackVerdict)` choosing ONE decisive action:\n\
 - `action = \"targeted_patch\"`: The architecture is clean and deep; the failure is a genuine, localized bug in a real caller path. Provide a crisp `root_cause_brief` so Rework fixes it directly without adding unnecessary state.\n\
-- `action = \"structural_pivot\"`: The PR is accumulating epicycles, speculative workaround structs, or high rework churn on a shallow/leaky seam. List concrete `rip_out_targets` to delete and provide `replacement_architecture` describing the simpler, deeper invariant/module boundary that eliminates the whole bug class.\n\
+{pivot_clause}\n\
 {defer_clause}\n\
-- `action = \"re_slice_ticket\"`: The ticket itself is fundamentally over-scoped for a single PR and should be split into smaller vertical slices. Provide concrete `reslice_guidance`."
+- `action = \"re_slice_ticket\"`: The ticket itself is fundamentally over-scoped or its public seam/contract is driving endless internal epicycles; split it into smaller vertical slices or a cleaner seam. Provide concrete `reslice_guidance`."
     );
 
     let user_prompt = format!(

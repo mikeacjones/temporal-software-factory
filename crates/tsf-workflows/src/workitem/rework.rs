@@ -256,6 +256,15 @@ pub(crate) async fn run_rework_task(
         ctx.state_mut(|s| {
             s.phase_label = "design_step_back".into();
         });
+        let prior_structural_pivots = context
+            .structural_drift
+            .as_ref()
+            .map(|d| d.prior_structural_pivots)
+            .unwrap_or(0);
+        let drift_warning = context
+            .structural_drift
+            .as_ref()
+            .is_some_and(|d| d.drift_warning);
         let (step_sys, step_user) = build_design_step_back_prompts(
             &input.owner,
             &input.repo,
@@ -267,6 +276,8 @@ pub(crate) async fn run_rework_task(
             &context.base_sha,
             is_adversarial_trigger,
             automated_review_clean,
+            prior_structural_pivots,
+            drift_warning,
             &context.prompt_packet_md,
         );
         let step_task = RunAgentTaskInput {
@@ -319,6 +330,8 @@ pub(crate) async fn run_rework_task(
                         &verdict,
                         is_adversarial_trigger,
                         automated_review_clean,
+                        prior_structural_pivots,
+                        drift_warning,
                     );
                     match effective_action {
                         DesignStepBackAction::TargetedPatch => {
@@ -448,12 +461,17 @@ pub(crate) async fn run_rework_task(
                             let guidance = verdict
                                 .reslice_guidance
                                 .as_deref()
+                                .or(verdict.replacement_architecture.as_deref())
                                 .unwrap_or("")
                                 .trim();
+                            let guardrail_prefix = guardrail_note
+                                .as_deref()
+                                .map(|n| format!("> **Guardrail**: {n}\n\n"))
+                                .unwrap_or_default();
                             let question_md = format!(
-                                "**DesignStepBack (`ADR-0029`) recommends re-slicing this ticket instead of continuing rework.**\n\n\
+                                "{guardrail_prefix}**DesignStepBack (`ADR-0029`) recommends re-slicing this ticket instead of continuing rework.**\n\n\
                                  **Architectural Rationale**: {}\n\n\
-                                 **Proposed Vertical Slicing**:\n{guidance}",
+                                 **Proposed Vertical Slicing / Redesign**:\n{guidance}",
                                 verdict.rationale.trim()
                             );
                             publish_implement_effects(
